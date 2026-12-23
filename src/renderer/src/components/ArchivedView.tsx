@@ -65,6 +65,7 @@ import { ENGINE_LABELS, ENGINE_SHORT_LABELS, EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
+import { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { SearchFilterTabs } from './SearchFilterTabs';
 import { SearchHitList } from './SearchHitList';
 import { SearchSessionCard } from './SearchSessionCard';
@@ -501,7 +502,7 @@ export default function ArchivedView(): JSX.Element | null {
           列表区 flex-1 吸收剩余空间自行滚动。
           编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
       <div
-        className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex h-[80vh] ${COLUMN_DIALOG_WIDTH} flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
             <div className="flex items-center justify-between px-5 pb-1 pt-4">
               <span className="flex items-center gap-2 text-sm font-semibold">
