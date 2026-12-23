@@ -175,7 +175,6 @@ function writePayloadData(
         throw new Error(L("payload 文件路径越界，拒绝写入", "Payload file path escapes allowed directory; write rejected"));
       }
       let fd: number | undefined;
-      let published = false;
       try {
         fd = openSync(tmp, flags, 0o600);
         try {
@@ -188,7 +187,6 @@ function writePayloadData(
         fd = undefined;
         // link 而非 rename：已存在的 final（含并发创建与 symlink）必须 EEXIST，不能被替换。
         linkSync(tmp, candidate);
-        published = true;
         file = candidate;
         break;
       } catch (err) {
@@ -202,18 +200,10 @@ function writePayloadData(
             /* ignore */
           }
         }
-        if (!published) {
-          try {
-            rmSync(tmp, { force: true });
-          } catch {
-            /* ignore */
-          }
-        } else {
-          try {
-            rmSync(tmp, { force: true });
-          } catch {
-            /* final 已原子发布；tmp 清理失败不影响回执 */
-          }
+        try {
+          rmSync(tmp, { force: true });
+        } catch {
+          /* best-effort tmp 清理；publish 成功后 final 已原子发布，不影响回执 */
         }
       }
     }
