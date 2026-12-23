@@ -3,18 +3,28 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
+import {
+  formatWorktreeResiduesBlock,
+  type WorktreeCleanupResidue,
+} from '@shared/worktreeIsolate';
 import { listSharedDepLinks } from './sharedDeps';
 
 const execFileAsync = promisify(execFile);
 
 /** 删除预检脏文件清单截断（porcelain 可能上千行，确认框只需样本）。 */
 export const DIRTY_LIST_CAP = 50;
+export const GIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+export const NOT_GIT_REPO_RE = /not a git repository/i;
 
-/** 类型化错误：IPC 序列化只留 message，渲染层/日志靠前缀识别类别。 */
+/** 类型化错误：IPC 序列化只留 message，渲染层/日志靠前缀识别类别；可选 residues 经 RPC data 与正文区块双保真透传。 */
 export class WorktreeError extends Error {
   constructor(
     readonly code:
       | 'NOT_GIT'
+      | 'GIT_PROBE_FAILED'
+      | 'SOURCE_DIRTY'
+      | 'WORKSPACE_CHANGED'
+      | 'INELIGIBLE'
       | 'CREATE_FAILED'
       | 'SOURCE_MISSING'
       | 'BRANCH_MISSING'
@@ -25,8 +35,9 @@ export class WorktreeError extends Error {
       | 'INVALID_BRANCH'
       | 'BRANCH_EXISTS',
     msg: string,
+    readonly residues?: readonly WorktreeCleanupResidue[],
   ) {
-    super(`WORKTREE_${code}: ${msg}`);
+    super(`WORKTREE_${code}: ${msg}${residues?.length ? formatWorktreeResiduesBlock(residues) : ''}`);
     this.name = 'WorktreeError';
   }
 }
@@ -124,6 +135,44 @@ export async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, ext
   }
 }
 
+/** 只读且固定英文 locale 的原始 git 调用（非零退出不抛）：保证 NOT_GIT_REPO_RE / BAD_OBJECT_RE 在中文 OS 下稳定匹配。 */
+export function gitReadRaw(
+  cwd: string,
+  args: string[],
+  timeoutMs = 8000,
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return gitRaw(cwd, args, timeoutMs, {
+    GIT_OPTIONAL_LOCKS: '0',
+    LC_ALL: 'C',
+    LANGUAGE: 'C',
+    ...extraEnv,
+  });
+}
+
+export type HeadProbeResult = { kind: 'sha'; sha: string } | { kind: 'unborn' } | { kind: 'error' };
+
+/** 区分「有效 HEAD」「真实 0-commit 空仓」「探测失败/超时」三态（禁止把超时或异常吞成空仓）。 */
+export async function probeRepoHead(
+  canonicalTop: string,
+  knownBaselineHead?: string,
+): Promise<HeadProbeResult> {
+  const res = await gitReadRaw(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD'], 8000);
+  const out = res.stdout.trim();
+  if (res.code === 0 && GIT_SHA_RE.test(out)) {
+    return { kind: 'sha', sha: out };
+  }
+  if (res.code === 1 && !out && !res.stderr.trim()) {
+    // 已知本会话曾记录过 40 位 HEAD SHA，突然变空属异常而非正常 0-commit 空仓。
+    if (knownBaselineHead && GIT_SHA_RE.test(knownBaselineHead)) {
+      return { kind: 'error' };
+    }
+    const sym = await gitReadRaw(canonicalTop, ['symbolic-ref', '-q', 'HEAD'], 5000);
+    return sym.code === 0 && sym.stdout.trim() ? { kind: 'unborn' } : { kind: 'error' };
+  }
+  return { kind: 'error' };
+}
+
 export async function gitOk(cwd: string, args: string[]): Promise<boolean> {
   try {
     await git(cwd, args);
@@ -134,10 +183,10 @@ export async function gitOk(cwd: string, args: string[]): Promise<boolean> {
 }
 
 /** porcelain v1 行解析：剥掉 XY 状态码 + 空格前缀（整段 trim 会让首行丢前导空格，
- *  用 1~2 状态字符 + 空格的容错正则），再去引号、rename 取目标侧。 */
+ *  用 1~2 状态字符 + 空格的容错正则），再去引号、rename 取目标侧；兼容 CRLF。 */
 export function porcelainFiles(out: string): string[] {
   return out
-    .split('\n')
+    .split(/\r?\n/)
     .map((l) => l.replace(/^[A-Z?! ]{1,2} /, '').trim())
     .filter(Boolean)
     .map((p) => p.replace(/^"|"$/g, '').split(' -> ').pop() ?? p);
@@ -145,12 +194,12 @@ export function porcelainFiles(out: string): string[] {
 
 /** 从 porcelain 原始输出剔除共享依赖软链条目（只剔 `??` 未跟踪形 —— 已跟踪
  *  路径的改动照常算脏）。软链是 git 视角的非目录条目，仓库 `node_modules/`
- *  目录型 ignore 覆盖不到；兼容 Windows junction 被 git 报成目录形（尾部斜杠）。 */
+ *  目录型 ignore 覆盖不到；兼容 Windows junction 被 git 报成目录形（尾部斜杠）与 CRLF。 */
 export function filterDepLinks(raw: string, links: string[]): string[] {
   if (!raw || links.length === 0) return porcelainFiles(raw);
   const linkSet = new Set(links);
   const kept = raw
-    .split('\n')
+    .split(/\r?\n/)
     .filter((line) => {
       if (!line.startsWith('??')) return true;
       const p = line.slice(3).replace(/^"|"$/g, '');
@@ -243,5 +292,8 @@ export async function listCheckouts(cwd: string): Promise<{ path: string; branch
  *  会把自家软链误报成未提交产出，进而堵死合流/删除预检/管理界面删除闸、
  *  甚至被 quickCommit 的 add -A 收进任务分支（软链随合流写进基线的灾难口子）。 */
 export async function dirtyFilesFor(checkoutPath: string): Promise<string[]> {
-  return filterDepLinks(await gitRead(checkoutPath, ['status', '--porcelain'], 30000), await listSharedDepLinks(checkoutPath));
+  return filterDepLinks(
+    await gitReadExact(checkoutPath, ['status', '--porcelain'], 30000),
+    await listSharedDepLinks(checkoutPath),
+  );
 }

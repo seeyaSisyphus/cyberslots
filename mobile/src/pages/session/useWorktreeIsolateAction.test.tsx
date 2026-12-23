@@ -876,17 +876,18 @@ describe('useWorktreeIsolateAction', () => {
     expect(location.hash).toBe('#session/sess-plan-new');
   });
 
-  it('Plan 预检因 has-changes 被拦后，页面回到前台自动重查并在 commit 后放行', async () => {
+  it.each(['has-changes', 'multi-root-unverifiable'] as const)('Plan 预检因 %s 被拦后，回到前台支持双向冷却重查', async (reason) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:10:00.000Z'));
     const origin = makeSession('sess-origin', { status: 'awaiting', planMode: true });
     let precheckCalls = 0;
     callSpy.mockImplementation((method: string) => {
       if (method === 'worktree.isolatePrecheck') {
         precheckCalls += 1;
-        return Promise.resolve(
-          precheckCalls === 1
-            ? makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 2 })
-            : makePrecheck({ eligible: true, changedCount: 0 }),
-        );
+        if (precheckCalls === 1 || precheckCalls === 3) {
+          return Promise.resolve(makePrecheck({ eligible: false, reason, changedCount: 2 }));
+        }
+        return Promise.resolve(makePrecheck({ eligible: true, changedCount: 0 }));
       }
       return Promise.resolve({});
     });
@@ -911,7 +912,7 @@ describe('useWorktreeIsolateAction', () => {
     expect(precheckCalls).toBe(1);
     expect(latest.planWorktreeEligible).toBe(false);
 
-    // 切回前台（同时触发 visibilitychange + focus）应合并为单次 RPC（P1-2）
+    // 1) 切回前台（同时触发 visibilitychange + focus）合并为单次 RPC -> eligible=true
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
       window.dispatchEvent(new Event('focus'));
@@ -921,13 +922,231 @@ describe('useWorktreeIsolateAction', () => {
     expect(precheckCalls).toBe(2);
     expect(latest.planWorktreeEligible).toBe(true);
 
-    // 已解锁后再次 focus 不再重复请求
+    // 2) < 800ms 冷却期内重复 focus 被合并
+    vi.advanceTimersByTime(400);
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(precheckCalls).toBe(2);
+
+    // 3) >= 800ms 后双向重查：eligible -> blocked
+    vi.advanceTimersByTime(450);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(3);
+    expect(latest.planWorktreeEligible).toBe(false);
+
+    // 4) >= 800ms 后再次清理：blocked -> eligible
+    vi.advanceTimersByTime(800);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(4);
+    expect(latest.planWorktreeEligible).toBe(true);
+  });
+
+  it('v3.1：eligible 前台重查在途不闪按钮；瞬态失败保活自愈；提交拒绝带 data.residues 立即重查且 Toast 去重', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:15:00.000Z'));
+    const origin = makeSession('sess-origin', { status: 'awaiting', planMode: true });
+    const toastSpy = vi.fn();
+    const midFlightDef = deferred<WorktreeIsolatePrecheck>();
+    let precheckCalls = 0;
+
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'worktree.isolatePrecheck') {
+        precheckCalls += 1;
+        if (precheckCalls === 1) return Promise.resolve(makePrecheck({ eligible: true }));
+        if (precheckCalls === 2) return midFlightDef.promise;
+        if (precheckCalls === 3) return Promise.resolve(makePrecheck({ eligible: true }));
+        return Promise.resolve(
+          makePrecheck({
+            eligible: false,
+            reason: 'multi-root-unverifiable',
+            multiRootBlockKind: 'source-dirty',
+            changedCount: 1,
+            sourceDirtyCount: 1,
+          }),
+        );
+      }
+      if (method === 'worktree.implementPlanInWorktree') {
+        const err = new Error(
+          'WORKTREE_SOURCE_DIRTY: /repo-b (1)\n[WORKTREE_RESIDUES]\n/wt/a (feat/x) [remove-checkout]: EBUSY',
+        ) as Error & { data?: { residues?: Array<{ repoRoot: string; path: string; branch: string; stage: 'remove-checkout'; error: string }> } };
+        err.data = {
+          residues: [
+            {
+              repoRoot: '/repo',
+              path: '/wt/a',
+              branch: 'feat/x',
+              stage: 'remove-checkout',
+              error: 'EBUSY',
+            },
+          ],
+        };
+        return Promise.reject(err);
+      }
+      return Promise.resolve({});
+    });
+
+    root = createRoot(host);
+    let latest!: UseWorktreeIsolateActionResult;
+    await act(async () => {
+      root!.render(
+        <Harness
+          key="v31-mobile-recheck"
+          sessionId="sess-origin"
+          session={origin}
+          connState="ready"
+          messages={[]}
+          hasUnimplementedPlanDoc
+          onShowToast={toastSpy}
+          onHookValue={(v) => { latest = v; }}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(1);
+    expect(latest.planWorktreeEligible).toBe(true);
+
+    // 1) 前台重查在途期间按钮不得闪烁为 false
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(2);
+    expect(latest.planWorktreeEligible).toBe(true);
+
+    // 2) 瞬态失败 -> 降为 false 且保留 watch，立即再次 focus 自愈为 true
+    await act(async () => {
+      midFlightDef.reject(new Error('rpc blip'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.planWorktreeEligible).toBe(false);
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(3);
+    expect(latest.planWorktreeEligible).toBe(true);
+
+    // 3) 提交抛 WORKTREE_SOURCE_DIRTY + data.residues -> 免冷却立即重查，Toast 含残留提示且无重复条目
+    await act(async () => {
+      await latest.handleImplementPlanInWorktree();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(precheckCalls).toBe(4);
+    expect(latest.planWorktreeEligible).toBe(false);
+    expect(toastSpy).toHaveBeenCalledTimes(1);
+    const toastMsg = toastSpy.mock.calls[0]![0] as string;
+    expect(toastMsg).toContain('源目录在创建期间出现未提交改动或分支漂移（/repo-b (1)）');
+    expect(toastMsg).toContain('设置 → Worktree 隔离');
+    expect(toastMsg).toContain('/wt/a (feat/x) [remove-checkout]');
+    expect(toastMsg).not.toContain('[WORKTREE_RESIDUES]');
+    expect(toastMsg).not.toContain('EBUSY');
+    expect(toastMsg.split('/wt/a')).toHaveLength(2);
+  });
+
+  it('R1 M3：旧预检在途期间关闭内置终端（bypassCooldown）必须立即重发新请求并丢弃旧回包', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:25:00.000Z'));
+    const origin = makeSession('sess-m3-mobile', { status: 'awaiting', planMode: true });
+    const staleDef = deferred<WorktreeIsolatePrecheck>();
+    const freshDef = deferred<WorktreeIsolatePrecheck>();
+    let calls = 0;
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'worktree.isolatePrecheck') {
+        calls += 1;
+        return calls === 1 ? staleDef.promise : freshDef.promise;
+      }
+      return Promise.resolve({});
+    });
+
+    root = createRoot(host);
+    let latest!: UseWorktreeIsolateActionResult;
+    await act(async () => {
+      root!.render(
+        <Harness
+          key="m3-mobile"
+          sessionId="sess-m3-mobile"
+          session={origin}
+          connState="ready"
+          messages={[]}
+          hasUnimplementedPlanDoc
+          showTerm
+          onHookValue={(v) => { latest = v; }}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(calls).toBe(1);
+
+    // 1) 首载落地为 has-changes，使 watchActive 处于激活态
+    await act(async () => {
+      staleDef.resolve(makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 1 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.planWorktreeEligible).toBe(false);
+
+    // 构造第 2 次在途请求 + 立即关终端触发第 3 次强刷
+    const inFlight2 = deferred<WorktreeIsolatePrecheck>();
+    const fresh3 = deferred<WorktreeIsolatePrecheck>();
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'worktree.isolatePrecheck') {
+        calls += 1;
+        return calls === 2 ? inFlight2.promise : fresh3.promise;
+      }
+      return Promise.resolve({});
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+    });
+    expect(calls).toBe(2);
+
+    await act(async () => {
+      root!.render(
+        <Harness
+          key="m3-mobile"
+          sessionId="sess-m3-mobile"
+          session={origin}
+          connState="ready"
+          messages={[]}
+          hasUnimplementedPlanDoc
+          showTerm={false}
+          onHookValue={(v) => { latest = v; }}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(calls).toBe(3);
+
+    await act(async () => {
+      fresh3.resolve(makePrecheck({ eligible: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.planWorktreeEligible).toBe(true);
+
+    await act(async () => {
+      inFlight2.resolve(makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 2 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.planWorktreeEligible).toBe(true);
   });
 
   it('手机端内置终端关闭（showTerm: true -> false）及瞬态失败后仍能自动重查解锁（P1-2 / P2-1）', async () => {

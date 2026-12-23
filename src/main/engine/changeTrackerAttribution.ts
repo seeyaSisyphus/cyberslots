@@ -12,6 +12,10 @@ import type { ToolCallStatus } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import {
+  isAbsInsideAnySessionRoot,
+  isAnyToolPathInWorkspace,
+} from './changeTrackerIsolate';
+import {
   bufferOwnsTool,
   captureFileIdentity,
   evaluateTurnReceiptChainForAbs,
@@ -19,7 +23,6 @@ import {
   hasCompletedEditOwner,
   hasOtherActiveCreateOwner,
   isConfirmedNewFileReceipt,
-  isOutsideRootRel,
   markCompletedEditOwner,
   matchesFileIdentity,
   matchesPreOpState,
@@ -104,6 +107,7 @@ export interface AttributionHost {
   readonly writeIntents: Map<string, WriteIntent>;
   readonly sessionRoots: Map<string, string>;
   sessionCwdFor?: (sessionId: string) => string | undefined;
+  sessionWorkspaceRootsFor?: (sessionId: string) => readonly string[] | undefined;
   isSessionArchived?: (sessionId: string) => boolean;
   changeFamilyRootFor?: (sessionId: string) => string | undefined;
   ensureLoaded(sessionId: string): void;
@@ -331,7 +335,13 @@ export function recordToolTerminal(
   if (!buf) return;
   (buf.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
   if (status === 'completed') {
-    const hasInRootToolPath = [...(buf.toolPaths?.get(key) ?? [])].some((r) => !isOutsideRootRel(r));
+    const hasInRootToolPath = isAnyToolPathInWorkspace(
+      buf.toolPaths,
+      key,
+      root,
+      sessionId,
+      host.sessionWorkspaceRootsFor,
+    );
     if (
       pending?.windows?.has(key) ||
       inFlight?.windows?.has(key) ||
@@ -492,7 +502,12 @@ export function recordEdit(
     findKeyByPathKey(s.confirmedCreated, rawCanonical, root) ??
     rawCanonical;
   const rawRel = normRel(root, canonical);
-  const outsideRoot = isOutsideRootRel(rawRel);
+  const outsideRoot = !isAbsInsideAnySessionRoot(
+    canonical,
+    root,
+    sessionId,
+    host.sessionWorkspaceRootsFor,
+  );
   const toolId = opts?.toolCallId || undefined;
   const ownerKey = ownerKeyOfToolId(toolId);
   const isTerminalEdit =

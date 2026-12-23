@@ -50,7 +50,12 @@ import {
   workspaceDisplayName,
   workspacePathKey,
 } from '../../workspace/workspacePaths';
-import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
+import type { WorktreeCleanupResidue } from '@shared/worktreeIsolate';
+import {
+  mapWorkspaceToWorktreeStrict as defaultMapWorkspaceToWorktreeStrict,
+  type WorktreeError,
+  type worktreeService,
+} from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
 import { resolveCompactedHistory } from '../compactionHistory';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
@@ -134,13 +139,16 @@ export interface WorktreeHost {
     | 'cleanup'
     | 'markOwnership'
   > &
-    Partial<Pick<typeof worktreeService, 'inspectForIsolate'>>;
+    Partial<Pick<typeof worktreeService, 'inspectForIsolate' | 'cleanupWithReport'>>;
   readonly branchOut?: Pick<
     WorktreeBranchOutHost,
     | 'nextId'
     | 'hydrateUnfinishedSubagents'
     | 'saveMessages'
     | 'deleteMessages'
+    | 'dropUsageRowCacheEntry'
+    | 'removeSeedFile'
+    | 'persistMetasOrThrow'
     | 'usageSnapshotFor'
     | 'forkWindowFor'
     | 'supportsRuntimeFork'
@@ -157,10 +165,19 @@ export interface WorktreeHost {
   notify: (opts: NotifyOptions) => void;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
   mapWorktreeToRoot: (wt: SessionWorktree, root: string) => string;
+  mapWorkspaceToWorktreeStrict?: (
+    wt: SessionWorktree,
+    roots: readonly string[],
+    activeCwd: string,
+  ) => { mappedRoots: string[]; mappedCwd: string };
   sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
   uniqueWorktreeEntries: (wt: SessionWorktree) => ReadonlyArray<WorktreeEntry>;
   isWorktreeError: (err: unknown) => err is WorktreeError;
-  createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
+  createWorktreeError: (
+    code: WorktreeError['code'],
+    message: string,
+    residues?: readonly WorktreeCleanupResidue[],
+  ) => Error;
 }
 
 /** 工作区实体、多根计算、隔离 worktree 合流/迁移与启动扫描协调器。 */
@@ -515,7 +532,9 @@ export class SessionWorktreeCoordinator {
     s.meta.chatMode = 'work';
     this.host.persistMetas();
     if (activeChanged) {
-      await this.rebindChangesRoot(s.meta.id, prevCwd, activeCwd, 'workspace active folder switch');
+      await this.rebindChangesRoot(s.meta.id, prevCwd, activeCwd, 'workspace active folder switch', {
+        preserveIsolateHistory: true,
+      });
     }
     this.host.forward(s.meta.id, {
       type: 'session.meta',
@@ -814,9 +833,10 @@ export class SessionWorktreeCoordinator {
     prevCwd: string,
     nextCwd: string,
     context: string,
+    opts?: { preserveIsolateHistory?: boolean },
   ): Promise<void> {
     if (isSameWorkspacePath(prevCwd, nextCwd)) return;
-    await this.host.changes.rebindRoot(sessionId, nextCwd, false).catch((err) => {
+    await this.host.changes.rebindRoot(sessionId, nextCwd, false, opts).catch((err) => {
       log.warn(
         'changes',
         `rebindRoot failed on ${context}`,
@@ -1140,19 +1160,26 @@ export class SessionWorktreeCoordinator {
         inspectForIsolate: (...args) => this.host.worktree.inspectForIsolate!(...args),
         markOwnership: (...args) => this.host.worktree.markOwnership(...args),
         cleanup: (...args) => this.host.worktree.cleanup(...args),
+        ...(this.host.worktree.cleanupWithReport
+          ? { cleanupWithReport: (...args) => this.host.worktree.cleanupWithReport!(...args) }
+          : {}),
       },
       controlState: (s) => this.controlState(s),
       runWorktreeOp: (s, zh, en, fn, opts) => this.runWorktreeOp(s, zh, en, fn, opts),
       policyOf: (meta) => this.host.policyOf(meta),
       effectiveWorkspaceRoots: (meta) => this.effectiveWorkspaceRoots(meta),
-      inspectChangesForIsolate: (sessionId, root) => this.host.changes.inspectForIsolate!(sessionId, root),
+      inspectChangesForIsolate: (sessionId, root, extraRoots) =>
+        this.host.changes.inspectForIsolate!(sessionId, root, extraRoots),
       mapRootToWorktree: (wt, root) => this.host.mapRootToWorktree(wt, root),
-      createWorktreeError: (code, msg) => this.host.createWorktreeError(code, msg),
+      mapWorkspaceToWorktreeStrict:
+        this.host.mapWorkspaceToWorktreeStrict ?? defaultMapWorkspaceToWorktreeStrict,
+      createWorktreeError: (code, msg, residues) => this.host.createWorktreeError(code, msg, residues),
       getMessages: (sessionId) => this.host.getMessages(sessionId),
       appendSystemNote: (sessionId, note) => this.host.appendSystemNote(sessionId, note),
       currentModelFor: (sessionId) => this.host.currentModelFor(sessionId),
       replaySeedBudgetFor: (sessionId) => this.host.replaySeedBudgetFor(sessionId),
       persistMetas: () => this.host.persistMetas(),
+      notify: this.host.notify,
       forward: (sessionId, event) => this.host.forward(sessionId, event),
       ...extra,
     };

@@ -53,6 +53,20 @@ describe('appResult & toRemoteError', () => {
       code: -32602,
       message: 'WORKTREE_MERGE_NOT_READY: dirty changes',
     });
+    const residues = [
+      {
+        repoRoot: '/repo/a',
+        path: '/wt/a',
+        branch: 'cs/01',
+        stage: 'remove-checkout' as const,
+        error: 'EBUSY',
+      },
+    ];
+    const longMsg = `failed ${'x'.repeat(200)}😀${'y'.repeat(1400)}`;
+    const mappedWithResidues = toRemoteError(new WorktreeError('CREATE_FAILED', longMsg, residues));
+    expect(mappedWithResidues.code).toBe(-32602);
+    expect(mappedWithResidues.message.length).toBeLessThanOrEqual(1500);
+    expect(mappedWithResidues.data).toEqual({ residues });
     expect(toRemoteError(new FsBrowseError('dir_not_found', 'dir_not_found'))).toEqual({
       code: -32602,
       message: 'dir_not_found',

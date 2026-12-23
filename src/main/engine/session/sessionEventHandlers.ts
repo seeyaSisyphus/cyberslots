@@ -11,7 +11,7 @@ import { advanceGoalClock } from '@shared/goalDuration';
 import { planModeSupported, type EngineEvent, type SessionMeta } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
+import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
 import { asContextWindowAware } from '../EngineAdapter';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
@@ -246,8 +246,26 @@ function applySessionMetaEvent(
   Object.assign(s.meta, metaPatch);
   if (metaPatch.cwd && !isSameWorkspacePath(prevCwd, s.meta.cwd)) {
     const running = s.meta.status === 'running' || s.meta.status === 'awaiting';
+    const tryCanonKey = (p: string): string => {
+      try {
+        return workspacePathKey(canonicalWorkspaceRoot(p));
+      } catch {
+        return workspacePathKey(p);
+      }
+    };
+    const effectiveRoots = host.effectiveWorkspaceRoots
+      ? host.effectiveWorkspaceRoots(s.meta)
+      : (s.meta.workspaceRoots ?? []);
+    const nextCwdKey = tryCanonKey(s.meta.cwd);
+    const stayedInMultiRoot =
+      effectiveRoots.length > 1 && effectiveRoots.some((r) => tryCanonKey(r) === nextCwdKey);
     void host.changes
-      .rebindRoot(s.meta.id, s.meta.cwd, running)
+      .rebindRoot(
+        s.meta.id,
+        s.meta.cwd,
+        running,
+        stayedInMultiRoot ? { preserveIsolateHistory: true } : undefined,
+      )
       .catch((err) => log.warn('session', 'change ledger rebind failed after cwd move', { sessionId: s.meta.id }, err));
     if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine) && metaPatch.engineSessionCwd === undefined) {
       s.meta.engineSessionCwd = s.meta.cwd;

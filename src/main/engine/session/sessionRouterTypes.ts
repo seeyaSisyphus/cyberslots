@@ -8,6 +8,7 @@ import type {
   EngineId,
   PermissionMode,
   PromptDeliveryResult,
+  SessionMeta,
   SessionWorktree,
   SlashCommandInfo,
   SwarmSnapshot,
@@ -90,6 +91,7 @@ export interface EventRouterHost {
   getTarget: () => RenderTarget | undefined;
   notify: (opts: NotifyOptions) => void;
   uniqueWorktreeEntries: (wt: SessionWorktree) => ReadonlyArray<{ path: string; repoRoot: string }>;
+  effectiveWorkspaceRoots?: (meta: SessionMeta) => string[];
   getBatchQueue: () => EngineEventEnvelope[];
   setBatchQueue: (queue: EngineEventEnvelope[]) => void;
   getBatchTimer: () => ReturnType<typeof setTimeout> | null;

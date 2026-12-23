@@ -156,6 +156,9 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'worktree.mergeDispatch': 60_000,
   'worktree.pendingSummary': 120_000,
   'worktree.quickCommit': 120_000,
+  'worktree.isolatePrecheck': 60_000,
+  'worktree.branchToWorktree': 120_000,
+  'worktree.implementPlanInWorktree': 120_000,
   // 引擎目录：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
   // 冷启动实测可达 4–46s（20s 默认值会把设置页的模型/档位选择器砍成空表）。
   'engine.settingsCatalog': 60_000,

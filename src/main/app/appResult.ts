@@ -6,6 +6,7 @@
  * 由传输层 `rpcShared` 转为 `RemoteError` 实例抛出。
  */
 
+import { cutText } from '@shared/text';
 import { FsBrowseError } from '../fs/browse';
 import { UntrustedWorkspaceError } from '../trust/trustService';
 import { WorktreeError } from '../worktree/WorktreeService';
@@ -110,7 +111,10 @@ export function toRemoteError(err: unknown): RemoteErrorSpec {
   }
 
   if (err instanceof WorktreeError) {
-    return { code: -32602, message: err.message.slice(0, 160) };
+    const message = cutText(err.message, 1500);
+    return err.residues?.length
+      ? { code: -32602, message, data: { residues: err.residues } }
+      : { code: -32602, message };
   }
 
   if (err instanceof FsBrowseError) {

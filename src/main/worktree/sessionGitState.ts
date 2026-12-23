@@ -9,18 +9,27 @@
  *     文件系统、符号链接双向核验、嵌套仓库豁免、单飞并发去重，全链路只读 `GIT_OPTIONAL_LOCKS=0`。
  */
 
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 
 import type { ChangeGitState } from '@shared/changesVisibility';
 
 import { isAbsolutePath, pathOpsForPaths, relativePath } from '../util/pathFlavor';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
-import { existsOnDisk, gitRaw, gitRead, gitReadExact, LIT, porcelainStatus } from './gitRunner';
+import {
+  existsOnDisk,
+  GIT_SHA_RE,
+  gitRead,
+  gitReadExact,
+  gitReadRaw,
+  LIT,
+  NOT_GIT_REPO_RE,
+  porcelainStatus,
+  probeRepoHead,
+} from './gitRunner';
 
 const COMMIT_CHECK_CHUNK_MAX_PATHS = 100;
 const COMMIT_CHECK_CHUNK_MAX_CHARS = 12_000;
-const GIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
 
 export interface SessionChangeGitInput {
   readonly path: string;
@@ -77,7 +86,7 @@ function normalizeRepoRelKey(rel: string, caseInsensitive: boolean): string {
   return caseInsensitive ? clean.toLowerCase() : clean;
 }
 
-function isRelativeEscape(rel: string, pathSep: string): boolean {
+export function isRelativeEscape(rel: string, pathSep: string): boolean {
   return !rel || rel === '.' || rel === '..' || rel.startsWith(`..${pathSep}`) || rel.startsWith('../') || isAbsolute(rel);
 }
 
@@ -144,10 +153,71 @@ function hasNestedGitRoot(canonicalTop: string, abs: string, cache: Map<string, 
   }
 }
 
-type SessionPathClassifyResult =
+export type SessionPathClassifyResult =
   | { kind: 'in-repo'; rels: string[] }
   | { kind: 'blocked' }
   | { kind: 'external'; key: string };
+
+const MAX_EXTERNAL_SYMLINK_HOPS = 16;
+
+/** 解析仓外路径上的符号链接（含悬空软链与悬空父目录软链，有限跳数防环）。
+ *  返回 `null` = 路径上不存在符号链接；`'blocked'` = 读取失败/成环/超限；字符串 = 归一化目标路径。 */
+function resolveExternalSymlinkTarget(absPath: string): string | 'blocked' | null {
+  let currentPath = absPath;
+  const seen = new Set<string>();
+  let hops = 0;
+
+  for (;;) {
+    let cur = currentPath;
+    const tail: string[] = [];
+    let foundStat: ReturnType<typeof lstatSync> | null = null;
+    for (;;) {
+      try {
+        foundStat = lstatSync(cur);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return 'blocked';
+        }
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        tail.push(basename(cur));
+        cur = parent;
+      }
+    }
+
+    if (!foundStat || !foundStat.isSymbolicLink()) {
+      return hops === 0 ? null : canonicalizeAncestorDir(currentPath);
+    }
+
+    if (hops >= MAX_EXTERNAL_SYMLINK_HOPS) return 'blocked';
+    let baseDir: string;
+    try {
+      baseDir = realpathSync.native(dirname(cur));
+    } catch {
+      return 'blocked';
+    }
+    const key = workspacePathKey(join(baseDir, basename(cur)));
+    if (seen.has(key)) return 'blocked';
+    seen.add(key);
+
+    try {
+      const real = realpathSync.native(cur);
+      const joined = tail.length > 0 ? join(real, ...tail.slice().reverse()) : real;
+      return canonicalizeAncestorDir(joined);
+    } catch {
+      let rawTarget: string;
+      try {
+        rawTarget = readlinkSync(cur);
+      } catch {
+        return 'blocked';
+      }
+      const nextBase = isAbsolutePath(rawTarget) ? rawTarget : resolvePath(baseDir, rawTarget);
+      currentPath = tail.length > 0 ? join(nextBase, ...tail.slice().reverse()) : nextBase;
+      hops += 1;
+    }
+  }
+}
 
 function isInsideTopLexically(top: string, abs: string): boolean {
   const rel = relativePath(top, abs);
@@ -169,8 +239,8 @@ function isLexicallyInsideRepo(rawTop: string, canonicalTop: string, abs: string
   return workspacePathKey(rawTop) !== workspacePathKey(canonicalTop) && isInsideTopLexically(rawTop, abs);
 }
 
-/** 将单条会话路径分类为仓内相对路径集合、仓内不安全/受阻路径（.git / 逃逸软链 / 嵌套仓）或纯仓外路径。 */
-function classifySessionPathCandidate(
+/** 将单条会话路径分类为仓内相对路径集合、仓内不安全/受阻路径（.git / 逃逸或悬空入仓软链 / 嵌套仓）或纯仓外路径。 */
+export function classifySessionPathCandidate(
   rawTop: string,
   canonicalTop: string,
   rawAbs: string,
@@ -203,22 +273,19 @@ function classifySessionPathCandidate(
   const base = toRepoRel(rawTop, canonicalTop, ancestorResolved);
   if (!base) {
     if (lexicalInside) return { kind: 'blocked' };
-    try {
-      const st = lstatSync(ancestorResolved);
-      if (st.isSymbolicLink()) {
-        const targetReal = realpathSync.native(ancestorResolved);
-        const target = toRepoRel(rawTop, canonicalTop, targetReal);
-        if (target) {
-          return hasNestedGitRoot(canonicalTop, target.abs, nestedCache)
-            ? { kind: 'blocked' }
-            : { kind: 'in-repo', rels: [target.rel] };
-        }
-        if (isLexicallyInsideRepo(rawTop, canonicalTop, targetReal)) {
-          return { kind: 'blocked' };
-        }
+    const linkTarget = resolveExternalSymlinkTarget(ancestorResolved);
+    if (linkTarget === 'blocked') return { kind: 'blocked' };
+    if (linkTarget !== null) {
+      const target = toRepoRel(rawTop, canonicalTop, linkTarget);
+      if (target) {
+        return hasNestedGitRoot(canonicalTop, target.abs, nestedCache)
+          ? { kind: 'blocked' }
+          : { kind: 'in-repo', rels: [target.rel] };
       }
-    } catch {
-      /* 非符号链接或不存在时按仓外路径处理 */
+      if (isLexicallyInsideRepo(rawTop, canonicalTop, linkTarget)) {
+        return { kind: 'blocked' };
+      }
+      return { kind: 'external', key: workspacePathKey(linkTarget) };
     }
     return { kind: 'external', key: workspacePathKey(ancestorResolved) };
   }
@@ -358,26 +425,7 @@ async function detectCaseInsensitive(canonicalTop: string): Promise<boolean> {
   );
 }
 
-const NOT_GIT_REPO_RE = /not a git repository/i;
 const BAD_OBJECT_RE = /(?:bad object|unknown revision|invalid object name|not a valid object|not a commit)/i;
-
-function gitReadRaw(
-  cwd: string,
-  args: string[],
-  timeoutMs = 8000,
-  extraEnv: Record<string, string> = {},
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  // 强制英文 locale（压过宿主 LANG=zh_CN.UTF-8 / LANGUAGE=zh_CN），保证 NOT_GIT_REPO_RE /
-  // BAD_OBJECT_RE 正则在任意系统语言下稳定匹配；-z 与 --show-toplevel 仍按原始 UTF-8 字节输出路径。
-  return gitRaw(cwd, args, timeoutMs, {
-    GIT_OPTIONAL_LOCKS: '0',
-    LC_ALL: 'C',
-    LANGUAGE: 'C',
-    ...extraEnv,
-  });
-}
-
-type HeadProbeResult = { kind: 'sha'; sha: string } | { kind: 'unborn' } | { kind: 'error' };
 
 function hasGitMarkerUpward(dir: string): boolean {
   let cur = dir;
@@ -387,27 +435,6 @@ function hasGitMarkerUpward(dir: string): boolean {
     if (parent === cur) return false;
     cur = parent;
   }
-}
-
-/** 区分「有效 HEAD」「真实 0-commit 空仓」「探测失败/超时」三态（禁止把超时或异常吞成空仓）。 */
-async function probeRepoHead(
-  canonicalTop: string,
-  knownBaselineHead?: string,
-): Promise<HeadProbeResult> {
-  const res = await gitReadRaw(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD'], 8000);
-  const out = res.stdout.trim();
-  if (res.code === 0 && GIT_SHA_RE.test(out)) {
-    return { kind: 'sha', sha: out };
-  }
-  if (res.code === 1 && !out && !res.stderr.trim()) {
-    // 已知本会话曾记录过 40 位 HEAD SHA，突然变空属异常而非正常 0-commit 空仓。
-    if (knownBaselineHead && GIT_SHA_RE.test(knownBaselineHead)) {
-      return { kind: 'error' };
-    }
-    const sym = await gitReadRaw(canonicalTop, ['symbolic-ref', '-q', 'HEAD'], 5000);
-    return sym.code === 0 && sym.stdout.trim() ? { kind: 'unborn' } : { kind: 'error' };
-  }
-  return { kind: 'error' };
 }
 
 /** 只读采集工作区根目录当前的 Git HEAD（非 Git 仓或瞬时异常返回 undefined，仅确认真实 0 commit 空仓才返回 ''）。 */

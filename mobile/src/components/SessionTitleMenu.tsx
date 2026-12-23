@@ -12,7 +12,7 @@ import type { CSSProperties } from 'react';
 import { FileDown, GitBranch, GitFork, ListOrdered, Lock, LockOpen, MonitorSmartphone, Pin, PinOff } from 'lucide-react';
 
 import { MIN_TURNS } from '@shared/turnOutline';
-import { worktreeIsolateIneligibleMessageKey } from '@shared/worktreeIsolate';
+import { worktreeIsolateIneligibleMessageSpec } from '@shared/worktreeIsolate';
 import type { SessionSummary, WorktreeIsolatePrecheck } from '../rpc/protocol';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useT } from '../i18n';
@@ -132,12 +132,14 @@ export function SessionTitleMenu({
                 const checking = Boolean(worktreeIsolateChecking);
                 const ineligible = Boolean(!checking && worktreeIsolatePrecheck && !worktreeIsolatePrecheck.eligible);
                 const disabled = checking || ineligible;
+                const spec =
+                  ineligible && worktreeIsolatePrecheck
+                    ? worktreeIsolateIneligibleMessageSpec(worktreeIsolatePrecheck)
+                    : null;
                 const reasonText = checking
                   ? t('worktreeIsolateChecking')
-                  : ineligible && worktreeIsolatePrecheck
-                    ? t(worktreeIsolateIneligibleMessageKey(worktreeIsolatePrecheck.reason), {
-                        n: worktreeIsolatePrecheck.changedCount,
-                      })
+                  : spec
+                    ? t(spec.key, spec.params)
                     : null;
                 return (
                   <button

@@ -407,4 +407,81 @@ describe('WorktreeMigrateSheet 抽屉', () => {
     });
     expect(callSpy).toHaveBeenCalledWith('worktree.branchToWorktree', { sessionId: SID }, 60_000);
   });
+
+  it('v3.1：multiRootBlockKind=source-dirty 展示精确计数、隐藏矛盾提示并配重试按钮；session-changed 无重试按钮', async () => {
+    let precheckCall = 0;
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'worktree.isolatePrecheck') {
+        precheckCall += 1;
+        if (precheckCall === 1) {
+          return makePrecheck({
+            eligible: false,
+            reason: 'multi-root-unverifiable',
+            multiRootBlockKind: 'source-dirty',
+            changedCount: 3,
+            sourceDirtyCount: 3,
+            externalChangedCount: 1,
+            rootCount: 2,
+          });
+        }
+        return makePrecheck({
+          eligible: false,
+          reason: 'multi-root-unverifiable',
+          multiRootBlockKind: 'session-changed',
+          changedCount: 1,
+          sourceDirtyCount: 0,
+          rootCount: 2,
+        });
+      }
+      return {};
+    });
+
+    await mount();
+    expect(host.textContent).toContain('多目录工作区源目录当前有 3 处未提交改动');
+    expect(host.textContent).not.toContain('不会带入隔离区');
+    expect(host.textContent).not.toContain('工作区外文件改动');
+
+    const retryBtn = btnByText('重试');
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(host.textContent).toContain('本多目录对话已有工作区内文件改动记录');
+    expect(btnByText('重试')).toBeUndefined();
+  });
+
+  it('v3.1：submitResidues 单次渲染残留提示且不泄漏 [WORKTREE_RESIDUES] 标记', async () => {
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'worktree.isolatePrecheck') return makePrecheck();
+      if (method === 'worktree.branchToWorktree') {
+        throw new Error(
+          'WORKTREE_SOURCE_DIRTY: /repo-b (1)\n[WORKTREE_RESIDUES]\n/wt/a (feat/x) [remove-checkout]',
+        );
+      }
+      return {};
+    });
+
+    await mount();
+    await act(async () => {
+      btnByText('创建并切换')!.click();
+      await Promise.resolve();
+    });
+    await act(async () => {});
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('源目录在创建期间出现未提交改动或分支漂移（/repo-b (1)）');
+    expect(text).toContain('设置 → Worktree 隔离');
+    expect(text).toContain('/wt/a (feat/x) [remove-checkout]');
+    expect(text).not.toContain('[WORKTREE_RESIDUES]');
+    expect(text.split('/wt/a')).toHaveLength(2);
+
+    // R2 Minor #1：编辑分支名清除 submitError 后，残留提示仍必须保持可见。
+    await typeBranch('feat/retry-after-residue');
+    const afterEditText = host.textContent ?? '';
+    expect(afterEditText).not.toContain('创建隔离会话失败');
+    expect(afterEditText).toContain('设置 → Worktree 隔离');
+    expect(afterEditText).toContain('/wt/a (feat/x) [remove-checkout]');
+  });
 });

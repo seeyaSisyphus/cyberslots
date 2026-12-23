@@ -30,6 +30,7 @@ vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 import {
   baseBranchName,
   mapRootToWorktree,
+  mapWorkspaceToWorktreeStrict,
   sharesWorktree,
   uniqueWorktreeEntries,
   worktreeDirFor,
@@ -37,7 +38,8 @@ import {
   worktreeService,
 } from './WorktreeService';
 import { linkSharedDeps } from './sharedDeps';
-import { filterDepLinks } from './gitRunner';
+import { filterDepLinks, porcelainFiles } from './gitRunner';
+import { probeRepoInfo } from './worktreeIsolateProbe';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -461,6 +463,24 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
     await rm(repo2, { recursive: true, force: true });
   }, 60000);
 
+  it('requireAllGit 在创建前拒绝非 Git 直通，不产生分支或检出', async () => {
+    const repo = await makeRepo();
+    const nonGit = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-wt-nongit-')));
+    try {
+      await expect(
+        worktreeService.create([repo, nonGit], 'codex', 'feat/require-all-git', {
+          exactBranch: true,
+          requireAllGit: true,
+        }),
+      ).rejects.toThrow(/WORKTREE_NOT_GIT/);
+      expect(branchExists(repo, 'feat/require-all-git')).toBe(false);
+      expect(existsSync(worktreeDirFor(repo, 'feat/require-all-git', 'custom-slug'))).toBe(false);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(nonGit, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('inspectForIsolate 返回 baseBranches / sourceDirtyCount（含共享软链豁免）与 nonGitFolders', async () => {
     const repo = await makeRepo();
     writeFileSync(join(repo, 'package.json'), '{"name":"t"}');
@@ -514,6 +534,25 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
 
     await rm(repo, { recursive: true, force: true });
     await rm(nonGit, { recursive: true, force: true });
+  }, 60000);
+
+  it('inspectForIsolate 脏清单读取失败显式上报，多根零改动通道不得把失败当干净', async () => {
+    const repo = await makeRepo();
+    const dirtySpy = vi
+      .spyOn(
+        worktreeService as unknown as { dirtyFilesFor: (checkoutPath: string) => Promise<string[]> },
+        'dirtyFilesFor',
+      )
+      .mockRejectedValueOnce(new Error('synthetic git status failure'));
+    try {
+      const res = await worktreeService.inspectForIsolate([repo]);
+      expect(res.available).toBe(true);
+      expect(res.sourceDirtyCount).toBe(0);
+      expect(res.sourceDirtyCheckFailed).toBe(true);
+    } finally {
+      dirtySpy.mockRestore();
+      await rm(repo, { recursive: true, force: true });
+    }
   }, 60000);
 
   it('inspectForIsolate 按 git HEAD 精确核验 sessionChangedAbsPaths 是否已提交（含暂存/忽略/嵌套仓/子目录/未诞生HEAD）', async () => {
@@ -694,5 +733,256 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
     await rm(outsideDir, { recursive: true, force: true });
     await rm(repo, { recursive: true, force: true });
     await rm(unbornRepo, { recursive: true, force: true });
+  }, 60000);
+
+  it('probeRepoInfo 固定英文 locale 区分 non-git 与 probe-failed，porcelainFiles/filterDepLinks 兼容 CRLF', async () => {
+    const nonGit = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-locale-nongit-')));
+    const missingDir = join(tmpdir(), `cyberslots-missing-${process.pid}-${Date.now()}`);
+    const prevLang = process.env.LANG;
+    const prevLanguage = process.env.LANGUAGE;
+    process.env.LANG = 'zh_CN.UTF-8';
+    process.env.LANGUAGE = 'zh_CN';
+    try {
+      const nonGitRes = await probeRepoInfo(nonGit);
+      expect(nonGitRes).toEqual({ kind: 'non-git', folder: nonGit });
+
+      const probeFailedRes = await probeRepoInfo(missingDir);
+      expect(probeFailedRes.kind).toBe('probe-failed');
+
+      const inspectFailed = await worktreeService.inspectForIsolate([missingDir]);
+      expect(inspectFailed.available).toBe(false);
+      expect(inspectFailed.nonGitFolders).toEqual([]);
+      expect(inspectFailed.probeFailedFolders).toEqual([missingDir]);
+
+      expect(porcelainFiles(' M a.ts\r\n?? b.ts\r\n')).toEqual(['a.ts', 'b.ts']);
+      expect(filterDepLinks('?? node_modules/\r\n?? real.txt\r\n', ['node_modules'])).toEqual(['real.txt']);
+    } finally {
+      if (prevLang === undefined) delete process.env.LANG;
+      else process.env.LANG = prevLang;
+      if (prevLanguage === undefined) delete process.env.LANGUAGE;
+      else process.env.LANGUAGE = prevLanguage;
+      await rm(nonGit, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('create require-clean-verified 竞态变脏时抛 WORKTREE_SOURCE_DIRTY 并回滚已建检出/分支/base config', async () => {
+    const repo1 = await makeRepo();
+    const repo2 = await makeRepo();
+    const svcInternal = worktreeService as unknown as {
+      dirtyFilesFor: (checkoutPath: string) => Promise<string[]>;
+    };
+    const origDirty = svcInternal.dirtyFilesFor.bind(svcInternal);
+    let injected = false;
+    const dirtySpy = vi.spyOn(svcInternal, 'dirtyFilesFor').mockImplementation(async (checkoutPath) => {
+      if (!injected && checkoutPath === repo2) {
+        injected = true;
+        // 模拟 repo1 已建完检出、进入 repo2 建检出前源目录突然变脏
+        writeFileSync(join(repo2, 'late-dirty.txt'), 'race');
+      }
+      return origDirty(checkoutPath);
+    });
+    try {
+      const branch = 'feat/race-clean-verify';
+      await expect(
+        worktreeService.create([repo1, repo2], 'codex', branch, {
+          exactBranch: true,
+          nonGitPolicy: 'reject',
+          cleanlinessPolicy: 'require-clean-verified',
+        }),
+      ).rejects.toThrow(/WORKTREE_SOURCE_DIRTY/);
+
+      expect(injected).toBe(true);
+      expect(branchExists(repo1, branch)).toBe(false);
+      expect(branchExists(repo2, branch)).toBe(false);
+      expect(existsSync(worktreeDirFor(repo1, branch, 'custom-slug'))).toBe(false);
+      expect(existsSync(worktreeDirFor(repo2, branch, 'custom-slug'))).toBe(false);
+      let baseCfg = '';
+      try {
+        baseCfg = git(repo1, ['config', '--get', `branch.${branch}.base`]);
+      } catch {
+        baseCfg = '';
+      }
+      expect(baseCfg).toBe('');
+    } finally {
+      dirtySpy.mockRestore();
+      await rm(repo1, { recursive: true, force: true });
+      await rm(repo2, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('mapWorkspaceToWorktreeStrict 支持同仓并列子目录，并拒绝直通与坍缩映射', async () => {
+    const repo = await makeRepo();
+    const pkgA = join(repo, 'pkgA');
+    const pkgB = join(repo, 'pkgB');
+    mkdirSync(pkgA, { recursive: true });
+    mkdirSync(pkgB, { recursive: true });
+    writeFileSync(join(pkgA, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(pkgB, 'b.ts'), 'export const b = 2;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'add sibling pkgs']);
+    const { worktree: wt } = await worktreeService.create([pkgA, pkgB], 'codex', 'feat/strict-siblings', {
+      exactBranch: true,
+      nonGitPolicy: 'reject',
+      cleanlinessPolicy: 'require-clean-verified',
+    });
+    try {
+      const mapped = mapWorkspaceToWorktreeStrict(wt, [pkgA, pkgB], pkgB);
+      expect(mapped.mappedRoots).toEqual([join(wt.entries[0]!.path, 'pkgA'), join(wt.entries[0]!.path, 'pkgB')]);
+      expect(mapped.mappedCwd).toBe(join(wt.entries[0]!.path, 'pkgB'));
+
+      // 缺失条目 / 直通源路径 -> 抛 WORKTREE_NOT_GIT
+      expect(() => mapWorkspaceToWorktreeStrict(wt, [pkgA, '/non-existent-root'], pkgA)).toThrow(/WORKTREE_NOT_GIT/);
+      const passthroughWt = {
+        ...wt,
+        entries: [{ ...wt.entries[0]!, path: pkgA, relCwd: undefined }],
+      };
+      expect(() => mapWorkspaceToWorktreeStrict(passthroughWt, [pkgA], pkgA)).toThrow(/WORKTREE_NOT_GIT/);
+
+      // 两个不同输入目录映射到同一目标路径（坍缩） -> 抛 WORKTREE_CREATE_FAILED
+      const collapsedWt = {
+        ...wt,
+        entries: [
+          { ...wt.entries[0]!, sourceRepo: pkgA, relCwd: 'pkgA' },
+          { ...wt.entries[1]!, sourceRepo: pkgB, relCwd: 'pkgA' },
+        ],
+      };
+      expect(() => mapWorkspaceToWorktreeStrict(collapsedWt, [pkgA, pkgB], pkgA)).toThrow(/WORKTREE_CREATE_FAILED/);
+    } finally {
+      await worktreeService.cleanup(wt);
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('cleanupWithReport 在检出移除失败时返回结构化 WorktreeCleanupResidue 且保留分支', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex', 'feat/cleanup-residue', {
+      exactBranch: true,
+    });
+    const svcInternal = worktreeService as unknown as {
+      removeCheckoutVerified: (repoRoot: string, path: string) => Promise<void>;
+    };
+    const removeSpy = vi
+      .spyOn(svcInternal, 'removeCheckoutVerified')
+      .mockRejectedValueOnce(new Error('EBUSY: resource busy'));
+    try {
+      const report = await worktreeService.cleanupWithReport(wt);
+      expect(report.residues).toEqual([
+        {
+          repoRoot: wt.entries[0]!.repoRoot,
+          path: wt.entries[0]!.path,
+          branch: 'feat/cleanup-residue',
+          stage: 'remove-checkout',
+          error: 'EBUSY: resource busy',
+        },
+      ]);
+      expect(branchExists(repo, 'feat/cleanup-residue')).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+      await worktreeService.cleanup(wt);
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('inspectForIsolate multi-root-zero-change 支持同仓并列子目录、纯仓外计划文件与悬空/有效仓外软链拦截', async () => {
+    const repoA = await makeRepo();
+    const repoB = await makeRepo();
+    const pkgA = join(repoA, 'pkgA');
+    const pkgB = join(repoA, 'pkgB');
+    mkdirSync(pkgA, { recursive: true });
+    mkdirSync(pkgB, { recursive: true });
+    writeFileSync(join(pkgA, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(pkgB, 'b.ts'), 'export const b = 2;\n');
+    git(repoA, ['add', '.']);
+    git(repoA, ['commit', '-m', 'siblings']);
+
+    const extDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-mr-ext-')));
+    try {
+      // 1) 同仓并列子目录 + 纯仓外计划文件 -> 放行
+      const extPlan = join(extDir, 'plan.md');
+      writeFileSync(extPlan, '# plan\n');
+      const okRes = await worktreeService.inspectForIsolate([pkgA, pkgB], {
+        sessionPathMode: 'multi-root-zero-change',
+        sessionChangedAbsPaths: [extPlan],
+      });
+      expect(okRes.uncommittedSessionChangedCount).toBeUndefined();
+      expect(okRes.inWorkspaceSessionChangedCount).toBe(0);
+      expect(okRes.externalSessionChangedCount).toBe(1);
+
+      // 2) 同仓并列子目录内改动 -> 拦截
+      const dirtySibRes = await worktreeService.inspectForIsolate([pkgA, pkgB], {
+        sessionPathMode: 'multi-root-zero-change',
+        sessionChangedAbsPaths: [join(pkgB, 'b.ts')],
+      });
+      expect(dirtySibRes.inWorkspaceSessionChangedCount).toBe(1);
+      expect(dirtySibRes.externalSessionChangedCount).toBeUndefined();
+
+      // 3) 双仓：有效仓外软链指向 repoB 文件 -> 拦截
+      const targetInB = join(repoB, 'README-target.md');
+      writeFileSync(targetInB, 'in repo B');
+      const validExtLink = join(extDir, 'valid-to-b.md');
+      symlinkSync(targetInB, validExtLink, 'file');
+      const validLinkRes = await worktreeService.inspectForIsolate([repoA, repoB], {
+        sessionPathMode: 'multi-root-zero-change',
+        sessionChangedAbsPaths: [validExtLink],
+      });
+      expect(validLinkRes.inWorkspaceSessionChangedCount).toBe(1);
+      expect(validLinkRes.externalSessionChangedCount).toBeUndefined();
+
+      // 4) 双仓：悬空仓外软链指向 repoB 中尚未创建的文件 -> 必须 fail-closed 拦截
+      const danglingFileLink = join(extDir, 'dangling-to-b.md');
+      symlinkSync(join(repoB, 'not-yet-created.md'), danglingFileLink, 'file');
+      const danglingFileRes = await worktreeService.inspectForIsolate([repoA, repoB], {
+        sessionPathMode: 'multi-root-zero-change',
+        sessionChangedAbsPaths: [danglingFileLink],
+      });
+      expect(danglingFileRes.inWorkspaceSessionChangedCount).toBe(1);
+      expect(danglingFileRes.externalSessionChangedCount).toBeUndefined();
+
+      // 5) 双仓：悬空仓外父目录软链指向 repoB 中尚未创建的子目录 -> 必须 fail-closed 拦截
+      const danglingParentLink = join(extDir, 'dangling-parent-to-b');
+      symlinkSync(join(repoB, 'future-sub'), danglingParentLink, 'dir');
+      const danglingChildPath = join(danglingParentLink, 'new.md');
+      const danglingParentRes = await worktreeService.inspectForIsolate([repoA, repoB], {
+        sessionPathMode: 'multi-root-zero-change',
+        sessionChangedAbsPaths: [danglingChildPath],
+      });
+      expect(danglingParentRes.inWorkspaceSessionChangedCount).toBe(1);
+      expect(danglingParentRes.externalSessionChangedCount).toBeUndefined();
+
+      // 6) R1 B1 回归：两跳软链经目录别名指向相对悬空软链，内核按真实父目录解析进 repoB -> 必须拦截
+      if (process.platform !== 'win32') {
+        const containerDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-b1-container-')));
+        const realRepoB = join(containerDir, 'real', 'repoB');
+        const realDir = join(containerDir, 'real', 'dir');
+        const aliasDir = join(containerDir, 'alias');
+        mkdirSync(realRepoB, { recursive: true });
+        mkdirSync(realDir, { recursive: true });
+        git(realRepoB, ['init', '-b', 'main']);
+        git(realRepoB, ['config', 'user.email', 't@t']);
+        git(realRepoB, ['config', 'user.name', 't']);
+        writeFileSync(join(realRepoB, 'init.txt'), 'ok');
+        git(realRepoB, ['add', '.']);
+        git(realRepoB, ['commit', '-m', 'init']);
+        symlinkSync(realDir, aliasDir, 'dir');
+        // link2 是相对悬空软链：相对 real/dir -> real/repoB/future.ts（若误按 dirname(alias/link2) 会错解成 container/repoB）
+        symlinkSync('../repoB/future.ts', join(realDir, 'link2'), 'file');
+        const hop1Link = join(extDir, 'hop1-to-alias-link2');
+        symlinkSync(join(aliasDir, 'link2'), hop1Link, 'file');
+        try {
+          const b1Res = await worktreeService.inspectForIsolate([repoA, realRepoB], {
+            sessionPathMode: 'multi-root-zero-change',
+            sessionChangedAbsPaths: [hop1Link],
+          });
+          expect(b1Res.inWorkspaceSessionChangedCount).toBe(1);
+          expect(b1Res.externalSessionChangedCount).toBeUndefined();
+        } finally {
+          await rm(containerDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      await rm(extDir, { recursive: true, force: true });
+      await rm(repoA, { recursive: true, force: true });
+      await rm(repoB, { recursive: true, force: true });
+    }
   }, 60000);
 });

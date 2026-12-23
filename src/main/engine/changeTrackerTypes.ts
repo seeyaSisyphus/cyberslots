@@ -14,6 +14,8 @@ export interface SessionIsolateChangeCheck {
   readonly openTurnUnverifiedWrite: boolean;
   /** 存在尚未 turn.ended 却因会话关闭被丢弃的脏在途回合 —— fail-closed 拒绝隔离派生。 */
   readonly unverifiedClosedTurn?: boolean;
+  /** 多根会话切主目录或同工作区移动前曾记录过改动（或旧台账损坏） —— 多根零改动通道 fail-closed。 */
+  readonly priorRootChangeRecorded?: boolean;
   /** 向后兼容聚合位：`closedScanPending || openTurnPending` */
   readonly inFlightScan: boolean;
   readonly hasBaseline: boolean;
@@ -76,6 +78,8 @@ export interface SessionState {
   fallbackEligible?: boolean;
   /** 存在尚未 turn.ended 却因会话关闭被丢弃的脏在途回合（跨重启持久化，fail-closed）。 */
   unverifiedClosedTurn?: boolean;
+  /** 多根会话换主目录/同工作区移动前曾记录过改动或旧台账不可读（跨重启持久化，多根零改动通道 fail-closed）。 */
+  priorRootChangeRecorded?: boolean;
   /** 本会话作为主对话时归并展示的子会话（赛马 Builder）台账。 */
   linked: Map<string, string>;
   /** 单调回合序号分配器（下一个待分配的 turnSeq，从 1 起；持久化）。 */

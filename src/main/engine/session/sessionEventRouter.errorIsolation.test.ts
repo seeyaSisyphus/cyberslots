@@ -4,6 +4,9 @@
  *     （turn.ended 同步省略可能残缺的 digest），后续正常事件仍可继续 fold；
  *  2) flushBatch 中 domainEvents 订阅器抛错不得阻断 IPC target.send 向桌面端下发批次。
  */
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { foldMessages } from '@shared/messageFold';
@@ -191,7 +194,7 @@ function makeRouterHarness(opts: {
   if (opts.tap) {
     router.domainEvents.onEnvelopeBatch((batch) => opts.tap?.([...batch]));
   }
-  return { router, sentPayloads, rawSent };
+  return { router, host, sentPayloads, rawSent };
 }
 
 describe('SessionEventRouter error isolation', () => {
@@ -589,5 +592,45 @@ describe('SessionEventRouter error isolation', () => {
         foldedBeforeNotify: true,
       },
     ]);
+  });
+
+  it('R1 M2: session.meta cwd move passes preserveIsolateHistory for symlinked multi-root and effectiveWorkspaceRoots fallback', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cs-m2-move-'));
+    const realA = join(tmp, 'real-a');
+    const realB = join(tmp, 'real-b');
+    const symB = join(tmp, 'sym-b');
+    const outside = join(tmp, 'outside');
+    try {
+      mkdirSync(realA);
+      mkdirSync(realB);
+      mkdirSync(outside);
+      symlinkSync(realB, symB, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const rebindRoot = vi.fn(async () => undefined);
+      const { host, router } = makeRouterHarness({});
+      host.changes.rebindRoot = rebindRoot;
+      host.effectiveWorkspaceRoots = (m) => (m.workspaceId === 'ws-legacy' ? [realA, realB] : m.workspaceRoots ?? []);
+
+      // 1) workspaceRoots 存 symlink 路径，engine 报告 realpath -> 仍须 preserveIsolateHistory: true
+      const s1 = host.sessions.get('s1')!;
+      s1.meta.cwd = realA;
+      s1.meta.workspaceRoots = [realA, symB];
+      router.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: realB } });
+      expect(rebindRoot).toHaveBeenLastCalledWith('s1', realB, true, { preserveIsolateHistory: true });
+
+      // 2) legacy workspaceId 会话（workspaceRoots 为空）经 effectiveWorkspaceRoots 命中 -> 仍须 preserveIsolateHistory: true
+      const s2 = host.sessions.get('s2')!;
+      s2.meta.cwd = realA;
+      s2.meta.workspaceId = 'ws-legacy';
+      s2.meta.workspaceRoots = undefined;
+      router.onEngineEvent('s2', { type: 'session.meta', patch: { cwd: realB } });
+      expect(rebindRoot).toHaveBeenLastCalledWith('s2', realB, true, { preserveIsolateHistory: true });
+
+      // 3) 搬出多根工作区外 -> 不传 preserveIsolateHistory
+      router.onEngineEvent('s2', { type: 'session.meta', patch: { cwd: outside } });
+      expect(rebindRoot).toHaveBeenLastCalledWith('s2', outside, true, undefined);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

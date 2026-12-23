@@ -17,8 +17,10 @@ import {
 } from '@shared-ui/hooks/useWorktreeIsolateController';
 import {
   isWorktreeBranchNameErrorCode,
+  isWorktreeIsolateCleanlinessBlocked,
   worktreeBranchNameErrorKey,
-  worktreeIsolateIneligibleMessageKey,
+  worktreeIsolateIneligibleMessageSpec,
+  worktreeIsolateSubmitErrorSpec,
   type WorktreeIsolatePrecheck,
 } from '@shared/worktreeIsolate';
 import type { RemoteWorktreeBranchResult } from '../rpc/protocol';
@@ -143,13 +145,25 @@ export default function WorktreeMigrateSheet({
           </div>
         )}
 
-        {ineligible && ctrl.precheck && (
-          <div role="status" className="rounded-2xl bg-bg-panel px-3 py-2.5 text-[12px] leading-relaxed text-warn">
-            {t(worktreeIsolateIneligibleMessageKey(ctrl.precheck.reason), {
-              n: ctrl.precheck.changedCount,
-            })}
-          </div>
-        )}
+        {ineligible && ctrl.precheck && (() => {
+          const spec = worktreeIsolateIneligibleMessageSpec(ctrl.precheck);
+          const canRetry = isWorktreeIsolateCleanlinessBlocked(ctrl.precheck) || ctrl.precheck.reason === 'busy';
+          return (
+            <div role="status" className="flex items-center gap-2 rounded-2xl bg-bg-panel px-3 py-2.5 text-[12px] leading-relaxed text-warn">
+              <span className="min-w-0 flex-1 break-words">{t(spec.key, spec.params)}</span>
+              {canRetry && (
+                <button
+                  type="button"
+                  onClick={ctrl.reloadPrecheck}
+                  disabled={ctrl.loadingPrecheck}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-warn active:scale-95 disabled:opacity-50"
+                >
+                  {t('retry')}
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         <div>
           <label htmlFor={branchInputId} className="mb-1.5 block text-[12px] font-medium text-ink-soft">
@@ -182,29 +196,42 @@ export default function WorktreeMigrateSheet({
           )}
         </div>
 
-        {(ctrl.precheck?.sourceDirtyCount ?? 0) > 0 && (
+        {ctrl.precheck?.eligible && ctrl.precheck.sourceDirtyCount > 0 && (
           <p className="text-[11.5px] leading-relaxed text-ink-faint">
-            {t('worktreeIsolateSourceDirtyNote', { n: ctrl.precheck!.sourceDirtyCount })}
+            {t('worktreeIsolateSourceDirtyNote', { n: ctrl.precheck.sourceDirtyCount })}
           </p>
         )}
 
-        {(ctrl.precheck?.externalChangedCount ?? 0) > 0 && (
+        {ctrl.precheck?.eligible && (ctrl.precheck.externalChangedCount ?? 0) > 0 && (
           <p className="text-[11.5px] leading-relaxed text-ink-faint">
-            {t('worktreeIsolateExternalChangesNote', { n: ctrl.precheck!.externalChangedCount! })}
+            {t('worktreeIsolateExternalChangesNote', { n: ctrl.precheck.externalChangedCount! })}
           </p>
         )}
 
-        {ctrl.precheck?.rehomeTrimsContext && (
+        {ctrl.precheck?.eligible && ctrl.precheck.rehomeTrimsContext && (
           <p className="text-[11.5px] leading-relaxed text-ink-faint">
             {t('worktreeIsolateTrimsContextNote')}
           </p>
         )}
 
-        {ctrl.submitError && (
-          <div role="alert" className="rounded-2xl bg-err/10 px-3 py-2 text-[12px] leading-snug text-err">
-            {t('worktreeIsolateFailed', { msg: ctrl.submitError })}
-          </div>
-        )}
+        {(ctrl.submitError || ctrl.submitResidues.length > 0) && (() => {
+          const errSpec = ctrl.submitError
+            ? worktreeIsolateSubmitErrorSpec(ctrl.submitErrorKind, ctrl.submitError)
+            : null;
+          const detail = ctrl.submitError
+            ? (errSpec ? t(errSpec.key, errSpec.params) : ctrl.submitError)
+            : null;
+          return (
+            <div role="alert" className="rounded-2xl bg-err/10 px-3 py-2 text-[12px] leading-snug text-err">
+              {detail && <div>{t('worktreeIsolateFailed', { msg: detail })}</div>}
+              {ctrl.submitResidues.length > 0 && (
+                <div className={`${detail ? 'mt-1.5 ' : ''}text-[11.5px] leading-relaxed text-err/90`}>
+                  {t('worktreeIsolateResidueHint', { items: ctrl.submitResidues.join(t('punctSemicolon')) })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* 钉底双按钮区（卡片直接子节点 + shrink-0，软键盘抬起不压按钮，契约 180） */}

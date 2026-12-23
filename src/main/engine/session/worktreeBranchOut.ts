@@ -1,10 +1,11 @@
 /**
- * worktreeBranchOut — 普通工作区会话（含 Plan 审批挂起态）派生独立隔离 Git Worktree 会话的垂直切片。
+ * worktreeBranchOut — 普通工作区会话（含 Plan 审批挂起态）派生独立隔离 Git Worktree 会话的垂直切片（纯编排器）。
  *
  * 硬约束：
  *  - 严禁 import SessionManager 或具体引擎模块（D10），严禁出现引擎名字符串字面量比较；
  *  - 一切引擎分流只认 `ENGINE_MANIFESTS[engine].worktreeForkNativeCwdSafe`，
  *    原生通道只允许经过验证带新 cwd 的 fileFork 与 forkSourceable（绝不调用 forkable.fork()）；
+ *  - 资格策略收口于 `worktreeIsolatePolicy.ts`，派生提交与四产物磁盘回滚收口于 `sessionCreateTransaction.ts`；
  *  - 严禁向源会话引擎调用 `answerPermission`，Plan 实施分阶段兜底（prompt-failed 保子不丢）；
  *  - 所有日志经 `log.*`（scope `'worktree'`）。
  */
@@ -21,7 +22,6 @@ import type {
   WorktreeImplementPlanResult,
 } from '@shared/ipc';
 import { normalizePermissionMode } from '@shared/permissionModes';
-import { isPlanReviewSurface } from '@shared/planAnnotation';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import {
   planModeSupported,
@@ -35,15 +35,18 @@ import {
   type UnifiedMessage,
 } from '@shared/types';
 import { validateWorktreeBranchName } from '@shared/worktreeBranchName';
-import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
+import type { WorktreeCleanupResidue, WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import type { NotifyOptions } from '../../notify';
+import type { WorktreeError } from '../../worktree/gitRunner';
+import type { worktreeService } from '../../worktree/WorktreeService';
+import { workspacePathKey } from '../../workspace/workspacePaths';
 import type { SessionIsolateChangeCheck } from '../changeTrackerTypes';
 import {
   fitHandoverHistoryForWindow,
   prepareFileLevelFork,
   resolveCompactedHistory,
-  serializeHandoverHistory,
 } from '../compactionHistory';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import { resolveAntigravitySlotModelFallback } from '../engineCatalogFacade';
@@ -51,12 +54,23 @@ import { asForkSourceable } from '../EngineAdapter';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import { estimateSeedTokens } from '../historySeed';
-import { evaluateHostControlCommand, type HostControlState } from '../ir';
-import type { WorktreeError } from '../../worktree/gitRunner';
-import type { worktreeService } from '../../worktree/WorktreeService';
+import type { HostControlState } from '../ir';
 import { joinSeed, worktreeIsolateNote } from '../workspaceFacts';
+import {
+  attachResiduesToError,
+  cleanupWorktreeAndReport,
+  commitDerivedSession,
+} from './sessionCreateTransaction';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
 import type { LiveSession } from './sessionTypes';
+import {
+  captureWorkspaceIsolateSnapshot,
+  evaluateWorktreeIsolatePolicy,
+  ineligibleErrorMessage,
+  isUnansweredInteraction,
+  verifyWorkspaceSnapshotUnchanged,
+  type WorkspaceIsolateSnapshot,
+} from './worktreeIsolatePolicy';
 
 export interface WorktreeBranchOutHost {
   readonly sessions: Map<string, LiveSession>;
@@ -64,7 +78,8 @@ export interface WorktreeBranchOutHost {
   readonly worktree: Pick<
     typeof worktreeService,
     'create' | 'inspectForIsolate' | 'markOwnership' | 'cleanup'
-  >;
+  > &
+    Partial<Pick<typeof worktreeService, 'cleanupWithReport'>>;
   controlState: (s: LiveSession) => HostControlState;
   runWorktreeOp: <T>(
     s: LiveSession,
@@ -75,14 +90,33 @@ export interface WorktreeBranchOutHost {
   ) => Promise<T>;
   policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>) => SessionPolicy;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
-  inspectChangesForIsolate: (sessionId: string, root: string) => Promise<SessionIsolateChangeCheck>;
+  inspectChangesForIsolate: (
+    sessionId: string,
+    primaryRoot: string,
+    extraRoots?: readonly string[],
+  ) => Promise<SessionIsolateChangeCheck>;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
-  createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
+  mapWorkspaceToWorktreeStrict?: (
+    wt: SessionWorktree,
+    roots: readonly string[],
+    activeCwd: string,
+  ) => { mappedRoots: string[]; mappedCwd: string };
+  createWorktreeError: (
+    code: WorktreeError['code'],
+    message: string,
+    residues?: readonly WorktreeCleanupResidue[],
+  ) => Error;
   nextId: () => string;
   getMessages: (sessionId: string) => UnifiedMessage[];
   hydrateUnfinishedSubagents?: (sessionId: string, messages: readonly UnifiedMessage[]) => UnifiedMessage[];
-  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
+  saveMessages: (
+    sessionId: string,
+    messages: UnifiedMessage[],
+    opts?: { copyTranscriptsFrom?: string; skipUsageCache?: boolean },
+  ) => Promise<void>;
   deleteMessages?: (sessionId: string) => Promise<void>;
+  dropUsageRowCacheEntry?: (sessionId: string) => void;
+  removeSeedFile?: (sessionId: string) => void;
   appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   currentModelFor: (sessionId: string) => string;
   usageSnapshotFor: (sessionId: string) => { used: number; size: number } | undefined;
@@ -99,7 +133,9 @@ export interface WorktreeBranchOutHost {
   agyRecovery?: Partial<Pick<SessionAccountRecovery, 'isSlotModelUnavailable' | 'clampEffortForSlot'>>;
   resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
   persistMetas: () => void;
+  persistMetasOrThrow?: () => Promise<void>;
   notifyMetasChanged: () => void;
+  notify?: (opts: NotifyOptions) => void;
   prompt: (
     sessionId: string,
     text: string,
@@ -123,235 +159,17 @@ export type WorktreeBranchToWorktreeOptions = WorktreeBranchToWorktreeRequest & 
   planRequestId?: string;
 };
 
-type InteractionCard = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
-
-function isUnansweredInteraction(m: UnifiedMessage): m is InteractionCard {
-  if (m.kind !== 'permission' && m.kind !== 'ask_user') return false;
-  if (m.answeredOptionId !== undefined || m.resolvedAt !== undefined) return false;
-  if (m.kind === 'ask_user' && m.answeredOptionIds !== undefined) return false;
-  return true;
-}
-
-function rejectPrecheck(
-  sessionId: string,
-  reason: WorktreeIsolateIneligibleReason,
-  extra?: Partial<WorktreeIsolatePrecheck>,
-): WorktreeIsolatePrecheck {
-  const result: WorktreeIsolatePrecheck = {
-    eligible: false,
-    reason,
-    changedCount: extra?.changedCount ?? 0,
-    ...(extra?.externalChangedCount && extra.externalChangedCount > 0
-      ? { externalChangedCount: extra.externalChangedCount }
-      : {}),
-    nonGitFolders: extra?.nonGitFolders ?? [],
-    baseBranches: extra?.baseBranches ?? [],
-    sourceDirtyCount: extra?.sourceDirtyCount ?? 0,
-    ...(extra?.shadowRefusal ? { shadowRefusal: extra.shadowRefusal } : {}),
-  };
-  log.debug('worktree', 'isolate precheck', {
-    sessionId,
-    eligible: false,
-    reason,
-    changedCount: result.changedCount,
-    ...(result.externalChangedCount ? { externalChangedCount: result.externalChangedCount } : {}),
-    sourceDirtyCount: result.sourceDirtyCount,
-  });
-  return result;
-}
-
-function ineligibleErrorMessage(pre: WorktreeIsolatePrecheck): string {
-  switch (pre.reason) {
-    case 'archived':
-      return L(
-        '已归档会话无法派生隔离 Worktree（archived）',
-        'Archived sessions cannot branch to an isolated worktree (archived)',
-      );
-    case 'busy':
-      return L(
-        '会话有正在执行或未决的交互，完成后再派生隔离 Worktree（busy）',
-        'Session is busy or awaiting non-plan interaction — finish before branching to a worktree (busy)',
-      );
-    case 'multi-root-unverifiable':
-      return L(
-        '多根目录工作区暂不支持从会话中途派生隔离 Worktree（multi-root-unverifiable）',
-        'Multi-root workspaces are not eligible to branch into an isolated worktree mid-session (multi-root-unverifiable)',
-      );
-    case 'not-git':
-      return L(
-        '当前目录不是 Git 仓库，无法创建隔离 Worktree（not-git）',
-        'Current workspace is not a Git repository (not-git)',
-      );
-    case 'shadow-unavailable':
-      return L(
-        '影子变更检查不可用，无法确认源目录未被本会话修改（shadow-unavailable）',
-        'Shadow change tracking is unavailable to verify cleanliness (shadow-unavailable)',
-      );
-    case 'has-changes':
-      return L(
-        `当前会话有 ${pre.changedCount} 个未提交的文件改动，请先提交（commit）后再派生隔离 Worktree（has-changes）`,
-        `Session has ${pre.changedCount} uncommitted file change(s); commit them before branching to a worktree (has-changes)`,
-      );
-    case 'not-eligible':
-    default:
-      return L(
-        '当前会话不满足派生隔离 Worktree 的条件（not-eligible）',
-        'Session is not eligible to branch into an isolated worktree (not-eligible)',
-      );
-  }
-}
-
-export async function evaluateWorktreeIsolateEligibility(
+export function evaluateWorktreeIsolateEligibility(
   host: WorktreeBranchOutHost,
   sessionId: string,
-  opts?: { forPlan?: boolean; planRequestId?: string; assumeWorktreeOpHeld?: boolean },
+  opts?: {
+    forPlan?: boolean;
+    planRequestId?: string;
+    assumeWorktreeOpHeld?: boolean;
+    snapshot?: WorkspaceIsolateSnapshot;
+  },
 ): Promise<WorktreeIsolatePrecheck> {
-  const s = host.sessions.get(sessionId);
-  if (
-    !s ||
-    s.meta.chatMode !== 'work' ||
-    s.meta.worktree ||
-    s.meta.sidechat ||
-    !host.policyOf(s.meta).worktreeMigratable
-  ) {
-    return rejectPrecheck(sessionId, 'not-eligible');
-  }
-  if (s.meta.archived) {
-    return rejectPrecheck(sessionId, 'archived');
-  }
-
-  const command = opts?.forPlan ? 'worktreePlanBranch' : 'worktreeOp';
-  const rawControl = host.controlState(s);
-  const controlState = opts?.assumeWorktreeOpHeld
-    ? { ...rawControl, worktreeBusy: false, dispatching: false }
-    : rawControl;
-  const decision = evaluateHostControlCommand(controlState, command);
-  if (!decision.allowed) {
-    return rejectPrecheck(sessionId, 'busy');
-  }
-
-  const messages = host.getMessages(sessionId);
-  if (opts?.forPlan && s.meta.status === 'awaiting') {
-    const unanswered = messages.filter(isUnansweredInteraction);
-    const hasBlockingCard = unanswered.some((card) => {
-      const matchesReq = Boolean(opts.planRequestId && card.requestId === opts.planRequestId);
-      return !matchesReq && !isPlanReviewSurface(card);
-    });
-    if (hasBlockingCard) {
-      return rejectPrecheck(sessionId, 'busy');
-    }
-  }
-
-  const roots = host.effectiveWorkspaceRoots(s.meta);
-  if (roots.length === 0) {
-    return rejectPrecheck(sessionId, 'not-git');
-  }
-  if (roots.length > 1) {
-    return rejectPrecheck(sessionId, 'multi-root-unverifiable');
-  }
-
-  const chk = await host.inspectChangesForIsolate(s.meta.id, roots[0]!);
-  if (
-    chk.ledgerUnavailable ||
-    chk.shadowUnavailable ||
-    chk.missingBaselineAfterTurns ||
-    chk.unverifiedClosedTurn === true
-  ) {
-    return rejectPrecheck(sessionId, 'shadow-unavailable', {
-      ...(chk.shadowRefusal ? { shadowRefusal: chk.shadowRefusal } : {}),
-    });
-  }
-  if (!chk.hasBaseline && messages.some((m) => m.kind === 'turn_end' || m.kind === 'tool_call')) {
-    return rejectPrecheck(sessionId, 'shadow-unavailable', {
-      ...(chk.shadowRefusal ? { shadowRefusal: chk.shadowRefusal } : {}),
-    });
-  }
-  if (chk.closedScanPending) {
-    return rejectPrecheck(sessionId, 'busy');
-  }
-  if (opts?.forPlan && s.meta.status === 'awaiting') {
-    if (chk.openTurnUnverifiedWrite) {
-      return rejectPrecheck(sessionId, 'busy');
-    }
-  } else if (chk.openTurnPending) {
-    return rejectPrecheck(sessionId, 'busy');
-  }
-
-  const sessionChangedAbsPaths =
-    chk.changedCount > 0 && chk.changedAbsPaths && chk.changedAbsPaths.length > 0
-      ? chk.changedAbsPaths
-      : undefined;
-  const gitInfo = await host.worktree.inspectForIsolate(
-    roots,
-    sessionChangedAbsPaths ? { sessionChangedAbsPaths } : undefined,
-  );
-  if (!gitInfo.available || gitInfo.nonGitFolders.length > 0) {
-    return rejectPrecheck(sessionId, 'not-git', {
-      nonGitFolders: gitInfo.nonGitFolders,
-      baseBranches: gitInfo.baseBranches,
-      sourceDirtyCount: gitInfo.sourceDirtyCount,
-    });
-  }
-  const externalChangedCount = gitInfo.externalSessionChangedCount ?? 0;
-  if (chk.changedCount > 0) {
-    if (gitInfo.sessionCommitCheckFailed) {
-      return rejectPrecheck(sessionId, 'shadow-unavailable', {
-        baseBranches: gitInfo.baseBranches,
-        sourceDirtyCount: gitInfo.sourceDirtyCount,
-        ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
-      });
-    }
-    let uncommittedCount = chk.changedCount;
-    if (sessionChangedAbsPaths && typeof gitInfo.uncommittedSessionChangedCount === 'number') {
-      const unresolved = Math.max(0, chk.changedCount - sessionChangedAbsPaths.length);
-      uncommittedCount = gitInfo.uncommittedSessionChangedCount + unresolved;
-    }
-    if (uncommittedCount > 0) {
-      return rejectPrecheck(sessionId, 'has-changes', {
-        changedCount: uncommittedCount,
-        baseBranches: gitInfo.baseBranches,
-        sourceDirtyCount: gitInfo.sourceDirtyCount,
-        ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
-      });
-    }
-  }
-
-  let rehomeTrimsContext = false;
-  const manifest = ENGINE_MANIFESTS[s.meta.engine];
-  const willSeedHandover = Boolean(opts?.forPlan || !manifest?.worktreeForkNativeCwdSafe);
-  if (willSeedHandover && messages.length > 0) {
-    const recovered = recoverInterruptedMessages(
-      freezeTurnModelSnapshots(messages, host.currentModelFor(s.meta.id)),
-      { mode: 'handover' },
-    );
-    const effective = (
-      await resolveCompactedHistory(s.meta, recovered, (sid) => host.sessions.get(sid)?.meta)
-    ).messages;
-    const budget = await host.replaySeedBudgetFor(s.meta.id);
-    const seedEffective = host.hydrateUnfinishedSubagents
-      ? host.hydrateUnfinishedSubagents(s.meta.id, effective)
-      : effective;
-    const stats = serializeHandoverHistory(seedEffective, budget);
-    rehomeTrimsContext = stats.truncated || stats.droppedTurns > 0 || stats.droppedToolOutputs > 0;
-  }
-
-  log.debug('worktree', 'isolate precheck', {
-    sessionId,
-    eligible: true,
-    changedCount: 0,
-    ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
-    sourceDirtyCount: gitInfo.sourceDirtyCount,
-  });
-
-  return {
-    eligible: true,
-    changedCount: 0,
-    ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
-    nonGitFolders: [],
-    baseBranches: gitInfo.baseBranches,
-    sourceDirtyCount: gitInfo.sourceDirtyCount,
-    ...(rehomeTrimsContext ? { rehomeTrimsContext: true } : {}),
-  };
+  return evaluateWorktreeIsolatePolicy(host, sessionId, opts);
 }
 
 interface PreparedBranchHandover {
@@ -366,6 +184,34 @@ interface PreparedBranchHandover {
   readonly isTextHandover: boolean;
   readonly branchSeedTokens?: number;
   readonly contextWindow?: number;
+}
+
+function fallbackStrictMap(
+  host: WorktreeBranchOutHost,
+  wt: SessionWorktree,
+  roots: readonly string[],
+  activeCwd: string,
+): { mappedRoots: string[]; mappedCwd: string } {
+  const mappedRoots: string[] = [];
+  const seenMapped = new Set<string>();
+  const seenInput = new Set<string>();
+  for (const root of roots) {
+    const mapped = host.mapRootToWorktree(wt, root);
+    if (workspacePathKey(mapped) === workspacePathKey(root)) {
+      throw host.createWorktreeError('NOT_GIT', root);
+    }
+    mappedRoots.push(mapped);
+    seenInput.add(workspacePathKey(root));
+    seenMapped.add(workspacePathKey(mapped));
+  }
+  if (seenMapped.size !== seenInput.size) {
+    throw host.createWorktreeError('CREATE_FAILED', 'mapped workspace roots collapsed');
+  }
+  const mappedCwd = host.mapRootToWorktree(wt, activeCwd);
+  if (workspacePathKey(mappedCwd) === workspacePathKey(activeCwd)) {
+    throw host.createWorktreeError('NOT_GIT', activeCwd);
+  }
+  return { mappedRoots, mappedCwd };
 }
 
 async function prepareBranchHandover(
@@ -484,18 +330,64 @@ async function prepareBranchHandover(
   };
 }
 
+function makeCleanupWithReport(host: WorktreeBranchOutHost) {
+  return async (wt: SessionWorktree): Promise<{ residues: WorktreeCleanupResidue[] }> => {
+    if (host.worktree.cleanupWithReport) {
+      return host.worktree.cleanupWithReport(wt);
+    }
+    await host.worktree.cleanup(wt);
+    return { residues: [] };
+  };
+}
+
+async function throwWithCleanup(
+  host: WorktreeBranchOutHost,
+  childId: string,
+  worktree: SessionWorktree,
+  err: unknown,
+): Promise<never> {
+  const residues = await cleanupWorktreeAndReport(
+    { cleanupWithReport: makeCleanupWithReport(host), notify: host.notify },
+    childId,
+    worktree,
+  );
+  if (residues.length > 0) {
+    throw attachResiduesToError(err, residues, host.createWorktreeError);
+  }
+  throw err;
+}
+
+function throwIneligible(host: WorktreeBranchOutHost, pre: WorktreeIsolatePrecheck): never {
+  throw host.createWorktreeError(
+    'INELIGIBLE',
+    `${pre.reason ?? 'not-eligible'}: ${ineligibleErrorMessage(pre)}`,
+  );
+}
+
 async function branchSessionToWorktreeLocked(
   host: WorktreeBranchOutHost,
   src: LiveSession,
   req: WorktreeBranchToWorktreeOptions,
 ): Promise<WorktreeBranchToWorktreeResult> {
+  const snapshot = captureWorkspaceIsolateSnapshot(src.meta, host.effectiveWorkspaceRoots);
   const pre = await evaluateWorktreeIsolateEligibility(host, req.sessionId, {
     forPlan: req.forPlan,
     planRequestId: req.planRequestId,
     assumeWorktreeOpHeld: true,
+    ...(snapshot ? { snapshot } : {}),
   });
   if (!pre.eligible) {
-    throw new Error(ineligibleErrorMessage(pre));
+    throwIneligible(host, pre);
+  }
+  if (!snapshot) {
+    throwIneligible(host, {
+      eligible: false,
+      reason: 'not-eligible',
+      changedCount: 0,
+      nonGitFolders: [],
+      baseBranches: [],
+      sourceDirtyCount: 0,
+    });
   }
 
   let customBranch = '';
@@ -507,25 +399,38 @@ async function branchSessionToWorktreeLocked(
     customBranch = checked.normalized;
   }
 
-  const roots = host.effectiveWorkspaceRoots(src.meta);
-  const sourceRoot = roots[0]!;
-  const created = await host.worktree.create(
-    [sourceRoot],
-    src.meta.engine,
-    customBranch || undefined,
-    customBranch
-      ? { exactBranch: true, pathStyle: 'custom-slug' }
-      : { pathStyle: 'legacy' },
+  verifyWorkspaceSnapshotUnchanged(
+    src.meta,
+    host.effectiveWorkspaceRoots,
+    snapshot,
+    host.createWorktreeError,
   );
 
-  let childAdded = false;
-  const childId = host.nextId();
-  try {
-    const newCwd = host.mapRootToWorktree(created.worktree, src.meta.cwd);
-    const newRoots = src.meta.workspaceRoots
-      ? src.meta.workspaceRoots.map((r) => host.mapRootToWorktree(created.worktree, r))
-      : [newCwd];
+  const created = await host.worktree.create(
+    [...snapshot.roots],
+    src.meta.engine,
+    customBranch || undefined,
+    {
+      ...(customBranch ? { exactBranch: true, pathStyle: 'custom-slug' as const } : { pathStyle: 'legacy' as const }),
+      requireAllGit: true,
+      nonGitPolicy: 'reject',
+      cleanlinessPolicy: snapshot.roots.length > 1 ? 'require-clean-verified' : 'any',
+    },
+  );
 
+  const childId = host.nextId();
+  let strictMap: { mappedRoots: string[]; mappedCwd: string };
+  try {
+    strictMap = host.mapWorkspaceToWorktreeStrict
+      ? host.mapWorkspaceToWorktreeStrict(created.worktree, snapshot.roots, snapshot.activeCwd)
+      : fallbackStrictMap(host, created.worktree, snapshot.roots, snapshot.activeCwd);
+  } catch (err) {
+    return throwWithCleanup(host, childId, created.worktree, err);
+  }
+
+  let handover: PreparedBranchHandover;
+  let isolateNote: string;
+  try {
     await host.worktree
       .markOwnership(created.worktree, { sessionId: childId, engine: src.meta.engine })
       .catch((err) => {
@@ -537,118 +442,141 @@ async function branchSessionToWorktreeLocked(
         );
       });
 
-    const isolateNote = worktreeIsolateNote(created.worktree.branch, newCwd, sourceRoot);
-    const handover = await prepareBranchHandover(host, src, newCwd, {
+    isolateNote = worktreeIsolateNote(
+      created.worktree.branch,
+      strictMap.mappedCwd,
+      snapshot.roots,
+      strictMap.mappedRoots,
+    );
+    handover = await prepareBranchHandover(host, src, strictMap.mappedCwd, {
       forceSeedOnly: Boolean(req.exitPlanMode || req.forPlan),
       extraSeedText: isolateNote,
     });
 
-    const contextSeed = joinSeed(handover.contextSeed, isolateNote);
-    const finalBranchSeedTokens =
-      handover.isTextHandover && contextSeed
-        ? estimateSeedTokens(contextSeed)
-        : handover.branchSeedTokens;
-    const forkAnchor = [...handover.history].reverse().find((m) => m.kind === 'user') as
-      | { id: string; text: string }
-      | undefined;
-    const now = Date.now();
-    const planMode = req.exitPlanMode
-      ? false
-      : planModeSupported(src.meta.engine, src.meta.agentPreset)
-        ? src.meta.planMode
-        : false;
-
-    const childMeta: SessionMeta = {
-      id: childId,
-      parentId: src.meta.id,
-      engine: src.meta.engine,
-      antigravityAccountSlot: handover.inheritedSlot,
-      ...(engineSupportsSessionProviderSwitch(src.meta.engine) && src.meta.codexProviderId?.trim()
-        ? { codexProviderId: src.meta.codexProviderId.trim() }
-        : {}),
-      cwd: newCwd,
-      chatMode: src.meta.chatMode,
-      workspaceId: src.meta.workspaceId,
-      workspaceRoots: newRoots,
-      worktree: created.worktree,
-      modelId: handover.branchModel,
-      effort: handover.branchEffort,
-      agentPreset: src.meta.agentPreset,
-      subagentOverrides: src.meta.subagentOverrides,
-      permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
-      planMode,
-      engineSessionId: handover.engineSessionId,
-      forkPendingFromId: handover.forkPendingFromId,
-      forkPendingLastTurnId: handover.forkPendingLastTurnId,
-      title: host.inheritedBranchTitle(src.meta),
-      contextSeed,
-      ...(handover.isTextHandover ? { contextSeedIsHandover: true as const } : {}),
-      ...(finalBranchSeedTokens !== undefined ? { branchSeedTokens: finalBranchSeedTokens } : {}),
-      forkSeedCount: handover.history.length,
-      forkAnchorId: forkAnchor?.id,
-      forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
-      contextWindow: handover.contextWindow,
-      status: 'closed',
-      createdAt: now,
-      updatedAt: now,
-      pinned: false,
-      locked: false,
-    };
-
-    host.sessions.set(childId, {
-      meta: childMeta,
-      adapter: undefined,
-      adapterEpoch: 0,
-      adapterLastUsedAt: now,
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    childAdded = true;
-    host.persistMetas();
-    await host.saveMessages(childId, handover.history, { copyTranscriptsFrom: src.meta.id });
-
-    const noteLines = [
-      L(
-        `⎇ 已基于原对话创建隔离 Worktree 会话（分支 ${created.worktree.branch}）`,
-        `⎇ Created isolated worktree session from the original conversation (branch ${created.worktree.branch})`,
-      ),
-      ...(pre.externalChangedCount && pre.externalChangedCount > 0
-        ? [
-            L(
-              `本会话另有 ${pre.externalChangedCount} 个工作区外文件改动，不受隔离区影响。`,
-              `${pre.externalChangedCount} file change(s) outside the workspace are not affected by worktree isolation.`,
-            ),
-          ]
-        : []),
-      ...created.warnings.map((w) => `⚠ ${w}`),
-    ];
-    await host.appendSystemNote(childId, {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text: noteLines.join('\n'),
-      createdAt: Date.now(),
-    });
-    host.notifyMetasChanged();
-
-    log.info('worktree', 'session branched to isolated worktree', {
-      sourceSessionId: src.meta.id,
-      childSessionId: childId,
-      branch: created.worktree.branch,
-      textHandover: handover.isTextHandover,
-      warnings: created.warnings.length,
-    });
-
-    return { meta: { ...childMeta }, warnings: created.warnings };
+    verifyWorkspaceSnapshotUnchanged(
+      src.meta,
+      host.effectiveWorkspaceRoots,
+      snapshot,
+      host.createWorktreeError,
+    );
   } catch (err) {
-    if (childAdded) {
-      host.sessions.delete(childId);
-      host.persistMetas();
-      await host.deleteMessages?.(childId).catch(() => undefined);
-    }
-    await host.worktree.cleanup(created.worktree).catch(() => undefined);
-    throw err;
+    return throwWithCleanup(host, childId, created.worktree, err);
   }
+
+  const contextSeed = joinSeed(handover.contextSeed, isolateNote);
+  const finalBranchSeedTokens =
+    handover.isTextHandover && contextSeed
+      ? estimateSeedTokens(contextSeed)
+      : handover.branchSeedTokens;
+  const forkAnchor = [...handover.history].reverse().find((m) => m.kind === 'user') as
+    | { id: string; text: string }
+    | undefined;
+  const now = Date.now();
+  const planMode = req.exitPlanMode
+    ? false
+    : planModeSupported(src.meta.engine, src.meta.agentPreset)
+      ? src.meta.planMode
+      : false;
+
+  const childMeta: SessionMeta = {
+    id: childId,
+    parentId: src.meta.id,
+    engine: src.meta.engine,
+    antigravityAccountSlot: handover.inheritedSlot,
+    ...(engineSupportsSessionProviderSwitch(src.meta.engine) && src.meta.codexProviderId?.trim()
+      ? { codexProviderId: src.meta.codexProviderId.trim() }
+      : {}),
+    cwd: strictMap.mappedCwd,
+    chatMode: src.meta.chatMode,
+    workspaceId: snapshot.workspaceId,
+    workspaceRoots: strictMap.mappedRoots,
+    worktree: created.worktree,
+    modelId: handover.branchModel,
+    effort: handover.branchEffort,
+    agentPreset: src.meta.agentPreset,
+    subagentOverrides: src.meta.subagentOverrides,
+    permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
+    planMode,
+    engineSessionId: handover.engineSessionId,
+    forkPendingFromId: handover.forkPendingFromId,
+    forkPendingLastTurnId: handover.forkPendingLastTurnId,
+    title: host.inheritedBranchTitle(src.meta),
+    contextSeed,
+    ...(handover.isTextHandover ? { contextSeedIsHandover: true as const } : {}),
+    ...(finalBranchSeedTokens !== undefined ? { branchSeedTokens: finalBranchSeedTokens } : {}),
+    forkSeedCount: handover.history.length,
+    forkAnchorId: forkAnchor?.id,
+    forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
+    contextWindow: handover.contextWindow,
+    status: 'closed',
+    createdAt: now,
+    updatedAt: now,
+    pinned: false,
+    locked: false,
+  };
+
+  const noteLines = [
+    L(
+      `⎇ 已基于原对话创建隔离 Worktree 会话（分支 ${created.worktree.branch}）`,
+      `⎇ Created isolated worktree session from the original conversation (branch ${created.worktree.branch})`,
+    ),
+    ...(pre.externalChangedCount && pre.externalChangedCount > 0
+      ? [
+          L(
+            `本会话另有 ${pre.externalChangedCount} 个工作区外文件改动，不受隔离区影响。`,
+            `${pre.externalChangedCount} file change(s) outside the workspace are not affected by worktree isolation.`,
+          ),
+        ]
+      : []),
+    ...created.warnings.map((w) => `⚠ ${w}`),
+  ];
+  const creationNote: UnifiedMessage = {
+    kind: 'system',
+    id: randomUUID(),
+    turnId: -1,
+    text: noteLines.join('\n'),
+    createdAt: Date.now(),
+  };
+
+  await commitDerivedSession(
+    {
+      sessions: host.sessions,
+      saveMessages: host.saveMessages,
+      deleteMessages: host.deleteMessages,
+      dropUsageRowCacheEntry: host.dropUsageRowCacheEntry,
+      removeSeedFile: host.removeSeedFile,
+      persistMetas: host.persistMetas,
+      persistMetasOrThrow: host.persistMetasOrThrow,
+      notifyMetasChanged: host.notifyMetasChanged,
+      cleanupWithReport: makeCleanupWithReport(host),
+      createWorktreeError: host.createWorktreeError,
+      notify: host.notify,
+    },
+    {
+      childId,
+      liveSession: {
+        meta: childMeta,
+        adapter: undefined,
+        adapterEpoch: 0,
+        adapterLastUsedAt: now,
+        bgAlive: 0,
+        bgPending: 0,
+      },
+      messages: [...handover.history, creationNote],
+      copyTranscriptsFrom: src.meta.id,
+      worktree: created.worktree,
+    },
+  );
+
+  log.info('worktree', 'session branched to isolated worktree', {
+    sourceSessionId: src.meta.id,
+    childSessionId: childId,
+    branch: created.worktree.branch,
+    textHandover: handover.isTextHandover,
+    warnings: created.warnings.length,
+  });
+
+  return { meta: { ...childMeta }, warnings: created.warnings };
 }
 
 export async function branchSessionToWorktree(
@@ -661,7 +589,7 @@ export async function branchSessionToWorktree(
       forPlan: req.forPlan,
       planRequestId: req.planRequestId,
     });
-    throw new Error(ineligibleErrorMessage(missingPre));
+    throwIneligible(host, missingPre);
   }
 
   return host.runWorktreeOp(
@@ -683,7 +611,7 @@ export async function implementPlanInWorktree(
       forPlan: true,
       planRequestId: req.planRequestId,
     });
-    throw new Error(ineligibleErrorMessage(missingPre));
+    throwIneligible(host, missingPre);
   }
 
   // P0-4：用单次 runWorktreeOp 持锁贯穿「派生子会话 → 冷启并派发首轮实施 → 双侧标已实施 → 收口源会话」，

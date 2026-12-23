@@ -1092,7 +1092,7 @@ export class MessageStore {
         this.clearLegacyOffloadTimer(st);
         st.pendingLines = [];
         st.dirty = false;
-        await this.waitForChain(st);
+        await st.chain.catch(() => undefined);
         if (this.states.get(sessionId) === st) this.states.delete(sessionId);
       }
       const base = this.snapshotFile(sessionId).replace(/\.json$/, '');

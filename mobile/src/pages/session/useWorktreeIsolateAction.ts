@@ -10,7 +10,17 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
-import { parseWorktreeIsolateError, type WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
+import {
+  WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS,
+  isWorktreeIsolateCleanlinessBlocked,
+  parseWorktreeIsolateError,
+  resolvePrecheckAfterLoad,
+  shouldRecheckAfterIsolateSubmitError,
+  shouldWatchWorktreeIsolateRecheck,
+  worktreeIsolateSubmitErrorSpec,
+  type WorktreeIsolatePrecheck,
+  type WorktreeIsolatePrecheckWatchState,
+} from '@shared/worktreeIsolate';
 import { translate } from '../../i18n';
 import { runAfterBackInterceptSettled } from '../../hooks/useBackIntercept';
 import type { ClientState } from '../../rpc/client';
@@ -111,7 +121,7 @@ export function useWorktreeIsolateAction({
   const [isolateSheetOpen, setIsolateSheetOpen] = useState(false);
   const [menuPrecheck, setMenuPrecheck] = useState<WorktreeIsolatePrecheck | null>(null);
   const [menuPrecheckLoading, setMenuPrecheckLoading] = useState(false);
-  const [planPrecheck, setPlanPrecheck] = useState<WorktreeIsolatePrecheck | null>(null);
+  const [planWatchState, setPlanWatchState] = useState<WorktreeIsolatePrecheckWatchState | null>(null);
   const [planIsolateBusy, setPlanIsolateBusy] = useState(false);
   const [planRecheckTick, setPlanRecheckTick] = useState(0);
 
@@ -212,6 +222,8 @@ export function useWorktreeIsolateAction({
   }, [messages]);
   const planRequestId = (approvalIsPlan ? currentApproval?.requestId : undefined) ?? fallbackPlanRequestId;
   const planSurfaceActive = canIsolate && (hasUnimplementedPlanDoc || approvalIsPlan);
+  const planScopeKey = `${sessionId}\0${planRequestId ?? ''}`;
+  const planRootsSig = workspaceRefreshKey;
   const planQueryKey = planSurfaceActive
     ? `${sessionId}\0${sessionStatus}\0${workspaceRefreshKey}\0${planRequestId ?? ''}`
     : null;
@@ -223,7 +235,7 @@ export function useWorktreeIsolateAction({
       planPrecheckInFlightRef.current = false;
       lastPlanKeyRef.current = null;
       lastPlanSessionRef.current = null;
-      setPlanPrecheck(null);
+      setPlanWatchState(null);
       return;
     }
     if (connState !== 'ready') {
@@ -239,8 +251,16 @@ export function useWorktreeIsolateAction({
     const nonce = ++planNonceRef.current;
     const reqSessionId = sessionId;
     planPrecheckInFlightRef.current = true;
-    // 同会话因 has-changes 触发重查时，在途期间与瞬态失败保留旧态，防止监听抖动或短暂出错后永久失活；切会话时强制清空。
-    setPlanPrecheck((prev) => (sameSession && prev?.reason === 'has-changes' ? prev : null));
+    // 同 (scopeKey, rootsSig) 下清洁度阻断或合格态后台重查在途期间保留旧态，防止监听抖动或回前台按钮闪烁。
+    setPlanWatchState((prev) =>
+      sameSession &&
+      prev &&
+      prev.scopeKey === planScopeKey &&
+      prev.rootsSig === planRootsSig &&
+      (prev.precheck?.eligible === true || isWorktreeIsolateCleanlinessBlocked(prev.precheck))
+        ? prev
+        : null,
+    );
 
     const req: { sessionId: string; forPlan: true; planRequestId?: string } = {
       sessionId: reqSessionId,
@@ -251,34 +271,61 @@ export function useWorktreeIsolateAction({
       .call<WorktreeIsolatePrecheck>('worktree.isolatePrecheck', req)
       .then((res) => {
         if (!mountedRef.current || planNonceRef.current !== nonce || sessionIdRef.current !== reqSessionId) return;
-        setPlanPrecheck(isValidPrecheckResponse(res) ? res : null);
+        const valid = isValidPrecheckResponse(res) ? res : null;
+        if (valid === null) {
+          lastPlanRecheckAtRef.current = 0;
+          lastPlanKeyRef.current = null;
+        }
+        setPlanWatchState((prev) => resolvePrecheckAfterLoad(prev, planScopeKey, planRootsSig, valid));
       })
       .catch(() => {
         if (!mountedRef.current || planNonceRef.current !== nonce || sessionIdRef.current !== reqSessionId) return;
+        lastPlanRecheckAtRef.current = 0;
         lastPlanKeyRef.current = null;
-        setPlanPrecheck((prev) => (sameSession && prev?.reason === 'has-changes' ? prev : null));
+        setPlanWatchState((prev) => resolvePrecheckAfterLoad(prev, planScopeKey, planRootsSig, null));
       })
       .finally(() => {
         if (planNonceRef.current === nonce) {
           planPrecheckInFlightRef.current = false;
         }
       });
-  }, [connState, planQueryKey, sessionId, planRequestId, showApproval, planRecheckTick]);
+  }, [connState, planQueryKey, planScopeKey, planRootsSig, sessionId, planRequestId, showApproval, planRecheckTick]);
 
-  // 因未提交改动被拦截时，页面回到前台、内置终端抽屉关闭或审批抽屉重开时自动重查（带在途与冷却防重）。
-  const planBlockedByUncommitted =
-    connState === 'ready' && planSurfaceActive && planPrecheck?.reason === 'has-changes';
+  const planPrecheck =
+    planSurfaceActive &&
+    planWatchState &&
+    planWatchState.scopeKey === planScopeKey &&
+    planWatchState.rootsSig === planRootsSig
+      ? planWatchState.precheck
+      : null;
+
+  // 双向覆盖合格态、可恢复阻断态与瞬态失败待重试态：回前台、关内置终端、重开审批时自动重查。
+  const planWatchActive =
+    connState === 'ready' &&
+    planSurfaceActive &&
+    shouldWatchWorktreeIsolateRecheck(
+      planWatchState && planWatchState.scopeKey === planScopeKey && planWatchState.rootsSig === planRootsSig
+        ? planWatchState
+        : null,
+    );
   const triggerPlanUncommittedRecheck = useCallback((bypassCooldown = false): void => {
-    if (planPrecheckInFlightRef.current) return;
+    // 强刷（关闭终端 / 提交拒绝）必须作废旧在途请求并立即重发，不可被陈旧 in-flight 吞掉。
+    if (!bypassCooldown && planPrecheckInFlightRef.current) return;
     const now = Date.now();
-    if (!bypassCooldown && now - lastPlanRecheckAtRef.current < 500) return;
+    if (
+      !bypassCooldown &&
+      lastPlanRecheckAtRef.current > 0 &&
+      now - lastPlanRecheckAtRef.current < WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS
+    ) {
+      return;
+    }
     lastPlanRecheckAtRef.current = now;
     lastPlanKeyRef.current = null;
     setPlanRecheckTick((n) => n + 1);
   }, []);
 
   useEffect(() => {
-    if (!planBlockedByUncommitted || typeof window === 'undefined') return;
+    if (!planWatchActive || typeof window === 'undefined') return;
     const onForeground = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       triggerPlanUncommittedRecheck(false);
@@ -289,23 +336,23 @@ export function useWorktreeIsolateAction({
       window.removeEventListener('focus', onForeground);
       document.removeEventListener('visibilitychange', onForeground);
     };
-  }, [planBlockedByUncommitted, triggerPlanUncommittedRecheck]);
+  }, [planWatchActive, triggerPlanUncommittedRecheck]);
 
   useEffect(() => {
     const wasTermOpen = prevShowTermRef.current;
     prevShowTermRef.current = showTerm;
-    if (wasTermOpen && !showTerm && planBlockedByUncommitted) {
+    if (wasTermOpen && !showTerm && planWatchActive) {
       triggerPlanUncommittedRecheck(true);
     }
-  }, [showTerm, planBlockedByUncommitted, triggerPlanUncommittedRecheck]);
+  }, [showTerm, planWatchActive, triggerPlanUncommittedRecheck]);
 
   useEffect(() => {
     const wasApprovalOpen = prevShowApprovalRef.current;
     prevShowApprovalRef.current = showApproval;
-    if (!wasApprovalOpen && showApproval && planBlockedByUncommitted) {
+    if (!wasApprovalOpen && showApproval && planWatchActive) {
       triggerPlanUncommittedRecheck(true);
     }
-  }, [showApproval, planBlockedByUncommitted, triggerPlanUncommittedRecheck]);
+  }, [showApproval, planWatchActive, triggerPlanUncommittedRecheck]);
 
   const scheduleRouteAfterDrawerSettled = useCallback(
     (originId: string, nextSessionId: string, opts?: { expectClose?: boolean }): void => {
@@ -385,7 +432,21 @@ export function useWorktreeIsolateAction({
       } catch (err) {
         if (!mountedRef.current || planActionNonceRef.current !== actionNonce || sessionIdRef.current !== reqSessionId) return;
         haptics.notification('error');
-        showToast(translate('worktreeIsolateFailed', { msg: parseWorktreeIsolateError(err).message }));
+        const parsed = parseWorktreeIsolateError(err);
+        const errSpec = worktreeIsolateSubmitErrorSpec(parsed.kind, parsed.message);
+        const detailMsg = errSpec ? translate(errSpec.key, errSpec.params) : parsed.message;
+        const residueMsg = parsed.residues?.length
+          ? ` ${translate('worktreeIsolateResidueHint', {
+              items: parsed.residues.join(translate('punctSemicolon')),
+            })}`
+          : '';
+        showToast(
+          `${translate('worktreeIsolateFailed', { msg: detailMsg })}${residueMsg}`,
+          parsed.residues?.length ? { duration: 5000 } : undefined,
+        );
+        if (shouldRecheckAfterIsolateSubmitError(parsed)) {
+          triggerPlanUncommittedRecheck(true);
+        }
       } finally {
         if (planActionNonceRef.current === actionNonce) {
           planIsolateBusyRef.current = false;
@@ -393,7 +454,7 @@ export function useWorktreeIsolateAction({
         }
       }
     },
-    [onCloseApproval, scheduleRouteAfterDrawerSettled, showToast],
+    [onCloseApproval, scheduleRouteAfterDrawerSettled, showToast, triggerPlanUncommittedRecheck],
   );
 
   const implementPlanDocInWorktree = useCallback(

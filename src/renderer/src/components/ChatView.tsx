@@ -44,7 +44,7 @@ import { useSessionActivityWithSidechat } from '../hooks/useSessionActivity';
 import { isSessionBoundToTask } from '@shared/cronTargets';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
-import { worktreeIsolateIneligibleMessageKey, type WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
+import { worktreeIsolateIneligibleMessageSpec, type WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -857,9 +857,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                             : isolateChecking
                               ? t('worktreeIsolateChecking')
                               : isolatePrecheck && !isolatePrecheck.eligible
-                                ? t(worktreeIsolateIneligibleMessageKey(isolatePrecheck.reason), {
-                                    n: isolatePrecheck.changedCount,
-                                  })
+                                ? (() => {
+                                    const spec = worktreeIsolateIneligibleMessageSpec(isolatePrecheck);
+                                    return t(spec.key, spec.params);
+                                  })()
                                 : undefined,
                         onClick: () => setMigrateOpen(true),
                       },

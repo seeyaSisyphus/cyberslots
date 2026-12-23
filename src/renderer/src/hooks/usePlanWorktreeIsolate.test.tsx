@@ -495,14 +495,18 @@ describe('usePlanWorktreeIsolate', () => {
     useChatStore.setState({ settings: prevSettings });
   });
 
-  it('因 has-changes 被拦后，窗口重获焦点自动清缓存并重查（用户外部 commit 后即时解锁）', async () => {
+  it.each(['has-changes', 'multi-root-unverifiable'] as const)('因 %s 被拦后，窗口重获焦点自动清缓存并支持双向冷却重查', async (reason) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:00:00.000Z'));
     const sid = 's-focus-recheck';
     useChatStore.setState({
       sessions: [makeMeta(sid, { status: 'awaiting', planMode: true })],
       activeSessionId: sid,
     });
     mockPrecheck
-      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 2 }))
+      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason, changedCount: 2 }))
+      .mockResolvedValueOnce(makePrecheck({ eligible: true, changedCount: 0 }))
+      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason, changedCount: 1 }))
       .mockResolvedValueOnce(makePrecheck({ eligible: true, changedCount: 0 }));
 
     let latest!: UsePlanWorktreeIsolateResult;
@@ -512,18 +516,166 @@ describe('usePlanWorktreeIsolate', () => {
     expect(mockPrecheck).toHaveBeenCalledTimes(1);
     expect(latest.eligible).toBe(false);
 
-    // 模拟用户切去终端执行 git commit 后切回桌面窗口
+    // 1) blocked -> eligible（初次 focus 立即触发）
     await flush(() => {
       window.dispatchEvent(new Event('focus'));
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
     expect(latest.eligible).toBe(true);
 
-    // 解锁后再次 focus 不再重复发 IPC（监听器已自动摘除）
+    // 2) < 800ms 冷却期内重复 focus 应被合并（不发第 3 次 IPC）
+    vi.advanceTimersByTime(400);
     await flush(() => {
       window.dispatchEvent(new Event('focus'));
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
+
+    // 3) >= 800ms 后双向重查：eligible -> blocked
+    vi.advanceTimersByTime(450);
+    await flush(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
+    expect(latest.eligible).toBe(false);
+
+    // 4) >= 800ms 后再次清理：blocked -> eligible
+    vi.advanceTimersByTime(800);
+    await flush(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(4);
+    expect(latest.eligible).toBe(true);
+
+    await mounted.unmount();
+  });
+
+  it('v3.1：eligible 态遭遇瞬态失败后保留监听并自愈；三处并发挂载共享单飞 IPC；提交拒绝立即重查并展示残留提示', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:05:00.000Z'));
+    const sid = 's-v31-shared';
+    useChatStore.setState({
+      sessions: [makeMeta(sid, { status: 'awaiting', planMode: true })],
+      activeSessionId: sid,
+    });
+
+    mockPrecheck
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }))
+      .mockRejectedValueOnce(new Error('transient ipc failure'))
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }))
+      .mockResolvedValueOnce(
+        makePrecheck({
+          eligible: false,
+          reason: 'multi-root-unverifiable',
+          multiRootBlockKind: 'source-dirty',
+          changedCount: 1,
+          sourceDirtyCount: 1,
+        }),
+      );
+    mockImplement.mockRejectedValueOnce(
+      new Error(
+        'WORKTREE_SOURCE_DIRTY: /repo-b (1)\n[WORKTREE_RESIDUES]\n/wt/a (feat/x) [remove-checkout]',
+      ),
+    );
+
+    let r1!: UsePlanWorktreeIsolateResult;
+    let r2!: UsePlanWorktreeIsolateResult;
+    let r3!: UsePlanWorktreeIsolateResult;
+    const m1 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-s' }, (r) => (r1 = r));
+    const m2 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-s' }, (r) => (r2 = r));
+    const m3 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-s' }, (r) => (r3 = r));
+
+    // 三处入口共享同一份单飞 IPC，全部同步 eligible=true
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(r1.eligible).toBe(true);
+    expect(r2.eligible).toBe(true);
+    expect(r3.eligible).toBe(true);
+
+    // 1) eligible 态下 focus 触发瞬态失败 -> 全部降为 false 且保留 retryOnRecheck 监听
+    await flush(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(r1.eligible).toBe(false);
+    expect(r2.eligible).toBe(false);
+    expect(r3.eligible).toBe(false);
+
+    // 2) 瞬态失败清零冷却 -> 立即再次 focus 自愈恢复 eligible=true
+    await flush(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
+    expect(r1.eligible).toBe(true);
+    expect(r2.eligible).toBe(true);
+    expect(r3.eligible).toBe(true);
+
+    // 3) 提交遭遇 WORKTREE_SOURCE_DIRTY + 残留区块 -> 免冷却立即重查，Toast 含残留指引且不重复正文
+    await act(async () => {
+      await r1.implementInWorktree();
+      await Promise.resolve();
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(4);
+    expect(r1.eligible).toBe(false);
+    expect(r2.eligible).toBe(false);
+    expect(r3.eligible).toBe(false);
+
+    const toast = useToastStore.getState().active;
+    expect(toast?.kind).toBe('error');
+    expect(toast?.message).toContain('源目录在创建期间出现未提交改动或分支漂移（/repo-b (1)）');
+    expect(toast?.message).toContain('设置 → Worktree 隔离');
+    expect(toast?.message).toContain('/wt/a (feat/x) [remove-checkout]');
+    expect(toast?.message).not.toContain('[WORKTREE_RESIDUES]');
+    expect(toast?.message.split('/wt/a')).toHaveLength(2);
+
+    await m1.unmount();
+    await m2.unmount();
+    await m3.unmount();
+  });
+
+  it('R1 M3：旧预检在途期间触发 bypassCooldown 强刷（.xterm focusout）必须立即发新请求并丢弃旧回包', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T12:20:00.000Z'));
+    const sid = 's-m3-desktop';
+    useChatStore.setState({
+      sessions: [makeMeta(sid, { status: 'awaiting', planMode: true })],
+      activeSessionId: sid,
+    });
+    const staleDef = deferred<WorktreeIsolatePrecheck>();
+    const freshDef = deferred<WorktreeIsolatePrecheck>();
+    mockPrecheck
+      .mockReturnValueOnce(staleDef.promise)
+      .mockReturnValueOnce(freshDef.promise);
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-m3' }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermInput = document.createElement('textarea');
+    xterm.appendChild(xtermInput);
+    const outsideBtn = document.createElement('button');
+    document.body.append(xterm, outsideBtn);
+
+    // 在首个 precheck 仍在途时离开 .xterm 强刷 -> 必须立即发第 2 次 IPC
+    await flush(() => {
+      xtermInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: outsideBtn }));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+
+    // 新请求先落定 eligible=true，旧请求晚落定 eligible=false 不得覆盖
+    await flush(() => {
+      freshDef.resolve(makePrecheck({ eligible: true }));
+    });
+    expect(latest.eligible).toBe(true);
+    await flush(() => {
+      staleDef.resolve(makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 3 }));
+    });
+    expect(latest.eligible).toBe(true);
+
+    xterm.remove();
+    outsideBtn.remove();
     await mounted.unmount();
   });
 

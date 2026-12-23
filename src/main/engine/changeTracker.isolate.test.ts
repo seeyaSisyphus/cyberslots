@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -22,6 +22,7 @@ vi.mock('./shadowGit', async (importOriginal) => {
 });
 
 import { ChangeTracker } from './changeTracker';
+import { createInFlightTurnStart } from './changeTrackerAttribution';
 import { trackToolUpsertAttribution } from './fileMutationRisk';
 import { ShadowGit } from './shadowGit';
 import { changeTrackerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
@@ -734,5 +735,213 @@ describe('ChangeTracker.inspectForIsolate', () => {
     tracker.discardOpenPendingTurn(sidInside);
     const afterDiscardInside = await tracker.inspectForIsolate(sidInside, root);
     expect(afterDiscardInside.unverifiedClosedTurn).toBe(true);
+  }, 60000);
+
+  it('persists priorRootChangeRecorded across warm and cold rebindRoot(preserveIsolateHistory: true) without empty-ledger pruning', async () => {
+    const repoB = join(userData, 'repo-b-rebind');
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(repoB, 'b.ts'), 'export const b = 1;\n');
+    const changesDir = join(userData, 'changes');
+
+    // 1) 热态：会话在 repoA 产生过文件改动，切到 repoB 并保留历史
+    const warmTracker = new ChangeTracker();
+    const sidWarm = 'mr-rebind-warm';
+    await warmTracker.onTurnStart(sidWarm, root);
+    const fileA = join(root, 'warm-a.ts');
+    writeFileSync(fileA, 'export const w = 1;\n');
+    warmTracker.noteEdit(sidWarm, fileA, root, { toolCallId: 'w1' });
+    await warmTracker.scanTurnEnd(sidWarm, root);
+
+    await warmTracker.rebindRoot(sidWarm, repoB, false, { preserveIsolateHistory: true });
+    expect(existsSync(join(changesDir, `${sidWarm}.json`))).toBe(true);
+
+    const warmReloaded = await new ChangeTracker().inspectForIsolate(sidWarm, repoB, [root]);
+    expect(warmReloaded.priorRootChangeRecorded).toBe(true);
+    expect(warmReloaded.changedCount).toBe(0);
+
+    // 2) 冷重启态：新 ChangeTracker 未提前调用 inspectForIsolate，直接 rebindRoot 也必须先加载旧台账再保留 priorRootChangeRecorded
+    const sidCold = 'mr-rebind-cold';
+    const writer = new ChangeTracker();
+    await writer.onTurnStart(sidCold, root);
+    const fileC = join(root, 'cold-a.ts');
+    writeFileSync(fileC, 'export const c = 1;\n');
+    writer.noteEdit(sidCold, fileC, root, { toolCallId: 'c1' });
+    await writer.scanTurnEnd(sidCold, root);
+
+    const coldTracker = new ChangeTracker();
+    await coldTracker.rebindRoot(sidCold, repoB, false, { preserveIsolateHistory: true });
+    expect(existsSync(join(changesDir, `${sidCold}.json`))).toBe(true);
+
+    const coldReloaded = await new ChangeTracker().inspectForIsolate(sidCold, repoB, [root]);
+    expect(coldReloaded.priorRootChangeRecorded).toBe(true);
+    expect(coldReloaded.changedCount).toBe(0);
+  }, 60000);
+
+  it('tracks openTurnUnverifiedWrite and unverifiedClosedTurn for edits inside a secondary workspace root', async () => {
+    const repoB = join(userData, 'repo-b-open-turn');
+    mkdirSync(repoB, { recursive: true });
+    const fileB = join(repoB, 'b.ts');
+    writeFileSync(fileB, 'export const b = 1;\n');
+
+    const tracker = new ChangeTracker();
+    tracker.sessionWorkspaceRootsFor = (sid) => (sid === 'mr-second-root-edit' ? [root, repoB] : undefined);
+    const sid = 'mr-second-root-edit';
+
+    await tracker.onTurnStart(sid, root);
+    tracker.noteEdit(sid, fileB, root, { toolCallId: 'eb-1', status: 'completed' });
+    tracker.noteToolTerminal(sid, 'eb-1', 'completed');
+
+    const during = await tracker.inspectForIsolate(sid, root, [repoB]);
+    expect(during.openTurnPending).toBe(true);
+    expect(during.openTurnUnverifiedWrite).toBe(true);
+
+    tracker.discardOpenPendingTurn(sid);
+    const afterDiscard = await tracker.inspectForIsolate(sid, root, [repoB]);
+    expect(afterDiscard.unverifiedClosedTurn).toBe(true);
+  }, 60000);
+
+  it('checks shadow refusals dual-keyed across symlink path and canonical realpath', async () => {
+    const realRoot = join(userData, 'shadow-real-root');
+    const symRoot = join(userData, 'shadow-sym-root');
+    mkdirSync(realRoot, { recursive: true });
+    if (!existsSync(symRoot)) {
+      symlinkSync(realRoot, symRoot, 'junction');
+    }
+
+    const tracker = new ChangeTracker();
+    const internal = changeTrackerSeam(tracker);
+    internal.shadow.refusals.set(realRoot, { reason: 'too-large', files: 200_000 });
+
+    const viaSym = await tracker.inspectForIsolate('dual-key-sym', symRoot);
+    expect(viaSym.shadowUnavailable).toBe(true);
+    expect(viaSym.shadowRefusal).toEqual({ reason: 'too-large', files: 200_000 });
+
+    // 反向：refusal 挂在 symlink 路径上，以 realRoot 查询也必须拦截
+    const tracker2 = new ChangeTracker();
+    changeTrackerSeam(tracker2).shadow.refusals.set(symRoot, { reason: 'too-large', files: 200_001 });
+    const viaReal = await tracker2.inspectForIsolate('dual-key-real', realRoot);
+    expect(viaReal.shadowUnavailable).toBe(true);
+    expect(viaReal.shadowRefusal).toEqual({ reason: 'too-large', files: 200_001 });
+  });
+
+  it('propagates priorRootChangeRecorded across linked BFS and absorb()', async () => {
+    const repoB = join(userData, 'repo-b-prop');
+    mkdirSync(repoB, { recursive: true });
+    const tracker = new ChangeTracker();
+
+    // 1) linked 会话携带 priorRootChangeRecorded -> 宿主 inspectForIsolate 必须感知
+    const linkedHost = 'prior-linked-host';
+    const linkedChild = 'prior-linked-child';
+    await tracker.onTurnStart(linkedHost, root);
+    await tracker.scanTurnEnd(linkedHost, root);
+    await tracker.onTurnStart(linkedChild, root);
+    const childFile = join(root, 'linked-prior.ts');
+    writeFileSync(childFile, 'export const lp = 1;\n');
+    tracker.noteEdit(linkedChild, childFile, root, { toolCallId: 'lp-1' });
+    await tracker.scanTurnEnd(linkedChild, root);
+    await tracker.rebindRoot(linkedChild, repoB, false, { preserveIsolateHistory: true });
+    tracker.link(linkedHost, linkedChild, repoB);
+
+    const linkedRes = await tracker.inspectForIsolate(linkedHost, root, [repoB]);
+    expect(linkedRes.priorRootChangeRecorded).toBe(true);
+
+    // 2) absorb() 同样将子会话的 priorRootChangeRecorded 传递给宿主并持久化
+    const absorbHost = 'prior-absorb-host';
+    const absorbChild = 'prior-absorb-child';
+    await tracker.onTurnStart(absorbHost, root);
+    await tracker.scanTurnEnd(absorbHost, root);
+    await tracker.onTurnStart(absorbChild, root);
+    const absorbFile = join(root, 'absorb-prior.ts');
+    writeFileSync(absorbFile, 'export const ap = 1;\n');
+    tracker.noteEdit(absorbChild, absorbFile, root, { toolCallId: 'ap-1' });
+    await tracker.scanTurnEnd(absorbChild, root);
+    await tracker.rebindRoot(absorbChild, repoB, false, { preserveIsolateHistory: true });
+    tracker.absorb(absorbHost, absorbChild, repoB);
+
+    const absorbReloaded = await new ChangeTracker().inspectForIsolate(absorbHost, root, [repoB]);
+    expect(absorbReloaded.priorRootChangeRecorded).toBe(true);
+  }, 60000);
+
+  it('R1 M1: preserveIsolateHistory retains linked edits, dirty open turn on old root, missing baseline, and corrupt absorb()', async () => {
+    const repoB = join(userData, 'repo-b-m1');
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(repoB, 'b.ts'), 'export const b = 1;\n');
+    const changesDir = join(userData, 'changes');
+    mkdirSync(changesDir, { recursive: true });
+
+    // 1) 宿主自身无 touched/accepted，但 linked 子会话改过 repoA -> 换根后仍须标 priorRootChangeRecorded=true
+    const tLinked = new ChangeTracker();
+    const m1Host = 'm1-linked-host';
+    const m1Child = 'm1-linked-child';
+    await tLinked.onTurnStart(m1Host, root);
+    await tLinked.scanTurnEnd(m1Host, root);
+    await tLinked.onTurnStart(m1Child, root);
+    const cf = join(root, 'm1-child-edit.ts');
+    writeFileSync(cf, 'export const m1c = 1;\n');
+    tLinked.noteEdit(m1Child, cf, root, { toolCallId: 'm1-c1' });
+    await tLinked.scanTurnEnd(m1Child, root);
+    tLinked.link(m1Host, m1Child, root);
+    await tLinked.rebindRoot(m1Host, repoB, false, { preserveIsolateHistory: true });
+    expect((await new ChangeTracker().inspectForIsolate(m1Host, repoB, [root])).priorRootChangeRecorded).toBe(true);
+
+    // 2) session_move（running=true）切到 repoB 时旧根开放回合有写证据 -> 必须标 unverifiedClosedTurn=true
+    const tMove = new ChangeTracker();
+    const m1Move = 'm1-open-move';
+    await tMove.onTurnStart(m1Move, root);
+    tMove.noteOpaqueWrite(m1Move);
+    await tMove.rebindRoot(m1Move, repoB, true, { preserveIsolateHistory: true });
+    expect((await new ChangeTracker().inspectForIsolate(m1Move, repoB, [root])).unverifiedClosedTurn).toBe(true);
+
+    // 3) nextTurnSeq > 1 && baselineHash === null -> 换根后仍须保持 unverifiedClosedTurn=true
+    const m1MissingBase = 'm1-missing-base';
+    writeFileSync(
+      join(changesDir, `${m1MissingBase}.json`),
+      JSON.stringify({ baselineHash: null, touched: {}, accepted: {}, marks: [], turns: [], nextTurnSeq: 2 }),
+    );
+    const tBase = new ChangeTracker();
+    await tBase.rebindRoot(m1MissingBase, repoB, false, { preserveIsolateHistory: true });
+    expect((await new ChangeTracker().inspectForIsolate(m1MissingBase, repoB, [root])).unverifiedClosedTurn).toBe(true);
+
+    // 4) absorb() 遇到损坏子台账时宿主必须标 priorRootChangeRecorded=true
+    const m1CorruptChild = 'm1-corrupt-child';
+    const m1CorruptHost = 'm1-corrupt-host';
+    writeFileSync(join(changesDir, `${m1CorruptChild}.json`), '{broken-json');
+    const tCorrupt = new ChangeTracker();
+    await tCorrupt.onTurnStart(m1CorruptHost, root);
+    await tCorrupt.scanTurnEnd(m1CorruptHost, root);
+    tCorrupt.absorb(m1CorruptHost, m1CorruptChild, root);
+    expect((await new ChangeTracker().inspectForIsolate(m1CorruptHost, repoB, [root])).priorRootChangeRecorded).toBe(
+      true,
+    );
+
+    // 5) R2 Minor #2：preserveOpen 命中 repoB 但 pendingTurns 仍有旧根写证据 -> 仍须标 unverifiedClosedTurn=true
+    const tPreserve = new ChangeTracker();
+    const m2Preserve = 'm2-preserve-open-pending';
+    await tPreserve.onTurnStart(m2Preserve, repoB);
+    await tPreserve.scanTurnEnd(m2Preserve, repoB);
+    const pInternal = changeTrackerSeam(tPreserve);
+    pInternal.inFlightTurnStarts.set(m2Preserve, createInFlightTurnStart(repoB));
+    pInternal.pendingTurns.set(m2Preserve, {
+      hash: 'a'.repeat(40),
+      ts: Date.now(),
+      root,
+      files: new Set(['dirty.ts']),
+      allowUnattributed: false,
+      seq: 2,
+    });
+    await tPreserve.rebindRoot(m2Preserve, repoB, true, { preserveIsolateHistory: true });
+    expect((await new ChangeTracker().inspectForIsolate(m2Preserve, repoB, [root])).unverifiedClosedTurn).toBe(true);
+
+    // 6) R2 Minor #3：linked 子会话仅在开放 pendingTurn 有写证据 -> 宿主换根后仍须标 unverifiedClosedTurn=true
+    const tLinkedOpen = new ChangeTracker();
+    const m2Host = 'm2-linked-open-host';
+    const m2Child = 'm2-linked-open-child';
+    await tLinkedOpen.onTurnStart(m2Host, root);
+    await tLinkedOpen.scanTurnEnd(m2Host, root);
+    await tLinkedOpen.onTurnStart(m2Child, root);
+    tLinkedOpen.noteOpaqueWrite(m2Child);
+    tLinkedOpen.link(m2Host, m2Child, root);
+    await tLinkedOpen.rebindRoot(m2Host, repoB, false, { preserveIsolateHistory: true });
+    expect((await new ChangeTracker().inspectForIsolate(m2Host, repoB, [root])).unverifiedClosedTurn).toBe(true);
   }, 60000);
 });

@@ -141,6 +141,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       lastUndoSafety?: unknown;
       fallbackEligible?: unknown;
       unverifiedClosedTurn?: unknown;
+      priorRootChangeRecorded?: unknown;
       linked?: unknown;
       nextTurnSeq?: unknown;
     };
@@ -339,6 +340,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         lastUndoSafety,
         fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
         unverifiedClosedTurn: raw.unverifiedClosedTurn === true ? true : undefined,
+        priorRootChangeRecorded: raw.priorRootChangeRecorded === true ? true : undefined,
         linked,
         nextTurnSeq,
       });
@@ -392,7 +394,8 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         s.confirmedCreated.size === 0 &&
         s.linked.size === 0 &&
         s.fallbackEligible !== true &&
-        s.unverifiedClosedTurn !== true)
+        s.unverifiedClosedTurn !== true &&
+        s.priorRootChangeRecorded !== true)
     ) {
       rmSync(host.file(sessionId), { force: true });
       return;
@@ -420,6 +423,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         lastUndoSafety: s.lastUndoSafety,
         fallbackEligible: s.fallbackEligible,
         ...(s.unverifiedClosedTurn ? { unverifiedClosedTurn: true } : {}),
+        ...(s.priorRootChangeRecorded ? { priorRootChangeRecorded: true } : {}),
         linked: Object.fromEntries(s.linked),
         nextTurnSeq: s.nextTurnSeq,
       }),

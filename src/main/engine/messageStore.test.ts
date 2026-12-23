@@ -1835,4 +1835,26 @@ describe('messageStore', () => {
     expect(streamed.snapshotCorrupt).toBe(false);
     expect(streamed.messages).toEqual(JSON.parse(serialized));
   }, 60000);
+
+  it('R1 Minor #9: delete() still removes snapshot files and clears state when st.chain rejects', async () => {
+    const { store, dir } = mkStore();
+    const sid = 's-delete-rejected-chain';
+    store.fold(sid, delta(1, 'hi'));
+    await store.snapshot(sid);
+    const snap = join(dir, `${sid}.json`);
+    expect(existsSync(snap)).toBe(true);
+
+    const internal = store as unknown as {
+      states: Map<string, { chain: Promise<void> }>;
+    };
+    const st = internal.states.get(sid);
+    expect(st).toBeDefined();
+    const rejected = Promise.reject(new Error('PerfBudgetViolationError: synthetic'));
+    rejected.catch(() => undefined);
+    st!.chain = rejected;
+
+    await expect(store.delete(sid)).resolves.toBeUndefined();
+    expect(existsSync(snap)).toBe(false);
+    expect(internal.states.has(sid)).toBe(false);
+  });
 });

@@ -579,4 +579,63 @@ describe('useWorktreeIsolateController', () => {
     expect(onSuccess).not.toHaveBeenCalled();
     expect(api.submitting).toBe(false);
   });
+
+  it('v3.1 B2：提交抛 WORKTREE_SOURCE_DIRTY 并带残留区块时，finally 触发预检重查且保留 submitError 与 submitResidues', async () => {
+    const loadPrecheck = vi
+      .fn<(sid: string) => Promise<WorktreeIsolatePrecheck>>()
+      .mockResolvedValueOnce(makePrecheck({ baseBranches: ['main'], rootCount: 2 }))
+      .mockResolvedValueOnce(
+        makePrecheck({
+          eligible: false,
+          reason: 'multi-root-unverifiable',
+          multiRootBlockKind: 'source-dirty',
+          changedCount: 1,
+          sourceDirtyCount: 1,
+          rootCount: 2,
+        }),
+      );
+    const submitBranch = vi.fn(async () => {
+      throw new Error(
+        'WORKTREE_SOURCE_DIRTY: /repo-b (1)\n[WORKTREE_RESIDUES]\n/wt/a (feat/x) [remove-checkout]',
+      );
+    });
+    let api!: Api;
+
+    await act(async () => {
+      root.render(
+        <Harness
+          open={true}
+          sessionId="s-b2"
+          loadPrecheck={loadPrecheck}
+          submitBranch={submitBranch}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await flush();
+    expect(loadPrecheck).toHaveBeenCalledTimes(1);
+    expect(api.canSubmit).toBe(true);
+
+    await act(async () => {
+      expect(await api.submit()).toBeNull();
+    });
+    await flush();
+
+    // finally 复位 submittingRef 后发起二次重查，不得被旧 submittingRef 短路。
+    expect(loadPrecheck).toHaveBeenCalledTimes(2);
+    expect(api.submitting).toBe(false);
+    expect(api.precheck?.eligible).toBe(false);
+    expect(api.precheck?.multiRootBlockKind).toBe('source-dirty');
+    expect(api.submitError).toBe('/repo-b (1)');
+    expect(api.submitErrorKind).toBe('source-dirty');
+    expect(api.submitResidues).toEqual(['/wt/a (feat/x) [remove-checkout]']);
+
+    // R1 Minor #5：编辑分支名清除 submitError，但不得静默抹掉残留路径警告。
+    act(() => {
+      api.setBranchName('feat/another');
+    });
+    expect(api.submitError).toBeNull();
+    expect(api.submitErrorKind).toBeNull();
+    expect(api.submitResidues).toEqual(['/wt/a (feat/x) [remove-checkout]']);
+  });
 });

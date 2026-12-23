@@ -13,7 +13,9 @@ import {
 } from '@shared/worktreeBranchName';
 import {
   parseWorktreeIsolateError,
+  shouldRecheckAfterIsolateSubmitError,
   type WorktreeIsolatePrecheck,
+  type WorktreeIsolateSubmitErrorKind,
 } from '@shared/worktreeIsolate';
 
 export interface UseWorktreeIsolateControllerOptions<TResult> {
@@ -48,6 +50,8 @@ export function useWorktreeIsolateController<TResult>({
   const [branchName, setBranchNameState] = useState('');
   const [serverBranchError, setServerBranchError] = useState<ServerBranchError | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitErrorKind, setSubmitErrorKind] = useState<WorktreeIsolateSubmitErrorKind | null>(null);
+  const [submitResidues, setSubmitResidues] = useState<readonly string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   const mountedRef = useRef(true);
@@ -138,6 +142,7 @@ export function useWorktreeIsolateController<TResult>({
         setBranchNameState('');
         setServerBranchError(null);
         setSubmitError(null);
+        setSubmitResidues([]);
       }
       return;
     }
@@ -149,6 +154,8 @@ export function useWorktreeIsolateController<TResult>({
     setBranchNameState('');
     setServerBranchError(null);
     setSubmitError(null);
+    setSubmitErrorKind(null);
+    setSubmitResidues([]);
     submittingRef.current = false;
     setSubmitting(false);
     runLoadPrecheck(sessionId);
@@ -164,6 +171,7 @@ export function useWorktreeIsolateController<TResult>({
     setBranchNameState(value);
     setServerBranchError(null);
     setSubmitError(null);
+    setSubmitErrorKind(null);
   }, []);
 
   const reloadPrecheck = useCallback((): void => {
@@ -196,10 +204,13 @@ export function useWorktreeIsolateController<TResult>({
     if (!validation.ok) return null;
 
     const nonce = ++submitNonceRef.current;
+    let shouldReloadAfterSubmit = false;
     submittingRef.current = true;
     setSubmitting(true);
     setServerBranchError(null);
     setSubmitError(null);
+    setSubmitErrorKind(null);
+    setSubmitResidues([]);
 
     try {
       const req: { sessionId: string; branchName?: string } = validation.normalized
@@ -226,6 +237,7 @@ export function useWorktreeIsolateController<TResult>({
         return null;
       }
       const parsed = parseWorktreeIsolateError(err);
+      setSubmitResidues(parsed.residues ?? []);
       if (parsed.kind === 'branch-exists') {
         setServerBranchError({
           kind: 'exists',
@@ -238,6 +250,10 @@ export function useWorktreeIsolateController<TResult>({
         });
       } else {
         setSubmitError(parsed.message);
+        setSubmitErrorKind(parsed.kind);
+        if (shouldRecheckAfterIsolateSubmitError(parsed)) {
+          shouldReloadAfterSubmit = true;
+        }
       }
       cbRef.current.onError?.(err);
       return null;
@@ -245,9 +261,12 @@ export function useWorktreeIsolateController<TResult>({
       if (mountedRef.current && submitNonceRef.current === nonce) {
         submittingRef.current = false;
         setSubmitting(false);
+        if (shouldReloadAfterSubmit && openRef.current && sessionIdRef.current === sid) {
+          runLoadPrecheck(sid);
+        }
       }
     }
-  }, []);
+  }, [runLoadPrecheck]);
 
   return {
     precheck,
@@ -258,6 +277,8 @@ export function useWorktreeIsolateController<TResult>({
     branchValidation,
     branchFieldError,
     submitError,
+    submitErrorKind,
+    submitResidues,
     submitting,
     canSubmit,
     submit,

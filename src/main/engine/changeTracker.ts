@@ -137,6 +137,12 @@ import {
   type ChangeListHost,
 } from './changeTrackerList';
 import { isOutsideRootRel, markOpaqueWrite, normRel, routeOpaqueWrite, safeRead } from './changeTrackerSemantic';
+import {
+  detectRebindIsolateHistory,
+  hasInRootPendingPaths,
+  inspectForIsolateInTracker,
+  type IsolateCheckHost,
+} from './changeTrackerIsolate';
 import { applySettledOpaqueWrite, runTurnEndScan, type TurnScanHost } from './changeTrackerTurnScan';
 import {
   MAX_MARKS,
@@ -779,14 +785,27 @@ export class ChangeTracker {
 
   absorb(hostId: string, srcId: string, root?: string): void {
     const srcDirtyOpen = Boolean(hostId && srcId && hostId !== srcId && this.hasDirtyOpenTurn(srcId));
+    const srcPriorRoot = Boolean(
+      hostId &&
+        srcId &&
+        hostId !== srcId &&
+        (this.ensureLoaded(srcId),
+        this.corruptLedgers.has(srcId) || this.sessions.get(srcId)?.priorRootChangeRecorded),
+    );
     absorbInTracker(hostId, srcId, root, this.ledgerHostOps());
-    if (srcDirtyOpen) {
+    if (srcDirtyOpen || srcPriorRoot) {
       this.ensureLoaded(hostId);
       const hostState = this.state(hostId);
-      if (!hostState.unverifiedClosedTurn) {
+      let dirty = false;
+      if (srcDirtyOpen && !hostState.unverifiedClosedTurn) {
         hostState.unverifiedClosedTurn = true;
-        this.persist(hostId);
+        dirty = true;
       }
+      if (srcPriorRoot && !hostState.priorRootChangeRecorded) {
+        hostState.priorRootChangeRecorded = true;
+        dirty = true;
+      }
+      if (dirty) this.persist(hostId);
     }
     this.notifyChangesVisible(hostId);
   }
@@ -1135,17 +1154,13 @@ export class ChangeTracker {
     if ((this.fileToolWindows.get(sessionId)?.size ?? 0) > 0) return true;
     const pending = this.pendingTurns.get(sessionId);
     if (!pending || pending.closed) return false;
-    const hasInRootPendingFiles = [...pending.files].some((r) => !isOutsideRootRel(r));
-    const hasInRootToolPaths = [...(pending.toolPaths?.values() ?? [])].some((set) =>
-      [...set].some((r) => !isOutsideRootRel(r)),
-    );
+    const fallbackRoot = pending.root ?? this.sessionRoots.get(sessionId) ?? this.sessionCwdFor?.(sessionId) ?? '';
     return Boolean(
       pending.allowUnattributed ||
         pending.opaqueWrites === true ||
         pending.anySuccessfulMutation === true ||
-        hasInRootPendingFiles ||
         (pending.shellNamed?.size ?? 0) > 0 ||
-        hasInRootToolPaths,
+        hasInRootPendingPaths(pending, fallbackRoot, sessionId, this.sessionWorkspaceRootsFor),
     );
   }
 
@@ -1211,6 +1226,7 @@ export class ChangeTracker {
     sessionId: string,
     root: string,
     running: boolean,
+    opts?: { preserveIsolateHistory?: boolean },
   ): {
     aborted: boolean;
     rebindInFlight?: InFlightTurnStart;
@@ -1226,6 +1242,28 @@ export class ChangeTracker {
     const preserveClosed = existingClosed.filter((inf) => pathKeyOf(inf.root) === rootKey);
     const preservedList: InFlightTurnStart[] = [...(preserveOpen ? [preserveOpen] : []), ...preserveClosed];
     const preservedSet = new Set<InFlightTurnStart>(preservedList);
+    let prevUnverified = false;
+    let prevPriorRoot = false;
+    if (opts?.preserveIsolateHistory) {
+      // 冷会话重启后首次换根前必须先加载旧台账，避免 clearState 直接 rmSync 抹掉历史改动证据。
+      ({ prevUnverified, prevPriorRoot } = detectRebindIsolateHistory(
+        {
+          sessions: this.sessions,
+          corruptLedgers: this.corruptLedgers,
+          pendingTurns: this.pendingTurns,
+          inFlightTurnStarts: this.inFlightTurnStarts,
+          closedInFlightStarts: this.closedInFlightStarts,
+          fileToolWindows: this.fileToolWindows,
+          sessionRoots: this.sessionRoots,
+          sessionCwdFor: this.sessionCwdFor,
+          sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
+          ensureLoaded: (id) => this.ensureLoaded(id),
+        },
+        sessionId,
+        preserveOpen,
+        preservedSet,
+      ));
+    }
     const preservedLedger = snapshotPreservedInFlightLedger(
       this.sessions.get(sessionId),
       root,
@@ -1238,13 +1276,17 @@ export class ChangeTracker {
       this.inFlightTurnStarts.delete(sessionId);
     }
     this.clearState(sessionId, preservedSet, preserveClosed);
-    if (preservedLedger) {
+    if (preservedLedger || prevUnverified || prevPriorRoot) {
       this.ensureLoaded(sessionId);
-      restorePreservedInFlightLedger(this.state(sessionId), preservedLedger);
+      const nextState = this.state(sessionId);
+      if (preservedLedger) restorePreservedInFlightLedger(nextState, preservedLedger);
+      if (prevUnverified) nextState.unverifiedClosedTurn = true;
+      if (prevPriorRoot) nextState.priorRootChangeRecorded = true;
       this.markLedgerDirty();
+      if (prevUnverified || prevPriorRoot) this.persist(sessionId);
     }
     if (!running) {
-      if (preservedLedger) this.persist(sessionId);
+      if (preservedLedger && !prevUnverified && !prevPriorRoot) this.persist(sessionId);
       return { aborted: true, startDiscardGen: 0 };
     }
     this.ensureLoaded(sessionId);
@@ -1262,11 +1304,15 @@ export class ChangeTracker {
   }
 
   /**
-   * 会话被引擎搬到新根（opencode `session_move` / worktree）：丢弃旧根台账；若回合
-   * 仍在跑，在**新根**重建基线 + pending 回合，并与 onTurnStart 共用同一 `InFlightTurnStart`
-   * 归因缓冲（等待窗内的 E2/E3/回执/工具窗口/跨会话 intent 无损折叠，不因快照等待丢失）。
+   * 会话被引擎搬到新根（opencode `session_move` / worktree / 多根切主目录）：丢弃旧根台账；
+   * 多根同工作区切换时通过 `preserveIsolateHistory` 保留 `unverifiedClosedTurn` 与 `priorRootChangeRecorded`。
    */
-  rebindRoot(sessionId: string, root: string, running: boolean): Promise<void> {
+  rebindRoot(
+    sessionId: string,
+    root: string,
+    running: boolean,
+    opts?: { preserveIsolateHistory?: boolean },
+  ): Promise<void> {
     const prev = this.rebinds.get(sessionId);
     const finishSnapshot = async (
       rebindInFlight: InFlightTurnStart | undefined,
@@ -1339,7 +1385,7 @@ export class ChangeTracker {
     let next: Promise<void>;
     if (!prev) {
       // 无前置在途 rebind 时同步清旧账并立即安装新根 inFlightTurnStart，消除首微任务空窗。
-      const prep = this.prepareRebind(sessionId, root, running);
+      const prep = this.prepareRebind(sessionId, root, running, opts);
       if (prep.aborted) {
         return Promise.resolve();
       }
@@ -1349,7 +1395,7 @@ export class ChangeTracker {
       next = prev
         .catch(() => undefined)
         .then(async () => {
-          const prep = this.prepareRebind(sessionId, root, running);
+          const prep = this.prepareRebind(sessionId, root, running, opts);
           if (prep.aborted) return;
           if (prep.rebindInFlight) prep.rebindInFlight.promise = next;
           await finishSnapshot(prep.rebindInFlight, prep.startDiscardGen);
@@ -1792,7 +1838,7 @@ export class ChangeTracker {
    *  根只跑一次（rebind/清账会重置标记）。 */
   private shadowCheckForRoot(root: string): { refusal: ShadowRefusal | null; unavailable: boolean } {
     if (!root) return { refusal: null, unavailable: false };
-    const recordedRefusal = this.shadow.getRefusalReason(root);
+    const { refusal: recordedRefusal, diffFailed } = this.shadow.getIsolateShadowStatus(root);
     const driveRootRefusal: ShadowRefusal | null =
       !recordedRefusal && isDriveRoot(root) && !this.shadow.limits.allowDriveRoot
         ? { reason: 'drive-root' }
@@ -1800,152 +1846,34 @@ export class ChangeTracker {
     const refusal = recordedRefusal ?? driveRootRefusal;
     return {
       refusal,
-      unavailable: refusal !== null || this.shadow.hadRecentDiffFailure(root),
+      unavailable: refusal !== null || diffFailed,
     };
   }
 
-  /** 派生隔离 Worktree 前的轻量只读门禁检查（绝不调用 shadow.ensure 触发慢扫）。 */
-  async inspectForIsolate(sessionId: string, root: string): Promise<SessionIsolateChangeCheck> {
-    await this.awaitRebind(sessionId);
-    this.ensureLoaded(sessionId);
-    let ledgerUnavailable = this.corruptLedgers.has(sessionId);
-
-    const rootShadow = this.shadowCheckForRoot(root);
-    let shadowRefusal = rootShadow.refusal;
-    let shadowUnavailable = rootShadow.unavailable;
-
-    const pending = this.pendingTurns.get(sessionId);
-    const inFlight = this.inFlightTurnStarts.get(sessionId);
-    const closedInFlights = this.closedInFlightStarts.get(sessionId) ?? [];
-    const hasPrePendingWin = (this.fileToolWindows.get(sessionId)?.size ?? 0) > 0;
-    const closedList = this.closedAndScanningPendings(sessionId);
-    let closedScanPending = closedList.length > 0 || closedInFlights.length > 0 || pending?.closed === true;
-    let openTurnPending = Boolean((pending && !pending.closed) || inFlight);
-    let openTurnUnverifiedWrite = Boolean(
-      (pending &&
-        !pending.closed &&
-        (pending.allowUnattributed || pending.opaqueWrites || pending.anySuccessfulMutation)) ||
-        inFlight?.hasMutation ||
-        (inFlight?.windows?.size ?? 0) > 0 ||
-        hasPrePendingWin,
-    );
-
-    const s = this.sessions.get(sessionId);
-    const hasBaseline = Boolean(s?.baselineHash);
-    let missingBaselineAfterTurns = Boolean(s && s.nextTurnSeq > 1 && !s.baselineHash);
-    let unverifiedClosedTurn = Boolean(s?.unverifiedClosedTurn);
-
-    const changedPaths = new Map<string, string>();
-    const addChangedPath = (targetRoot: string, rawPath: string): void => {
-      const effectiveRoot = targetRoot || root;
-      const abs = effectiveRoot ? pathOpsForPaths(effectiveRoot, rawPath).resolve(effectiveRoot, rawPath) : rawPath;
-      const rel = effectiveRoot ? this.relOf(effectiveRoot, abs) : rawPath;
-      const scopeKey = effectiveRoot ? pathKeyOf(effectiveRoot) : '';
-      const dedupKey = `${scopeKey}\u0000${rel}`;
-      if (!changedPaths.has(dedupKey)) {
-        changedPaths.set(dedupKey, abs);
-      }
-    };
-    const collectPending = (targetRoot: string, p: PendingTurn): void => {
-      for (const path of p.files) addChangedPath(targetRoot, path);
-      if (p.shellNamed) for (const path of p.shellNamed) addChangedPath(targetRoot, path);
-      if (p.toolPaths) {
-        for (const paths of p.toolPaths.values()) {
-          for (const path of paths) addChangedPath(targetRoot, path);
-        }
-      }
-    };
-    const collectSession = (targetRoot: string, state: SessionState | undefined): void => {
-      if (!state) return;
-      for (const path of state.touched.keys()) addChangedPath(targetRoot, path);
-      for (const path of state.accepted.keys()) addChangedPath(targetRoot, path);
-    };
-
-    collectSession(root, s);
-    if (pending) collectPending(root, pending);
-    if (inFlight) {
-      for (const path of inFlight.files) addChangedPath(root, path);
-      for (const path of inFlight.shellNamed) addChangedPath(root, path);
-    }
-    for (const cInFlight of closedInFlights) {
-      for (const path of cInFlight.files) addChangedPath(root, path);
-      for (const path of cInFlight.shellNamed) addChangedPath(root, path);
-    }
-    for (const closed of closedList) collectPending(root, closed);
-
-    if (s && s.linked.size > 0) {
-      const queue: Array<{ id: string; sourceRoot: string }> = [...s.linked.entries()].map(([id, sourceRoot]) => ({
-        id,
-        sourceRoot,
-      }));
-      const visited = new Set<string>([sessionId]);
-      while (queue.length > 0) {
-        const next = queue.shift()!;
-        if (visited.has(next.id)) continue;
-        visited.add(next.id);
-        await this.awaitRebind(next.id);
-        this.ensureLoaded(next.id);
-        if (this.corruptLedgers.has(next.id)) ledgerUnavailable = true;
-
-        const linkedRoot = next.sourceRoot || this.sessionRoots.get(next.id) || root;
-        const linkedShadow = this.shadowCheckForRoot(linkedRoot);
-        if (linkedShadow.unavailable) shadowUnavailable = true;
-        if (!shadowRefusal && linkedShadow.refusal) shadowRefusal = linkedShadow.refusal;
-
-        const lp = this.pendingTurns.get(next.id);
-        const lInFlight = this.inFlightTurnStarts.get(next.id);
-        const lClosedInFlights = this.closedInFlightStarts.get(next.id) ?? [];
-        const lPreWin = (this.fileToolWindows.get(next.id)?.size ?? 0) > 0;
-        const lClosed = this.closedAndScanningPendings(next.id);
-        if (lClosed.length > 0 || lClosedInFlights.length > 0 || lp?.closed === true) closedScanPending = true;
-        if ((lp && !lp.closed) || lInFlight) {
-          openTurnPending = true;
-        }
-        if (
-          (lp && !lp.closed && (lp.allowUnattributed || lp.opaqueWrites || lp.anySuccessfulMutation)) ||
-          lInFlight?.hasMutation ||
-          (lInFlight?.windows?.size ?? 0) > 0 ||
-          lPreWin
-        ) {
-          openTurnUnverifiedWrite = true;
-        }
-        const ls = this.sessions.get(next.id);
-        if (ls && ls.nextTurnSeq > 1 && !ls.baselineHash) missingBaselineAfterTurns = true;
-        if (ls?.unverifiedClosedTurn) unverifiedClosedTurn = true;
-        collectSession(linkedRoot, ls);
-        if (lp) collectPending(linkedRoot, lp);
-        if (lInFlight) {
-          for (const path of lInFlight.files) addChangedPath(linkedRoot, path);
-          for (const path of lInFlight.shellNamed) addChangedPath(linkedRoot, path);
-        }
-        for (const cInFlight of lClosedInFlights) {
-          for (const path of cInFlight.files) addChangedPath(linkedRoot, path);
-          for (const path of cInFlight.shellNamed) addChangedPath(linkedRoot, path);
-        }
-        for (const c of lClosed) collectPending(linkedRoot, c);
-
-        if (ls && ls.linked.size > 0) {
-          for (const [childId, childRoot] of ls.linked.entries()) {
-            if (!visited.has(childId)) queue.push({ id: childId, sourceRoot: childRoot });
-          }
-        }
-      }
-    }
-
+  private isolateCheckHost(): IsolateCheckHost {
     return {
-      shadowUnavailable,
-      shadowRefusal,
-      ledgerUnavailable,
-      closedScanPending,
-      openTurnPending,
-      openTurnUnverifiedWrite,
-      unverifiedClosedTurn,
-      inFlightScan: closedScanPending || openTurnPending,
-      hasBaseline,
-      missingBaselineAfterTurns,
-      changedCount: changedPaths.size,
-      ...(changedPaths.size > 0 ? { changedAbsPaths: [...changedPaths.values()] } : {}),
+      sessions: this.sessions,
+      corruptLedgers: this.corruptLedgers,
+      pendingTurns: this.pendingTurns,
+      inFlightTurnStarts: this.inFlightTurnStarts,
+      closedInFlightStarts: this.closedInFlightStarts,
+      fileToolWindows: this.fileToolWindows,
+      sessionRoots: this.sessionRoots,
+      awaitRebind: (sessionId) => this.awaitRebind(sessionId),
+      ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
+      shadowCheckForRoot: (root) => this.shadowCheckForRoot(root),
+      closedAndScanningPendings: (sessionId) => this.closedAndScanningPendings(sessionId),
+      relOf: (root, abs) => this.relOf(root, abs),
     };
+  }
+
+  /** 派生隔离 Worktree 前的轻量只读门禁检查（委托 changeTrackerIsolate.ts，不触发慢扫）。 */
+  inspectForIsolate(
+    sessionId: string,
+    root: string,
+    extraRoots?: readonly string[],
+  ): Promise<SessionIsolateChangeCheck> {
+    return inspectForIsolateInTracker(this.isolateCheckHost(), sessionId, root, extraRoots);
   }
 
   private ledgerHost(): LedgerCodecHost {
@@ -2039,6 +1967,7 @@ export class ChangeTracker {
       writeIntents: this.writeIntents,
       sessionRoots: this.sessionRoots,
       sessionCwdFor: this.sessionCwdFor,
+      sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
       isSessionArchived: this.isSessionArchived,
       changeFamilyRootFor: (id) => this.changeFamilyRootFor?.(id),
       ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),

@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,11 +40,13 @@ import { WorktreeAppService, type WorktreeSessionsPort } from '../../app/worktre
 import { WorktreeError } from '../../worktree/gitRunner';
 import {
   mapRootToWorktree,
+  mapWorkspaceToWorktreeStrict,
   mapWorktreeToRoot,
   sharesWorktree,
   uniqueWorktreeEntries,
   worktreeService,
 } from '../../worktree/WorktreeService';
+import { canonicalWorkspaceFolders } from '../../workspace/workspacePaths';
 import { ChangeTracker } from '../changeTracker';
 import { InFlightTurnTracker } from './inFlightTurnTracker';
 import { makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
@@ -87,10 +89,17 @@ function makeMeta(partial: Partial<SessionMeta>): SessionMeta {
   };
 }
 
-function makeHarness() {
+function makeHarness(opts?: { realDiskPersistence?: boolean }) {
   const tracker = new ChangeTracker();
   const sessions = new Map<string, LiveSession>();
   const messages = new Map<string, UnifiedMessage[]>();
+  const sessionsJsonPath = join(userDataDir, `sessions-${Math.random().toString(36).slice(2)}.json`);
+  const seedDir = join(userDataDir, 'context-seeds');
+  const msgDir = join(userDataDir, 'messages');
+  if (opts?.realDiskPersistence) {
+    mkdirSync(seedDir, { recursive: true });
+    mkdirSync(msgDir, { recursive: true });
+  }
   const dispatchingCount = new Map<string, number>();
   const worktreeOpsBusy = new Set<string>();
   const closingSessions = new Set<string>();
@@ -103,9 +112,30 @@ function makeHarness() {
 
   const deleteMessages = vi.fn(async (sessionId: string) => {
     messages.delete(sessionId);
+    if (opts?.realDiskPersistence) {
+      rmSync(join(msgDir, `${sessionId}.json`), { force: true });
+    }
   });
   const saveMessages = vi.fn(async (sessionId: string, list: UnifiedMessage[]) => {
     messages.set(sessionId, list);
+    if (opts?.realDiskPersistence) {
+      writeFileSync(join(msgDir, `${sessionId}.json`), JSON.stringify(list), 'utf8');
+    }
+  });
+  const dropUsageRowCacheEntry = vi.fn();
+  const removeSeedFile = vi.fn((sessionId: string) => {
+    if (opts?.realDiskPersistence) {
+      rmSync(join(seedDir, `${sessionId}.txt`), { force: true });
+    }
+  });
+  const persistMetasOrThrow = vi.fn(async () => {
+    if (opts?.realDiskPersistence) {
+      writeFileSync(
+        sessionsJsonPath,
+        JSON.stringify([...sessions.values()].map((s) => s.meta)),
+        'utf8',
+      );
+    }
   });
   const markPlanImplemented = vi.fn(async (sessionId: string, messageId: string) => {
     const list = messages.get(sessionId) ?? [];
@@ -206,6 +236,9 @@ function makeHarness() {
       nextId: () => `child-${++seq}`,
       saveMessages,
       deleteMessages,
+      dropUsageRowCacheEntry,
+      removeSeedFile,
+      persistMetasOrThrow,
       usageSnapshotFor: () => undefined,
       forkWindowFor: async () => 128_000,
       supportsRuntimeFork: () => false,
@@ -220,11 +253,12 @@ function makeHarness() {
     },
     notify: vi.fn(),
     mapRootToWorktree,
+    mapWorkspaceToWorktreeStrict,
     mapWorktreeToRoot,
     sharesWorktree,
     uniqueWorktreeEntries,
     isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
-    createWorktreeError: (code, msg) => new WorktreeError(code, msg),
+    createWorktreeError: (code, msg, residues) => new WorktreeError(code, msg, residues),
   };
 
   const coordinator = new SessionWorktreeCoordinator(host);
@@ -299,6 +333,15 @@ function makeHarness() {
     forwarded,
     saveMessages,
     deleteMessages,
+    dropUsageRowCacheEntry,
+    removeSeedFile,
+    persistMetasOrThrow,
+    sessionsJsonPath,
+    seedDir,
+    msgDir,
+    setSettings: (next: AppSettings) => {
+      settings = next;
+    },
     markPlanImplemented,
     promptMock,
     notifyMetasChanged,
@@ -309,13 +352,16 @@ function makeHarness() {
 }
 
 let testRepo = '';
+let testRepoB = '';
 
 beforeAll(() => {
   testRepo = makeRepo();
+  testRepoB = makeRepo();
 });
 
 afterAll(() => {
   rmSync(testRepo, { recursive: true, force: true });
+  rmSync(testRepoB, { recursive: true, force: true });
   rmSync(userDataDir, { recursive: true, force: true });
 });
 
@@ -346,6 +392,82 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
     expect(existsSync(branched.meta.cwd)).toBe(true);
     expect(h.worktreeOpsBusy.size).toBe(0);
     expect(h.dispatchingCount.size).toBe(0);
+
+    await worktreeService.cleanup(branched.meta.worktree!);
+  }, 60000);
+
+  it('branches a clean two-repo workspace into two checkouts and rejects a dirty second root (real git)', async () => {
+    const h = makeHarness();
+    const sid = 's-multi-repo-clean';
+    const roots = [testRepo, testRepoB];
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, workspaceRoots: roots, workspaceId: 'ws-multi', status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u-multi', turnId: 1, text: 'continue in isolation', createdAt: 1 }]);
+
+    const dirtyPath = join(testRepoB, 'wip.txt');
+    writeFileSync(dirtyPath, 'do not carry\n');
+    const dirtyPre = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(dirtyPre).toMatchObject({ eligible: false, reason: 'multi-root-unverifiable', sourceDirtyCount: 1 });
+    rmSync(dirtyPath);
+
+    const pre = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(pre).toMatchObject({ eligible: true, changedCount: 0, sourceDirtyCount: 0 });
+    expect(pre.baseBranches).toEqual(['main', 'main']);
+
+    const branched = await h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/multi-repo-clean' });
+    expect(branched.meta.parentId).toBe(sid);
+    expect(branched.meta.workspaceId).toBe('ws-multi');
+    expect(branched.meta.worktree?.entries).toHaveLength(2);
+    expect(branched.meta.workspaceRoots).toHaveLength(2);
+    expect(branched.meta.cwd).toBe(branched.meta.workspaceRoots?.[0]);
+    expect(branched.meta.workspaceRoots?.[0]).not.toBe(testRepo);
+    expect(branched.meta.workspaceRoots?.[1]).not.toBe(testRepoB);
+    expect(branched.meta.workspaceRoots?.[0]).not.toBe(branched.meta.workspaceRoots?.[1]);
+    for (const root of branched.meta.workspaceRoots ?? []) {
+      expect(existsSync(join(root, 'README.md'))).toBe(true);
+    }
+    expect(branched.meta.contextSeed).toContain(testRepo);
+    expect(branched.meta.contextSeed).toContain(testRepoB);
+    expect(branched.meta.contextSeed).toContain(branched.meta.workspaceRoots?.[1]);
+    expect(h.sessions.get(sid)?.meta.cwd).toBe(testRepo);
+    expect(h.sessions.get(sid)?.meta.workspaceRoots).toEqual(roots);
+    expect(h.sessions.get(sid)?.meta.worktree).toBeUndefined();
+
+    await worktreeService.cleanup(branched.meta.worktree!);
+  }, 60000);
+
+  it('maps same-repository workspace folders onto one shared checkout with relCwd preserved (real git)', async () => {
+    const h = makeHarness();
+    const sid = 's-multi-same-repo';
+    const subdir = join(testRepo, 'packages/app');
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(subdir, 'index.ts'), 'export const app = true;\n');
+    git(testRepo, ['add', 'packages/app/index.ts']);
+    git(testRepo, ['commit', '-m', 'add app subdirectory']);
+    const roots = [testRepo, subdir];
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, workspaceRoots: roots, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+
+    expect((await h.app.isolatePrecheck({ sessionId: sid })).eligible).toBe(true);
+    const branched = await h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/multi-same-repo' });
+    const entries = branched.meta.worktree?.entries ?? [];
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.path).toBe(entries[1]?.path);
+    expect(entries[1]?.relCwd).toBe('packages/app');
+    expect(branched.meta.workspaceRoots).toEqual([entries[0]!.path, join(entries[0]!.path, 'packages/app')]);
+    expect(existsSync(join(branched.meta.workspaceRoots![1]!, 'index.ts'))).toBe(true);
 
     await worktreeService.cleanup(branched.meta.worktree!);
   }, 60000);
@@ -688,5 +810,153 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
     } finally {
       rmSync(extBrain, { recursive: true, force: true });
     }
+  }, 60000);
+
+  it('rolls back sessions.json, context-seed, messages, and checkout on persistMetasOrThrow failure (real disk)', async () => {
+    const h = makeHarness({ realDiskPersistence: true });
+    const sid = 's-disk-rollback';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: 'hello', createdAt: 1 }]);
+    writeFileSync(h.sessionsJsonPath, JSON.stringify([h.sessions.get(sid)!.meta]), 'utf8');
+    writeFileSync(join(h.seedDir, 'child-1.txt'), 'orphan-seed', 'utf8');
+
+    const cleanupSpy = vi.spyOn(worktreeService, 'cleanupWithReport');
+    h.persistMetasOrThrow.mockRejectedValueOnce(new Error('ENOSPC: sessions.json write failed'));
+
+    await expect(h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/disk-rollback' })).rejects.toThrow(
+      /ENOSPC/,
+    );
+
+    expect(existsSync(join(h.msgDir, 'child-1.json'))).toBe(false);
+    expect(existsSync(join(h.seedDir, 'child-1.txt'))).toBe(false);
+    expect(h.dropUsageRowCacheEntry).toHaveBeenCalledWith('child-1');
+    expect(h.sessions.has('child-1')).toBe(false);
+    const persisted = JSON.parse(readFileSync(h.sessionsJsonPath, 'utf8')) as SessionMeta[];
+    expect(persisted.map((m) => m.id)).toEqual([sid]);
+    expect(cleanupSpy).toHaveBeenCalledTimes(1);
+    cleanupSpy.mockRestore();
+  }, 60000);
+
+  it('blocks multi-root isolation after activeCwd switch when prior root had recorded changes', async () => {
+    const h = makeHarness();
+    const sid = 's-mr-active-switch';
+    const roots = [testRepo, testRepoB];
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, workspaceRoots: roots, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: 'edit repo A', createdAt: 1 }]);
+
+    await h.tracker.onTurnStart(sid, testRepo);
+    const edited = join(testRepo, 'mr-prior.ts');
+    writeFileSync(edited, 'export const mrPrior = 1;\n');
+    h.tracker.noteEdit(sid, edited, testRepo, { toolCallId: 'mr-1' });
+    await h.tracker.scanTurnEnd(sid, testRepo);
+    git(testRepo, ['add', 'mr-prior.ts']);
+    git(testRepo, ['commit', '-m', 'commit mr-prior']);
+
+    await h.coordinator.sessionWorkspaceUpdate({ sessionId: sid, activeCwd: testRepoB });
+
+    const pre = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(pre).toMatchObject({
+      eligible: false,
+      reason: 'multi-root-unverifiable',
+      multiRootBlockKind: 'session-changed',
+    });
+  }, 60000);
+
+  it('uses real settings.workspaces fallback when workspaceRoots is undefined and rejects mid-branch drift with WORKTREE_WORKSPACE_CHANGED', async () => {
+    const h = makeHarness();
+    const sid = 's-ws-fallback-drift';
+    h.setSettings(
+      makeTestAppSettings({
+        workspaces: [{ id: 'ws-live', name: 'LiveWS', folders: [testRepo, testRepoB], createdAt: 1 }],
+        engineDefaults: {},
+      }),
+    );
+    h.sessions.set(sid, {
+      meta: makeMeta({
+        id: sid,
+        cwd: testRepo,
+        workspaceId: 'ws-live',
+        workspaceRoots: undefined,
+        status: 'idle',
+      }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: 'fallback ws', createdAt: 1 }]);
+
+    const origCreate = worktreeService.create.bind(worktreeService);
+    const createSpy = vi.spyOn(worktreeService, 'create').mockImplementationOnce(async (...args) => {
+      const created = await origCreate(...args);
+      // 模拟创建期间设置里的 workspace.folders 被并发修改
+      h.setSettings(
+        makeTestAppSettings({
+          workspaces: [{ id: 'ws-live', name: 'LiveWS', folders: [testRepo], createdAt: 1 }],
+          engineDefaults: {},
+        }),
+      );
+      return created;
+    });
+    try {
+      await expect(h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/ws-drift' })).rejects.toThrow(
+        /WORKTREE_WORKSPACE_CHANGED/,
+      );
+      expect(h.sessions.has('child-1')).toBe(false);
+    } finally {
+      createSpy.mockRestore();
+    }
+  }, 60000);
+
+  it('supports canonical same-repo sibling subdirectories (pkgA, pkgB) end-to-end', async () => {
+    const h = makeHarness();
+    const sid = 's-canonical-siblings';
+    const pkgA = join(testRepo, 'packages', 'sibling-a');
+    const pkgB = join(testRepo, 'packages', 'sibling-b');
+    mkdirSync(pkgA, { recursive: true });
+    mkdirSync(pkgB, { recursive: true });
+    writeFileSync(join(pkgA, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(pkgB, 'b.ts'), 'export const b = 2;\n');
+    git(testRepo, ['add', 'packages/sibling-a/a.ts', 'packages/sibling-b/b.ts']);
+    git(testRepo, ['commit', '-m', 'add sibling folders']);
+
+    const roots = canonicalWorkspaceFolders([pkgA, pkgB]);
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: roots[0]!, workspaceRoots: roots, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+
+    const pre = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(pre.eligible).toBe(true);
+    expect(pre.rootCount).toBe(2);
+
+    const branched = await h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/canonical-siblings' });
+    const entries = branched.meta.worktree?.entries ?? [];
+    expect(entries).toHaveLength(2);
+    expect(entries[0]!.path).toBe(entries[1]!.path);
+    expect(branched.meta.workspaceRoots).toEqual([
+      join(entries[0]!.path, 'packages', 'sibling-a'),
+      join(entries[0]!.path, 'packages', 'sibling-b'),
+    ]);
+    await worktreeService.cleanup(branched.meta.worktree!);
   }, 60000);
 });

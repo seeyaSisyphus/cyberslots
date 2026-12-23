@@ -26,7 +26,8 @@ import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
-import { pathOpsForPaths } from '../util/pathFlavor';
+import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { canonicalPathOf } from '../util/pathIdentity';
 import { shadowEventBus, generateTraceId } from './shadowGitObserver';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 import { cleanStaleTmpPacksInDir, destroyShadowRepoByName, quickPackBytes, runShadowGc } from './shadowGitGc';
@@ -712,6 +713,44 @@ export class ShadowGit {
   /** 暴露 refusalReason 供 ChangeTracker 调用（用于 baseline 自愈门禁）。 */
   getRefusalReason(root: string): ShadowRefusal | null {
     return this.refusalReason(root);
+  }
+
+  /** 隔离预检专用双口径影子状态查询（双向匹配原路径与 realpath，防 symlink 根与规范根间漏报拒用）。 */
+  getIsolateShadowStatus(root: string): { refusal: ShadowRefusal | null; diffFailed: boolean } {
+    let refusal = this.refusalReason(root);
+    let diffFailed = this.diffFailedRoots.has(root);
+    if (
+      (refusal && diffFailed) ||
+      (this.refusals.size === 0 && this.snapshotRefusals.size === 0 && this.diffFailedRoots.size === 0)
+    ) {
+      return { refusal, diffFailed };
+    }
+    const canonKey = pathKeyOf(canonicalPathOf(root));
+    if (!refusal) {
+      for (const [k, v] of this.refusals) {
+        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
+          refusal = v;
+          break;
+        }
+      }
+    }
+    if (!refusal) {
+      for (const [k, v] of this.snapshotRefusals) {
+        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
+          refusal = v;
+          break;
+        }
+      }
+    }
+    if (!diffFailed) {
+      for (const k of this.diffFailedRoots) {
+        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
+          diffFailed = true;
+          break;
+        }
+      }
+    }
+    return { refusal, diffFailed };
   }
 
   /**

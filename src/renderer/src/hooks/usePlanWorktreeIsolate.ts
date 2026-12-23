@@ -1,15 +1,26 @@
 /**
  * usePlanWorktreeIsolate — Plan 模式三处实施面（PlanDocCard / PlanDocPanel / PermissionSheet）
- * 共用的「在 Worktree 中实施」预检缓存与零打断直达 Hook。
+ * 共用的「在 Worktree 中实施」模块级单飞预检状态表与零打断直达 Hook。
  *
- * - 按 `sessionId + planRequestId + status + changesTick + updatedAt + msgCount + rootsSig` 去重单飞，避免卡片与右侧面板同时挂载重复发 IPC；
- * - 按 `sessionId` 共享在途忙态，防止快速连续点击多个实施面入口重复创建分支会话；
- * - 点击直达 `worktreeImplementPlanInWorktree`，成功后立即 `adoptBranchedSession` 并以 Toast 反馈结果。
+ * - 按 `scopeKey = sessionId + planRequestId` 统一管理状态、单飞、冷却与引用计数全局监听，
+ *   并发挂载的 3 处入口共享同一份结果，零冷却抢占与 UI 撕裂；
+ * - 保留 `sig = status + changesTick + updatedAt + msgCount + rootsSig` 作为重查触发键；
+ * - 双向覆盖 `eligible -> dirty -> eligible` 与瞬态失败后的 `retryOnRecheck` 自愈。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { parseWorktreeIsolateError, type WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
+import {
+  WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS,
+  parseWorktreeIsolateError,
+  resolvePrecheckAfterLoad,
+  shouldCacheWorktreeIsolatePrecheck,
+  shouldRecheckAfterIsolateSubmitError,
+  shouldWatchWorktreeIsolateRecheck,
+  worktreeIsolateSubmitErrorSpec,
+  type WorktreeIsolatePrecheck,
+  type WorktreeIsolatePrecheckWatchState,
+} from '@shared/worktreeIsolate';
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { clearPlanWorktreeBusyForTest, markPlanWorktreeBusy, useChatStore } from '../store/chatStore';
@@ -29,21 +40,30 @@ export interface UsePlanWorktreeIsolateResult {
   readonly implementInWorktree: () => Promise<void>;
 }
 
-interface CachedPrecheck {
+interface PlanWatchEntry {
+  sessionId: string;
+  planRequestId?: string;
   sig: string;
-  precheck: WorktreeIsolatePrecheck | null;
+  rootsSig: string;
+  state: WorktreeIsolatePrecheckWatchState | null;
+  lastRecheckAt: number;
+  busyTimer?: ReturnType<typeof setTimeout>;
+  listeners: Set<() => void>;
+  mountCount: number;
 }
 
 const PRECHECK_CACHE_MAX = 64;
 const LATEST_SEQ_MAX = 256;
-const TRANSIENT_BUSY_RETRY_DELAY_MS = 800;
 const WARNING_TOAST_DURATION_MS = 6000;
 
-const precheckCache = new Map<string, CachedPrecheck>();
+const watchEntries = new Map<string, PlanWatchEntry>();
 const inFlightPrechecks = new Map<string, Promise<WorktreeIsolatePrecheck | null>>();
-const latestSeqByBaseKey = new Map<string, number>();
+const latestSeqByScope = new Map<string, number>();
 const busySessions = new Set<string>();
 const busyListeners = new Set<() => void>();
+
+let globalWatchRefCount = 0;
+let globalListenersAttached = false;
 
 function notifyBusy(): void {
   for (const listener of busyListeners) listener();
@@ -56,67 +76,98 @@ function setSessionBusy(sessionId: string, active: boolean): void {
   notifyBusy();
 }
 
-function writePrecheckCache(baseKey: string, sig: string, precheck: WorktreeIsolatePrecheck | null): void {
-  if (precheckCache.size >= PRECHECK_CACHE_MAX && !precheckCache.has(baseKey)) {
-    const oldest = precheckCache.keys().next().value;
-    if (oldest !== undefined) precheckCache.delete(oldest);
-  }
-  precheckCache.set(baseKey, { sig, precheck });
+function notifyEntry(entry: PlanWatchEntry): void {
+  for (const listener of entry.listeners) listener();
 }
 
-function nextPrecheckSeq(baseKey: string): number {
-  if (latestSeqByBaseKey.size >= LATEST_SEQ_MAX && !latestSeqByBaseKey.has(baseKey)) {
-    const oldest = latestSeqByBaseKey.keys().next().value;
-    if (oldest !== undefined) latestSeqByBaseKey.delete(oldest);
+function getOrCreateEntry(
+  scopeKey: string,
+  sessionId: string,
+  planRequestId: string | undefined,
+  rootsSig: string,
+): PlanWatchEntry {
+  const existing = watchEntries.get(scopeKey);
+  if (existing) {
+    existing.sessionId = sessionId;
+    existing.planRequestId = planRequestId;
+    return existing;
   }
-  const next = (latestSeqByBaseKey.get(baseKey) ?? 0) + 1;
-  latestSeqByBaseKey.set(baseKey, next);
+  if (watchEntries.size >= PRECHECK_CACHE_MAX) {
+    for (const [k, candidate] of watchEntries) {
+      if (candidate.mountCount === 0) {
+        if (candidate.busyTimer !== undefined) clearTimeout(candidate.busyTimer);
+        watchEntries.delete(k);
+        break;
+      }
+    }
+  }
+  const created: PlanWatchEntry = {
+    sessionId,
+    planRequestId,
+    sig: '',
+    rootsSig,
+    state: null,
+    lastRecheckAt: 0,
+    listeners: new Set(),
+    mountCount: 0,
+  };
+  watchEntries.set(scopeKey, created);
+  return created;
+}
+
+function nextPrecheckSeq(scopeKey: string): number {
+  if (latestSeqByScope.size >= LATEST_SEQ_MAX && !latestSeqByScope.has(scopeKey)) {
+    const oldest = latestSeqByScope.keys().next().value;
+    if (oldest !== undefined) latestSeqByScope.delete(oldest);
+  }
+  const next = (latestSeqByScope.get(scopeKey) ?? 0) + 1;
+  latestSeqByScope.set(scopeKey, next);
   return next;
 }
 
-function isTransientBusyPrecheck(res: WorktreeIsolatePrecheck | null): boolean {
-  return res !== null && !res.eligible && res.reason === 'busy';
+function clearEntryBusyTimer(entry: PlanWatchEntry): void {
+  if (entry.busyTimer !== undefined) {
+    clearTimeout(entry.busyTimer);
+    entry.busyTimer = undefined;
+  }
 }
 
-/** 瞬态或可被外部/内置终端 git commit 改变的结果不入模块级长缓存，切会话或重挂载时即时重查（同时保留 inFlight 单飞去重）。 */
-function isVolatilePrecheck(res: WorktreeIsolatePrecheck | null): boolean {
-  return res !== null && !res.eligible && (res.reason === 'busy' || res.reason === 'has-changes');
+function isSessionTurnActive(sessionId: string): boolean {
+  const status = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.status ?? '';
+  return status === 'running' || status === 'starting';
 }
 
-function loadPlanPrecheck(
+function runScopePrecheck(
+  scopeKey: string,
   sessionId: string,
   planRequestId: string | undefined,
-  baseKey: string,
   sig: string,
-  fullKey: string,
+  rootsSig: string,
+  allowBusyRetry: boolean,
+  forceFresh = false,
 ): Promise<WorktreeIsolatePrecheck | null> {
-  const existing = inFlightPrechecks.get(fullKey);
-  if (existing) return existing;
+  const fullKey = `${scopeKey}\0${sig}`;
+  if (!forceFresh) {
+    const existing = inFlightPrechecks.get(fullKey);
+    if (existing) return existing;
+  }
 
   const api = typeof window !== 'undefined' ? window.cyberslots?.worktreeIsolatePrecheck : undefined;
   if (typeof api !== 'function') return Promise.resolve(null);
 
+  const entry = getOrCreateEntry(scopeKey, sessionId, planRequestId, rootsSig);
+  clearEntryBusyTimer(entry);
+  const seq = nextPrecheckSeq(scopeKey);
   const req = {
     sessionId,
     forPlan: true,
     ...(planRequestId ? { planRequestId } : {}),
   };
-  const seq = nextPrecheckSeq(baseKey);
 
   const promise = Promise.resolve()
     .then(() => api(req))
     .then(
-      (res) => {
-        const normalized = res ?? null;
-        if (
-          normalized !== null &&
-          !isVolatilePrecheck(normalized) &&
-          latestSeqByBaseKey.get(baseKey) === seq
-        ) {
-          writePrecheckCache(baseKey, sig, normalized);
-        }
-        return normalized;
-      },
+      (res) => res ?? null,
       (err) => {
         rlog.warn('chat', 'plan worktreeIsolatePrecheck failed', {
           sessionId,
@@ -125,6 +176,34 @@ function loadPlanPrecheck(
         return null;
       },
     )
+    .then((normalized) => {
+      if (latestSeqByScope.get(scopeKey) === seq) {
+        entry.rootsSig = rootsSig;
+        entry.state = resolvePrecheckAfterLoad(entry.state, scopeKey, rootsSig, normalized);
+        if (normalized === null) {
+          // 瞬态失败清零冷却，保证用户紧接着重切/关终端即可立即重试。
+          entry.lastRecheckAt = 0;
+          entry.sig = '';
+        } else {
+          entry.sig = sig;
+          if (
+            allowBusyRetry &&
+            !normalized.eligible &&
+            normalized.reason === 'busy' &&
+            entry.mountCount > 0 &&
+            !isSessionTurnActive(sessionId)
+          ) {
+            entry.busyTimer = setTimeout(() => {
+              entry.busyTimer = undefined;
+              if (entry.mountCount === 0 || isSessionTurnActive(sessionId)) return;
+              void runScopePrecheck(scopeKey, sessionId, planRequestId, entry.sig || sig, entry.rootsSig, false);
+            }, WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS);
+          }
+        }
+        notifyEntry(entry);
+      }
+      return normalized;
+    })
     .finally(() => {
       if (inFlightPrechecks.get(fullKey) === promise) {
         inFlightPrechecks.delete(fullKey);
@@ -135,17 +214,86 @@ function loadPlanPrecheck(
   return promise;
 }
 
+function triggerWatchedRecheck(bypassCooldown: boolean, targetScopeKey?: string): void {
+  const now = Date.now();
+  const candidates = targetScopeKey
+    ? ([watchEntries.get(targetScopeKey)].filter(Boolean) as PlanWatchEntry[])
+    : [...watchEntries.values()];
+  for (const entry of candidates) {
+    const scopeKey = `${entry.sessionId}\0${entry.planRequestId ?? ''}`;
+    if (entry.mountCount <= 0 || isSessionTurnActive(entry.sessionId)) continue;
+    if (!bypassCooldown && !shouldWatchWorktreeIsolateRecheck(entry.state)) continue;
+    if (
+      !bypassCooldown &&
+      entry.lastRecheckAt > 0 &&
+      now - entry.lastRecheckAt < WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS
+    ) {
+      continue;
+    }
+    entry.lastRecheckAt = now;
+    entry.sig = '';
+    const storeState = useChatStore.getState();
+    const meta = storeState.sessions.find((m) => m.id === entry.sessionId);
+    const workspace = meta?.workspaceId
+      ? storeState.settings?.workspaces.find((w) => w.id === meta.workspaceId)
+      : undefined;
+    const rootsSig = sessionWorkspaceRoots(meta, workspace).join('|');
+    const sig = `${meta?.status ?? ''}\0${storeState.changesRefreshTick[entry.sessionId] ?? 0}\0${meta?.updatedAt ?? 0}\0${storeState.ui[entry.sessionId]?.messages.length ?? 0}\0${rootsSig}`;
+    void runScopePrecheck(scopeKey, entry.sessionId, entry.planRequestId, sig, rootsSig, false, bypassCooldown);
+  }
+}
+
+function handleWindowFocus(): void {
+  triggerWatchedRecheck(false);
+}
+
+function handleDocumentFocusOut(e: FocusEvent): void {
+  const fromXterm = e.target instanceof Element && e.target.closest('.xterm') !== null;
+  if (!fromXterm) return;
+  const toXterm = e.relatedTarget instanceof Element && e.relatedTarget.closest('.xterm') !== null;
+  // 显式离开内置终端免冷却，避免快速切回吞掉真实重试。
+  if (!toXterm) triggerWatchedRecheck(true);
+}
+
+function retainGlobalListeners(): void {
+  globalWatchRefCount += 1;
+  if (globalListenersAttached || typeof window === 'undefined') return;
+  window.addEventListener('focus', handleWindowFocus);
+  document.addEventListener('focusout', handleDocumentFocusOut);
+  globalListenersAttached = true;
+}
+
+function releaseGlobalListeners(): void {
+  globalWatchRefCount = Math.max(0, globalWatchRefCount - 1);
+  if (globalWatchRefCount === 0 && globalListenersAttached && typeof window !== 'undefined') {
+    window.removeEventListener('focus', handleWindowFocus);
+    document.removeEventListener('focusout', handleDocumentFocusOut);
+    globalListenersAttached = false;
+  }
+}
+
 /** 当前会话是否正在后台准备隔离 Worktree（供全局快捷键与审批卡防重入锁）。 */
 export function isPlanWorktreeIsolateBusy(sessionId: string): boolean {
   return busySessions.has(sessionId);
 }
 
-/** 测试隔离辅助：清空模块级预检缓存与忙态订阅。 */
+/** 测试隔离辅助：清空模块级预检状态表、定时器、忙态订阅并摘除全局监听。 */
 export function resetPlanWorktreeIsolateCacheForTest(): void {
-  precheckCache.clear();
+  for (const entry of watchEntries.values()) {
+    clearEntryBusyTimer(entry);
+    entry.listeners.clear();
+    entry.mountCount = 0;
+  }
+  watchEntries.clear();
   inFlightPrechecks.clear();
-  latestSeqByBaseKey.clear();
+  latestSeqByScope.clear();
   busySessions.clear();
+  if (globalListenersAttached && typeof window !== 'undefined') {
+    window.removeEventListener('focus', handleWindowFocus);
+    document.removeEventListener('focusout', handleDocumentFocusOut);
+    globalListenersAttached = false;
+  }
+  globalWatchRefCount = 0;
   clearPlanWorktreeBusyForTest();
   notifyBusy();
 }
@@ -169,13 +317,12 @@ export function usePlanWorktreeIsolate({
   });
 
   const turnActive = status === 'running' || status === 'starting';
-  const baseKey = `${sessionId}\0${planRequestId ?? ''}`;
+  const scopeKey = `${sessionId}\0${planRequestId ?? ''}`;
   const sig = `${status}\0${changesTick}\0${updatedAt}\0${msgCount}\0${rootsSig}`;
-  const fullKey = `${baseKey}\0${sig}`;
+  const fullKey = `${scopeKey}\0${sig}`;
 
-  const [fetched, setFetched] = useState<{ key: string; precheck: WorktreeIsolatePrecheck | null } | null>(null);
+  const [, forceRender] = useState(0);
   const [busy, setBusy] = useState(() => busySessions.has(sessionId));
-  const [recheckEpoch, setRecheckEpoch] = useState(0);
 
   useEffect(() => {
     const sync = (): void => setBusy(busySessions.has(sessionId));
@@ -188,74 +335,40 @@ export function usePlanWorktreeIsolate({
 
   useEffect(() => {
     if (!enabled || !sessionId || turnActive) return;
-    const hit = precheckCache.get(baseKey);
-    if (hit && hit.sig === sig) return;
-
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const run = (allowRetry: boolean): void => {
-      void loadPlanPrecheck(sessionId, planRequestId, baseKey, sig, fullKey).then((res) => {
-        if (!alive) return;
-        // 瞬态重查失败（res === null）时保留先前 has-changes 态，避免监听被静默撤下。
-        setFetched((prev) =>
-          res === null && prev?.key === fullKey && prev.precheck?.reason === 'has-changes'
-            ? prev
-            : { key: fullKey, precheck: res },
-        );
-        if (allowRetry && isTransientBusyPrecheck(res)) {
-          timer = setTimeout(() => {
-            timer = undefined;
-            if (!alive) return;
-            const curStatus = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.status ?? '';
-            if (curStatus === 'running' || curStatus === 'starting') return;
-            const cached = precheckCache.get(baseKey);
-            if (cached && cached.sig === sig) {
-              setFetched({ key: fullKey, precheck: cached.precheck });
-              return;
-            }
-            run(false);
-          }, TRANSIENT_BUSY_RETRY_DELAY_MS);
-        }
-      });
-    };
-
-    run(true);
-
+    const entry = getOrCreateEntry(scopeKey, sessionId, planRequestId, rootsSig);
+    entry.mountCount += 1;
+    const sync = (): void => forceRender((n) => n + 1);
+    entry.listeners.add(sync);
+    retainGlobalListeners();
     return () => {
-      alive = false;
-      if (timer !== undefined) clearTimeout(timer);
+      entry.listeners.delete(sync);
+      entry.mountCount = Math.max(0, entry.mountCount - 1);
+      if (entry.mountCount === 0) clearEntryBusyTimer(entry);
+      releaseGlobalListeners();
     };
-  }, [enabled, sessionId, planRequestId, baseKey, sig, fullKey, turnActive, recheckEpoch]);
+  }, [enabled, sessionId, planRequestId, scopeKey, turnActive]);
 
-  let precheck: WorktreeIsolatePrecheck | null = null;
-  if (enabled && sessionId && !turnActive) {
-    const cached = precheckCache.get(baseKey);
-    if (cached && cached.sig === sig) precheck = cached.precheck;
-    else if (fetched?.key === fullKey) precheck = fetched.precheck;
-  }
-
-  // 因存在未提交改动被拦截时，监听窗口重获焦点（外部终端 commit 后切回）及焦点离开内置 .xterm 终端自动重查。
-  const blockedByUncommitted = Boolean(enabled && !turnActive && precheck?.reason === 'has-changes');
   useEffect(() => {
-    if (!blockedByUncommitted || typeof window === 'undefined') return;
-    const triggerRecheck = (): void => {
-      precheckCache.delete(baseKey);
-      setRecheckEpoch((n) => n + 1);
-    };
-    const onFocusOut = (e: FocusEvent): void => {
-      const fromXterm = e.target instanceof Element && e.target.closest('.xterm') !== null;
-      if (!fromXterm) return;
-      const toXterm = e.relatedTarget instanceof Element && e.relatedTarget.closest('.xterm') !== null;
-      if (!toXterm) triggerRecheck();
-    };
-    window.addEventListener('focus', triggerRecheck);
-    document.addEventListener('focusout', onFocusOut);
-    return () => {
-      window.removeEventListener('focus', triggerRecheck);
-      document.removeEventListener('focusout', onFocusOut);
-    };
-  }, [blockedByUncommitted, baseKey]);
+    if (!enabled || !sessionId || turnActive) return;
+    const entry = getOrCreateEntry(scopeKey, sessionId, planRequestId, rootsSig);
+    const cachedStable =
+      entry.sig === sig &&
+      entry.rootsSig === rootsSig &&
+      shouldCacheWorktreeIsolatePrecheck(entry.state?.precheck ?? null);
+    if (cachedStable || inFlightPrechecks.has(fullKey)) return;
+    void runScopePrecheck(scopeKey, sessionId, planRequestId, sig, rootsSig, true);
+  }, [enabled, sessionId, planRequestId, scopeKey, sig, rootsSig, fullKey, turnActive]);
+
+  const entry = watchEntries.get(scopeKey);
+  const precheck =
+    enabled &&
+    sessionId &&
+    !turnActive &&
+    entry?.state &&
+    entry.state.scopeKey === scopeKey &&
+    entry.state.rootsSig === rootsSig
+      ? entry.state.precheck
+      : null;
 
   const eligible = Boolean(enabled && !turnActive && precheck?.eligible === true);
   const eligibleRef = useRef(eligible);
@@ -306,14 +419,26 @@ export function usePlanWorktreeIsolate({
       }
     } catch (err) {
       rlog.error('chat', 'worktreeImplementPlanInWorktree ipc failed', { sessionId }, err);
+      const parsed = parseWorktreeIsolateError(err);
+      const errSpec = worktreeIsolateSubmitErrorSpec(parsed.kind, parsed.message);
+      const detailMsg = errSpec ? translate(errSpec.key, errSpec.params) : parsed.message;
+      const residueMsg = parsed.residues?.length
+        ? ` ${translate('worktreeIsolateResidueHint', {
+            items: parsed.residues.join(translate('punctSemicolon')),
+          })}`
+        : '';
       showToast({
-        message: translate('worktreeIsolateFailed', { msg: parseWorktreeIsolateError(err).message }),
+        message: `${translate('worktreeIsolateFailed', { msg: detailMsg })}${residueMsg}`,
         kind: 'error',
+        ...(parsed.residues?.length ? { duration: WARNING_TOAST_DURATION_MS } : {}),
       });
+      if (shouldRecheckAfterIsolateSubmitError(parsed)) {
+        triggerWatchedRecheck(true, scopeKey);
+      }
     } finally {
       setSessionBusy(sessionId, false);
     }
-  }, [sessionId, messageId, planRequestId]);
+  }, [sessionId, messageId, planRequestId, scopeKey]);
 
   return {
     eligible,

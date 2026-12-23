@@ -139,14 +139,36 @@ export function worktreeMigrateNote(branch: string, cwd: string): string {
 }
 
 /** 派生隔离 worktree 公告 + 选项 A 依赖软链警示（随 contextSeed 注入新子会话）。 */
-export function worktreeIsolateNote(branch: string, cwd: string, sourceRoot: string): string {
+export function worktreeIsolateNote(
+  branch: string,
+  cwd: string,
+  sourceRoots: readonly string[],
+  isolatedRoots: readonly string[],
+): string {
+  const sourceRoot = sourceRoots[0] ?? '';
+  if (isolatedRoots.length <= 1) {
+    return L(
+      `本对话已派生到独立的 Git Worktree 隔离检出（分支 ${branch}），当前工作目录（相对路径基准）：${cwd}。\n` +
+        `此前对话历史中出现的源目录路径（${sourceRoot}）仅作参考，禁止修改源目录中的任何文件，所有代码编辑、文件读写与命令执行必须落在当前隔离目录 ${cwd} 内。\n` +
+        `隔离目录中的 node_modules 可能以符号链接共享自源目录，如需执行 npm install / npm ci / npm prune 等改动依赖的操作，请先删除该软链接再安装，切勿直接穿透修改源目录依赖。`,
+      `This conversation was branched into an isolated Git worktree checkout (branch ${branch}). Current working directory (base for relative paths): ${cwd}.\n` +
+        `Any source folder paths mentioned earlier in the conversation (${sourceRoot}) are for reference only — do NOT modify files in the source folder; keep all code edits, file reads/writes, and command executions inside ${cwd}.\n` +
+        `node_modules in the isolated checkout may be symlinked to share dependencies from the source folder. Before running npm install / npm ci / npm prune or any dependency-modifying command, remove that symlink first so you never mutate source dependencies.`,
+    );
+  }
+  const sourceList = sourceRoots.map((root) => `- ${root}`).join('\n');
+  const isolatedList = isolatedRoots.map((root) => `- ${root}`).join('\n');
   return L(
     `本对话已派生到独立的 Git Worktree 隔离检出（分支 ${branch}），当前工作目录（相对路径基准）：${cwd}。\n` +
-      `此前对话历史中出现的源目录路径（${sourceRoot}）仅作参考，禁止修改源目录中的任何文件，所有代码编辑、文件读写与命令执行必须落在当前隔离目录 ${cwd} 内。\n` +
+      `本会话全部隔离根目录：\n${isolatedList}\n` +
+      `此前对话历史中出现的以下源目录仅作参考：\n${sourceList}\n` +
+      `禁止修改任何源目录中的文件，所有代码编辑、文件读写与命令执行必须落在上述隔离根目录内。\n` +
       `隔离目录中的 node_modules 可能以符号链接共享自源目录，如需执行 npm install / npm ci / npm prune 等改动依赖的操作，请先删除该软链接再安装，切勿直接穿透修改源目录依赖。`,
-    `This conversation was branched into an isolated Git worktree checkout (branch ${branch}). Current working directory (base for relative paths): ${cwd}.\n` +
-      `Any source folder paths mentioned earlier in the conversation (${sourceRoot}) are for reference only — do NOT modify files in the source folder; keep all code edits, file reads/writes, and command executions inside ${cwd}.\n` +
-      `node_modules in the isolated checkout may be symlinked to share dependencies from the source folder. Before running npm install / npm ci / npm prune or any dependency-modifying command, remove that symlink first so you never mutate source dependencies.`,
+    `This conversation was branched into isolated Git worktree checkouts (branch ${branch}). Current working directory (base for relative paths): ${cwd}.\n` +
+      `All isolated workspace roots for this conversation:\n${isolatedList}\n` +
+      `The following source folders mentioned earlier in the conversation are for reference only:\n${sourceList}\n` +
+      `Do NOT modify files in any source folder; keep all code edits, file reads/writes, and command executions inside the isolated roots listed above.\n` +
+      `node_modules in the isolated checkouts may be symlinked to share dependencies from the source folders. Before running npm install / npm ci / npm prune or any dependency-modifying command, remove that symlink first so you never mutate source dependencies.`,
   );
 }
 

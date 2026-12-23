@@ -725,7 +725,7 @@ export class SessionManager implements SessionPort {
       notify: (opts) => notifyWithSession(opts),
       createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
       isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
-      createWorktreeError: (code, message) => new WorktreeError(code, message),
+      createWorktreeError: (code, message, residues) => new WorktreeError(code, message, residues),
       mapRootToWorktree,
       mapWorktreeToRoot,
       sharesWorktree,
@@ -2976,7 +2976,7 @@ export class SessionManager implements SessionPort {
   saveMessages(
     sessionId: string,
     messages: UnifiedMessage[],
-    opts?: { copyTranscriptsFrom?: string },
+    opts?: { copyTranscriptsFrom?: string; skipUsageCache?: boolean },
   ): Promise<void> {
     return this.persistenceCoordinator.saveMessages(sessionId, messages, opts);
   }

@@ -648,10 +648,12 @@ export class SessionPersistenceCoordinator {
   saveMessages(
     sessionId: string,
     messages: UnifiedMessage[],
-    opts?: { copyTranscriptsFrom?: string },
+    opts?: { copyTranscriptsFrom?: string; skipUsageCache?: boolean },
   ): Promise<void> {
     this.host.messageStore.replaceAll(sessionId, messages, opts);
-    this.host.onMessagesReplaced(sessionId, messages);
+    if (!opts?.skipUsageCache) {
+      this.host.onMessagesReplaced(sessionId, messages);
+    }
     this.dropSearchIndex(sessionId);
     return this.host.messageStore.whenIdle(sessionId);
   }

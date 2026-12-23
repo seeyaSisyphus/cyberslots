@@ -119,7 +119,11 @@ export interface SessionCoordinatorAssemblyDeps {
   notify: (opts: NotifyOptions) => void;
   createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
   isWorktreeError: (err: unknown) => err is WorktreeError;
-  createWorktreeError: (code: WorktreeError['code'], message: string) => WorktreeError;
+  createWorktreeError: (
+    code: WorktreeError['code'],
+    message: string,
+    residues?: readonly import('@shared/worktreeIsolate').WorktreeCleanupResidue[],
+  ) => WorktreeError;
   mapRootToWorktree: WorktreeHost['mapRootToWorktree'];
   mapWorktreeToRoot: WorktreeHost['mapWorktreeToRoot'];
   sharesWorktree: WorktreeHost['sharesWorktree'];
@@ -206,7 +210,11 @@ export interface SessionCoordinatorAssemblyDeps {
   authoritativeRowsFor: (sessionId: string) => ReturnType<SessionUsageLedgerCoordinator['authoritativeRowsFor']>;
   messageRevisionStamp: (sessionId: string) => string | undefined;
   getMessages: (sessionId: string) => UnifiedMessage[];
-  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
+  saveMessages: (
+    sessionId: string,
+    messages: UnifiedMessage[],
+    opts?: { copyTranscriptsFrom?: string; skipUsageCache?: boolean },
+  ) => Promise<void>;
   knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string, codexProvider?: import('../modelContextWindow').CodexProviderSessionScope) => number | undefined;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
@@ -583,6 +591,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   eventRouter = new SessionEventRouter({
     notify: deps.notify,
     uniqueWorktreeEntries: deps.uniqueWorktreeEntries,
+    effectiveWorkspaceRoots: deps.effectiveWorkspaceRoots,
     sessions: state.sessions,
     settings: deps.settings,
     messageStore: deps.messageStore,
@@ -1048,6 +1057,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
         deps.messageStore.hydrateMessagesSync(sessionId, messages, (m) => isUnfinishedSubagentCard(m)),
       saveMessages: deps.saveMessages,
       deleteMessages: (sessionId) => deps.messageStore.delete(sessionId),
+      dropUsageRowCacheEntry: (sessionId) => usageLedgerCoordinator.dropCacheEntry(sessionId),
+      removeSeedFile: (sessionId) => persistenceCoordinator.contextSeedStore.removeSeedFile(sessionId),
+      persistMetasOrThrow: deps.persistMetasOrThrow,
       usageSnapshotFor: deps.usageSnapshotFor,
       forkWindowFor: (engine, modelId, persisted, codexProviderId) => switchCoordinator.forkWindowFor(engine, modelId, persisted, codexProviderId),
       supportsRuntimeFork: (engine) => deps.supportsRuntimeFork?.(engine) ?? true,

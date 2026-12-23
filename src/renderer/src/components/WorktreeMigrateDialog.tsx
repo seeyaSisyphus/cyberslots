@@ -14,8 +14,10 @@ import { GitBranch, Info } from 'lucide-react';
 
 import {
   isWorktreeBranchNameErrorCode,
+  isWorktreeIsolateCleanlinessBlocked,
   worktreeBranchNameErrorKey,
-  worktreeIsolateIneligibleMessageKey,
+  worktreeIsolateIneligibleMessageSpec,
+  worktreeIsolateSubmitErrorSpec,
   type WorktreeIsolatePrecheck,
 } from '@shared/worktreeIsolate';
 import {
@@ -66,6 +68,8 @@ export default function WorktreeMigrateDialog({
     setBranchName,
     branchFieldError,
     submitError,
+    submitErrorKind,
+    submitResidues,
     submitting,
     canSubmit,
     submit,
@@ -148,11 +152,27 @@ export default function WorktreeMigrateDialog({
         </div>
       )}
 
-      {precheck && !precheck.eligible && (
-        <div className="mt-3 rounded-lg bg-warn/10 px-3 py-2 text-ui text-warn">
-          {t(worktreeIsolateIneligibleMessageKey(precheck.reason), { n: precheck.changedCount })}
-        </div>
-      )}
+      {precheck && !precheck.eligible && (() => {
+        const spec = worktreeIsolateIneligibleMessageSpec(precheck);
+        const canRetry = isWorktreeIsolateCleanlinessBlocked(precheck) || precheck.reason === 'busy';
+        return (
+          <div className="mt-3 flex items-center gap-2 rounded-lg bg-warn/10 px-3 py-2 text-ui text-warn">
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+              {t(spec.key, spec.params)}
+            </span>
+            {canRetry && (
+              <button
+                type="button"
+                onClick={reloadPrecheck}
+                disabled={loadingPrecheck}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-warn transition hover:bg-warn/10 disabled:opacity-50"
+              >
+                {t('retry')}
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="mt-3">
         <label htmlFor={branchInputId} className="block text-[12px] font-medium text-ink-soft">
@@ -181,34 +201,43 @@ export default function WorktreeMigrateDialog({
         )}
       </div>
 
-      {precheck && precheck.sourceDirtyCount > 0 && (
+      {precheck?.eligible && precheck.sourceDirtyCount > 0 && (
         <div className="mt-2.5 flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft">
           <Info size={13} className="shrink-0 self-center text-ink-faint" />
           <span>{t('worktreeIsolateSourceDirtyNote', { n: precheck.sourceDirtyCount })}</span>
         </div>
       )}
 
-      {(precheck?.externalChangedCount ?? 0) > 0 && (
+      {precheck?.eligible && (precheck.externalChangedCount ?? 0) > 0 && (
         <div
-          className={`${precheck && precheck.sourceDirtyCount > 0 ? 'mt-1.5' : 'mt-2.5'} flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft`}
+          className={`${precheck.sourceDirtyCount > 0 ? 'mt-1.5' : 'mt-2.5'} flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft`}
         >
           <Info size={13} className="shrink-0 self-center text-ink-faint" />
-          <span>{t('worktreeIsolateExternalChangesNote', { n: precheck!.externalChangedCount! })}</span>
+          <span>{t('worktreeIsolateExternalChangesNote', { n: precheck.externalChangedCount! })}</span>
         </div>
       )}
 
-      {precheck?.rehomeTrimsContext && (
+      {precheck?.eligible && precheck.rehomeTrimsContext && (
         <div className="mt-1.5 flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft">
           <Info size={13} className="shrink-0 self-center text-ink-faint" />
           <span>{t('worktreeIsolateTrimsContextNote')}</span>
         </div>
       )}
 
-      {submitError && (
-        <div role="alert" className="mt-3 break-words [overflow-wrap:anywhere] rounded-lg bg-err/10 px-3 py-2 text-ui text-err">
-          {t('worktreeIsolateFailed', { msg: submitError })}
-        </div>
-      )}
+      {(submitError || submitResidues.length > 0) && (() => {
+        const errSpec = submitError ? worktreeIsolateSubmitErrorSpec(submitErrorKind, submitError) : null;
+        const detail = submitError ? (errSpec ? t(errSpec.key, errSpec.params) : submitError) : null;
+        return (
+          <div role="alert" className="mt-3 break-words [overflow-wrap:anywhere] rounded-lg bg-err/10 px-3 py-2 text-ui text-err">
+            {detail && <div>{t('worktreeIsolateFailed', { msg: detail })}</div>}
+            {submitResidues.length > 0 && (
+              <div className={`${detail ? 'mt-1.5 ' : ''}text-[11.5px] leading-relaxed text-err/90`}>
+                {t('worktreeIsolateResidueHint', { items: submitResidues.join(t('punctSemicolon')) })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="mt-5 flex justify-end gap-2">
         <button

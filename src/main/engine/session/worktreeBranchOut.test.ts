@@ -21,6 +21,7 @@ import {
 import type { LiveSession } from './sessionTypes';
 import type { SessionIsolateChangeCheck } from '../changeTrackerTypes';
 import { WorktreeError } from '../../worktree/gitRunner';
+import { attachResiduesToError } from './sessionCreateTransaction';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { makeFakeEngineAdapter, makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
@@ -96,8 +97,15 @@ function makeHost(overrides?: {
     prompt: ReturnType<typeof vi.fn>;
     close: ReturnType<typeof vi.fn>;
     markPlanImplemented: ReturnType<typeof vi.fn>;
+    saveMessages: ReturnType<typeof vi.fn>;
+    deleteMessages: ReturnType<typeof vi.fn>;
+    dropUsageRowCacheEntry: ReturnType<typeof vi.fn>;
+    removeSeedFile: ReturnType<typeof vi.fn>;
     persistMetas: ReturnType<typeof vi.fn>;
+    persistMetasOrThrow: ReturnType<typeof vi.fn>;
     notifyMetasChanged: ReturnType<typeof vi.fn>;
+    notify: ReturnType<typeof vi.fn>;
+    cleanupWithReport: ReturnType<typeof vi.fn>;
   };
 } {
   const sessions = new Map<string, LiveSession>();
@@ -113,18 +121,33 @@ function makeHost(overrides?: {
   let seq = 0;
 
   const create = vi.fn(
-    async (_folders: string[], _engine: EngineId, wantedBranch?: string, opts?: { exactBranch?: boolean; pathStyle?: WorktreeBranchPathStyle }) => ({
+    async (_folders: string[], _engine: EngineId, wantedBranch?: string, opts?: { exactBranch?: boolean; pathStyle?: WorktreeBranchPathStyle; requireAllGit?: boolean; nonGitPolicy?: 'passthrough' | 'reject'; cleanlinessPolicy?: 'any' | 'require-clean-verified' }) => ({
       worktree: makeCreatedWorktree(wantedBranch || 'cs/0906-ab12', opts?.pathStyle ?? 'legacy'),
       warnings: [] as string[],
     }),
   );
   const cleanup = vi.fn(async () => undefined);
+  const cleanupWithReport = vi.fn(async () => ({ residues: [] as import('@shared/worktreeIsolate').WorktreeCleanupResidue[] }));
   const markOwnership = vi.fn(async () => undefined);
   const prompt = vi.fn(async () => ({ delivered: true as const }));
   const close = vi.fn(async () => undefined);
   const markPlanImplemented = vi.fn(async () => true);
-  const persistMetas = vi.fn();
   const notifyMetasChanged = vi.fn();
+  const persistMetas = vi.fn();
+  const persistMetasOrThrow = vi.fn(async () => {
+    notifyMetasChanged();
+  });
+  const notify = vi.fn();
+  const saveMessages = vi.fn(async (sid: string, msgs: UnifiedMessage[]) => {
+    savedMessages.set(sid, msgs);
+    msgStore.set(sid, msgs);
+  });
+  const deleteMessages = vi.fn(async (sid: string) => {
+    savedMessages.delete(sid);
+    msgStore.delete(sid);
+  });
+  const dropUsageRowCacheEntry = vi.fn();
+  const removeSeedFile = vi.fn();
 
   const host: WorktreeBranchOutHost = {
     sessions,
@@ -140,6 +163,7 @@ function makeHost(overrides?: {
       })),
       markOwnership,
       cleanup,
+      cleanupWithReport,
     },
     controlState: (s) => ({
       status: s.meta.status,
@@ -174,17 +198,13 @@ function makeHost(overrides?: {
       ...overrides?.changeCheck,
     })),
     mapRootToWorktree: (wt, root) => (wt.entries[0]?.sourceRepo === root ? wt.entries[0].path : root),
-    createWorktreeError: (code, msg) => new WorktreeError(code, msg),
+    createWorktreeError: (code, msg, residues) => new WorktreeError(code, msg, residues),
     nextId: () => `child-${++seq}`,
     getMessages: (sid) => msgStore.get(sid) ?? [],
-    saveMessages: vi.fn(async (sid, msgs) => {
-      savedMessages.set(sid, msgs);
-      msgStore.set(sid, msgs);
-    }),
-    deleteMessages: vi.fn(async (sid) => {
-      savedMessages.delete(sid);
-      msgStore.delete(sid);
-    }),
+    saveMessages,
+    deleteMessages,
+    dropUsageRowCacheEntry,
+    removeSeedFile,
     appendSystemNote: vi.fn(async (sid, note) => {
       systemNotes.push({ sessionId: sid, note });
     }),
@@ -198,7 +218,9 @@ function makeHost(overrides?: {
     inheritedBranchTitle: (m) => m.title.replace(/^[⑂⇄] /, ''),
     resolveModelContextWindow: async () => 128_000,
     persistMetas,
+    persistMetasOrThrow,
     notifyMetasChanged,
+    notify,
     prompt,
     markPlanImplemented,
     forward: (sessionId, event) => {
@@ -220,8 +242,15 @@ function makeHost(overrides?: {
       prompt,
       close,
       markPlanImplemented,
+      saveMessages,
+      deleteMessages,
+      dropUsageRowCacheEntry,
+      removeSeedFile,
       persistMetas,
+      persistMetasOrThrow,
       notifyMetasChanged,
+      notify,
+      cleanupWithReport,
     },
   };
 }
@@ -250,10 +279,7 @@ describe('evaluateWorktreeIsolateEligibility', () => {
     expect((await evaluateWorktreeIsolateEligibility(archHost, 'src-1')).reason).toBe('archived');
   });
 
-  it('rejects multi-root, unavailable shadow/ledger, has-changes, and non-git roots', async () => {
-    const multi = makeHost({ roots: [ROOT, '/repo/beta'] }).host;
-    expect((await evaluateWorktreeIsolateEligibility(multi, 'src-1')).reason).toBe('multi-root-unverifiable');
-
+  it('rejects unavailable shadow/ledger, has-changes, and non-git roots', async () => {
     const ledgerBad = makeHost({ changeCheck: { ledgerUnavailable: true } }).host;
     expect((await evaluateWorktreeIsolateEligibility(ledgerBad, 'src-1')).reason).toBe('shadow-unavailable');
 
@@ -279,6 +305,79 @@ describe('evaluateWorktreeIsolateEligibility', () => {
     const gitRes = await evaluateWorktreeIsolateEligibility(nonGit, 'src-1');
     expect(gitRes.reason).toBe('not-git');
     expect(gitRes.nonGitFolders).toEqual([ROOT]);
+  });
+
+  it('allows a multi-root workspace only when session changes and every source checkout are verified clean', async () => {
+    const roots = [ROOT, '/repo/beta'];
+    const clean = makeHost({ roots }).host;
+    const cleanRes = await evaluateWorktreeIsolateEligibility(clean, 'src-1');
+    expect(cleanRes).toMatchObject({ eligible: true, changedCount: 0, sourceDirtyCount: 0 });
+
+    const cleanPlan = makeHost({
+      roots,
+      live: makeLive(makeMeta({ status: 'awaiting', planMode: true, workspaceRoots: roots })),
+    }).host;
+    expect((await evaluateWorktreeIsolateEligibility(cleanPlan, 'src-1', { forPlan: true })).eligible).toBe(true);
+
+    const externalPlan = makeHost({
+      roots,
+      live: makeLive(makeMeta({ status: 'awaiting', planMode: true, workspaceRoots: roots })),
+      changeCheck: { changedCount: 1, changedAbsPaths: ['/ext/plan.md'] },
+      gitInfo: { inWorkspaceSessionChangedCount: 0, externalSessionChangedCount: 1 },
+    }).host;
+    expect(await evaluateWorktreeIsolateEligibility(externalPlan, 'src-1', { forPlan: true })).toMatchObject({
+      eligible: true,
+      changedCount: 0,
+      externalChangedCount: 1,
+      rootCount: 2,
+    });
+
+    const sessionDirty = makeHost({
+      roots,
+      changeCheck: { changedCount: 1, changedAbsPaths: ['/repo/beta/a.ts'] },
+      gitInfo: { inWorkspaceSessionChangedCount: 1 },
+    }).host;
+    expect(await evaluateWorktreeIsolateEligibility(sessionDirty, 'src-1')).toMatchObject({
+      eligible: false,
+      reason: 'multi-root-unverifiable',
+      multiRootBlockKind: 'session-changed',
+      rootCount: 2,
+    });
+
+    const priorRoot = makeHost({
+      roots,
+      changeCheck: { changedCount: 0, priorRootChangeRecorded: true },
+    }).host;
+    expect(await evaluateWorktreeIsolateEligibility(priorRoot, 'src-1')).toMatchObject({
+      eligible: false,
+      reason: 'multi-root-unverifiable',
+      multiRootBlockKind: 'session-changed',
+    });
+
+    const sourceDirty = makeHost({ roots, gitInfo: { sourceDirtyCount: 2 } }).host;
+    expect(await evaluateWorktreeIsolateEligibility(sourceDirty, 'src-1')).toMatchObject({
+      eligible: false,
+      reason: 'multi-root-unverifiable',
+      multiRootBlockKind: 'source-dirty',
+      sourceDirtyCount: 2,
+    });
+
+    const checkFailed = makeHost({ roots, gitInfo: { sourceDirtyCheckFailed: true } }).host;
+    expect(await evaluateWorktreeIsolateEligibility(checkFailed, 'src-1')).toMatchObject({
+      eligible: false,
+      reason: 'git-probe-failed',
+      probeFailedFolders: roots,
+    });
+
+    const probeFailed = makeHost({
+      roots,
+      gitInfo: { available: false, probeFailedFolders: ['/repo/beta'] },
+    }).host;
+    expect(await evaluateWorktreeIsolateEligibility(probeFailed, 'src-1')).toMatchObject({
+      eligible: false,
+      reason: 'git-probe-failed',
+      probeFailedFolders: ['/repo/beta'],
+    });
   });
 
   it('allows isolation when all session changedAbsPaths are committed in HEAD, and fails closed on partial commit or check error', async () => {
@@ -563,6 +662,9 @@ describe('branchSessionToWorktree', () => {
     expect(mocks.create).toHaveBeenCalledWith([ROOT], 'kimi', 'feat/isolate-me', {
       exactBranch: true,
       pathStyle: 'custom-slug',
+      requireAllGit: true,
+      nonGitPolicy: 'reject',
+      cleanlinessPolicy: 'any',
     });
     expect(custom.meta.id).toBe('child-1');
     expect(custom.meta.parentId).toBe('src-1');
@@ -577,17 +679,68 @@ describe('branchSessionToWorktree', () => {
       sessionId: 'child-1',
       engine: 'kimi',
     });
-    expect(systemNotes[0]!.note).toMatchObject({ kind: 'system', text: expect.stringContaining('⎇') });
+    const childMsgs = host.getMessages('child-1');
+    expect(childMsgs.at(-1)).toMatchObject({ kind: 'system', text: expect.stringContaining('⎇') });
+    expect(custom.meta.forkSeedCount).toBe(childMsgs.length - 1);
+    expect(systemNotes).toHaveLength(0);
     // 源会话仍保留原地（未被改为 worktree 或 closed）。
     expect(host.sessions.get('src-1')?.meta.worktree).toBeUndefined();
 
     const auto = await branchSessionToWorktree(host, { sessionId: 'src-1', branchName: '   ' });
-    expect(mocks.create).toHaveBeenLastCalledWith([ROOT], 'kimi', undefined, { pathStyle: 'legacy' });
+    expect(mocks.create).toHaveBeenLastCalledWith([ROOT], 'kimi', undefined, {
+      pathStyle: 'legacy',
+      requireAllGit: true,
+      nonGitPolicy: 'reject',
+      cleanlinessPolicy: 'any',
+    });
     expect(auto.meta.worktree?.branch).toBe('cs/0906-ab12');
   });
 
+  it.each([undefined, []])('creates every root and preserves the mapped workspace when legacy workspaceRoots=%s', async (workspaceRoots) => {
+    const beta = '/repo/beta';
+    const betaWt = '/tmp/worktrees/hash/beta-task';
+    const roots = [ROOT, beta];
+    const { host, mocks } = makeHost({
+      live: makeLive(makeMeta({ workspaceRoots })),
+      roots,
+    });
+    const worktree: SessionWorktree = {
+      branch: 'cs/0906-ab12',
+      entries: [
+        ...makeCreatedWorktree().entries,
+        {
+          sourceRepo: beta,
+          repoRoot: beta,
+          branch: 'cs/0906-ab12',
+          path: betaWt,
+          managed: true,
+          baseCommit: 'deadbeef',
+          baseBranch: 'main',
+        },
+      ],
+    };
+    mocks.create.mockResolvedValueOnce({ worktree, warnings: [] });
+    host.mapRootToWorktree = (wt, root) => wt.entries.find((entry) => entry.sourceRepo === root)?.path ?? root;
+
+    const res = await branchSessionToWorktree(host, { sessionId: 'src-1' });
+
+    expect(mocks.create).toHaveBeenCalledWith(roots, 'codex', undefined, {
+      pathStyle: 'legacy',
+      requireAllGit: true,
+      nonGitPolicy: 'reject',
+      cleanlinessPolicy: 'require-clean-verified',
+    });
+    expect(res.meta.cwd).toBe(WT_PATH);
+    expect(res.meta.workspaceRoots).toEqual([WT_PATH, betaWt]);
+    expect(res.meta.worktree?.entries).toHaveLength(2);
+    expect(res.meta.contextSeed).toContain(beta);
+    expect(res.meta.contextSeed).toContain(betaWt);
+    expect(host.sessions.get('src-1')?.meta.workspaceRoots).toBe(workspaceRoots);
+    expect(host.sessions.get('src-1')?.meta.worktree).toBeUndefined();
+  });
+
   it('appends non-blocking externalChangedCount note to child system message without polluting warnings', async () => {
-    const { host, systemNotes } = makeHost({
+    const { host, savedMessages } = makeHost({
       changeCheck: { changedCount: 2, changedAbsPaths: ['/ext/plan-1.md', '/ext/plan-2.md'] },
       gitInfo: {
         available: true,
@@ -600,7 +753,7 @@ describe('branchSessionToWorktree', () => {
     });
     const res = await branchSessionToWorktree(host, { sessionId: 'src-1' });
     expect(res.warnings).toEqual([]);
-    expect(systemNotes[0]!.note).toMatchObject({
+    expect(savedMessages.get('child-1')?.at(-1)).toMatchObject({
       kind: 'system',
       text: expect.stringContaining('本会话另有 2 个工作区外文件改动，不受隔离区影响。'),
     });
@@ -688,20 +841,111 @@ describe('branchSessionToWorktree', () => {
     expect(emptyCodex.host.ensureRuntime).not.toHaveBeenCalled();
   });
 
-  it('rolls back worktree, child meta, and saved messages if saveMessages/appendSystemNote fails (P1-4)', async () => {
-    const { host, mocks } = makeHost();
-    host.appendSystemNote = vi.fn(async () => {
-      throw new Error('disk full');
-    });
+  it('rolls back worktree, child meta, cache, seed file, and saved messages if saveMessages or persistMetasOrThrow fails (ADR-5)', async () => {
+    const saveFail = makeHost();
+    saveFail.mocks.saveMessages.mockRejectedValueOnce(new Error('disk full'));
 
-    await expect(branchSessionToWorktree(host, { sessionId: 'src-1' })).rejects.toThrow('disk full');
-    expect(mocks.cleanup).toHaveBeenCalledTimes(1);
+    await expect(branchSessionToWorktree(saveFail.host, { sessionId: 'src-1' })).rejects.toThrow('disk full');
+    expect(saveFail.mocks.cleanupWithReport).toHaveBeenCalledTimes(1);
+    expect(saveFail.host.sessions.has('child-1')).toBe(false);
+    expect(saveFail.mocks.deleteMessages).toHaveBeenCalledWith('child-1');
+    expect(saveFail.mocks.dropUsageRowCacheEntry).toHaveBeenCalledWith('child-1');
+    expect(saveFail.mocks.persistMetasOrThrow).not.toHaveBeenCalled();
+
+    // persistMetasOrThrow 首次提交失败 + 回滚产生残留 → 全产物撤回 + 包 WorktreeError 带 residues + 桌面通知。
+    const metaFail = makeHost();
+    const residue = {
+      repoRoot: ROOT,
+      path: WT_PATH,
+      branch: 'cs/0906-ab12',
+      stage: 'remove-checkout' as const,
+      error: 'EBUSY',
+    };
+    metaFail.mocks.cleanupWithReport.mockResolvedValueOnce({ residues: [residue] });
+    metaFail.mocks.persistMetasOrThrow
+      .mockRejectedValueOnce(new Error('ENOSPC'))
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      implementPlanInWorktree(metaFail.host, { sessionId: 'src-1' }),
+    ).rejects.toThrow(/WORKTREE_CREATE_FAILED: ENOSPC[\s\S]*\[WORKTREE_RESIDUES\]/);
+    expect(metaFail.host.sessions.has('child-1')).toBe(false);
+    expect(metaFail.mocks.dropUsageRowCacheEntry).toHaveBeenCalledWith('child-1');
+    expect(metaFail.mocks.removeSeedFile).toHaveBeenCalledWith('child-1');
+    expect(metaFail.mocks.deleteMessages).toHaveBeenCalledWith('child-1');
+    expect(metaFail.mocks.persistMetasOrThrow).toHaveBeenCalledTimes(2);
+    expect(metaFail.mocks.notify).toHaveBeenCalledTimes(1);
+    expect(metaFail.mocks.prompt).not.toHaveBeenCalled();
+    expect(metaFail.mocks.close).not.toHaveBeenCalled();
+    expect(metaFail.forwarded).toHaveLength(0);
+  });
+
+  it('rejects with WORKTREE_WORKSPACE_CHANGED and cleans checkout when workspace drifts during handover', async () => {
+    const { host, mocks } = makeHost({
+      roots: [ROOT, '/repo/beta'],
+      live: makeLive(makeMeta({ workspaceRoots: [ROOT, '/repo/beta'] })),
+    });
+    const betaWt = '/tmp/worktrees/hash/beta-task';
+    const wt: SessionWorktree = {
+      branch: 'cs/0906-ab12',
+      entries: [
+        ...makeCreatedWorktree().entries,
+        {
+          sourceRepo: '/repo/beta',
+          repoRoot: '/repo/beta',
+          branch: 'cs/0906-ab12',
+          path: betaWt,
+          managed: true,
+          baseCommit: 'deadbeef',
+          baseBranch: 'main',
+        },
+      ],
+    };
+    mocks.create.mockResolvedValueOnce({ worktree: wt, warnings: [] });
+    host.mapRootToWorktree = (w, root) => w.entries.find((e) => e.sourceRepo === root)?.path ?? root;
+    let drift = false;
+    host.effectiveWorkspaceRoots = () => (drift ? [ROOT, '/repo/gamma'] : [ROOT, '/repo/beta']);
+    host.forkWindowFor = async () => {
+      drift = true;
+      return 128_000;
+    };
+
+    await expect(branchSessionToWorktree(host, { sessionId: 'src-1' })).rejects.toThrow(/WORKTREE_WORKSPACE_CHANGED/);
+    expect(mocks.cleanupWithReport).toHaveBeenCalledTimes(1);
     expect(host.sessions.has('child-1')).toBe(false);
-    expect(host.deleteMessages).toHaveBeenCalledWith('child-1');
   });
 });
 
 describe('implementPlanInWorktree', () => {
+  it('rejects a partial passthrough mapping, cleans created checkouts, and never dispatches the plan prompt', async () => {
+    const roots = [ROOT, '/repo/beta'];
+    const { host, mocks } = makeHost({
+      roots,
+      live: makeLive(makeMeta({ status: 'awaiting', planMode: true, workspaceRoots: roots })),
+    });
+
+    await expect(implementPlanInWorktree(host, { sessionId: 'src-1' })).rejects.toThrow(/WORKTREE_NOT_GIT/);
+    expect(mocks.cleanupWithReport).toHaveBeenCalledTimes(1);
+    expect(mocks.prompt).not.toHaveBeenCalled();
+    expect(mocks.close).not.toHaveBeenCalled();
+    expect(host.sessions.has('child-1')).toBe(false);
+  });
+
+  it('rejects an active cwd outside workspace roots during precheck without creating any worktree', async () => {
+    const { host, mocks } = makeHost({
+      roots: [ROOT],
+      live: makeLive(
+        makeMeta({ cwd: '/repo/active-outside-roots', workspaceRoots: [ROOT], status: 'awaiting', planMode: true }),
+      ),
+    });
+
+    await expect(implementPlanInWorktree(host, { sessionId: 'src-1' })).rejects.toThrow(/WORKTREE_INELIGIBLE: not-eligible/);
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.prompt).not.toHaveBeenCalled();
+    expect(mocks.close).not.toHaveBeenCalled();
+    expect(host.sessions.has('child-1')).toBe(false);
+  });
+
   it('dispatches prompt with userMessageId, folds permission.resolved + planExitRequestId locally without answerPermission, marks plan best-effort, and closes source (P1-1, P1-5, P1-6)', async () => {
     const answerPermission = vi.fn();
     const { host, forwarded, mocks } = makeHost({
@@ -850,5 +1094,32 @@ describe('implementPlanInWorktree', () => {
     expect(mocks.markPlanImplemented).not.toHaveBeenCalled();
     expect(forwarded).toHaveLength(0);
     expect(mocks.close).not.toHaveBeenCalled();
+  });
+
+  it('R1 Minor #1: attachResiduesToError strips existing [WORKTREE_RESIDUES] block and deduplicates merged residues', () => {
+    const r1 = {
+      repoRoot: '/repo-a',
+      path: '/wt/a',
+      branch: 'feat/x',
+      stage: 'remove-checkout' as const,
+      error: 'EBUSY',
+    };
+    const r2 = {
+      repoRoot: '/repo-b',
+      path: '/wt/b',
+      branch: 'feat/x',
+      stage: 'delete-branch' as const,
+      error: 'EPERM',
+    };
+    const prev = new WorktreeError('SOURCE_DIRTY', '/repo-b (1)', [r1]);
+    const merged = attachResiduesToError(
+      prev,
+      [r1, r2],
+      (code, msg, res) => new WorktreeError(code, msg, res),
+    ) as WorktreeError;
+
+    expect(merged.message.split('[WORKTREE_RESIDUES]')).toHaveLength(2);
+    expect(merged.message).toContain('WORKTREE_SOURCE_DIRTY: /repo-b (1)');
+    expect(merged.residues).toEqual([r1, r2]);
   });
 });

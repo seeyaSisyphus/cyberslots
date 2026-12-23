@@ -19,6 +19,7 @@ import {
   withWorkspaceFacts,
   workspaceChangeNote,
   workspaceFactsText,
+  worktreeIsolateNote,
   worktreeMigrateNote,
 } from './workspaceFacts';
 
@@ -247,6 +248,33 @@ describe('worktreeMigrateNote', () => {
     expect(note).toContain('分支 wt-1');
     expect(note).toContain('/w/a');
     expect(note).not.toContain('当前根目录列表');
+  });
+});
+
+describe('worktreeIsolateNote', () => {
+  it('单根保持原文；多根明确列出全部源目录与隔离目录，禁止只约束 active cwd', () => {
+    const single = worktreeIsolateNote('wt-1', '/wt/a', ['/src/a'], ['/wt/a']);
+    expect(single).toContain('源目录路径（/src/a）');
+    expect(single).toContain('当前隔离目录 /wt/a');
+
+    const multi = worktreeIsolateNote(
+      'wt-1',
+      '/wt/a',
+      ['/src/a', '/src/b'],
+      ['/wt/a', '/wt/b'],
+    );
+    expect(multi).toContain('本会话全部隔离根目录');
+    expect(multi).toContain('- /wt/a\n- /wt/b');
+    expect(multi).toContain('- /src/a\n- /src/b');
+    expect(multi).toContain('必须落在上述隔离根目录内');
+    expect(multi).not.toContain('必须落在当前隔离目录 /wt/a 内');
+
+    const english = inLang('en', () =>
+      worktreeIsolateNote('wt-1', '/wt/a', ['/src/a', '/src/b'], ['/wt/a', '/wt/b']),
+    );
+    expect(english).toContain('All isolated workspace roots');
+    expect(english).toContain('- /wt/a\n- /wt/b');
+    expect(english).not.toMatch(/[\u3400-\u9fff]/);
   });
 });
 
