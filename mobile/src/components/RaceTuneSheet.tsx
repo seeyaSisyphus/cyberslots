@@ -100,7 +100,8 @@ export default function RaceTuneSheet({
   const reopenRace = useRemoteStore((s) => s.reopenRace);
   const setRacePreJudgeMode = useRemoteStore((s) => s.setRacePreJudgeMode);
   const showToast = useRemoteStore((s) => s.showToast);
-  const engineDefaults = useRemoteStore((s) => s.settings?.engineDefaults);
+  const settings = useRemoteStore((s) => s.settings);
+  const engineDefaults = settings?.engineDefaults;
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -180,17 +181,21 @@ export default function RaceTuneSheet({
     setDesignateComment('');
     setSaving(false);
     setLoading(true);
+    let cancelled = false;
     // 引擎列表/模型目录收口后再展示表单，避免选项闪动（同 RaceFireSheet）。
     void Promise.allSettled([
       client
         .call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
-        .then((list) => setEngines(Array.isArray(list) ? list : []))
+        .then((list) => {
+          if (!cancelled) setEngines(Array.isArray(list) ? list : []);
+        })
         .catch(() => undefined),
-      client
-        .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
-        .then((cat) => setCatalog(cat ?? {}))
-        .catch(() => undefined),
-    ]).finally(() => setLoading(false));
+    ]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, race.id, race.stage, focusRole, overall, initialReopenRounds]);
 

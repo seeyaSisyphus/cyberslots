@@ -285,14 +285,20 @@ export default function RaceFireSheet({
     setDefaultsApplied(Boolean(cloneSource || raceDefaults));
     setLoading(true);
     // 等 defaults / 引擎列表 / 模型目录全部收口后再展示表单，避免选项闪动。
+    let cancelled = false;
     void Promise.allSettled([
       refreshRaceDefaults(),
-      client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then((list) => setEngines(Array.isArray(list) ? list : [])).catch(() => undefined),
-      client
-        .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
-        .then((cat) => setCatalog(cat ?? {}))
+      client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
+        .then((list) => {
+          if (!cancelled) setEngines(Array.isArray(list) ? list : []);
+        })
         .catch(() => undefined),
-    ]).finally(() => setLoading(false));
+    ]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [open, sessionId, cloneSource]);
 
   const visibleRoles = useMemo(() => ROLE_ORDER.filter((role) => role !== 'racerC' || racerC), [racerC]);

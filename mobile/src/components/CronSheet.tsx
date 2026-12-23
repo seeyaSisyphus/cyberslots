@@ -117,12 +117,14 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const { catalog, loading: catalogLoading, error: catalogFailed } = useEngineSettingsCatalogState(open);
   const [workspacesRpc, setWorkspacesRpc] = useState<RemoteWorkspaceEntry[]>([]);
-  const settingsWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
+  const settings = useRemoteStore((s) => s.settings);
+  const settingsWorkspaces = settings?.workspaces;
   const workspaces = Array.isArray(settingsWorkspaces) ? settingsWorkspaces : workspacesRpc;
   const [confirm, setConfirm] = useState<{ kind: 'run' | 'delete'; task: RemoteCronTask } | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
     setError('');
     setLoaded(false);
@@ -133,48 +135,27 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     }
     void client
       .call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
-      .then((list) => setEngines(Array.isArray(list) ? list : []))
+      .then((list) => {
+        if (!cancelled) setEngines(Array.isArray(list) ? list : []);
+      })
       .catch(() => undefined);
     void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
-      .then((list) => setWorkspacesRpc(Array.isArray(list) ? list : []))
+      .then((list) => {
+        if (!cancelled) setWorkspacesRpc(Array.isArray(list) ? list : []);
+      })
       .catch(() => undefined);
-    void refreshAll('cron-sheet').finally(() => setLoaded(true));
+    void refreshAll('cron-sheet').finally(() => {
+      if (!cancelled) setLoaded(true);
+    });
     // 多目标运行台账：进入面板即拉全量（后续 cron.runsUpdated 推送全量对账）。
     void refreshCronRuns();
-    // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, sessionId, initialCreate]);
-
-  // 引擎目录：独立 effect（重试触发重拉）。**首次不带 refresh、仅重试带** ——
-  // refresh 会绕开桌面聚合缓存；首次也带就等于永不命中该缓存（重写照走，纯浪费）。
-  // 意图经 ref 读后即清，保证「重试」只影响它那一次请求。
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    const wantRefresh = catalogRefreshRef.current;
-    catalogRefreshRef.current = false;
-    setCatalogLoading(true);
-    setCatalogFailed(false);
-    client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', wantRefresh ? { refresh: true } : { force: false })
-      .then((cat) => {
-        if (!cancelled) setCatalog(cat ?? {});
-      })
-      .catch(() => {
-        // 静默降级会让模型下拉只剩「跟随默认」、思考深度整行说「该模型不支持」，
-        // 用户只会看到「改了没反应」→ 失败必须可见且可重试。
-        if (!cancelled) setCatalogFailed(true);
-      })
-      .finally(() => {
-        if (!cancelled) setCatalogLoading(false);
-      });
     return () => {
       cancelled = true;
     };
-    // open 跳变时初始化一次；nonce 变化（重试）时重拉。
+    // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, catalogNonce]);
+  }, [open, sessionId, initialCreate]);
 
   const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
   const scoped = !!sessionId;
