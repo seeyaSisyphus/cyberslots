@@ -249,7 +249,7 @@ describe('codexProviders config parser & discovery', () => {
       activeProvider: 'custom',
       model: 'top-model',
       catalogModels: [{ slug: 'top-model' }],
-      providers: [{ id: 'custom', profileModel: 'profile-model', profileModels: ['profile-model'], profileCatalogRef: 'profile.json', hasKey: true, ready: true, wireApi: 'responses' }],
+      providers: [{ id: 'custom', baseUrl: 'https://custom.example/v1', profileModel: 'profile-model', profileModels: ['profile-model'], profileCatalogRef: 'profile.json', hasKey: true, ready: true, wireApi: 'responses' }],
     }, [partial]);
     expect(merged.find((item) => item.providerId === 'custom')).toMatchObject({
       source: 'endpoint',

@@ -17,6 +17,18 @@ vi.mock('electron', () => ({
   app: { getPath: () => userData },
 }));
 
+const pathIndexProbe = vi.hoisted(() => ({ count: 0 }));
+vi.mock('./changeTrackerHistorical', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./changeTrackerHistorical')>();
+  return {
+    ...actual,
+    buildPathIndex: (...args: Parameters<typeof actual.buildPathIndex>): ReturnType<typeof actual.buildPathIndex> => {
+      pathIndexProbe.count += 1;
+      return actual.buildPathIndex(...args);
+    },
+  };
+});
+
 import type { EngineEvent, EngineId } from '@shared/types';
 import { ChangeTracker, diagnoseSessionBaseline } from './changeTracker';
 import { editReceiptsFor, trackToolUpsertAttribution } from './fileMutationRisk';
@@ -839,8 +851,7 @@ describe('ChangeTracker 台账路径索引', () => {
   // 假绿用例**；防退化的真实保障由下面的规模用例（`list()` 复杂度）与
   // `revertIndex` 快照的实现注释共同承担。
 
-  // 覆盖率插桩会把纯 CPU 的规模用例放大约 5–10 倍（CI coverage lane 实测 >180s 超时）；
-  // 该用例是墙钟性能锚点，只在无插桩的 test lane 运行，coverage lane 用环境变量跳过。
+  // 该用例是大规模索引结构锚点，只在无插桩的 test lane 运行，coverage lane 用环境变量跳过。
   it.skipIf(process.env.CS_SKIP_PERF_TESTS === '1')('大规模台账下 list() 不退化为 O(文件数 × 台账规模)', async () => {
     // 真机实测规模量级：单台账 5,896 文件 / 全部台账 touched 合计 ~14k。
     // 造数据的 I/O 与被测逻辑无关（那 36M 次比较才是），故只落盘 owner 的文件、
@@ -858,21 +869,15 @@ describe('ChangeTracker 台账路径索引', () => {
       for (let i = 0; i < 1500; i++) big.noteEdit(`bulk-other-${k}`, join(root, `other-${k}-${i}.txt`), root);
     }
 
-    const t0 = Date.now();
+    pathIndexProbe.count = 0;
     const entries = await big.list('bulk-owner', root);
-    const ms = Date.now() - t0;
     expect(entries.length).toBe(3000);
-    // 三组实测（同一台机器，2026-09-29）：
-    //   · 退化实现（旧版逐文件重建索引，O(文件数 × 台账规模)）= 179,950ms（反例自检）
-    //   · 健康实现 + 隔离运行 = 26,400ms
-    //   · 健康实现 + 全量满载（~650 文件并发）= 58,470ms
-    // 阈值取 120,000：离退化基线仍有 1.5 倍余量（退化必红），离健康最坏值有 2 倍余量
-    // （不再把「机器忙」误判成「算法退化」）。原值 5000 在满载下必假红。
-    // ⚠️ 已知妥协：这是墙钟绝对阈值，跨机器性能差异仍需人工判断。若日后还要更稳，
-    //    应改为**比值断言**（同一实现跑 N 与 2N，O(n) 增长 ~2x / O(n²) 增长 ~4x），
-    //    那样与机器无关；本轮未做，避免把用例规模再翻倍。
-    expect(ms).toBeLessThan(120000);
-  }, 180000);
+    // 判据与机器速度无关：一次清单调用只建一次索引，索引未脏时重复查询不得重建。
+    // 在 turnsFor 强制逐文件置脏可制造 O(文件数 × 台账规模) 退化，此断言必须随之变红。
+    expect(pathIndexProbe.count).toBe(1);
+    await big.list('bulk-owner', root);
+    expect(pathIndexProbe.count).toBe(1);
+  }, 300000);
 });
 
 /**

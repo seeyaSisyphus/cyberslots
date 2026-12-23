@@ -10,11 +10,12 @@ import { FakeDshCatalogService, FakeDshHost, FakeOpencodeHost } from '../../../t
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import type { CodexProviderCatalog } from '@shared/codexProvider';
 
 const mocks = vi.hoisted(() => ({
   readKimiConfigAsync: vi.fn(),
   readCodexConfigAsync: vi.fn(),
-  cachedCodexProviderCatalogs: vi.fn(() => []),
+  cachedCodexProviderCatalogs: vi.fn((): CodexProviderCatalog[] => []),
   fetchOmpCatalogCached: vi.fn(),
   getPiCatalog: vi.fn(),
   readClaudeAliasModelMap: vi.fn(),
@@ -302,15 +303,23 @@ describe('Codex effective provider and profile catalogs', () => {
   it('falls back to active only for a missing single provider and never borrows profile-global windows', async () => {
     expect(codexEffectiveProviderForSession({
       activeProvider: 'openai',
+      home: '/tmp/codex-test',
+      configPath: '/tmp/codex-test/config.toml',
+      exists: true,
+      authMode: 'none',
       providers: [],
-    } as CodexConfigSnapshot, 'deleted')).toBe('openai');
+    }, 'deleted')).toBe('openai');
     expect(codexEffectiveProviderForSession({
       activeProvider: 'openai',
+      home: '/tmp/codex-test',
+      configPath: '/tmp/codex-test/config.toml',
+      exists: true,
+      authMode: 'none',
       providers: [
-        { id: 'one', hasKey: true, ready: true, wireApi: 'responses' },
-        { id: 'two', hasKey: true, ready: true, wireApi: 'responses' },
+        { id: 'one', baseUrl: '', hasKey: true, ready: true, wireApi: 'responses' },
+        { id: 'two', baseUrl: '', hasKey: true, ready: true, wireApi: 'responses' },
       ],
-    } as CodexConfigSnapshot, 'deleted')).toBe('deleted');
+    }, 'deleted')).toBe('deleted');
 
     mocks.cachedCodexProviderCatalogs.mockReturnValue([]);
     mocks.readCodexConfigAsync.mockResolvedValue({
@@ -333,7 +342,7 @@ describe('Codex effective provider and profile catalogs', () => {
 
 
 import { codexProviderScopeMatches } from './modelContextWindow';
-import type { CodexConfigSnapshot, SessionMeta } from '@shared/types';
+import type { SessionMeta } from '@shared/types';
 
 describe('codexProviderScopeMatches', () => {
   const meta = (pin?: string): SessionMeta => ({ engine: 'codex', codexProviderId: pin } as SessionMeta);
