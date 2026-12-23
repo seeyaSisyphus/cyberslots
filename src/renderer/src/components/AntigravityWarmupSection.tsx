@@ -55,6 +55,7 @@ export interface AntigravityWarmupSectionProps {
 export function AntigravityWarmupSection({
   pool,
   activeModels,
+  activeCatalogLoading = false,
   hiddenSlugs = [],
 }: AntigravityWarmupSectionProps): JSX.Element {
   const t = useT();
@@ -352,6 +353,7 @@ export function AntigravityWarmupSection({
                         <div className="min-w-0 flex-1">
                           <Select
                             aria-label={`${label} · ${t('antigravityWarmupModel')}`}
+                            disabled={activeCatalogLoading}
                             value={currentModelId}
                             items={modelItems}
                             searchPlaceholder={t('ocSearchModel')}
@@ -392,7 +394,7 @@ export function AntigravityWarmupSection({
                     />
                   </div>
 
-                  {chCfg.enabled && bucketModels.length === 0 && (
+                  {chCfg.enabled && !activeCatalogLoading && bucketModels.length === 0 && (
                     <div className="mt-1.5 text-[10px] leading-4 text-ink-faint sm:pl-[124px]">
                       {t('antigravityWarmupNoBucketModels')}
                     </div>
