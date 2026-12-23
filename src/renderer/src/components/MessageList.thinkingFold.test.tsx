@@ -549,6 +549,37 @@ describe('activity tail hold', () => {
     expect(viewport()?.style.height).toBe('60px');
   });
 
+  it('已展开思考滚出三行活动窗后仍显示标题并可折叠（issue #46）', async () => {
+    const oldThought = thinking('th-revealed', 1, false, 'REVEALED REASONING BODY', 1100);
+    const initial: UnifiedMessage[] = [user('u1', 1), oldThought, readTool('t0', 1, 'in_progress', 1200)];
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+
+    await act(async () => {
+      root.render(
+        <MessageList
+          sessionId="s1"
+          messages={[
+            user('u1', 1),
+            oldThought,
+            readTool('t0', 1, 'completed', 1200),
+            readTool('t1', 1, 'completed', 1300),
+            readTool('t2', 1, 'completed', 1400),
+            readTool('t3', 1, 'in_progress', 1500),
+          ]}
+        />,
+      );
+    });
+    expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+
+    // 能红：revealed 只渲染正文时，这里找不到 Thought 标题按钮，正文永远无法折叠。
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    expect(container.textContent).not.toContain('REVEALED REASONING BODY');
+  });
+
   it('独立思考：流式单行预览 → 点击展开正文 → 流式结束不收起用户阅读现场', async () => {
     const live = thinking('th-solo', 1, true, '**排查思路**\n正文细节', 2000);
     const { container, root } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), live]} />);
