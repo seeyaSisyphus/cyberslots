@@ -427,7 +427,10 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
   const subagentScope = subagentCapability(engine)?.scope;
   const applyPending = useChatStore((s) => s.subagentApply[engine] ?? 0);
   const setModel = (slug: string, model: string): void => {
-    const nextRows = rows.map((r) => (r.slug === slug ? { ...r, model } : r)).filter((r) => r.model !== 'inherit');
+    const builtinSlugs = new Set((BUILTIN_SUBAGENT_ROLES[engine] ?? []).map((r) => r.slug));
+    const nextRows = rows
+      .map((r) => (r.slug === slug ? { ...r, model } : r))
+      .filter((r) => !builtinSlugs.has(r.slug) || r.model !== 'inherit');
     // 同上：只提交被改引擎 —— 整表回写会把手机端/另一窗口刚改的其它引擎角色回滚。
     void saveSettings({ subagentRoles: { [engine]: nextRows } });
   };
@@ -541,7 +544,7 @@ function SubagentRoleEditor({ open, role, isNew, roles, engine, hidden, onClose,
       /* slug 可编辑：交给主进程消毒并不好，这里显式阻止改名以保持会话覆盖可追踪 */
       return setError(t('subagentRoleSlugRenameBlocked'));
     }
-    if (roles.some((r) => r.slug === roleNext.slug && r !== role)) return setError(t('subagentRoleDuplicate'));
+    if (roles.some((r) => r.slug === roleNext.slug && (isNew || r.slug !== role.slug))) return setError(t('subagentRoleDuplicate'));
     if (!roleNext.displayName || !roleNext.description || !roleNext.prompt.trim()) return setError(t('subagentRoleRequired'));
     if (!isValidSubagentModel(engine, roleNext.model)) return setError(t('subagentRoleModelError'));
     onSave(roleNext);
