@@ -1409,4 +1409,38 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     expect(ledger.touched.has(childFile)).toBe(true);
     expect(ledger.touched.size).toBe(1);
   }, 60_000);
+
+  it('同会话并发 changesList 单飞共享计算，结束后重新读取', async () => {
+    const repo = makeTempDir('cs-coord-changes-single-flight-');
+    const tracker = new ChangeTracker();
+    const sid = 'sess-changes-single-flight';
+    const meta = {
+      id: sid,
+      title: 'changes',
+      cwd: repo,
+      chatMode: 'work',
+      engine: 'codex',
+      status: 'running',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as SessionMeta;
+    let releaseFirst!: (entries: Awaited<ReturnType<ChangeTracker['listMerged']>>) => void;
+    const listMerged = vi.spyOn(tracker, 'listMerged').mockImplementation(async () => []);
+    listMerged.mockImplementationOnce(() => new Promise((resolve) => { releaseFirst = resolve; }));
+    const coord = new SessionLifecycleOpsCoordinator(makeLifecycleHost({ meta, changes: tracker }));
+
+    const first = coord.changesList(sid);
+    const second = coord.changesList(sid);
+    releaseFirst([]);
+    await Promise.all([first, second]);
+    expect(listMerged).toHaveBeenCalledTimes(1);
+
+    await coord.changesList(sid);
+    expect(listMerged).toHaveBeenCalledTimes(2);
+
+    listMerged.mockImplementationOnce(() => Promise.reject(new Error('read failed')));
+    await expect(coord.changesList(sid)).rejects.toThrow('read failed');
+    await coord.changesList(sid);
+    expect(listMerged).toHaveBeenCalledTimes(4);
+  }, 60_000);
 });

@@ -238,6 +238,7 @@ export interface LifecycleOpsHost {
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
 export class SessionLifecycleOpsCoordinator {
+  private readonly changesListFlights = new Map<string, Promise<SessionChangeEntry[]>>();
   /** 空闲会话首次历史补账单飞表：防并发 changesList 重入同一会话恢复。 */
   private readonly recoveringChangeSessions = new Map<string, Promise<boolean>>();
   /** 在途期间新到来的补账请求（旧任务退场后串行补跑一轮，杜绝旧代挂起时丢弃新代恢复）。 */
@@ -725,6 +726,20 @@ export class SessionLifecycleOpsCoordinator {
   async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
+    const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
+    const existing = this.changesListFlights.get(flightKey);
+    if (existing) return existing;
+    const flight = this.computeChangesList(s);
+    this.changesListFlights.set(flightKey, flight);
+    try {
+      return await flight;
+    } finally {
+      if (this.changesListFlights.get(flightKey) === flight) this.changesListFlights.delete(flightKey);
+    }
+  }
+
+  private async computeChangesList(s: LiveSession): Promise<SessionChangeEntry[]> {
+    const sessionId = s.meta.id;
     this.host.changeRollup?.autoLinkAll();
     if (s.meta.status === 'idle') {
       // 历史补账改为后台异步推进，绝不阻塞 changesList 首次返回（补账落账后经 onChangesVisible 通知刷新）。
