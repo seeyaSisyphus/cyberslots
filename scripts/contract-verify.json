@@ -6370,6 +6370,24 @@
         "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
         "mobile/src/pages/session/useWorktreeIsolateAction.ts"
       ]
+    },
+    "876": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/compactionHistory.test.ts",
+        "src/main/engine/session/sessionCoordinators.unit.test.ts",
+        "src/main/engine/session/worktreeBranchOut.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/shared/engines/manifest.ts",
+        "src/main/engine/plugins/omp.plugin.ts",
+        "src/main/engine/historySeed.ts",
+        "src/main/engine/compactionHistory.ts",
+        "src/main/engine/compactionReaders.ts",
+        "src/main/engine/session/sessionSeedShrink.ts",
+        "src/main/engine/session/sessionForkHelpers.ts"
+      ]
     }
   }
 }
