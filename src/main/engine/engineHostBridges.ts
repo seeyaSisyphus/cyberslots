@@ -28,7 +28,7 @@ export interface SessionRegistryOps {
   supportsAgentPreset: (engine: EngineId) => boolean;
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   hasNativeAccountRecovery: (engine: EngineId) => boolean;
-  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
   listEngineIds: () => EngineId[];
@@ -62,8 +62,8 @@ export function createSessionRegistryOps(getHosts: () => EngineHostRefs): Sessio
       );
     },
     hasNativeAccountRecovery: (engine) => ENGINE_REGISTRY[engine]?.hasNativeAccountRecovery === true,
-    isMissingResumeTarget: (engine, engineSessionId) =>
-      ENGINE_REGISTRY[engine]?.isMissingResumeTarget?.(engineSessionId) === true,
+    isMissingResumeTarget: (engine, engineSessionId, cwd) =>
+      ENGINE_REGISTRY[engine]?.isMissingResumeTarget?.(engineSessionId, cwd) === true,
     matchesLiveSessionRef: (engine, cwd, priorId, newId) =>
       Boolean(ENGINE_REGISTRY[engine]?.matchesLiveSessionRef?.(cwd, priorId, newId)),
     supportsModelNotFoundHeal: (engine) => ENGINE_REGISTRY[engine]?.supportsModelNotFoundHeal === true,
