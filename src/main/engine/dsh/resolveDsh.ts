@@ -11,7 +11,17 @@
  *      由闸口按真值拒绝），spawn 前过
  *      assertDshNodeRuntime 版本闸口；cwd 钉在 sourceDir 让 tsx 依赖解析命中
  *      源码树的 node_modules）；
- *   3. PATH 上的 `dsh`（真实入口 / 安全 shim 解包；找不到才保留 shell 兼容兜底）。
+ *   3. PATH 上的 `dsh`（真实入口 / 安全 shim 解包；若命中 Windows 桌面版官方
+ *      `dsh.cmd` 先暂存并继续扫 PATH，避免遮蔽后序独立 CLI）；
+ *   4. Windows 用户级 npm 全局 `%APPDATA%\npm\dsh.cmd`（独立 CLI 优先，即使
+ *      Electron 未继承 npm 目录的 PATH）；
+ *   5. Windows DeepSeek Harness 桌面端内置 CLI 兜底
+ *      （`%LOCALAPPDATA%\Programs`、`%ProgramFiles%`、`%ProgramFiles(x86)%` 下的
+ *      `DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`；严格核验官方 5 行
+ *      shim 模板及 companion 文件存在性后，直接以 `DeepSeek Harness.exe
+ *      --expose-internals <app.asar>\...\cli.js` + `ELECTRON_RUN_AS_NODE=1` +
+ *      `shell: false` 启动，不经 `cmd.exe`；升级链路标记 `bundled` 跳过）；
+ *   6. 兜底裸 `dsh`（`shell: true`）。
  *
  * 只读既有会话与凭据；**仅为跨引擎交接写入本会话自己的新会话文件**
  * （`src/main/engine/codec/dshCodec` 合成的 `<sessions>/<projectKey>/<id>/session.v3.jsonl.zstd`，
@@ -27,24 +37,37 @@
  * 放行后由协议调用自然失败）。
  */
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 
 import {
+  findCommandOnPath,
+  isBareCommand,
   isJsEntry,
+  isRegularFile,
+  readCliFileBounded,
+  readEnvCaseInsensitive,
   resolveCliEntry,
-  resolveCommandOnPath,
+  resolveCliRealpath,
   resolveExplicitCliTarget,
   stripSurroundingQuotes,
+  type CliResolveFileSystem,
   type CliResolveOptions,
 } from '../../platform/cliExecutable';
+import { expandWindowsEnvRefs } from '../../platform/processEnv';
 import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
 import type { AppSettings, DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
-import { binaryStatFingerprint, createCliVersionProbe, parseCliSemverToken, statFileIdentity } from '../cliVersionProbe';
+import {
+  binaryStatFingerprint,
+  createCliVersionProbe,
+  parseCliSemverToken,
+  statFileIdentity,
+  type CliVersionSpawnSpec,
+} from '../cliVersionProbe';
 import { compareSemver } from '../semver';
 import { spawnProbe } from '../spawnProbe';
 import { parseDshJsonTyped } from './dialect/wireParse';
@@ -85,10 +108,316 @@ export interface DshLaunchSpec {
   windowsCmdPassThrough?: boolean;
   /** spawn cwd（源码树形态 = 源码根；CLI 形态 = undefined 由调用方定）。 */
   cwd?: string;
-  /** 需要注入的环境变量（源码树形态回退 Electron 运行时 = ELECTRON_RUN_AS_NODE）。 */
+  /** 需要注入的环境变量（源码树形态回退 Electron 运行时 / 桌面端内置运行时 = ELECTRON_RUN_AS_NODE）。 */
   env?: NodeJS.ProcessEnv;
   /** 源码树形态 = true：spawn 前需过 assertDshNodeRuntime 版本闸口。 */
   requiresNodeCheck?: boolean;
+  /** 安装形态（`bundled` = 桌面客户端内置托管；升级链路跳过）。 */
+  installType?: CliInstallType;
+  /** 命中 Windows DeepSeek Harness 桌面端内置 CLI 时的官方 `dsh.cmd` 路径（供快照展示与报错溯源）。 */
+  desktopShim?: string;
+}
+
+const DESKTOP_DSH_SHIM_MAX_BYTES = 16 * 1024;
+const DESKTOP_DSH_SHIM_RELATIVE = ['DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'] as const;
+const DESKTOP_DSH_ENTRY_RELATIVE = ['dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'] as const;
+const OFFICIAL_DESKTOP_DSH_SHIM = [
+  '@echo off',
+  'setlocal DisableDelayedExpansion',
+  'set "ELECTRON_RUN_AS_NODE=1"',
+  '"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals "%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*',
+  'exit /b %errorlevel%',
+].join('\n');
+const DESKTOP_DSH_SHIM_PATH_RE =
+  /[\\/]DeepSeek Harness[\\/]resources[\\/]runtime[\\/]cli[\\/]bin[\\/]dsh\.cmd$/i;
+
+function absoluteWindowsRoot(raw: string | undefined): string | undefined {
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(trimmed) ? trimmed : undefined;
+}
+
+/** 仅在环境变量未设置（undefined）时从合法 `USERPROFILE` 推导；显式设为非法值则直接拒绝。 */
+function windowsRootFromEnv(
+  env: NodeJS.ProcessEnv,
+  key: 'APPDATA' | 'LOCALAPPDATA',
+  userProfileSuffix: 'Roaming' | 'Local',
+): string | undefined {
+  const configured = readEnvCaseInsensitive(env, key);
+  if (configured !== undefined) return absoluteWindowsRoot(configured);
+  const profile = absoluteWindowsRoot(readEnvCaseInsensitive(env, 'USERPROFILE'));
+  return profile ? win32.join(profile, 'AppData', userProfileSuffix) : undefined;
+}
+
+function dedupeWinPaths(paths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of paths) {
+    const key = win32.normalize(p).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
+function windowsNpmDshCandidate(opts: CliResolveOptions): string | undefined {
+  if ((opts.platform ?? process.platform) !== 'win32') return undefined;
+  const roaming = windowsRootFromEnv(opts.env ?? process.env, 'APPDATA', 'Roaming');
+  return roaming ? win32.join(roaming, 'npm', 'dsh.cmd') : undefined;
+}
+
+function windowsDesktopDshCandidates(opts: CliResolveOptions): string[] {
+  if ((opts.platform ?? process.platform) !== 'win32') return [];
+  const env = opts.env ?? process.env;
+  const roots: string[] = [];
+  const local = windowsRootFromEnv(env, 'LOCALAPPDATA', 'Local');
+  if (local) roots.push(win32.join(local, 'Programs'));
+  for (const key of ['ProgramFiles', 'ProgramFiles(x86)']) {
+    const pf = absoluteWindowsRoot(readEnvCaseInsensitive(env, key));
+    if (pf) roots.push(pf);
+  }
+  return dedupeWinPaths(roots.map((root) => win32.join(root, ...DESKTOP_DSH_SHIM_RELATIVE)));
+}
+
+export interface DeepseekDesktopLauncher {
+  executable: string;
+  archive: string;
+  entrypoint: string;
+}
+
+/** 读取官方布局候选的 `dsh.cmd` 归一化正文（拒空文件、纯空白、超 16 KiB、改名及 IO 错误）。 */
+function readDesktopShimBody(shimPath: string, fileSystem?: CliResolveFileSystem): string | undefined {
+  if (win32.basename(shimPath).toLowerCase() !== 'dsh.cmd') return undefined;
+  const raw = readCliFileBounded(shimPath, DESKTOP_DSH_SHIM_MAX_BYTES, fileSystem);
+  if (!raw) return undefined;
+  const body = raw.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+  return body.length > 0 ? body : undefined;
+}
+
+/** 仅判官方 5 行 `dsh.cmd` 模板（basename + size 上限 + 正文精确匹配），不要求 companion 已就位。 */
+function isOfficialDesktopDshShimTemplate(shimPath: string, fileSystem?: CliResolveFileSystem): boolean {
+  return readDesktopShimBody(shimPath, fileSystem) === OFFICIAL_DESKTOP_DSH_SHIM;
+}
+
+function desktopCompanionsForReal(
+  realShimPath: string,
+  fileSystem?: CliResolveFileSystem,
+): DeepseekDesktopLauncher | undefined {
+  const shimDir = win32.dirname(realShimPath);
+  const executable = win32.resolve(shimDir, '..', '..', '..', '..', 'DeepSeek Harness.exe');
+  const archive = win32.resolve(shimDir, '..', '..', '..', 'app.asar');
+  if (!isRegularFile(executable, fileSystem) || !isRegularFile(archive, fileSystem)) return undefined;
+  return {
+    executable,
+    archive,
+    entrypoint: win32.join(archive, ...DESKTOP_DSH_ENTRY_RELATIVE),
+  };
+}
+
+function resolveDesktopLauncherFromReal(
+  realShimPath: string,
+  fileSystem?: CliResolveFileSystem,
+): DeepseekDesktopLauncher | undefined {
+  if (!isOfficialDesktopDshShimTemplate(realShimPath, fileSystem)) return undefined;
+  return desktopCompanionsForReal(realShimPath, fileSystem);
+}
+
+/**
+ * 仅严格匹配 DeepSeek Harness 官方 Windows 桌面端 5 行 `dsh.cmd` 模板
+ * （先展开 realpath；拒绝任意批处理、改名、超 16 KiB、或 `DeepSeek Harness.exe` /
+ * `app.asar` 不是常规文件）。跳过 `cmd.exe` 直接拉起 Electron 运行时，保留原生管道与参数边界。
+ */
+export function deepseekDesktopLauncher(
+  shimPath: string,
+  fileSystem?: CliResolveFileSystem,
+): DeepseekDesktopLauncher | undefined {
+  const realPath = resolveCliRealpath(shimPath, fileSystem);
+  return resolveDesktopLauncherFromReal(realPath, fileSystem);
+}
+
+/**
+ * 自动扫描分流：
+ *   - `'official'`：官方 5 行模板 + 完整 companion（延迟为直启 Electron 兜底）；
+ *   - `'layout'`：官方目录布局 + 完整 companion 但模板变更（未来桌面版；延迟为兜底 shim，不丢弃且不遮蔽独立 CLI）；
+ *   - `'skip'`：命中官方布局或官方模板但 companion 缺失（部分安装；跳过，不得当成独立 CLI）；
+ *   - `undefined`：普通独立 CLI。
+ */
+function classifyDesktopShimForAuto(
+  shimPath: string,
+  realPath: string,
+  fileSystem?: CliResolveFileSystem,
+): 'official' | 'layout' | 'skip' | undefined {
+  const body = readDesktopShimBody(realPath, fileSystem);
+  const isOfficialTemplate = body === OFFICIAL_DESKTOP_DSH_SHIM;
+  const matchesRealLayout = DESKTOP_DSH_SHIM_PATH_RE.test(realPath);
+  if (isOfficialTemplate || matchesRealLayout) {
+    if (desktopCompanionsForReal(realPath, fileSystem)) {
+      if (isOfficialTemplate) return 'official';
+      return body ? 'layout' : 'skip';
+    }
+    return 'skip';
+  }
+  if (DESKTOP_DSH_SHIM_PATH_RE.test(shimPath)) return 'skip';
+  return undefined;
+}
+
+/** 从官方 desktop entrypoint 反向提取紧邻其前的 `app.asar` 路径（锚定目录分隔符，避免误命中 `my-app.asar`）。 */
+export function desktopArchiveFromArgs(args: readonly string[] | undefined): string | undefined {
+  const re = /^((?:.*[\\/])?app\.asar)[\\/]dsh[\\/]node_modules[\\/]@deepseek-ai[\\/]dsh-desktop-host[\\/]lib[\\/]cli\.js$/i;
+  for (const a of args ?? []) {
+    const m = re.exec(a);
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
+}
+
+type ExplicitDshTarget =
+  | { kind: 'file'; path: string; desktopLayout?: true }
+  | { kind: 'missing'; path: string; bare: boolean };
+
+/** 显式配置裸命令 `dsh` / `dsh.cmd`（含展开 `%VAR%` 后）时同样延迟桌面端官方 shim，避免与自动解析的“桌面端最后兜底”相反；
+ *  不跨出 PATH 回落默认安装目录（维持显式配置边界）。 */
+function resolveExplicitDshTarget(
+  explicitEntry: string | undefined,
+  opts: CliResolveOptions = {},
+): ExplicitDshTarget | undefined {
+  const platform = opts.platform ?? process.platform;
+  let trimmed = explicitEntry ? stripSurroundingQuotes(explicitEntry) : '';
+  if (platform === 'win32' && trimmed.includes('%')) {
+    trimmed = stripSurroundingQuotes(expandWindowsEnvRefs(trimmed, opts.env ?? process.env));
+  }
+  if (platform === 'win32' && isBareCommand(trimmed) && /^dsh(?:\.cmd)?$/i.test(trimmed)) {
+    const deferredDesktopShims: string[] = [];
+    const deferredOtherDesktopShims: string[] = [];
+    const hit = findCommandOnPath(trimmed, opts, (candidate) => {
+      const realPath = resolveCliRealpath(candidate, opts.fileSystem);
+      const kind = classifyDesktopShimForAuto(candidate, realPath, opts.fileSystem);
+      if (kind === 'official') {
+        deferredDesktopShims.push(candidate);
+        return false;
+      }
+      if (kind === 'layout') {
+        deferredOtherDesktopShims.push(candidate);
+        return false;
+      }
+      if (kind === 'skip') return false;
+      return true;
+    });
+    if (hit) return { kind: 'file', path: hit };
+    if (deferredDesktopShims[0]) return { kind: 'file', path: deferredDesktopShims[0] };
+    if (deferredOtherDesktopShims[0]) return { kind: 'file', path: deferredOtherDesktopShims[0], desktopLayout: true };
+    return { kind: 'missing', path: trimmed, bare: true };
+  }
+  return resolveExplicitCliTarget(explicitEntry, opts);
+}
+
+function classifyUpdateFile(
+  cli: string,
+  platform: NodeJS.Platform,
+  fileSystem: CliResolveFileSystem | undefined,
+  allowShell: boolean,
+): DshUpdateResolved {
+  if (platform === 'win32') {
+    const real = resolveCliRealpath(cli, fileSystem);
+    // 官方 5 行模板即便在桌面端原地更新途中缺 companion，也按 bundled 跳过升级（防止从 shim 行误提取桌面包名）。
+    if (isOfficialDesktopDshShimTemplate(real, fileSystem)) {
+      return { command: cli, args: [], installType: 'bundled', shell: false };
+    }
+  }
+  // Windows npm shim：不能按 .cmd 所在目录判 native，交给 shim 内容反查。
+  if (/\.(cmd|bat|ps1)$/i.test(cli)) {
+    return { command: cli, args: [], installType: 'path', ...(allowShell ? { shell: true } : {}) };
+  }
+  // POSIX npm bin 是符号链接：realpath 后按 node_modules 布局归 npm；
+  // 原生二进制 / 自定义 JS 检出则保持真实路径，由 classifyEntry 如实归类。
+  const real = resolveCliRealpath(cli, fileSystem);
+  return { command: real, args: [], installType: classifyEntry(real) };
+}
+
+function desktopRunAsNodeEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[key];
+  }
+  env.ELECTRON_RUN_AS_NODE = '1';
+  return env;
+}
+
+function buildDesktopLaunchSpec(
+  shimPath: string,
+  launcher: DeepseekDesktopLauncher,
+  extraArgs: string[],
+  opts: CliResolveOptions,
+): DshLaunchSpec {
+  return {
+    command: launcher.executable,
+    args: ['--expose-internals', launcher.entrypoint, ...extraArgs],
+    label: `DeepSeek Harness Desktop (${shimPath})`,
+    shell: false,
+    env: desktopRunAsNodeEnv(opts.env ?? process.env),
+    installType: 'bundled',
+    desktopShim: shimPath,
+  };
+}
+
+function resolveDshAutoWindows(
+  opts: CliResolveOptions,
+):
+  | { kind: 'path'; path: string }
+  | { kind: 'npm'; path: string }
+  | { kind: 'desktop'; shim: string; launcher: DeepseekDesktopLauncher }
+  | { kind: 'desktop-shim'; shim: string }
+  | undefined {
+  const deferredDesktopShims: string[] = [];
+  const deferredOtherDesktopShims: string[] = [];
+  const pathHit = findCommandOnPath('dsh', opts, (candidate) => {
+    const realPath = resolveCliRealpath(candidate, opts.fileSystem);
+    const kind = classifyDesktopShimForAuto(candidate, realPath, opts.fileSystem);
+    if (kind === 'official') {
+      deferredDesktopShims.push(candidate);
+      return false;
+    }
+    if (kind === 'layout') {
+      deferredOtherDesktopShims.push(candidate);
+      return false;
+    }
+    if (kind === 'skip') return false;
+    return true;
+  });
+  if (pathHit) return { kind: 'path', path: pathHit };
+
+  const npmCmd = windowsNpmDshCandidate(opts);
+  if (npmCmd && isRegularFile(npmCmd, opts.fileSystem)) {
+    const realNpm = resolveCliRealpath(npmCmd, opts.fileSystem);
+    const kind = classifyDesktopShimForAuto(npmCmd, realNpm, opts.fileSystem);
+    if (kind === 'official') {
+      deferredDesktopShims.push(npmCmd);
+    } else if (kind === 'layout') {
+      deferredOtherDesktopShims.push(npmCmd);
+    } else if (kind !== 'skip') {
+      return { kind: 'npm', path: npmCmd };
+    }
+  }
+
+  const defaultDesktopCandidates = windowsDesktopDshCandidates(opts);
+  for (const shim of dedupeWinPaths([...deferredDesktopShims, ...defaultDesktopCandidates])) {
+    const launcher = deepseekDesktopLauncher(shim, opts.fileSystem);
+    if (launcher) return { kind: 'desktop', shim, launcher };
+  }
+  for (const shim of dedupeWinPaths([...deferredOtherDesktopShims, ...defaultDesktopCandidates])) {
+    const realPath = resolveCliRealpath(shim, opts.fileSystem);
+    if (
+      DESKTOP_DSH_SHIM_PATH_RE.test(realPath) &&
+      isRegularFile(shim, opts.fileSystem) &&
+      desktopCompanionsForReal(realPath, opts.fileSystem) &&
+      readDesktopShimBody(realPath, opts.fileSystem)
+    ) {
+      return { kind: 'desktop-shim', shim };
+    }
+  }
+  return undefined;
 }
 
 // dsh 源码树形态首选系统 Node（0.2.1-rc.2 起根 engines = >=24.9）；找不到时回退
@@ -138,7 +467,7 @@ export async function assertDshProtocolVersion(input: DshResolveInput): Promise<
   // 来源标签与 resolveDshLaunch 同优先级（显式 CLI > 源码树 > PATH），
   // 报错里点名旧版本来自哪里、修哪里（PATH 上的旧全局安装是最常见的坑）。
   const explicit = input.cliPath ? stripSurroundingQuotes(input.cliPath) : '';
-  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+  const explicitTarget = resolveExplicitDshTarget(input.cliPath);
   const src = input.sourceDir?.trim();
   const from =
     explicitTarget?.kind === 'file'
@@ -147,7 +476,16 @@ export async function assertDshProtocolVersion(input: DshResolveInput): Promise<
         ? explicit
         : src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))
           ? L(`源码目录 ${src}`, `source dir ${src}`)
-          : 'PATH';
+          : (() => {
+              const launch = resolveDshLaunch(input, []);
+              return launch.desktopShim
+                ? L(`DeepSeek Harness 桌面端（${launch.desktopShim}）`, `DeepSeek Harness Desktop (${launch.desktopShim})`)
+                : launch.command === 'dsh'
+                  ? 'PATH'
+                  : launch.args[0] && isNodeRuntimeCommand(launch.command) && isJsEntry(launch.args[0])
+                    ? launch.args[0]
+                    : launch.command;
+            })();
   throw new Error(L(
     `dsh 版本 ${version} 过旧（来源：${from}）：0.1.3-alpha.1 起会话流改为 assistant-stream 实时帧 + assistant/message settlement，错误码与 commands/execute 参数同步换名。请升级该 dsh，或在设置页把「CLI 路径 / 源码目录」指向 ≥${MIN_DSH_VERSION} 的安装`,
     `dsh ${version} is too old (from: ${from}): since 0.1.3-alpha.1 the session stream uses assistant-stream frames plus assistant/message settlements, with renamed error codes and commands/execute arguments. Upgrade it, or point Settings → CLI path / source dir at a ≥${MIN_DSH_VERSION} install`,
@@ -204,6 +542,11 @@ function isNodeRuntimeCommand(command: string): boolean {
 }
 
 function resolveDshEntry(entry: string, extraArgs: string[], opts: CliResolveOptions): DshLaunchSpec {
+  if ((opts.platform ?? process.platform) === 'win32') {
+    const realPath = resolveCliRealpath(entry, opts.fileSystem);
+    const desktop = resolveDesktopLauncherFromReal(realPath, opts.fileSystem);
+    if (desktop) return buildDesktopLaunchSpec(entry, desktop, extraArgs, opts);
+  }
   const resolved = resolveCliEntry(entry, extraArgs, {
     ...opts,
     buildJsSpec: (realPath, args) => {
@@ -243,9 +586,14 @@ export function resolveDshLaunch(
   opts: CliResolveOptions = {},
 ): DshLaunchSpec {
   // 1) 显式 CLI 路径或 PATH 裸命令（设置了即采纳，不再静默回落源码树或默认 PATH）。
-  const explicitTarget = resolveExplicitCliTarget(input.cliPath, opts);
+  const explicitTarget = resolveExplicitDshTarget(input.cliPath, opts);
   if (explicitTarget) {
-    if (explicitTarget.kind === 'file') return resolveDshEntry(explicitTarget.path, extraArgs, opts);
+    if (explicitTarget.kind === 'file') {
+      const spec = resolveDshEntry(explicitTarget.path, extraArgs, opts);
+      return explicitTarget.desktopLayout
+        ? { ...spec, installType: 'bundled', desktopShim: explicitTarget.path }
+        : spec;
+    }
     return {
       command: explicitTarget.path,
       args: extraArgs,
@@ -279,8 +627,19 @@ export function resolveDshLaunch(
       };
     }
   }
-  const pathHit = resolveCommandOnPath('dsh', opts);
-  if (pathHit) return resolveDshEntry(pathHit, extraArgs, opts);
+  const platform = opts.platform ?? process.platform;
+  if (platform === 'win32') {
+    const auto = resolveDshAutoWindows(opts);
+    if (auto?.kind === 'path' || auto?.kind === 'npm') return resolveDshEntry(auto.path, extraArgs, opts);
+    if (auto?.kind === 'desktop') return buildDesktopLaunchSpec(auto.shim, auto.launcher, extraArgs, opts);
+    if (auto?.kind === 'desktop-shim') {
+      const spec = resolveDshEntry(auto.shim, extraArgs, opts);
+      return { ...spec, installType: 'bundled', desktopShim: auto.shim };
+    }
+  } else {
+    const pathHit = findCommandOnPath('dsh', opts);
+    if (pathHit) return resolveDshEntry(pathHit, extraArgs, opts);
+  }
   return { command: 'dsh', args: extraArgs, label: 'dsh (PATH)', shell: true };
 }
 
@@ -303,26 +662,17 @@ export interface DshUpdateResolved {
  *     判「自定义 JS 入口（源码检出）」，**不代管用户 git 检出**；
  *   · PATH `dsh`：`path`（由 shim 反查 npm 全局根）。
  */
-export function resolveDshCliForUpdate(input: DshResolveInput): DshUpdateResolved {
-  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+export function resolveDshCliForUpdate(input: DshResolveInput, opts: CliResolveOptions = {}): DshUpdateResolved {
+  const platform = opts.platform ?? process.platform;
+  const explicitTarget = resolveExplicitDshTarget(input.cliPath, opts);
   if (explicitTarget) {
     if (explicitTarget.kind === 'missing') {
       return { command: explicitTarget.path, args: [], installType: 'path', shell: explicitTarget.bare };
     }
-    const cli = explicitTarget.path;
-    // Windows npm shim：不能按 .cmd 所在目录判 native，交给 shim 内容反查。
-    if (/\.(cmd|bat|ps1)$/i.test(cli)) {
-      return { command: cli, args: [], installType: 'path', shell: true };
+    if (explicitTarget.desktopLayout) {
+      return { command: explicitTarget.path, args: [], installType: 'bundled', shell: false };
     }
-    // POSIX npm bin 是符号链接：realpath 后按 node_modules 布局归 npm；
-    // 原生二进制 / 自定义 JS 检出则保持真实路径，由 classifyEntry 如实归类。
-    let real = cli;
-    try {
-      real = realpathSync(cli);
-    } catch {
-      /* 保留原路径，交给 classifyEntry */
-    }
-    return { command: real, args: [], installType: classifyEntry(real) };
+    return classifyUpdateFile(explicitTarget.path, platform, opts.fileSystem, true);
   }
   const src = input.sourceDir?.trim();
   if (src) {
@@ -334,6 +684,16 @@ export function resolveDshCliForUpdate(input: DshResolveInput): DshUpdateResolve
         args: ['--import', 'tsx/esm', binTs],
         installType: 'native',
       };
+    }
+  }
+  if (platform === 'win32') {
+    const auto = resolveDshAutoWindows(opts);
+    if (auto?.kind === 'desktop') return { command: auto.shim, args: [], installType: 'bundled', shell: false };
+    if (auto?.kind === 'desktop-shim') return { command: auto.shim, args: [], installType: 'bundled', shell: false };
+    // auto.kind === 'path' / 'npm' 均直接保留实际选中的安装路径，避免错锚到另一份 npm 安装。
+    // dsh 无 selfUpdater，不会以 shell 形式执行（allowShell=false 亦守住 shell-spawn 棘轮）。
+    if (auto?.kind === 'path' || auto?.kind === 'npm') {
+      return classifyUpdateFile(auto.path, platform, opts.fileSystem, false);
     }
   }
   return { command: 'dsh', args: [], installType: 'path', shell: true };
@@ -366,6 +726,23 @@ export function dshHome(): string {
   return resolve(expandHomePath(selected));
 }
 
+function dshProbeCacheKey(
+  input: DshResolveInput,
+  spec: Pick<CliVersionSpawnSpec, 'command' | 'args' | 'shell'>,
+): string {
+  const base = `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`;
+  return `${base}|${spec.shell ? '1' : '0'}|${spec.command}|${spec.args.join('\0')}`;
+}
+
+function desktopShimCompanionFp(command: string | undefined): string | undefined {
+  if (!command || process.platform !== 'win32') return undefined;
+  const real = resolveCliRealpath(command);
+  if (!DESKTOP_DSH_SHIM_PATH_RE.test(real)) return undefined;
+  const companions = desktopCompanionsForReal(real);
+  if (!companions) return undefined;
+  return `${statFileIdentity(companions.executable) ?? ''}|${statFileIdentity(companions.archive) ?? ''}`;
+}
+
 // 版本探测（缓存 / 失败 TTL / 输入变化作废 / 异步去重）收在共享件 `../cliVersionProbe`；
 // 这里只留 dsh 的协议知识：跑哪条命令、超时、`--version` 串解析，以及**源码树形态直接
 // 读 package.json**（跑 bin.ts --version 要整棵依赖树冷启动，太贵）。
@@ -386,13 +763,25 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
     const src = input.sourceDir?.trim();
     return src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts')) ? readSourceVersion(src) : undefined;
   },
-  // 探测输入变化（cliPath / sourceDir 改动）即作废缓存 —— 沿用本文件原本的键口径。
-  cacheKey: (input) => `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`,
+  // 探测输入与最终解析来源同时入键：独立 npm ↔ 桌面端切换（cliPath/sourceDir 都为空）
+  // 立即失效旧缓存，避免「桌面路径 + npm 版本」或反之。
+  cacheKey: (input) => {
+    try {
+      return dshProbeCacheKey(input, resolveDshLaunch(input, ['--version']));
+    } catch {
+      return `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`;
+    }
+  },
+  resolvedCacheKey: (input, resolved) => dshProbeCacheKey(input, resolved),
   fingerprint: (input, resolved) => {
     const src = input.sourceDir?.trim();
     const pkgFp = src ? statFileIdentity(join(src, 'apps', 'cli', 'package.json')) : undefined;
-    const binFp = resolved ? binaryStatFingerprint(resolved.command, resolved.env, resolved.args) : undefined;
-    return `${pkgFp ?? ''}|${binFp ?? ''}`;
+    const archive = desktopArchiveFromArgs(resolved?.args);
+    // 命中桌面直启时跳过 args，避免 binaryStatFingerprint 去 stat `app.asar\...\cli.js`
+    // 触发 Electron getOrCreateArchive 永久泄漏归档 fd 并返回假 mtimeMs。
+    const binFp = resolved ? binaryStatFingerprint(resolved.command, resolved.env, archive ? undefined : resolved.args) : undefined;
+    const asarFp = archive ? statFileIdentity(archive) : desktopShimCompanionFp(resolved?.command);
+    return `${pkgFp ?? ''}|${binFp ?? ''}|${asarFp ?? ''}`;
   },
 });
 
@@ -429,7 +818,7 @@ function readSourceVersion(src: string): string | undefined {
 
 /** CLI 可定位性（不 spawn 的纯静态判定：显式路径 / 源码树 / PATH 未证否）。 */
 export function dshInstalledStatic(input: DshResolveInput): boolean {
-  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+  const explicitTarget = resolveExplicitDshTarget(input.cliPath);
   if (explicitTarget) return explicitTarget.kind === 'file';
   const src = input.sourceDir?.trim();
   if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) return true;
@@ -441,16 +830,22 @@ export function dshInstalledStatic(input: DshResolveInput): boolean {
  * 拉起 `dsh web`（秒退 code 127 + 触发 Darwin 台账采集失败与看门狗噪音）。
  */
 export async function isDshLaunchAvailable(input: DshResolveInput, opts?: CliResolveOptions): Promise<boolean> {
-  const explicitTarget = resolveExplicitCliTarget(input.cliPath, opts);
+  const explicitTarget = resolveExplicitDshTarget(input.cliPath, opts);
   if (explicitTarget) {
     if (explicitTarget.kind === 'file') return true;
     if (!explicitTarget.bare) return false;
-    return (await probeVersionAsync(input)) !== undefined;
+    return opts ? false : (await probeVersionAsync(input)) !== undefined;
   }
   const src = input.sourceDir?.trim();
   if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) return true;
-  if (resolveCommandOnPath('dsh', opts)) return true;
-  return (await probeVersionAsync(input)) !== undefined;
+  const platform = opts?.platform ?? process.platform;
+  if (platform === 'win32') {
+    if (resolveDshAutoWindows(opts ?? {})) return true;
+  } else if (findCommandOnPath('dsh', opts)) {
+    return true;
+  }
+  // 注入 opts 时不回退探测宿主真实环境，避免虚拟文件系统测试误命中宿主机 dsh。
+  return opts ? false : (await probeVersionAsync(input)) !== undefined;
 }
 
 /**
@@ -516,14 +911,14 @@ export function dshNativeHandoverRefusal(version: string | undefined): string | 
 }
 
 /** 静态只读快照（异步版本探测，不阻塞主进程；不启动 server）。 */
-export async function readDshSnapshotAsync(input: DshResolveInput): Promise<DshConfigSnapshot> {
+export async function readDshSnapshotAsync(input: DshResolveInput, opts?: CliResolveOptions): Promise<DshConfigSnapshot> {
   const snap: DshConfigSnapshot = { installed: false, home: dshHome() };
   try {
     // 注意：解析输入的发布（noteDshResolveInput）在 probeVersionAsync 内部完成
     // —— 故本函数**不需要**再显式发布一次，别在这里重复。
-    const version = await probeVersionAsync(input);
+    const version = opts ? undefined : await probeVersionAsync(input);
     snap.version = version;
-    const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+    const explicitTarget = resolveExplicitDshTarget(input.cliPath, opts);
     const src = input.sourceDir?.trim();
     if (explicitTarget) {
       if (explicitTarget.kind === 'file') {
@@ -536,9 +931,18 @@ export async function readDshSnapshotAsync(input: DshResolveInput): Promise<DshC
       snap.cliPath = join(src, 'apps', 'cli', 'src', 'bin.ts');
       snap.installed = true;
     } else {
-      snap.installed = version !== undefined;
-      if (!snap.installed && cliProbe.wasInconclusive(input)) {
-        snap.probeState = 'unknown';
+      const launch = resolveDshLaunch(input, [], opts);
+      if (launch.desktopShim) {
+        snap.cliPath = launch.desktopShim;
+        snap.installed = true;
+        if (!opts && version === undefined && cliProbe.wasInconclusive(input)) {
+          snap.probeState = 'unknown';
+        }
+      } else {
+        snap.installed = version !== undefined;
+        if (!opts && !snap.installed && cliProbe.wasInconclusive(input)) {
+          snap.probeState = 'unknown';
+        }
       }
     }
   } catch (err) {

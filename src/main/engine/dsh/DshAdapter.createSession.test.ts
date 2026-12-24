@@ -1099,4 +1099,476 @@ describe('DshAdapter 共享 MCP 生命周期（conflict 清理、热同步、can
     expect(extPrompts).toBe(0);
     await adapterExt.dispose();
   });
+
+  it('start() 期间持有 acquireDesktopHold 直到订阅完成，且初始化期宿主退出时抛错而不误报 idle', async () => {
+    let activeHolds = 0;
+    let holdsDuringCreate = 0;
+    let resolveCreate!: () => void;
+    const createStarted = new Promise<void>((r) => { resolveCreate = r; });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => { releaseCreate = r; });
+    let catalogDone = false;
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/create') {
+        resolveCreate();
+        await createGate;
+        holdsDuringCreate = activeHolds;
+        const request = req.payload.args.request as { sessionId: string };
+        return ok(req, { sessionId: request.sessionId, agentPreset: 'standard' });
+      }
+      if (req.method === 'commands/execute') return ok(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      if (req.method === 'models/catalog') return ok(req, { groups: [] });
+      if (req.method === 'agentPresets/list') {
+        catalogDone = true;
+        return ok(req, { presets: [{ id: 'standard' }] });
+      }
+      if (req.method === 'commands/list' || req.method === 'pluginManager/listBundles') return ok(req, []);
+      return ok(req, {});
+    });
+
+    const events: EngineEvent[] = [];
+    const baseHost = new FakeDshHost();
+    baseHost.setGen(1);
+    const host = Object.assign(baseHost, {
+      acquireDesktopHold: () => {
+        activeHolds += 1;
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          activeHolds -= 1;
+        };
+      },
+    });
+    const adapter = new DshAdapter(
+      { sessionId: 'hold-ses', cwd: '/repo', modelId: 'deepseek/chat' },
+      host,
+      (e) => events.push(e),
+    );
+    const startP = adapter.start();
+    try {
+      await createStarted;
+      // 等后台 catalog.get() 完成并释放其自己的租约后，startInner() 仍必须独立持有 1 个租约
+      await vi.waitFor(() => expect(catalogDone).toBe(true));
+      await vi.waitFor(() => expect(activeHolds).toBe(1));
+    } finally {
+      releaseCreate();
+      await startP.catch(() => undefined);
+      await adapter.dispose();
+    }
+    expect(holdsDuringCreate).toBe(1);
+    expect(activeHolds).toBe(0);
+
+    // 若宿主在 syncMcpBeforeSubscribe 期间被杀（conn 消失），start() 必须抛错而不得发射 session.status('idle')
+    const events2: EngineEvent[] = [];
+    const host2 = new FakeDshHost();
+    host2.setGen(1);
+    const router2 = new SessionMcpRouter();
+    const adapter2 = new DshAdapter(
+      {
+        sessionId: 'dead-during-sync',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-dead-sync',
+          adapterEpoch: 0,
+          router: router2,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host2, {
+        acquireDesktopHold: host.acquireDesktopHold,
+      }),
+      (e) => events2.push(e),
+    );
+    // 让 host2.setReady(false) 在 syncMcp 触发时生效
+    const origConn = host2.conn.bind(host2);
+    let dead = false;
+    let sessionCreated = false;
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/create') {
+        sessionCreated = true;
+        const request = req.payload.args.request as { sessionId: string };
+        return ok(req, { sessionId: request.sessionId, agentPreset: 'standard' });
+      }
+      if (req.method === 'csMcp/syncSession' && sessionCreated) {
+        dead = true;
+        return new Response('gone', { status: 500 });
+      }
+      return ok(req, {});
+    });
+    host2.conn = () => (dead ? undefined : origConn());
+    try {
+      await expect(adapter2.start()).rejects.toThrow(/退出|exited/);
+      expect(events2.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+      expect(router2.bindingFor('dsh', 1, 'dead-during-sync')).toBeUndefined();
+      expect(Reflect.get(adapter2, 'boundGen')).toBe(-1);
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter2.dispose();
+    }
+
+    // 宿主在 subscribe() 前重启换代（gen 1 → gen 2，conn 仍 truthy）：start() 必须抛错，且不得在新代注册 SessionMcpRouter 绑定
+    const events3: EngineEvent[] = [];
+    const host3 = new FakeDshHost();
+    host3.setGen(1);
+    const router3 = new SessionMcpRouter();
+    const adapter3 = new DshAdapter(
+      {
+        sessionId: 'restarted-before-sub',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-restarted-sub',
+          adapterEpoch: 0,
+          router: router3,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host3, { acquireDesktopHold: host.acquireDesktopHold }),
+      (e) => events3.push(e),
+    );
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/create') {
+        host3.setGen(2);
+        const request = req.payload.args.request as { sessionId: string };
+        return ok(req, { sessionId: request.sessionId, agentPreset: 'standard' });
+      }
+      return ok(req, {});
+    });
+    try {
+      await expect(adapter3.start()).rejects.toThrow(/退出|exited/);
+      expect(events3.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+      expect(router3.bindingFor('dsh', 2, 'restarted-before-sub')).toBeUndefined();
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter3.dispose();
+    }
+
+    // 宿主在 subscribe() 之后、startSignals() 期间退出（在 awaited 的 pluginManager/listBundles 触发）：必须抛错而不得以 idle 覆盖 closed
+    const events4: EngineEvent[] = [];
+    const host4 = new FakeDshHost();
+    host4.setGen(1);
+    const origConn4 = host4.conn.bind(host4);
+    let deadAfterSub = false;
+    host4.conn = () => (deadAfterSub ? undefined : origConn4());
+    const adapter4 = new DshAdapter(
+      { sessionId: 'dead-after-sub', cwd: '/repo', modelId: 'deepseek/chat' },
+      Object.assign(host4, { acquireDesktopHold: host.acquireDesktopHold }),
+      (e) => events4.push(e),
+    );
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/create') {
+        const request = req.payload.args.request as { sessionId: string };
+        return ok(req, { sessionId: request.sessionId, agentPreset: 'standard' });
+      }
+      if (req.method === 'pluginManager/listBundles') {
+        deadAfterSub = true;
+        return new Response('gone', { status: 500 });
+      }
+      if (req.method === 'commands/execute') return ok(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      if (req.method === 'models/catalog') return ok(req, { groups: [] });
+      if (req.method === 'agentPresets/list') return ok(req, { presets: [{ id: 'standard' }] });
+      return ok(req, {});
+    });
+    try {
+      await expect(adapter4.start()).rejects.toThrow(/退出|exited/);
+      expect(events4.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter4.dispose();
+    }
+
+    // 宿主在 subscribe() 后、adoptCurrentModel() 前退出（无显式 modelId）：不得再调 catalog.get() / host.ensure() 静默复活宿主
+    const eventsAdopt: EngineEvent[] = [];
+    const hostAdopt = new FakeDshHost();
+    hostAdopt.setGen(1);
+    const origConnAdopt = hostAdopt.conn.bind(hostAdopt);
+    let deadBeforeAdopt = false;
+    let ensureAfterCreate = 0;
+    let createdAdopt = false;
+    hostAdopt.conn = () => (deadBeforeAdopt ? undefined : origConnAdopt());
+    const origEnsureAdopt = hostAdopt.ensure.bind(hostAdopt);
+    hostAdopt.ensure = async () => {
+      if (createdAdopt) ensureAfterCreate += 1;
+      return origEnsureAdopt();
+    };
+    const adapterAdopt = new DshAdapter(
+      { sessionId: 'dead-before-adopt', cwd: '/repo', modelId: '' },
+      Object.assign(hostAdopt, { acquireDesktopHold: host.acquireDesktopHold }),
+      (e) => eventsAdopt.push(e),
+    );
+    const origSubAdopt = hostAdopt.subscribeSession.bind(hostAdopt);
+    hostAdopt.subscribeSession = (sid, fn) => {
+      const unsub = origSubAdopt(sid, fn);
+      deadBeforeAdopt = true;
+      return unsub;
+    };
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/create') {
+        createdAdopt = true;
+        const request = req.payload.args.request as { sessionId: string };
+        return ok(req, { sessionId: request.sessionId, agentPreset: 'standard' });
+      }
+      return ok(req, {});
+    });
+    try {
+      await expect(adapterAdopt.start()).rejects.toThrow(/退出|exited/);
+      expect(ensureAfterCreate).toBe(0);
+      expect(eventsAdopt.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+    } finally {
+      await adapterAdopt.dispose();
+    }
+
+    // ensureLiveInner() 在 syncMcpBeforeSubscribe() 后宿主退出（未递增 gen）：必须退役 initGen 绑定、恢复 boundGen 并抛错
+    const host5 = new FakeDshHost();
+    host5.setGen(1);
+    const origConn5 = host5.conn.bind(host5);
+    let dead5 = false;
+    host5.conn = () => (dead5 ? undefined : origConn5());
+    const router5 = new SessionMcpRouter();
+    const adapter5 = new DshAdapter(
+      {
+        sessionId: 'ensure-live-dead-sync',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-ensure-dead',
+          adapterEpoch: 0,
+          router: router5,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host5, { acquireDesktopHold: host.acquireDesktopHold }),
+      () => undefined,
+    );
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/projections') {
+        return ok(req, { kind: 'sequenced', asOfSeq: 1, values: {} });
+      }
+      if (req.method === 'csMcp/syncSession') {
+        dead5 = true;
+        return ok(req, { ok: true });
+      }
+      return ok(req, {});
+    });
+    Reflect.set(adapter5, 'sessionID', 'ensure-live-dead-sync');
+    try {
+      const ensureLive = Reflect.get(adapter5, 'ensureLiveInner') as () => Promise<void>;
+      await expect(Reflect.apply(ensureLive, adapter5, [])).rejects.toThrow(/退出|exited/);
+      expect(Reflect.get(adapter5, 'boundGen')).toBe(-1);
+      expect(router5.bindingFor('dsh', 1, 'ensure-live-dead-sync')).toBeUndefined();
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter5.dispose();
+    }
+
+    // ensureLiveInner() 在 sessionExists() 期间宿主从 gen 2 重启到 gen 3：不得在 gen 3 注册 SessionMcpRouter 绑定
+    const host6 = new FakeDshHost();
+    host6.setGen(2);
+    const router6 = new SessionMcpRouter();
+    const adapter6 = new DshAdapter(
+      {
+        sessionId: 'ensure-live-restart',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-ensure-restart',
+          adapterEpoch: 0,
+          router: router6,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host6, { acquireDesktopHold: host.acquireDesktopHold }),
+      () => undefined,
+    );
+    Reflect.set(adapter6, 'sessionID', 'ensure-live-restart');
+    Reflect.set(adapter6, 'boundGen', 1);
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/projections') {
+        host6.setGen(3);
+        return ok(req, { kind: 'sequenced', asOfSeq: 1, values: {} });
+      }
+      return ok(req, {});
+    });
+    try {
+      const ensureLive6 = Reflect.get(adapter6, 'ensureLiveInner') as () => Promise<void>;
+      await expect(Reflect.apply(ensureLive6, adapter6, [])).rejects.toThrow(/退出|exited/);
+      expect(Reflect.get(adapter6, 'boundGen')).toBe(1);
+      expect(router6.bindingFor('dsh', 3, 'ensure-live-restart')).toBeUndefined();
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter6.dispose();
+    }
+
+    // ensureLiveInner() 在 exists=false 新建替代会话后、lockReadOnlyBeforeSubscribe() 期间重启（gen 2 → gen 3）：
+    // 候选绑定必须在 gen 2 被清理且 gen 3 不得注册，且清理不依赖 dispose()
+    const host7 = new FakeDshHost();
+    host7.setGen(2);
+    const router7 = new SessionMcpRouter();
+    let replacementSid = '';
+    const adapter7 = new DshAdapter(
+      {
+        sessionId: 'ensure-live-cand-leak',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        readOnly: true,
+        mcpSession: {
+          cyberslotsSessionId: 'cs-ensure-cand',
+          adapterEpoch: 0,
+          router: router7,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: true, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'ro' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host7, { acquireDesktopHold: host.acquireDesktopHold }),
+      () => undefined,
+    );
+    Reflect.set(adapter7, 'sessionID', 'ensure-live-cand-leak');
+    Reflect.set(adapter7, 'boundGen', 1);
+    let projCalls7 = 0;
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/projections') {
+        projCalls7 += 1;
+        if (projCalls7 === 1) return ok(req, null);
+        return ok(req, { kind: 'sequenced', asOfSeq: 1, values: { permissions: { currentValue: 'read-only' }, plan: { active: false } } });
+      }
+      if (req.method === 'session/create') {
+        const request = req.payload.args.request as { sessionId: string };
+        replacementSid = request.sessionId;
+        return ok(req, { sessionId: replacementSid, agentPreset: 'read-only' });
+      }
+      if (req.method === 'commands/execute') {
+        host7.setGen(3);
+        return ok(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      }
+      return ok(req, {});
+    });
+    try {
+      const ensureLive7 = Reflect.get(adapter7, 'ensureLiveInner') as () => Promise<void>;
+      await expect(Reflect.apply(ensureLive7, adapter7, [])).rejects.toThrow(/退出|exited/);
+      expect(replacementSid).not.toBe('');
+      expect(Reflect.get(adapter7, 'boundGen')).toBe(1);
+      expect(router7.bindingFor('dsh', 2, replacementSid)).toBeUndefined();
+      expect(router7.bindingFor('dsh', 3, replacementSid)).toBeUndefined();
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter7.dispose();
+    }
+
+    // ensureLiveInner() 在 sessionExists() 期间重启（gen 2 → gen 3）且 exists=false：
+    // onAttempt 必须在 gen 3 prebind 与 session/create 前拦截
+    const host8 = new FakeDshHost();
+    host8.setGen(2);
+    const router8 = new SessionMcpRouter();
+    let createCalled8 = false;
+    const adapter8 = new DshAdapter(
+      {
+        sessionId: 'ensure-live-prebind-block',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-ensure-prebind',
+          adapterEpoch: 0,
+          router: router8,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host8, { acquireDesktopHold: host.acquireDesktopHold }),
+      () => undefined,
+    );
+    Reflect.set(adapter8, 'sessionID', 'ensure-live-prebind-block');
+    Reflect.set(adapter8, 'boundGen', 1);
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/projections') {
+        host8.setGen(3);
+        return ok(req, null);
+      }
+      if (req.method === 'session/create') {
+        createCalled8 = true;
+        return ok(req, { sessionId: 'should-not-create', agentPreset: 'standard' });
+      }
+      return ok(req, {});
+    });
+    try {
+      const ensureLive8 = Reflect.get(adapter8, 'ensureLiveInner') as () => Promise<void>;
+      await expect(Reflect.apply(ensureLive8, adapter8, [])).rejects.toThrow(/退出|exited/);
+      expect(createCalled8).toBe(false);
+      expect(Reflect.get(adapter8, 'sessionID')).toBe('ensure-live-prebind-block');
+      expect(Reflect.get(adapter8, 'boundGen')).toBe(1);
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter8.dispose();
+    }
+
+    // ensureLiveInner() 在 session/create 期间重启（gen 2 → gen 3）：
+    // 清理候选绑定且不得改写 this.sessionID 或发射 resumeDowngraded
+    const events9: EngineEvent[] = [];
+    const host9 = new FakeDshHost();
+    host9.setGen(2);
+    const router9 = new SessionMcpRouter();
+    let createdSid9 = '';
+    const adapter9 = new DshAdapter(
+      {
+        sessionId: 'ensure-live-create-restart',
+        cwd: '/repo',
+        modelId: 'deepseek/chat',
+        mcpSession: {
+          cyberslotsSessionId: 'cs-ensure-create-restart',
+          adapterEpoch: 0,
+          router: router9,
+          gateway: { origin: 'http://127.0.0.1:41234', ensure: async () => 'http://127.0.0.1:41234', listRegisteredServers: () => [] },
+          resolveAccess: () => ({ role: 'root', readOnly: false, allowedBuiltinIds: new Set(), allowedBuiltinServers: new Set(), externalEntries: [], revision: 'rw' }),
+          isBridgeReady: () => true,
+        },
+      },
+      Object.assign(host9, { acquireDesktopHold: host.acquireDesktopHold }),
+      (e) => events9.push(e),
+    );
+    Reflect.set(adapter9, 'sessionID', 'ensure-live-create-restart');
+    Reflect.set(adapter9, 'boundGen', 1);
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } };
+      if (req.method === 'session/projections') return ok(req, null);
+      if (req.method === 'session/create') {
+        const request = req.payload.args.request as { sessionId: string };
+        createdSid9 = request.sessionId;
+        host9.setGen(3);
+        return ok(req, { sessionId: createdSid9, agentPreset: 'standard' });
+      }
+      return ok(req, {});
+    });
+    try {
+      const ensureLive9 = Reflect.get(adapter9, 'ensureLiveInner') as () => Promise<void>;
+      await expect(Reflect.apply(ensureLive9, adapter9, [])).rejects.toThrow(/退出|exited/);
+      expect(Reflect.get(adapter9, 'sessionID')).toBe('ensure-live-create-restart');
+      expect(Reflect.get(adapter9, 'boundGen')).toBe(1);
+      expect(events9.some((e) => e.type === 'session.meta' && 'resumeDowngraded' in e && Boolean(e.resumeDowngraded))).toBe(false);
+      expect(router9.bindingFor('dsh', 2, createdSid9)).toBeUndefined();
+      expect(router9.bindingFor('dsh', 3, createdSid9)).toBeUndefined();
+      expect(activeHolds).toBe(0);
+    } finally {
+      await adapter9.dispose();
+    }
+  });
 });

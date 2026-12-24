@@ -288,4 +288,113 @@ describe('DshCatalogService（models/catalog 主通道与 HTTP 404 回退）', (
     expect(updates[0]?.presetsSource).toBe('live');
     expect(updates[0]?.presets.map((p) => p.id)).toEqual(['standard', 'ptc']);
   });
+
+  it('get() 持 acquireDesktopHold 租约覆盖 ensure 与 fetch，结束后释放；空闲停机后滞后信号不得唤醒宿主', async () => {
+    vi.useFakeTimers();
+    let emitSignal: ((event: string) => void) | undefined;
+    let activeHolds = 0;
+    let peakHolds = 0;
+    let holdsDuringFetch = 0;
+    let ensureCalls = 0;
+    let hostRunning = true;
+    let hostGen = 1;
+    const host: DshCatalogHostLike = {
+      get gen() {
+        return hostGen;
+      },
+      get running() {
+        return hostRunning;
+      },
+      conn: () => ({ origin: 'http://127.0.0.1:43111', cookie: 'dsh-auth=test' }),
+      ensure: async () => {
+        ensureCalls += 1;
+        return { origin: 'http://127.0.0.1:43111', gen: hostGen };
+      },
+      acquireDesktopHold: () => {
+        activeHolds += 1;
+        peakHolds = Math.max(peakHolds, activeHolds);
+        return () => {
+          activeHolds -= 1;
+        };
+      },
+      onCatalogSignal: (fn) => {
+        emitSignal = fn;
+        return () => undefined;
+      },
+    };
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      holdsDuringFetch = activeHolds;
+      const endpoint = endpointOf(url);
+      if (endpoint === 'models/catalog') {
+        return rpcOk({ groups: [{ id: 'p', name: 'P', models: [{ id: 'm1', name: 'M1' }] }] });
+      }
+      return rpcOk({ presets: [{ id: 'standard', isDefault: true }] });
+    });
+
+    const service = new DshCatalogService(host);
+    await service.get();
+    expect(ensureCalls).toBe(1);
+    expect(peakHolds).toBe(1);
+    expect(holdsDuringFetch).toBe(1);
+    expect(activeHolds).toBe(0);
+
+    // 1) 信号到达后宿主在 300ms 去抖窗口内被停机（running=false, gen 仍为 1）：不得唤醒宿主
+    emitSignal?.('llm/adapters-updated');
+    hostRunning = false;
+    await vi.runAllTimersAsync();
+    expect(ensureCalls).toBe(1);
+
+    // 2) 宿主仍在运行但已换代（running=true, gen 1 -> 2）：滞后旧代信号亦不得重拉
+    hostRunning = true;
+    emitSignal?.('llm/adapters-updated');
+    hostGen = 2;
+    await vi.runAllTimersAsync();
+    expect(ensureCalls).toBe(1);
+
+    // 3) 并发 get() 共享同一次 inflight fetch，且在途期间保持租约、完成后归零
+    let catalogCalls = 0;
+    let releaseCatalog!: () => void;
+    const catalogGate = new Promise<void>((r) => {
+      releaseCatalog = r;
+    });
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      const endpoint = endpointOf(url);
+      if (endpoint === 'models/catalog') {
+        catalogCalls += 1;
+        await catalogGate;
+        return rpcOk({ groups: [{ id: 'p', name: 'P', models: [{ id: 'm1', name: 'M1' }] }] });
+      }
+      return rpcOk({ presets: [{ id: 'standard', isDefault: true }] });
+    });
+    hostRunning = true;
+    const pA = service.get(true);
+    const pB = service.get();
+    await vi.waitFor(() => expect(catalogCalls).toBe(1));
+    expect(activeHolds).toBeGreaterThanOrEqual(1);
+    releaseCatalog();
+    const [a, b] = await Promise.all([pA, pB]);
+    expect(a).toBe(b);
+    expect(catalogCalls).toBe(1);
+    expect(a.models.length).toBe(1);
+    expect(activeHolds).toBe(0);
+
+    // 4) ensure() 抛 cli.not-found 或普通错误时均释放租约
+    let ensureErr: Error = new EngineStartError(
+      { source: 'client', cause: 'environment', phase: 'spawn', code: 'cli.not-found' },
+      'dsh cli missing',
+    );
+    const errHost: DshCatalogHostLike = {
+      ...host,
+      ensure: async () => {
+        throw ensureErr;
+      },
+    };
+    const errService = new DshCatalogService(errHost);
+    const resNotFound = await errService.get();
+    expect(resNotFound.presetsSource).toBe('fallback');
+    expect(activeHolds).toBe(0);
+    ensureErr = new Error('boom');
+    await expect(errService.get()).rejects.toThrow('boom');
+    expect(activeHolds).toBe(0);
+  });
 });

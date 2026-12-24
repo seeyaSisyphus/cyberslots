@@ -29,7 +29,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 import type { MetadataProbeScheduler } from '../infra/metadataProbeScheduler';
-import { prepareCliSpawnSpec } from '../platform/cliExecutable';
+import { prepareCliSpawnSpec, withNoAsarForPath } from '../platform/cliExecutable';
 import type { SpawnSpec } from './cliSpawnSpec';
 import { spawnProbe } from './spawnProbe';
 
@@ -42,16 +42,20 @@ export function setCliVersionProbeScheduler(scheduler: MetadataProbeScheduler | 
 }
 
 export function statFileIdentity(filePath: string): string | undefined {
+  // Electron 中 statSync/realpathSync `.asar/...` 子路径会触发 getOrCreateArchive 永久泄漏归档 fd 且返回假 mtimeMs。
+  if (/\.asar[\\/]/i.test(filePath)) return undefined;
   try {
-    const st = statSync(filePath);
-    if (!st.isFile()) return undefined;
-    let canonical = filePath;
-    try {
-      canonical = realpathSync(filePath);
-    } catch {
-      /* symlink 不可展开时退回原路径 */
-    }
-    return `${canonical}:${Math.trunc(st.mtimeMs)}:${st.size}`;
+    return withNoAsarForPath(filePath, () => {
+      const st = statSync(filePath);
+      if (!st.isFile()) return undefined;
+      let canonical = filePath;
+      try {
+        canonical = realpathSync(filePath);
+      } catch {
+        /* symlink 不可展开时退回原路径 */
+      }
+      return `${canonical}:${Math.trunc(st.mtimeMs)}:${st.size}`;
+    });
   } catch {
     return undefined;
   }
@@ -98,6 +102,8 @@ export function binaryStatFingerprint(
   // node / bun 等解释器驱动场景（args[0] 为真实入口脚本而非 -e/-c 标志）：把入口脚本的 stat 一并纳入指纹。
   const entry = args.find((a) => typeof a === 'string' && a.length > 0 && !a.startsWith('-'));
   if (!entry || (!isAbsolute(entry) && !entry.includes('/') && !entry.includes('\\'))) return cmdId;
+  // Electron 中 statSync `.asar/...` 子路径会触发 getOrCreateArchive 永久泄漏归档 fd，且返回假 mtimeMs；归档应由调用方直接 stat 外层 .asar 文件。
+  if (/\.asar[\\/]/i.test(entry)) return cmdId;
   const entryId = statFileIdentity(entry);
   return entryId ? `${cmdId}|entry=${entryId}` : cmdId;
 }
@@ -180,6 +186,10 @@ export interface CliVersionProbeSpec<Arg> {
    *  指纹变化时仍会自动作废，见 `fingerprint` / `binaryStatFingerprint`）。
    *  同键的异步并发调用共享一次 spawn；不同键各自独立（不会串结果）。 */
   cacheKey?: (arg: Arg) => string;
+  /** 可选（须与 `cacheKey` 成对使用）：从实际解析出的 spawn spec 重算缓存键。
+   *  若排队/解析期间来源已切换（与入队键不一致），结果仍返回给本次调用方，
+   *  严禁写回旧键缓存并立即移出 `inFlight`（防止 TOCTOU 缓存投毒与同键误汇合）。 */
+  resolvedCacheKey?: (arg: Arg, resolved: CliVersionSpawnSpec) => string;
   /** 可选自定义缓存指纹（如 package.json mtime+version）；缺省按已解析命令做 `binaryStatFingerprint`。 */
   fingerprint?: (arg: Arg, resolved?: CliVersionSpawnSpec) => string;
   /** 失败 TTL 覆盖（缺省 `CLI_VERSION_FAIL_TTL_MS`）。 */
@@ -240,6 +250,7 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     settled: boolean;
   }
   const instanceId = ++probeInstanceCounter;
+  let attemptSeq = 0;
   const inFlight = new Map<string, InFlightEntry>();
 
   const keyOf = (arg: Arg): string => spec.cacheKey?.(arg) ?? '';
@@ -306,11 +317,47 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     return 'miss';
   };
 
-  const spawnSyncOnce = (arg: Arg): { value?: string; error?: string; fp?: string; inconclusive?: boolean } => {
+  const spawnSyncOnce = (
+    arg: Arg,
+    key: string,
+    gen: number,
+    onMatchState: (matches: boolean, resolved?: CliVersionSpawnSpec) => void,
+  ): { value?: string; error?: string; fp?: string; inconclusive?: boolean; matchesKey: boolean; resolved?: CliVersionSpawnSpec } => {
     const direct = spec.readDirect?.(arg);
-    if (direct) return { value: direct, fp: fingerprintOf(arg) };
+    if (direct) {
+      let matchesKey = true;
+      if (spec.cacheKey) {
+        try {
+          matchesKey = keyOf(arg) === key;
+        } catch {
+          matchesKey = false;
+        }
+      }
+      onMatchState(matchesKey);
+      return { value: direct, fp: fingerprintOf(arg), matchesKey };
+    }
     const s = spec.resolve(arg);
-    lastResolvedSpec = s;
+    let actualKey = key;
+    let matchesKey = true;
+    if (spec.resolvedCacheKey) {
+      try {
+        actualKey = spec.resolvedCacheKey(arg, s);
+        matchesKey = actualKey === key;
+      } catch {
+        matchesKey = false;
+      }
+    } else if (spec.cacheKey) {
+      try {
+        actualKey = keyOf(arg);
+        matchesKey = actualKey === key;
+      } catch {
+        matchesKey = false;
+      }
+    }
+    onMatchState(matchesKey, s);
+    if (matchesKey && gen === generation && (!spec.cacheKey || key === probedKey)) {
+      lastResolvedSpec = s;
+    }
     const fp = fingerprintOf(arg, s);
     const spawnSpec = prepareCliSpawnSpec(s);
     const res = spawnSync(spawnSpec.command, spawnSpec.args, {
@@ -323,7 +370,7 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     });
     const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
     if (errCode === 'ETIMEDOUT' || res.signal === 'SIGTERM' || res.signal === 'SIGKILL') {
-      return { inconclusive: true, fp };
+      return { inconclusive: true, fp, matchesKey, resolved: s };
     }
     const stdout = res.stdout ?? '';
     const stderr = res.stderr ?? '';
@@ -335,6 +382,8 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
           ? spec.errorOf?.({ stdout, stderr, status: res.status ?? null })
           : undefined,
       fp,
+      matchesKey,
+      resolved: s,
     };
   };
 
@@ -345,15 +394,22 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       const hit = usable();
       if (hit !== 'miss') return hit;
       const gen = generation;
+      let matchesKey = true;
+      let resolvedSpec: CliVersionSpawnSpec | undefined;
       try {
-        const result = spawnSyncOnce(arg);
+        const result = spawnSyncOnce(arg, key, gen, (m, r) => {
+          matchesKey = m;
+          resolvedSpec = r;
+        });
+        if (!result.matchesKey) return result.value;
         if (result.inconclusive) {
           if (gen === generation) inconclusiveKeys.add(key);
           return undefined;
         }
         return settleByKey(key, result.value, gen, result.error, result.fp);
       } catch {
-        return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, lastResolvedSpec));
+        if (!matchesKey) return undefined;
+        return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, resolvedSpec ?? lastResolvedSpec));
       }
     },
 
@@ -382,11 +438,45 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
         const gen = generation;
         const controller = new AbortController();
         const runProbe = async (signal: AbortSignal): Promise<string | undefined> => {
+          let resolvedSpec: CliVersionSpawnSpec | undefined;
+          let matchesKey = true;
           try {
             const direct = spec.readDirect?.(arg);
-            if (direct) return settleByKey(key, direct, gen, undefined, fingerprintOf(arg));
+            if (direct) {
+              if (spec.cacheKey) {
+                try {
+                  matchesKey = keyOf(arg) === key;
+                } catch {
+                  matchesKey = false;
+                }
+                if (!matchesKey) {
+                  if (inFlight.get(key)?.controller === controller) inFlight.delete(key);
+                  return direct;
+                }
+              }
+              return settleByKey(key, direct, gen, undefined, fingerprintOf(arg));
+            }
             const s = spec.resolveAsync ? await spec.resolveAsync(arg) : spec.resolve(arg);
-            lastResolvedSpec = s;
+            resolvedSpec = s;
+            if (spec.resolvedCacheKey) {
+              try {
+                matchesKey = spec.resolvedCacheKey(arg, s) === key;
+              } catch {
+                matchesKey = false;
+              }
+            } else if (spec.cacheKey) {
+              try {
+                matchesKey = keyOf(arg) === key;
+              } catch {
+                matchesKey = false;
+              }
+            }
+            if (!matchesKey && inFlight.get(key)?.controller === controller) {
+              inFlight.delete(key);
+            }
+            if (matchesKey && gen === generation && (!spec.cacheKey || key === probedKey)) {
+              lastResolvedSpec = s;
+            }
             const fp = fingerprintOf(arg, s);
             const res = await spawnProbe(
               { ...s, shell: s.shell ?? false },
@@ -395,10 +485,11 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
             );
             // abort / 超时哨兵：严禁写入 300s 失败缓存，标 inconclusiveKeys 供上游转 probeState:'unknown'。
             if (res.aborted || res.timedOut) {
-              if (gen === generation) inconclusiveKeys.add(key);
+              if (matchesKey && gen === generation) inconclusiveKeys.add(key);
               return undefined;
             }
             const value = spec.parse(res.stdout);
+            if (!matchesKey) return value;
             return settleByKey(
               key,
               value,
@@ -409,11 +500,12 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
               fp,
             );
           } catch {
+            if (!matchesKey) return undefined;
             if (signal.aborted) {
               if (gen === generation) inconclusiveKeys.add(key);
               return undefined;
             }
-            return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, lastResolvedSpec));
+            return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, resolvedSpec ?? lastResolvedSpec));
           }
         };
         const created: InFlightEntry = {
@@ -423,7 +515,9 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
           settled: false,
           promise: (probeScheduler
             ? probeScheduler
-                .run('cliProbe', `cli-ver:${instanceId}:${gen}:${key}`, (sig) => runProbe(sig), {
+                // cliVersionProbe 自身已按 inFlight 做同键汇合；附加单调序号避免错配驱逐后
+                // A→B→A 在调度器侧误汇合到旧的 B 任务。
+                .run('cliProbe', `cli-ver:${instanceId}:${gen}:${key}:${++attemptSeq}`, (sig) => runProbe(sig), {
                   priority: opts?.priority ?? 'background',
                   signal: controller.signal,
                   abortable: true,

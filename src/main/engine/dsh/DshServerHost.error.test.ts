@@ -12,6 +12,7 @@ const dshSpawnMocks = vi.hoisted(() => ({
   spawnOverride: undefined as ((...args: unknown[]) => unknown) | undefined,
   mockResolve: false,
   mockShell: false,
+  mockInstallType: undefined as string | undefined,
   isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
 }));
 
@@ -35,7 +36,15 @@ vi.mock('./resolveDsh', async (importOriginal) => {
       dshSpawnMocks.mockResolve ? undefined : actual.assertDshProtocolVersion(input as Parameters<typeof actual.assertDshProtocolVersion>[0]),
     resolveDshLaunch: (input: unknown, args: string[]) =>
       dshSpawnMocks.mockResolve
-        ? { command: 'dsh', args, cwd: '.', label: 'dsh', requiresNodeCheck: false, ...(dshSpawnMocks.mockShell ? { shell: true } : {}) }
+        ? {
+            command: 'dsh',
+            args,
+            cwd: '.',
+            label: 'dsh',
+            requiresNodeCheck: false,
+            ...(dshSpawnMocks.mockShell ? { shell: true } : {}),
+            ...(dshSpawnMocks.mockInstallType ? { installType: dshSpawnMocks.mockInstallType } : {}),
+          }
         : actual.resolveDshLaunch(input as Parameters<typeof actual.resolveDshLaunch>[0], args),
   };
 });
@@ -344,14 +353,16 @@ describe('DSH 跨重启回收生命周期', () => {
 describe('DSH MCP 桥接 overlay 降级链、health 握手与 onHostRetired', () => {
   const dirs: string[] = [];
   afterEach(() => {
+    vi.useRealTimers();
     dshSpawnMocks.mockResolve = false;
     dshSpawnMocks.mockShell = false;
+    dshSpawnMocks.mockInstallType = undefined;
     dshSpawnMocks.spawnOverride = undefined;
     vi.unstubAllGlobals();
     while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
   });
 
-  function makeLiveChild(onSpawn: (child: EventEmitter & { stdout: PassThrough; stderr: PassThrough }) => void) {
+  function makeLiveChild(onSpawn: (child: EventEmitter & { exitCode: number | null; stdout: PassThrough; stderr: PassThrough }) => void) {
     const child = Object.assign(new EventEmitter(), {
       pid: 9901,
       exitCode: null as number | null,
@@ -970,6 +981,157 @@ describe('DSH MCP 桥接 overlay 降级链、health 握手与 onHostRetired', ()
       host.stop();
       wss.close();
       warnSpy.mockRestore();
+    }
+  });
+
+  it('Windows Desktop 内置运行时（bundled）空闲后自动释放，hold 租约与 follow 订阅期间保持运行，bundled→standalone 与提前退出正确清理状态', async () => {
+    const { WebSocketServer } = await import('ws');
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    const wssPort = (wss.address() as { port: number }).port;
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-idle-'));
+    dirs.push(dir);
+    dshSpawnMocks.mockResolve = true;
+    dshSpawnMocks.mockInstallType = 'bundled';
+    const spawnedChildren: Array<ReturnType<typeof makeLiveChild>> = [];
+    let failBeforeReady = false;
+    dshSpawnMocks.spawnOverride = () => {
+      const child = makeLiveChild((c) => {
+        if (failBeforeReady) {
+          c.exitCode = 1;
+          c.emit('exit', 1, null);
+          c.emit('close', 1, null);
+          return;
+        }
+        c.stdout.write(`dsh web: http://127.0.0.1:${wssPort}/?token=ok\n`);
+      });
+      spawnedChildren.push(child);
+      return child;
+    };
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 303, headers: { 'set-cookie': 'dsh-auth-1=abc; Path=/' } }));
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const host = new DshServerHost({ presetPatchDir: dir }, undefined, {
+      warmProbe: false,
+      desktopIdleReleaseMs: 1_000,
+    });
+    const exited: number[] = [];
+    const retired: number[] = [];
+    host.onExit(() => exited.push(host.gen));
+    host.onHostRetired((gen) => retired.push(gen));
+    const unsubSignal = host.onCatalogSignal(() => undefined);
+    let unsubSession: (() => void) | undefined;
+    try {
+      // 1) 仅 onCatalogSignal（无 follow / 无 hold）：到点自动释放，触发 kill / onExit / onHostRetired
+      const info1 = await host.ensure();
+      expect(host.running).toBe(true);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(host.running).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(host.running).toBe(false);
+      expect(spawnedChildren[0]?.kill).toHaveBeenCalledTimes(1);
+      expect(retired).toEqual([info1.gen]);
+      expect(exited).toHaveLength(1);
+
+      // 2) acquireDesktopHold 引用计数与幂等释放：hold 期间不得停机，归零后到点释放；重开后 gen 递增
+      const releaseA = host.acquireDesktopHold();
+      const releaseB = host.acquireDesktopHold();
+      const info2 = await host.ensure();
+      expect(info2.gen).toBeGreaterThan(info1.gen);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(host.running).toBe(true);
+      releaseA();
+      releaseA(); // 重复释放不得误减 B
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(host.running).toBe(true);
+      releaseB();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(host.running).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(host.running).toBe(false);
+
+      // 3) 有 follow 订阅者（连本地 wss，无噪声报错）：保持运行，退订后到点释放
+      await host.ensure();
+      unsubSession = host.subscribeSession('ses-idle', () => undefined);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(host.running).toBe(true);
+      unsubSession();
+      unsubSession = undefined;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(host.running).toBe(false);
+
+      // 4) 同实例 bundled → standalone：不再触发桌面空闲释放
+      dshSpawnMocks.mockInstallType = undefined;
+      await host.ensure();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(host.running).toBe(true);
+      host.stop();
+
+      // 5) bundled 子进程在 info 就绪前提前退出时，必须清空 holdsDesktopInstallation
+      dshSpawnMocks.mockInstallType = 'bundled';
+      failBeforeReady = true;
+      await expect(host.ensure()).rejects.toThrow();
+      expect(Reflect.get(host, 'holdsDesktopInstallation')).toBe(false);
+
+      // 6) cookie 交换失败（子进程仍存活未 emit exit）时，spawnOnce catch 仍清空 holdsDesktopInstallation 并 retire
+      failBeforeReady = false;
+      vi.stubGlobal('fetch', async () => new Response('boom', { status: 500 }));
+      let cookieSettled = false;
+      const cookieErrP = host.ensure().then(
+        () => {
+          cookieSettled = true;
+          return undefined;
+        },
+        (err: unknown) => {
+          cookieSettled = true;
+          return err;
+        },
+      );
+      // pickFreePort() 为真实异步 I/O：分步推进假时钟直到 exchangeCookie 的 3×300ms 退避耗尽
+      for (let i = 0; i < 100 && !cookieSettled; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(350);
+      }
+      expect(cookieSettled).toBe(true);
+      expect(await cookieErrP).toBeInstanceOf(Error);
+      expect(spawnedChildren.at(-1)!.kill).toHaveBeenCalled();
+      expect(Reflect.get(host, 'holdsDesktopInstallation')).toBe(false);
+      expect(host.running).toBe(false);
+      vi.stubGlobal('fetch', async () => new Response(null, { status: 303, headers: { 'set-cookie': 'dsh-auth-1=abc; Path=/' } }));
+
+      // 7) 计时器已武装期间：再次 ensure() 重置倒计时；acquireDesktopHold() 取消倒计时
+      await host.ensure();
+      await vi.advanceTimersByTimeAsync(700);
+      await host.ensure();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(host.running).toBe(true);
+      const releaseDuringArm = host.acquireDesktopHold();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(host.running).toBe(true);
+      releaseDuringArm();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(host.running).toBe(false);
+
+      // 8) stop() 的 listener 同步抛错时仍必须执行 retire(child) 且后续 ensure() 不被永久卡死
+      await host.ensure();
+      const childBeforeThrow = spawnedChildren.at(-1)!;
+      const killBefore = childBeforeThrow.kill.mock.calls.length;
+      const unsubThrow = host.onExit(() => {
+        throw new Error('listener-boom');
+      });
+      try {
+        expect(() => host.stop()).toThrow('listener-boom');
+      } finally {
+        unsubThrow();
+      }
+      expect(childBeforeThrow.kill.mock.calls.length).toBeGreaterThan(killBefore);
+      await expect(host.ensure()).resolves.toBeDefined();
+      expect(Reflect.get(host, 'retiring')).toBeUndefined();
+    } finally {
+      unsubSession?.();
+      unsubSignal();
+      host.stop();
+      wss.close();
     }
   });
 });

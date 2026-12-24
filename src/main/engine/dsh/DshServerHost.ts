@@ -91,6 +91,9 @@ const READY_TIMEOUT_MS = 75_000;
 /** WS 断线重连退避（同代 server 内）；有订阅者时才重连。 */
 const WS_RECONNECT_MIN_MS = 1_000;
 const WS_RECONNECT_MAX_MS = 10_000;
+/** Windows DeepSeek Harness 桌面端自动更新器只等目标进程退出约 10s；
+ *  仅当无活跃订阅者（会话/子代理/目录在途读）时 4s 自动释放（对齐 TaroBird 423108ad）。 */
+const DESKTOP_IDLE_RELEASE_MS = 4_000;
 
 /** 已就绪 server 的连接信息 — adapter 据此发 RPC。 */
 export interface DshServerInfo {
@@ -238,6 +241,10 @@ export class DshServerHost {
   private readonly exitListeners = new Set<() => void>();
   private readonly hostRetiredListeners = new Set<(retiredGen: number) => void>();
   private stopEpoch = 0;
+  private holdsDesktopInstallation = false;
+  private desktopHolds = 0;
+  private desktopIdleTimer: NodeJS.Timeout | undefined;
+  private readonly desktopIdleReleaseMs: number;
   private mcpBridgeReady = false;
   private mcpBridgeProvider: ((upcomingGen: number) => Promise<boolean>) | undefined;
 
@@ -273,10 +280,11 @@ export class DshServerHost {
   constructor(
     input: DshResolveInput = {},
     private readonly registry?: DshHostRegistry,
-    options?: { warmProbe?: boolean },
+    options?: { warmProbe?: boolean; desktopIdleReleaseMs?: number },
   ) {
     this.input = input;
     this.inputKey = keyOf(input);
+    this.desktopIdleReleaseMs = options?.desktopIdleReleaseMs ?? DESKTOP_IDLE_RELEASE_MS;
     // 启动即预热版本探测（异步、失败静默）：跨引擎交接的**同步**可用性闸门要求
     // 「已探到版本」，不预热的话进程内首次切到 dsh 会白降级成文本种子（见 warmDshProbe）。
     // 组合根（src/main/index.ts）在启动时就构造本 host，故这一次覆盖首个交接时机。
@@ -327,6 +335,22 @@ export class DshServerHost {
     return () => this.hostRetiredListeners.delete(fn);
   }
 
+  /**
+   * 取得桌面内置运行时的活动租约（引用计数），防止空闲释放计时器在尚未挂上
+   * follow 订阅的启动/恢复/目录在途 RPC 期间停掉宿主。返回幂等释放函数。
+   */
+  acquireDesktopHold(): () => void {
+    this.desktopHolds += 1;
+    this.clearDesktopIdleTimer();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.desktopHolds = Math.max(0, this.desktopHolds - 1);
+      if (this.desktopHolds === 0) this.scheduleDesktopIdleRelease();
+    };
+  }
+
   /** 确保 server 可用（幂等；并发汇合）。解析输入变化时换代重启。
    *  调用方传入的 DshResolveInput 必须完整且同源（见 resolveDsh.dshResolveInput），
    *  否则 keyOf 抖动会在启动窗口内重启宿主并清空刚就绪的连接。 */
@@ -343,10 +367,14 @@ export class DshServerHost {
     }
     if (this.info) {
       // 自有子进程：进程活着即可（exit 回调已负责清理）。
-      if (this.child) return Promise.resolve(this.info);
+      if (this.child) {
+        this.scheduleDesktopIdleRelease();
+        return Promise.resolve(this.info);
+      }
       this.reset();
       return this.ensure();
     }
+    this.clearDesktopIdleTimer();
     const needsRestart = inputChanged || this.startingStopEpoch !== this.stopEpoch;
     if (this.starting && !needsRestart) return this.starting;
     const attemptStopEpoch = this.stopEpoch;
@@ -370,6 +398,7 @@ export class DshServerHost {
       if (this.starting === next) {
         this.starting = undefined;
         this.startingStopEpoch = -1;
+        this.scheduleDesktopIdleRelease();
       }
     };
     void next.then(clearStarting, clearStarting);
@@ -641,6 +670,7 @@ export class DshServerHost {
       });
       child = spawned;
       this.child = spawned;
+      this.holdsDesktopInstallation = spec.installType === 'bundled';
       const childPid = spawned.pid;
       if (childPid) {
         registerDarwinManagedChild({
@@ -679,6 +709,8 @@ export class DshServerHost {
             this.reset();
           } else {
             this.stopWatchdog();
+            this.clearDesktopIdleTimer();
+            this.holdsDesktopInstallation = false;
             this.child = undefined;
             this.cookie = '';
             this.mcpBridgeReady = false;
@@ -738,7 +770,11 @@ export class DshServerHost {
       return this.info;
     } catch (err) {
       if (child) {
-        if (this.child === child) this.child = undefined;
+        if (this.child === child) {
+          this.child = undefined;
+          this.holdsDesktopInstallation = false;
+          this.clearDesktopIdleTimer();
+        }
         this.stopWatchdog();
         this.retire(child);
       }
@@ -981,6 +1017,7 @@ export class DshServerHost {
     let reg = this.followListeners.get(key);
     if (!reg) this.followListeners.set(key, (reg = { target, listeners: new Set() }));
     reg.listeners.add(listener);
+    this.clearDesktopIdleTimer();
     this.openWs();
     // WS 已在开：直接补开本目标的 follow 流（onOpen 重开路径只覆盖既有台账）。
     if (this.ws && this.wsGen === this.generation && this.ws.readyState === WebSocket.OPEN) {
@@ -996,6 +1033,7 @@ export class DshServerHost {
       }
       // 无任何订阅者（会话/子代理流 + 目录/命令信号）= 无活面：关 WS，下个会话来了重开。
       if (!this.hasLiveSubscribers()) this.closeWs();
+      if (this.followListeners.size === 0) this.scheduleDesktopIdleRelease();
     };
   }
 
@@ -1299,8 +1337,46 @@ export class DshServerHost {
     for (const fn of [...this.hostRetiredListeners]) fn(retiredGen);
   }
 
+  private clearDesktopIdleTimer(): void {
+    if (!this.desktopIdleTimer) return;
+    clearTimeout(this.desktopIdleTimer);
+    this.desktopIdleTimer = undefined;
+  }
+
+  private scheduleDesktopIdleRelease(): void {
+    this.clearDesktopIdleTimer();
+    if (
+      !this.holdsDesktopInstallation ||
+      !this.child ||
+      !this.info ||
+      this.starting ||
+      this.desktopHolds > 0 ||
+      this.followListeners.size > 0
+    ) {
+      return;
+    }
+    this.desktopIdleTimer = setTimeout(() => {
+      this.desktopIdleTimer = undefined;
+      if (
+        !this.holdsDesktopInstallation ||
+        !this.child ||
+        !this.info ||
+        this.starting ||
+        this.desktopHolds > 0 ||
+        this.followListeners.size > 0
+      ) {
+        return;
+      }
+      log.info('dsh.host', 'releasing idle DeepSeek Harness Desktop runtime for updates', { gen: this.generation });
+      this.stop();
+    }, this.desktopIdleReleaseMs);
+    this.desktopIdleTimer.unref?.();
+  }
+
   private reset(): void {
     const retiredGen = this.generation;
+    this.clearDesktopIdleTimer();
+    this.holdsDesktopInstallation = false;
     this.stopWatchdog();
     this.child = undefined;
     this.info = undefined;
@@ -1431,10 +1507,15 @@ export class DshServerHost {
   }
 
   stop(): void {
+    this.clearDesktopIdleTimer();
     this.stopEpoch++;
     const child = this.child;
-    this.reset();
-    if (child) this.retire(child);
+    if (child) this.retiring = child;
+    try {
+      this.reset();
+    } finally {
+      if (child) this.retire(child);
+    }
   }
 }
 

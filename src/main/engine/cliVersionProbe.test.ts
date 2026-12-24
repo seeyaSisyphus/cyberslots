@@ -33,6 +33,7 @@ import {
   createCliVersionProbe,
   invalidateFailedCliVersionProbes,
   setCliVersionProbeScheduler,
+  statFileIdentity,
   type CliVersionSpawnSpec,
 } from './cliVersionProbe';
 import { createMetadataProbeScheduler } from '../infra/metadataProbeScheduler';
@@ -519,5 +520,238 @@ describe('cliVersionProbe 状态机', () => {
     expect(probe.wasInconclusive(undefined)).toBe(false);
     expect(probe.wasInconclusive('/custom/cli')).toBe(false);
     expect(probe.wasInconclusive()).toBe(false);
+  });
+
+  it('★ resolvedCacheKey 与入队键不一致时不污染旧键缓存（防止来源切换 TOCTOU 投毒）', async () => {
+    let source: 'npm' | 'desktop' = 'npm';
+    let resolveCalls = 0;
+    const probe = createCliVersionProbe<void>({
+      cacheKey: () => source,
+      resolvedCacheKey: (_arg, spec) => (spec.args.join(' ').includes('desktop') ? 'desktop' : 'npm'),
+      resolve: () => {
+        resolveCalls += 1;
+        return {
+          command: process.execPath,
+          args: ['-e', `process.stdout.write(${JSON.stringify(source === 'desktop' ? '9.0.0-desktop' : '1.0.0-npm')})`],
+        };
+      },
+      resolveAsync: async () => {
+        resolveCalls += 1;
+        // 模拟入队时是 npm，等待微任务/调度器后真正执行解析时已切为 desktop
+        await Promise.resolve();
+        const current = source;
+        return {
+          command: process.execPath,
+          args: ['-e', `process.stdout.write(${JSON.stringify(current === 'desktop' ? '9.0.0-desktop' : '1.0.0-npm')})`],
+        };
+      },
+      timeoutMs: 10_000,
+      parse: (out) => out.trim() || undefined,
+      fingerprint: () => 'fixed',
+    });
+
+    const p = probe.versionAsync(undefined);
+    // 切换发生在 resolveAsync 之前（调度器微任务窗口）
+    source = 'desktop';
+    await expect(p).resolves.toBe('9.0.0-desktop');
+    expect(probe.peek()).toBeUndefined();
+    expect(resolveCalls).toBe(1);
+
+    // 之后切回 npm 重新探测：必须真正重探并返回 npm 版本
+    source = 'npm';
+    await expect(probe.versionAsync(undefined)).resolves.toBe('1.0.0-npm');
+    expect(resolveCalls).toBe(2);
+    expect(probe.peek()).toBe('1.0.0-npm');
+  });
+
+  it('★ version()（同步）resolvedCacheKey 不一致或抛错均不写入旧键失败缓存', () => {
+    let source: 'npm' | 'desktop' = 'npm';
+    let throwKey = false;
+    let throwAfterResolve = false;
+    let spawnCount = 0;
+    syncSpawnMocks.override = () => {
+      spawnCount += 1;
+      if (throwAfterResolve) throw new Error('spawn-boom');
+      return { status: 0, stdout: '8.0.0-desktop\n', stderr: '' };
+    };
+    try {
+      const probe = createCliVersionProbe<void>({
+        cacheKey: () => source,
+        resolvedCacheKey: () => {
+          if (throwKey) throw new Error('key-boom');
+          return source === 'desktop' ? 'desktop' : 'npm';
+        },
+        resolve: () => {
+          source = 'desktop';
+          return { command: process.execPath, args: ['--version'] };
+        },
+        timeoutMs: 10_000,
+        parse: (out) => out.trim() || undefined,
+        fingerprint: () => 'fixed',
+      });
+      // 1) resolvedCacheKey 与入队键不一致：返回本次值，但不写入旧键缓存
+      expect(probe.version(undefined)).toBe('8.0.0-desktop');
+      expect(probe.peek()).toBeUndefined();
+      expect(spawnCount).toBe(1);
+
+      // 2) resolvedCacheKey 抛错：同样视为 mismatch，不写入旧键缓存
+      source = 'npm';
+      throwKey = true;
+      expect(probe.version(undefined)).toBe('8.0.0-desktop');
+      expect(probe.peek()).toBeUndefined();
+      expect(spawnCount).toBe(2);
+
+      // 3) resolvedCacheKey 不一致后 spawnSync 抛错：catch 不得写入 300s 失败缓存，恢复后必须重探
+      source = 'npm';
+      throwKey = false;
+      throwAfterResolve = true;
+      expect(probe.version(undefined)).toBeUndefined();
+      expect(probe.peek()).toBeUndefined();
+
+      source = 'npm';
+      throwAfterResolve = false;
+      expect(probe.version(undefined)).toBe('8.0.0-desktop');
+      expect(spawnCount).toBe(4);
+    } finally {
+      syncSpawnMocks.override = undefined;
+    }
+  });
+
+  it('★ binaryStatFingerprint 与 statFileIdentity 跳过 .asar 内部子路径，避免触发 Electron getOrCreateArchive 泄漏句柄', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-asar-fp-'));
+    try {
+      const exe = join(dir, 'exe');
+      const innerEntry = join(dir, 'app.asar', 'dsh', 'cli.js');
+      writeFileSync(exe, 'bin', 'utf8');
+      expect(statFileIdentity(innerEntry)).toBeUndefined();
+      const withoutArgs = binaryStatFingerprint(exe);
+      const withAsarEntry = binaryStatFingerprint(exe, undefined, ['--expose-internals', innerEntry, '--version']);
+      expect(withAsarEntry).toBe(withoutArgs);
+      expect(withAsarEntry).not.toContain('|entry=');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ 同步 readDirect 下 cacheKey 抛错不写失败缓存；异步 A→B→A 错配立即驱逐 inFlight', async () => {
+    let keyCalls = 0;
+    let shouldThrowKey = false;
+    const syncProbe = createCliVersionProbe<void>({
+      cacheKey: () => {
+        keyCalls += 1;
+        if (shouldThrowKey && keyCalls % 2 === 0) throw new Error('key-boom');
+        return 'stable';
+      },
+      readDirect: () => '2.0.0',
+      resolve: () => ({ command: process.execPath, args: ['--version'] }),
+      timeoutMs: 10_000,
+      parse: (out) => out.trim() || undefined,
+      fingerprint: () => 'fixed',
+    });
+    shouldThrowKey = true;
+    expect(syncProbe.version(undefined)).toBe('2.0.0');
+    expect(syncProbe.peek()).toBeUndefined();
+    shouldThrowKey = false;
+    expect(syncProbe.version(undefined)).toBe('2.0.0');
+    expect(syncProbe.peek()).toBe('2.0.0');
+
+    let source: 'A' | 'B' = 'A';
+    let calls = 0;
+    let releaseFirstResolve!: () => void;
+    const firstResolveGate = new Promise<void>((r) => {
+      releaseFirstResolve = r;
+    });
+    let markFirstMismatched!: () => void;
+    const firstMismatched = new Promise<void>((r) => {
+      markFirstMismatched = r;
+    });
+    const asyncProbe = createCliVersionProbe<void>({
+      cacheKey: () => source,
+      resolvedCacheKey: (_arg, spec) => {
+        const k = spec.args.join(' ').includes('9.9.9') ? 'B' : 'A';
+        if (k === 'B') markFirstMismatched();
+        return k;
+      },
+      resolve: () => ({ command: process.execPath, args: ['-e', "process.stdout.write('1.1.1')"] }),
+      resolveAsync: async () => {
+        calls += 1;
+        if (calls === 1) await firstResolveGate;
+        const captured = source;
+        return {
+          command: process.execPath,
+          args: [
+            '-e',
+            captured === 'B'
+              ? "setTimeout(() => process.stdout.write('9.9.9'), 80)"
+              : "process.stdout.write('1.1.1')",
+          ],
+        };
+      },
+      timeoutMs: 10_000,
+      parse: (out) => out.trim() || undefined,
+      fingerprint: () => 'fixed',
+    });
+    const p1 = asyncProbe.versionAsync(undefined);
+    source = 'B';
+    releaseFirstResolve();
+    await firstMismatched;
+    // 此时 p1 已按 B 解析完并因错配移出 inFlight；切回 A 后第二次请求必须重开 A 的探测而非误汇合 B
+    source = 'A';
+    const p2 = asyncProbe.versionAsync(undefined);
+    expect(await p2).toBe('1.1.1');
+    expect(await p1).toBe('9.9.9');
+    expect(calls).toBe(2);
+
+    // 挂接生产级 metadataProbeScheduler 后，A→B→A 错配驱逐同样不得被调度器同键误汇合
+    setCliVersionProbeScheduler(createMetadataProbeScheduler());
+    try {
+      let schedSource: 'A' | 'B' = 'A';
+      let schedCalls = 0;
+      let releaseSchedFirst!: () => void;
+      const schedFirstGate = new Promise<void>((r) => {
+        releaseSchedFirst = r;
+      });
+      let markSchedMismatched!: () => void;
+      const schedMismatched = new Promise<void>((r) => {
+        markSchedMismatched = r;
+      });
+      const schedProbe = createCliVersionProbe<void>({
+        cacheKey: () => schedSource,
+        resolvedCacheKey: (_arg, spec) => {
+          const k = spec.args.join(' ').includes('9.9.9') ? 'B' : 'A';
+          if (k === 'B') markSchedMismatched();
+          return k;
+        },
+        resolve: () => ({ command: process.execPath, args: ['-e', "process.stdout.write('1.1.1')"] }),
+        resolveAsync: async () => {
+          schedCalls += 1;
+          if (schedCalls === 1) await schedFirstGate;
+          const captured = schedSource;
+          return {
+            command: process.execPath,
+            args: [
+              '-e',
+              captured === 'B'
+                ? "setTimeout(() => process.stdout.write('9.9.9'), 80)"
+                : "process.stdout.write('1.1.1')",
+            ],
+          };
+        },
+        timeoutMs: 10_000,
+        parse: (out) => out.trim() || undefined,
+        fingerprint: () => 'fixed',
+      });
+      const sp1 = schedProbe.versionAsync(undefined);
+      schedSource = 'B';
+      releaseSchedFirst();
+      await schedMismatched;
+      schedSource = 'A';
+      const sp2 = schedProbe.versionAsync(undefined);
+      expect(await sp2).toBe('1.1.1');
+      expect(await sp1).toBe('9.9.9');
+      expect(schedCalls).toBe(2);
+    } finally {
+      setCliVersionProbeScheduler(null);
+    }
   });
 });

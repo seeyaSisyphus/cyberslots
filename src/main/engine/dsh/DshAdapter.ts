@@ -162,7 +162,8 @@ export type DshServerHostLike = Pick<
   | 'respondEvent'
   | 'stop'
   | 'reclaimOrphanedServers'
->;
+> &
+  Partial<Pick<DshServerHost, 'acquireDesktopHold'>>;
 import {
   COMMANDS_EXECUTE_ENDPOINT,
   SESSION_PROJECTIONS_ENDPOINT,
@@ -638,95 +639,128 @@ export class DshAdapter
     // 新一代引擎的 toolCallId 空间与旧代无关：主工具卡状态机随 spawn 作废
     // （对齐 claude/kimi/codex 的 start() 清账点；跨代迟到终态走 openAndSettle 单帧兜底）。
     this.toolCards.clear();
-    await this.host.ensure();
-    if (this.disposed) return { engineSessionId: this.sessionID || this.opts.sessionId };
-    this.hostExitUnsub = this.host.onExit(() => {
-      if (this.disposed) return;
-      // server 进程退出 = 全部在途 workflow run 陪葬（永无 run-end）：账本归零广播，
-      // 对齐 claude handleProcessExit 的收敛纪律（alive 残留会把活性守卫永久卡住）。
-      this.subagentBackground.rollback();
-      if (this.turnActive) {
-        this.kernel.applyIntent(
-          decodeDshErrorFrame({
-            source: 'engine',
-            code: 'server-exited',
-            transient: true,
-            message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)'),
-          }),
-        );
-        this.kernel.applyIntent(decodeDshSessionStatusFrame('error', 'server-exited'));
-        this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
-      } else {
-        this.kernel.applyIntent(decodeDshSessionStatusFrame('closed', 'server-stopped'));
-      }
-    });
-
-    // 模型目录 best effort（只服务选择器列表，不阻断启动）。就绪即拉可能是
-    // provider 未落位的残版 —— 订阅目录失效重拉广播，落位后自动补全。
-    const startHostGen = this.host.gen;
-    let catalogPushed = false;
-    this.catalog.get().then((c) => {
-      if (this.disposed || catalogPushed || this.host.gen !== startHostGen) return;
-      if (c.error || c.models.length === 0) return;
-      this.acceptCatalog(c);
-    }).catch(() => undefined);
-    this.catalogUnsub?.();
-    this.catalogUnsub = this.catalog.onUpdated((c) => {
-      if (this.disposed) return;
-      catalogPushed = true;
-      this.acceptCatalog(c);
-    });
-
-    // 恢复与会话创建是两条**不同**的 DSH 路径：
-    // - 已有会话：直接 follow + 后续 prompt（prompt 会 resolveAgent 并恢复）；
-    // - 只有确认不存在时才 session/create（DSH 对已启动会话会新建一个 id）。
-    // `session/projections` 是存在性探针；探针失败绝不降级为 create（那会把
-    // “读不到状态”误判成“会话不存在”，继而静默丢上下文）。
-    const resumeId = this.opts.resumeSessionId;
-    let created: DshSessionCreateResult;
-    if (resumeId) {
-      const exists = await this.sessionExists(resumeId);
-      if (this.disposed) return { engineSessionId: this.sessionID || resumeId };
-      if (exists) {
-        log.info('dsh', 'resume target exists — reusing without session/create', { sessionId: resumeId });
-        created = { sid: resumeId };
-      } else {
-        // 恢复目标确实不存在（宿主数据目录已换等）：必须换一个**全新 id**。
-        // 若仍拿旧 id create，SessionManager 会看到 prior === new 而误以为恢复成功，
-        // 本地历史不会补种 —— 这正是长期「无声失忆」的来源。
-        if (!this.opts.quietResumeFallback) {
+    const releaseDesktopHold = this.host.acquireDesktopHold?.();
+    let startHostGen = -1;
+    let pendingCandidateSid: string | undefined;
+    try {
+      await this.host.ensure();
+      if (this.disposed) return { engineSessionId: this.sessionID || this.opts.sessionId };
+      this.hostExitUnsub = this.host.onExit(() => {
+        if (this.disposed) return;
+        // server 进程退出 = 全部在途 workflow run 陪葬（永无 run-end）：账本归零广播，
+        // 对齐 claude handleProcessExit 的收敛纪律（alive 残留会把活性守卫永久卡住）。
+        this.subagentBackground.rollback();
+        if (this.turnActive) {
           this.kernel.applyIntent(
             decodeDshErrorFrame({
               source: 'engine',
-              message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)'),
+              code: 'server-exited',
+              transient: true,
+              message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)'),
             }),
           );
+          this.kernel.applyIntent(decodeDshSessionStatusFrame('error', 'server-exited'));
+          this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
+        } else {
+          this.kernel.applyIntent(decodeDshSessionStatusFrame('closed', 'server-stopped'));
         }
-        log.warn('dsh', 'resume target missing — creating a fresh session id', { staleSessionId: resumeId });
-        created = await this.createReplacementSessionOutcome(true);
+      });
+
+      // 模型目录 best effort（只服务选择器列表，不阻断启动）。就绪即拉可能是
+      // provider 未落位的残版 —— 订阅目录失效重拉广播，落位后自动补全。
+      startHostGen = this.host.gen;
+      let catalogPushed = false;
+      this.catalog.get().then((c) => {
+        if (this.disposed || catalogPushed || this.host.gen !== startHostGen) return;
+        if (c.error || c.models.length === 0) return;
+        this.acceptCatalog(c);
+      }).catch(() => undefined);
+      this.catalogUnsub?.();
+      this.catalogUnsub = this.catalog.onUpdated((c) => {
+        if (this.disposed) return;
+        catalogPushed = true;
+        this.acceptCatalog(c);
+      });
+
+      // 恢复与会话创建是两条**不同**的 DSH 路径：
+      // - 已有会话：直接 follow + 后续 prompt（prompt 会 resolveAgent 并恢复）；
+      // - 只有确认不存在时才 session/create（DSH 对已启动会话会新建一个 id）。
+      // `session/projections` 是存在性探针；探针失败绝不降级为 create（那会把
+      // “读不到状态”误判成“会话不存在”，继而静默丢上下文）。
+      const resumeId = this.opts.resumeSessionId;
+      let created: DshSessionCreateResult;
+      if (resumeId) {
+        const exists = await this.sessionExists(resumeId);
+        if (this.disposed) return { engineSessionId: this.sessionID || resumeId };
+        if (exists) {
+          log.info('dsh', 'resume target exists — reusing without session/create', { sessionId: resumeId });
+          created = { sid: resumeId };
+        } else {
+          // 恢复目标确实不存在（宿主数据目录已换等）：必须换一个**全新 id**。
+          // 若仍拿旧 id create，SessionManager 会看到 prior === new 而误以为恢复成功，
+          // 本地历史不会补种 —— 这正是长期「无声失忆」的来源。
+          if (!this.opts.quietResumeFallback) {
+            this.kernel.applyIntent(
+              decodeDshErrorFrame({
+                source: 'engine',
+                message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)'),
+              }),
+            );
+          }
+          log.warn('dsh', 'resume target missing — creating a fresh session id', { staleSessionId: resumeId });
+          created = await this.createReplacementSessionOutcome(true, startHostGen);
+        }
+      } else {
+        // 全新会话（无 resume 目标）：此时才允许 create。注意这里**不能**先探针再复用：
+        // SessionManager 在 cwd 绑定的会话目录变化时会主动不传 resumeSessionId，目的正是
+        // 要求新开一个引擎会话；若探到旧 id 仍存在就复用，会把会话拉回旧 cwd。
+        created = await this.createFreshSessionOutcome(this.opts.sessionId, true, startHostGen);
       }
-    } else {
-      // 全新会话（无 resume 目标）：此时才允许 create。注意这里**不能**先探针再复用：
-      // SessionManager 在 cwd 绑定的会话目录变化时会主动不传 resumeSessionId，目的正是
-      // 要求新开一个引擎会话；若探到旧 id 仍存在就复用，会把会话拉回旧 cwd。
-      created = await this.createFreshSessionOutcome(this.opts.sessionId, true);
+      const assertStartHostAlive = (cleanupMcpGen?: number): void => {
+        if (!this.host.conn() || this.host.gen !== startHostGen) {
+          if (cleanupMcpGen !== undefined) {
+            this.mcpSession?.retire(cleanupMcpGen);
+            this.boundGen = -1;
+          }
+          throw new Error(L('dsh 服务在会话初始化期间退出，请重试', 'dsh server exited during session initialization; please retry'));
+        }
+      };
+      if (created.sid) pendingCandidateSid = created.sid;
+      if (this.disposed) {
+        return { engineSessionId: created.sid || this.sessionID };
+      }
+      assertStartHostAlive();
+      if (!created.sid) throw formatDshCreateSessionError(resumeId ? 'resume' : 'fresh', created);
+      this.sessionID = created.sid;
+      // 契约 835：只读分支必须先锁死只读档与关闭 Plan 并完成投影回执，再建立订阅与模型配置；
+      // 候选绑定延迟到确认仍处 startHostGen 且即将进入 syncMcpBeforeSubscribe 才转正，避免中途换代或早退泄漏。
+      if (this.readOnly && !(await this.lockReadOnlyBeforeSubscribe())) return { engineSessionId: this.sessionID };
+      assertStartHostAlive();
+      if (pendingCandidateSid) {
+        this.mcpSession?.acceptTrackedCandidate(pendingCandidateSid);
+        pendingCandidateSid = undefined;
+      }
+      if (this.mcpSession && !(await this.syncMcpBeforeSubscribe(this.mcpSession, false))) return { engineSessionId: this.sessionID };
+      assertStartHostAlive(this.mcpSession ? startHostGen : undefined);
+      this.subscribe();
+    } finally {
+      if (pendingCandidateSid) {
+        this.mcpSession?.cleanupTrackedCandidate(pendingCandidateSid, this.host.gen, this.host.conn());
+      }
+      releaseDesktopHold?.();
     }
-    if (!created.sid) throw formatDshCreateSessionError(resumeId ? 'resume' : 'fresh', created);
-    if (this.disposed) {
-      this.mcpSession?.cleanupTrackedCandidate(created.sid, this.host.gen, this.host.conn());
-      return { engineSessionId: created.sid };
-    }
-    this.mcpSession?.acceptTrackedCandidate(created.sid);
-    this.sessionID = created.sid;
-    // 契约 835：只读分支必须先锁死只读档与关闭 Plan 并完成投影回执，再建立订阅与模型配置。
-    if (this.readOnly && !(await this.lockReadOnlyBeforeSubscribe())) return { engineSessionId: this.sessionID };
-    if (this.mcpSession && !(await this.syncMcpBeforeSubscribe(this.mcpSession, false))) return { engineSessionId: this.sessionID };
-    this.subscribe();
+    const assertBoundHostAlive = (): void => {
+      if (!this.host.conn() || this.host.gen !== this.boundGen) {
+        throw new Error(L('dsh 服务在会话初始化期间退出，请重试', 'dsh server exited during session initialization; please retry'));
+      }
+    };
     // 首订建立即广播归零：清掉 SessionManager 镜像里上一代适配器的残留计数
     //（本实例账本计数为零，但镜像只认事件流、不认实例更替）。同代 follow 重连
     // 不归零 —— 断档补齐后 run-end 仍会到达，计数保持有效。
     this.subagentBackground.rollback();
 
+    // 模型绑定前先确认宿主仍存活且同代，防止 adoptCurrentModel() 调 catalog.get() → host.ensure() 静默复活已停宿主。
+    assertBoundHostAlive();
     // 模型绑定：显式 slug → selectModel（effort 随绑）；否则采用目录默认路由
     // （follow 快照的 modelSelection 投影到达后再精化）。
     // 与 session/create 同级走 30s + 超时重试：冷恢复首次触发 resolveAgent()+v3→v4
@@ -740,6 +774,7 @@ export class DshAdapter
       await this.adoptCurrentModel().catch(() => undefined);
     }
     if (this.disposed) return { engineSessionId: this.sessionID };
+    assertBoundHostAlive();
     this.emitModels();
 
     // 非只读会话保持既有权限档断言位置（`yolo` 失败仍 fail-closed 上抛）；只读已在订阅前锁死。
@@ -756,16 +791,19 @@ export class DshAdapter
     // 缺一条 /plan 就会「UI 显示 plan、模型实际未在计划态」。失败只剥离态不阻断
     //（runSlashCommand 已记 compatAudit；minimal 不会到手这一路，见闸口）。
     if (this.planMode && !this.readOnly) {
+      assertBoundHostAlive();
       const ok = await this.applyPlanMode(true).catch(() => false);
       if (this.disposed) return { engineSessionId: this.sessionID };
       if (!ok) this.planMode = false;
     }
 
+    assertBoundHostAlive();
     this.kernel.applyIntent(decodeDshModesFrame(this.mode, this.planMode));
 
     // 命令与插件目录订阅 + 首轮健康检查（收口在 DshCommandsPlugins）。
     await this.commandsPlugins.startSignals();
     if (this.disposed) return { engineSessionId: this.sessionID };
+    assertBoundHostAlive();
 
     this.kernel.applyIntent(decodeDshSessionStatusFrame('idle'));
     return { engineSessionId: this.sessionID };
@@ -1455,38 +1493,62 @@ export class DshAdapter
   }
 
   private async ensureLiveInner(): Promise<void> {
-    await this.host.ensure();
-    if (this.disposed) return;
-    if (this.host.gen === this.boundGen) return;
-    if (this.boundGen !== -1) {
-      this.mcpSession?.retire(this.boundGen);
-      this.kernel.advanceEpoch();
-    }
-    // 同一会话在新 server 进程中仍存在时，**只重订阅**，绝不 session/create。
-    // 确实不存在才换全新 id，并显式告知 SessionManager“引擎侧历史已丢、需补种”。
-    const previousSessionId = this.sessionID;
-    const exists = await this.sessionExists(previousSessionId);
-    if (this.disposed) return;
-    if (!exists) {
-      const created = await this.createReplacementSessionOutcome(true);
-      if (!created.sid) throw formatDshCreateSessionError('resume', created);
-      const sid = created.sid;
-      if (this.disposed) {
-        this.mcpSession?.cleanupTrackedCandidate(sid, this.host.gen, this.host.conn());
-        return;
+    const releaseDesktopHold = this.host.acquireDesktopHold?.();
+    let pendingCandidateSid: string | undefined;
+    try {
+      await this.host.ensure();
+      if (this.disposed) return;
+      if (this.host.gen === this.boundGen) return;
+      const initGen = this.host.gen;
+      const prevBoundGen = this.boundGen;
+      if (this.boundGen !== -1) {
+        this.mcpSession?.retire(this.boundGen);
+        this.kernel.advanceEpoch();
       }
-      this.mcpSession?.acceptTrackedCandidate(sid);
-      this.sessionID = sid;
-      log.warn('dsh', 'session disappeared across server generations — created a fresh session with seeded history pending', {
-        staleSessionId: previousSessionId,
-        engineSessionId: sid,
-      });
-      this.kernel.applyIntent(decodeDshSessionMetaFrame({ engineSessionId: sid, resumeDowngraded: true }));
+      // 同一会话在新 server 进程中仍存在时，**只重订阅**，绝不 session/create。
+      // 确实不存在才换全新 id，并显式告知 SessionManager“引擎侧历史已丢、需补种”。
+      const previousSessionId = this.sessionID;
+      const exists = await this.sessionExists(previousSessionId);
+      if (this.disposed) return;
+      const assertRecoveryHostAlive = (cleanupMcpGen?: number): void => {
+        if (!this.host.conn() || this.host.gen !== initGen) {
+          if (cleanupMcpGen !== undefined) this.mcpSession?.retire(cleanupMcpGen);
+          this.boundGen = prevBoundGen;
+          throw new Error(L('dsh 服务在会话恢复期间退出，请重试', 'dsh server exited during session recovery; please retry'));
+        }
+      };
+      if (!exists) {
+        const created = await this.createReplacementSessionOutcome(true, initGen);
+        if (created.sid) pendingCandidateSid = created.sid;
+        if (this.disposed) return;
+        assertRecoveryHostAlive();
+        if (!created.sid) throw formatDshCreateSessionError('resume', created);
+        const sid = created.sid;
+        this.sessionID = sid;
+        log.warn('dsh', 'session disappeared across server generations — created a fresh session with seeded history pending', {
+          staleSessionId: previousSessionId,
+          engineSessionId: sid,
+        });
+        this.kernel.applyIntent(decodeDshSessionMetaFrame({ engineSessionId: sid, resumeDowngraded: true }));
+      }
+      // 契约 835：跨代恢复同样先重置并锁死只读档与零 MCP，再订阅与配置模型；
+      // 候选绑定延迟到确认仍处 initGen 且即将进入 syncMcpBeforeSubscribe 才转正，避免中途换代泄漏到新代或残留在旧候选表外。
+      assertRecoveryHostAlive();
+      if (this.readOnly && !(await this.lockReadOnlyBeforeSubscribe())) return;
+      assertRecoveryHostAlive();
+      if (pendingCandidateSid) {
+        this.mcpSession?.acceptTrackedCandidate(pendingCandidateSid);
+        pendingCandidateSid = undefined;
+      }
+      if (this.mcpSession && !(await this.syncMcpBeforeSubscribe(this.mcpSession, exists))) return;
+      assertRecoveryHostAlive(this.mcpSession ? initGen : undefined);
+      this.subscribe();
+    } finally {
+      if (pendingCandidateSid) {
+        this.mcpSession?.cleanupTrackedCandidate(pendingCandidateSid, this.host.gen, this.host.conn());
+      }
+      releaseDesktopHold?.();
     }
-    // 契约 835：跨代恢复同样先重置并锁死只读档与零 MCP，再订阅与配置模型。
-    if (this.readOnly && !(await this.lockReadOnlyBeforeSubscribe())) return;
-    if (this.mcpSession && !(await this.syncMcpBeforeSubscribe(this.mcpSession, exists))) return;
-    this.subscribe();
     if (this.explicitModel) {
       await this.applySelectModel(this.modelId, this.effort, {
         timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
@@ -2095,9 +2157,9 @@ export class DshAdapter
     throw new Error(result.message);
   }
 
-  private sessionCreateHost(): DshSessionCreateHost {
+  private sessionCreateHost(expectedGen?: number): DshSessionCreateHost {
     return {
-      conn: () => this.host.conn(),
+      conn: () => (expectedGen !== undefined && this.host.gen !== expectedGen ? undefined : this.host.conn()),
       isDisposed: () => this.disposed,
       cwd: this.opts.cwd,
       timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
@@ -2117,15 +2179,19 @@ export class DshAdapter
       },
       ...(this.mcpSession
         ? {
-            onAttempt: (candidateSessionId: string) =>
-              this.mcpSession!.prebindTrackedCandidate({
-                hostGen: this.host.gen,
+            onAttempt: (candidateSessionId: string) => {
+              if (expectedGen !== undefined && (!this.host.conn() || this.host.gen !== expectedGen)) {
+                throw new Error(L('dsh 服务在会话创建期间退出，请重试', 'dsh server exited during session creation; please retry'));
+              }
+              return this.mcpSession!.prebindTrackedCandidate({
+                hostGen: expectedGen ?? this.host.gen,
                 getHostGen: () => this.host.gen,
                 candidateSessionId,
                 conn: this.host.conn(),
                 cwd: this.opts.cwd,
                 permissionMode: this.mode,
-              }),
+              });
+            },
             onAttemptFailed: (candidateSessionId: string) =>
               this.mcpSession!.cleanupTrackedCandidate(candidateSessionId, this.host.gen, this.host.conn()),
           }
@@ -2133,12 +2199,12 @@ export class DshAdapter
     };
   }
 
-  private createFreshSessionOutcome(sessionId: string, withPreset: boolean): Promise<DshSessionCreateResult> {
-    return createDshFreshSession(this.sessionCreateHost(), sessionId, withPreset);
+  private createFreshSessionOutcome(sessionId: string, withPreset: boolean, expectedGen?: number): Promise<DshSessionCreateResult> {
+    return createDshFreshSession(this.sessionCreateHost(expectedGen), sessionId, withPreset);
   }
 
-  private createReplacementSessionOutcome(withPreset: boolean): Promise<DshSessionCreateResult> {
-    return createDshReplacementSession(this.sessionCreateHost(), withPreset);
+  private createReplacementSessionOutcome(withPreset: boolean, expectedGen?: number): Promise<DshSessionCreateResult> {
+    return createDshReplacementSession(this.sessionCreateHost(expectedGen), withPreset);
   }
 
   /** 测试 seam 入口：保持返回 string 口径不变，事务细节收口在 dshSessionCreate。 */

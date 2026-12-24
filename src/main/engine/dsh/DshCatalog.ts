@@ -48,7 +48,8 @@ async function rpcModelCatalog(conn: DshConnection) {
 /** 信号去抖：拓扑提交点/配置连存可能短时连发，合并为一次重拉。 */
 const SIGNAL_DEBOUNCE_MS = 300;
 
-export type DshCatalogHostLike = Pick<DshServerHost, 'gen' | 'conn' | 'ensure' | 'onCatalogSignal'>;
+export type DshCatalogHostLike = Pick<DshServerHost, 'gen' | 'conn' | 'ensure' | 'onCatalogSignal'> &
+  Partial<Pick<DshServerHost, 'running' | 'acquireDesktopHold'>>;
 
 export class DshCatalogService {
   private cache: { gen: number; catalog: DshCatalog } | undefined;
@@ -84,31 +85,39 @@ export class DshCatalogService {
 
   /** 拉目录（按 server 代次缓存；force 绕过缓存重新拉取）。 */
   async get(force = false): Promise<DshCatalog> {
+    const release = this.host.acquireDesktopHold?.();
     try {
-      await this.host.ensure(this.input?.());
-    } catch (err) {
-      if (err instanceof EngineStartError && err.detail.code === 'cli.not-found') {
-        return { models: [], presets: createDshStaticPresetFallback(), presetsSource: 'fallback', error: err.message };
+      try {
+        await this.host.ensure(this.input?.());
+      } catch (err) {
+        if (err instanceof EngineStartError && err.detail.code === 'cli.not-found') {
+          return { models: [], presets: createDshStaticPresetFallback(), presetsSource: 'fallback', error: err.message };
+        }
+        throw err;
       }
-      throw err;
-    }
-    const gen = this.host.gen;
-    if (!force && this.cache && this.cache.gen === gen) return this.cache.catalog;
-    if (!force && this.inflight && this.inflight.gen === gen) return this.inflight.p;
-    const p = this.fetch(gen);
-    this.inflight = { gen, p };
-    try {
-      return await p;
+      const gen = this.host.gen;
+      if (!force && this.cache && this.cache.gen === gen) return this.cache.catalog;
+      if (!force && this.inflight && this.inflight.gen === gen) return this.inflight.p;
+      const p = this.fetch(gen);
+      this.inflight = { gen, p };
+      try {
+        return await p;
+      } finally {
+        if (this.inflight?.p === p) this.inflight = undefined;
+      }
     } finally {
-      if (this.inflight?.p === p) this.inflight = undefined;
+      release?.();
     }
   }
 
   /** 信号去抖后重拉：缓存失效 → force 拉取 → 成功则广播。 */
   private scheduleRefresh(): void {
+    const signalGen = this.host.gen;
     if (this.signalTimer) clearTimeout(this.signalTimer);
     this.signalTimer = setTimeout(() => {
       this.signalTimer = undefined;
+      // 宿主已空闲停机或已换代时，不因滞后到达的目录失效信号重新拉起进程（防止桌面版空闲释放后被立即唤醒）。
+      if (this.host.running === false || this.host.gen !== signalGen) return;
       this.cache = undefined;
       const refreshSeq = ++this.refreshSeq;
       void this.get(true)
