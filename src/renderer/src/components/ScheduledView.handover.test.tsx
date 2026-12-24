@@ -76,9 +76,9 @@ function task(over: Partial<CronTask> = {}): CronTask {
   };
 }
 
-/** 直接进编辑态：cronOpen=true 且 cronEditTask 已置（ScheduledView 挂载时消费）。 */
+/** 直接进编辑态：shellView=cron(edit)（ScheduledView 挂载时消费）。 */
 async function mountEditing(t: CronTask): Promise<HTMLElement> {
-  useChatStore.setState({ cronOpen: true, cronEditTask: t });
+  useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'edit', task: t } } });
   const container = document.createElement('div');
   document.body.appendChild(container);
   containers.push(container);
@@ -115,12 +115,9 @@ beforeEach(() => {
   saved = [];
   stubBridge();
   useChatStore.setState({
-    cronOpen: false,
+    shellView: null,
     cronTasks: [],
     cronRuns: [],
-    cronEditTask: null,
-    cronAttachSessionId: null,
-    cronListSessionId: null,
     sessions: [session('s1')] as never,
   });
 });

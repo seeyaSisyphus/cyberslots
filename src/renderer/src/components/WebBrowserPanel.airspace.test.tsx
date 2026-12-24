@@ -250,15 +250,27 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(reasons.some((r) => r.kind === 'popover' && r.source === 'web.addressDropdown')).toBe(true);
   });
 
-  it('源码形状：hidden 只允许 airspaceHidden || blocking，旧逐信号接线不得回归', () => {
-    const src = readFileSync(
+  it('源码形状：停靠隐藏与 bounds 写通道独占委托 DockedWebViewController，旧逐信号接线不得回归', () => {
+    const panelSrc = readFileSync(
       join(process.cwd(), 'src/renderer/src/components/WebBrowserPanel.tsx'),
       'utf8',
     );
-    expect(src).toContain('const hidden = airspaceHidden || blocking;');
-    expect(src).not.toContain('legacyHiddenChain');
-    expect(src).not.toContain('dockMenusOpen');
-    expect(src).not.toContain('acceptCompareOpen');
+    expect(panelSrc).toContain('useDockedWebView({');
+    expect(panelSrc).not.toContain('window.cyberslots.webSetBounds(');
+    expect(panelSrc).not.toContain('window.cyberslots.webFreezeFrame(');
+    expect(panelSrc).not.toContain('legacyHiddenChain');
+    expect(panelSrc).not.toContain('dockMenusOpen');
+    expect(panelSrc).not.toContain('acceptCompareOpen');
+
+    const ctrlSrc = readFileSync(
+      join(process.cwd(), 'src/renderer/src/web/dockedWebViewController.ts'),
+      'utf8',
+    );
+    expect(ctrlSrc).toContain("if (r.kind === 'view') return { kind: 'hidden-immediate', sessionId: hostSessionId };");
+    expect(ctrlSrc).toContain("if (reasons.size > 0) return { kind: 'hidden-freeze', sessionId: hostSessionId };");
+    expect(ctrlSrc).not.toContain('legacyHiddenChain');
+    expect(ctrlSrc).not.toContain('dockMenusOpen');
+    expect(ctrlSrc).not.toContain('acceptCompareOpen');
   });
 
   it('Agent 标签页在 <1280px 侧栏前台围观时提示后台 1080p 与一键放大/弹出/不再提示，>=1280px 隐藏且关闭后不回落普通提示', async () => {

@@ -29,9 +29,6 @@ export function openLinkedSessionTarget(targetSessionId: string): boolean {
   if (!canJumpToLinkedSession(meta)) return false;
 
   store.closeNavigationOverlays?.();
-  if (store.dashboardOpen) {
-    useChatStore.setState({ dashboardOpen: false });
-  }
 
   if (meta!.raceId) {
     const race = useRaceStore.getState().races[meta!.raceId];

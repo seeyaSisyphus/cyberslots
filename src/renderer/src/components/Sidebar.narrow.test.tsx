@@ -65,7 +65,7 @@ describe('侧栏窄宽度布局防撑宽与操作可见性', () => {
         }),
       ],
       activeSessionId: 's-running',
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: {},
       collapsedProjects: {},

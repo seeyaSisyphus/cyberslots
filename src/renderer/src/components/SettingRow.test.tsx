@@ -88,7 +88,7 @@ afterEach(() => {
     root.unmount();
   });
   container.remove();
-  useChatStore.setState({ settingsOpen: false, settings: null });
+  useChatStore.setState({ shellView: null, settings: null });
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -196,7 +196,7 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
   it('SettingsView 集成：Esc 先关已锁定的 ⓘ 气泡而不退出设置页，再按 Esc 才退出设置页', () => {
     useChatStore.setState({
       settings: baseSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       refreshEngineConfigs: (() => Promise.resolve()) as never,
     });
     act(() => {
@@ -209,26 +209,26 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
       infoBtn!.click();
     });
     expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
-    expect(useChatStore.getState().settingsOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('settings');
 
     // 第一次按 Esc：只关 tooltip，设置页保持打开
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
-    expect(useChatStore.getState().settingsOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('settings');
 
     // 第二次按 Esc：关闭设置页
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
-    expect(useChatStore.getState().settingsOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
   });
 
   it('SettingsView 搜索：输入仅在隐藏 hint 中出现的词条时仍命中对应行并标记 data-hint-matched', async () => {
     useChatStore.setState({
       settings: baseSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       refreshEngineConfigs: (() => Promise.resolve()) as never,
     });
     act(() => {
@@ -289,7 +289,7 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
   it('SettingsView 浏览器与桌面子页渲染 MCP 工具集档位并支持跨页搜索 verify_page', async () => {
     useChatStore.setState({
       settings: baseSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       refreshEngineConfigs: (() => Promise.resolve()) as never,
     });
     act(() => {

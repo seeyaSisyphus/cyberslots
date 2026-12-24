@@ -114,12 +114,9 @@ beforeEach(() => {
   useOverlayHostStore.setState({ el: null, activeCount: 0 });
   stubBridge();
   useChatStore.setState({
-    cronOpen: true,
+    shellView: { kind: 'cron', scope: { mode: 'all' } },
     cronTasks: [],
     cronRuns: [],
-    cronListSessionId: null,
-    cronAttachSessionId: null,
-    cronEditTask: null,
     settings: {
       ...useChatStore.getState().settings!,
       language: 'zh',

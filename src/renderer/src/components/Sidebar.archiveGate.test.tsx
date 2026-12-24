@@ -87,7 +87,7 @@ describe('Sidebar 行内归档闸口 · awaiting 判据', () => {
       sending: {},
       dispatching: {},
       ui: {},
-      archivedOpen: false,
+      shellView: null,
       settings: {
         ...useChatStore.getState().settings!,
         language: 'zh',

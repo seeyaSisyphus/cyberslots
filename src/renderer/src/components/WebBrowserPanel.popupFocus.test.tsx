@@ -683,6 +683,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     vi.useFakeTimers();
 
     try {
+      useChatStore.setState({ activeSessionId: SID });
       await mount(false, { status: 'ready' });
       await act(async () => {
         useChatStore.setState((s) => ({
@@ -710,12 +711,12 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
 
       // 打开全屏设置叠层或收起右栏时，停靠卡退场，避免与 App 全局兜底双份挂载
       await act(async () => {
-        useChatStore.setState({ settingsOpen: true });
+        useChatStore.setState({ shellView: { kind: 'settings' } });
       });
       expect(document.querySelector('[data-web-password-dock]')).toBeNull();
 
       await act(async () => {
-        useChatStore.setState({ settingsOpen: false });
+        useChatStore.setState({ shellView: null });
       });
       expect(document.querySelector('[data-web-password-dock]')).not.toBeNull();
 
@@ -749,7 +750,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     } finally {
       vi.useRealTimers();
       useWebPasswordStore.getState().setPending(null);
-      useChatStore.setState({ settingsOpen: false });
+      useChatStore.setState({ activeSessionId: null, shellView: null });
       useAirspaceStore.getState().clear();
     }
   });

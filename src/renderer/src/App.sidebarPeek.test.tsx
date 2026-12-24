@@ -188,13 +188,10 @@ describe('App 折叠侧栏悬停浮出与设置按钮交互', () => {
         baseSession({ id: 's-chat', cwd: '', chatMode: 'chat', title: '普通会话' }),
       ],
       activeSessionId: null,
-      dashboardOpen: false,
+      homeView: 'new-session',
       sidebarCollapsed: true,
       sidebarSearchOpen: false,
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       settings: baseSettings([
         { id: 'ws-1', name: '多根工作区', folders: ['/repo/a', '/repo/b'], createdAt: 100 },
       ]),
@@ -280,7 +277,7 @@ describe('App 折叠侧栏悬停浮出与设置按钮交互', () => {
       openSettingsBtn.click();
     });
 
-    expect(useChatStore.getState().settingsOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('settings');
     expect(panel.getAttribute('data-sidebar-peek')).toBe('closed');
     expect(panel.className).toContain('opacity-0');
     const settingsInput = document.querySelector('input[aria-label="搜索设置项…"]');

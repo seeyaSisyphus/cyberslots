@@ -40,7 +40,7 @@ describe('Sidebar Workspace 操作菜单契约', () => {
     document.body.appendChild(container);
     useChatStore.setState({
       sessions: [],
-      archivedOpen: false,
+      shellView: null,
       settings: {
         ...useChatStore.getState().settings!,
         language: 'zh',

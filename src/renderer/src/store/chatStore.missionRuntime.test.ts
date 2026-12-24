@@ -89,7 +89,7 @@ describe('chatStore MissionControl runtime, explicit addressing, unread & quick 
       sessions: [],
       ui: {},
       activeSessionId: null,
-      dashboardOpen: true,
+      homeView: 'dashboard',
       missionZoomSessionId: null,
       settings: { language: 'zh' } as never,
       sending: {},

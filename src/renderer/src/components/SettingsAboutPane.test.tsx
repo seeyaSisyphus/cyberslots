@@ -44,7 +44,7 @@ beforeEach(() => {
   root = createRoot(container);
   useChatStore.setState({
     settings: { engineOrder: [...ENGINE_IDS] } as never,
-    settingsOpen: true,
+    shellView: { kind: 'settings' },
     onboardingOpen: false,
     engineAvailability: {
       codex: true,
@@ -138,7 +138,7 @@ describe('SettingsAboutPane — 「关于」页', () => {
     act(() => replayBtn!.click());
 
     expect(useChatStore.getState().refreshEngineConfigs).toHaveBeenCalledWith(true);
-    expect(useChatStore.getState().settingsOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
     expect(useChatStore.getState().onboardingOpen).toBe(true);
   });
 

@@ -111,7 +111,7 @@ interface DeleteOutcome {
 
 export default function ArchivedView(): JSX.Element | null {
   const t = useT();
-  const open = useChatStore((s) => s.archivedOpen);
+  const open = useChatStore((s) => s.shellView?.kind === 'archived');
   const sessions = useChatStore((s) => s.sessions);
   // 删除流程中枢（单飞闸口 + 实时进度 + 可中止）：历史上的「清空全部 / 按天
   // 清理 / 批量删除」是黑盒长循环 —— 没有进度、无法中止，且删除期间还能点
@@ -367,7 +367,7 @@ export default function ArchivedView(): JSX.Element | null {
     exitBatchMode();
     setBatchDeleteConfirmOpen(false);
     setOutcome(null);
-    useChatStore.setState({ archivedOpen: false });
+    useChatStore.getState().closeShellView('archived');
   };
   const close = (): void => {
     if (deletingAny) return;

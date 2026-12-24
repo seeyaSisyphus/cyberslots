@@ -195,6 +195,7 @@ export function buildStorePatchForRemovedSessions(
   if (opts?.clearActiveSession) {
     if (state.activeSessionId && removedSet.has(state.activeSessionId)) {
       patch.activeSessionId = null;
+      patch.homeView = 'new-session';
       nextActiveSessionId = null;
     }
     if (state.worktreeMergeSessionId && removedSet.has(state.worktreeMergeSessionId)) {

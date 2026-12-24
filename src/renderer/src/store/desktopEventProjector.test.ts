@@ -425,13 +425,10 @@ describe('desktopEventProjector', () => {
     };
 
     useChatStore.setState({
-      dashboardOpen: true,
+      homeView: 'dashboard',
       activeSessionId: null,
       missionZoomSessionId: SID,
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
       sessions: [baseSession({ status: 'running', unread: false, interrupted: { at: 500 } })],
     });
@@ -446,9 +443,9 @@ describe('desktopEventProjector', () => {
     expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
     expect(markReadSpy).toHaveBeenCalledWith(SID, { keepInterrupted: true });
 
-    // When a top-level overlay (e.g. settingsOpen) covers Quick Zoom, turn.ended preserves unread=true.
+    // When a top-level overlay (e.g. settings shell view) covers Quick Zoom, turn.ended preserves unread=true.
     markReadSpy.mockClear();
-    useChatStore.setState({ settingsOpen: true });
+    useChatStore.setState({ shellView: { kind: 'settings' } });
     feed({ event: { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' } });
     expect(useChatStore.getState().sessions[0]?.unread).toBe(true);
     expect(markReadSpy).not.toHaveBeenCalled();

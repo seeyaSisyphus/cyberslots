@@ -49,7 +49,7 @@ function baseSettings(): never {
 /** 打开/关闭设置（走 store，与真实入口同路径）。 */
 function setOpen(open: boolean): void {
   act(() => {
-    useChatStore.setState({ settingsOpen: open });
+    useChatStore.setState({ shellView: open ? { kind: 'settings' } : null });
   });
 }
 
@@ -111,9 +111,7 @@ beforeEach(() => {
   root = createRoot(container);
   useChatStore.setState({
     settings: baseSettings(),
-    settingsOpen: false,
-    settingsFocusEngine: null,
-    settingsFocusCategory: null,
+    shellView: null,
     engineAvailability: null,
     compatAudit: null,
     // 打开设置会探测引擎可用性 → 该 action 直连 window.cyberslots（jsdom 无此桥），打桩。
@@ -231,7 +229,8 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
 
     expect(container.querySelector('h1')?.textContent).toBe('Codex');
     // 一次性语义：消费后即清，重开不再被拽走。
-    expect(useChatStore.getState().settingsFocusEngine).toBeNull();
+    const sv = useChatStore.getState().shellView;
+    expect(sv?.kind === 'settings' ? sv.focusEngine : null).toBeNull();
   });
 
   it('深链 category 直达目标分组页（新手引导跳转引擎/工具子页用）并在消费后清空', () => {
@@ -245,7 +244,8 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     });
 
     expect(container.querySelector('h1')?.textContent).toBe('工具');
-    expect(useChatStore.getState().settingsFocusCategory).toBeNull();
+    const sv = useChatStore.getState().shellView;
+    expect(sv?.kind === 'settings' ? sv.focusCategory : null).toBeNull();
   });
 
   it('左侧分类导航宽度与侧栏宽度（sidebarWidth）同源对齐', () => {

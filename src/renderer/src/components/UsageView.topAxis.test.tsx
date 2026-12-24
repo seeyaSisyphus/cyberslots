@@ -21,7 +21,7 @@ beforeEach(() => {
   root = createRoot(container);
 
   useChatStore.setState({
-    usageOpen: true,
+    shellView: { kind: 'usage' },
     settings: {
       engineOrder: ['codex'],
     } as never,
@@ -64,7 +64,7 @@ afterEach(() => {
   });
   container.remove();
   useChatStore.setState({
-    usageOpen: false,
+    shellView: null,
   });
 });
 

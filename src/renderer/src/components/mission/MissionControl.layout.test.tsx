@@ -88,7 +88,7 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     useChatStore.setState({
       settings: { language: 'zh', workspaces: [] } as never,
       activeSessionId: null,
-      dashboardOpen: true,
+      homeView: 'dashboard',
       missionZoomSessionId: null,
       sessions: [mockMeta('s1')],
       sending: {},

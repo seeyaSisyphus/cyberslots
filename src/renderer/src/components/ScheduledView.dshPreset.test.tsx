@@ -124,15 +124,15 @@ async function mount(node: React.ReactNode): Promise<HTMLElement> {
   return document.body;
 }
 
-/** 编辑既有任务：cronOpen=true 且 cronEditTask 已置（挂载时消费）。 */
+/** 编辑既有任务：shellView=cron(edit)（挂载时消费）。 */
 async function mountEditing(t: CronTask): Promise<HTMLElement> {
-  useChatStore.setState({ cronOpen: true, cronEditTask: t });
+  useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'edit', task: t } } });
   return mount(<ScheduledView />);
 }
 
 /** 新建任务：列表态点「新建自动任务」。 */
 async function mountCreating(): Promise<HTMLElement> {
-  useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: null });
+  useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
   const body = await mount(<ScheduledView />);
   await clickByText(body, '新建自动任务');
   return body;
@@ -140,7 +140,7 @@ async function mountCreating(): Promise<HTMLElement> {
 
 /** 从对话菜单进入：预绑定 s1 的新建草稿。 */
 async function mountAttached(): Promise<HTMLElement> {
-  useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: 's1' });
+  useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'attach', sessionId: 's1' } } });
   return mount(<ScheduledView />);
 }
 
@@ -189,12 +189,9 @@ beforeEach(() => {
   stubBridge();
   setSettings();
   useChatStore.setState({
-    cronOpen: false,
+    shellView: null,
     cronTasks: [],
     cronRuns: [],
-    cronEditTask: null,
-    cronAttachSessionId: null,
-    cronListSessionId: null,
     sessions: [session('s1')] as never,
     dshCatalog: null,
   });
@@ -310,7 +307,7 @@ describe('ScheduledView · 引擎选择器紧凑同构与无横向滚动条（�
   }
 
   it('★ 引擎相关 SlideTabs 全走 small 紧凑档；表单内任何选项卡都不得 scrollable', async () => {
-    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: 's1' });
+    useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'attach', sessionId: 's1' } } });
     const body = await mount(<ScheduledView />);
 
     // 切到「统一切换到」并选一个引擎，露出引擎胶囊 + dsh 模式 + 交接策略三排选择器。
@@ -347,7 +344,7 @@ describe('ScheduledView · 引擎选择器紧凑同构与无横向滚动条（�
   });
 
   it('★ 表单外框保持 w-[800px] + max-w-[calc(100vw-32px)] 呼吸留白（窄视口不溢出）', async () => {
-    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: 's1' });
+    useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'attach', sessionId: 's1' } } });
     const body = await mount(<ScheduledView />);
     const shell = [...body.querySelectorAll('div')].find((el) => {
       const cls = typeof el.className === 'string' ? el.className : '';
@@ -359,7 +356,7 @@ describe('ScheduledView · 引擎选择器紧凑同构与无横向滚动条（�
   });
 
   it('★ 引擎 SlideTabs 挂载 seg-track / seg-pill，选中项 data-active="true" + font-semibold 且切换时精确迁移', async () => {
-    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: null });
+    useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
     const body = await mount(<ScheduledView />);
     await clickByText(body, '新建自动任务');
 

@@ -1,12 +1,29 @@
 /**
- * useWebFreezeFrame — 主窗网页面板 airspace 隐藏时的瞬时冻帧截图协调 Hook。
+ * useWebFreezeFrame — 主窗网页面板 airspace 隐藏时的瞬时冻帧截图协调工具。
  *
- * 仅在「视图本就可见 + 非弹出态 + 非故障态 + 因 airspace 临时让位」时触发一次
- * `webFreezeFrame(sessionId)` 抓取内存静态图；若 120ms 超时、失败、无该方法（测试桩）
- * 或期间后台切页，自动退回 `airspaceHiddenHint` 文字提示。
+ * `startWebFreezeCapture` 是全渲染层调用 `IPC.webFreezeFrame` 的单一底层封装
+ * （由 `DockedWebViewController` 独占驱动）；`useWebFreezeFrame` Hook 保留给
+ * 契约 843 独立单测直接验证捕获/取消/超时语义。
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+/** 同步启动一次冻帧抓取（兼容同步 throw 与 reject），回调必定至多触发一次。 */
+export function startWebFreezeCapture(
+  sessionId: string,
+  freezeFn: (sessionId: string) => Promise<string | null>,
+  onSettled: (src: string | null) => void,
+): void {
+  let pending: Promise<string | null>;
+  try {
+    pending = Promise.resolve(freezeFn(sessionId));
+  } catch {
+    pending = Promise.resolve(null);
+  }
+  void pending
+    .then((src) => onSettled(src ?? null))
+    .catch(() => onSettled(null));
+}
 
 export interface UseWebFreezeFrameOptions {
   sessionId: string;
@@ -67,29 +84,24 @@ export function useWebFreezeFrame({
   const hideBounds = useCallback(
     (isBlocking: boolean) => {
       const freezeFn = window.cyberslots?.webFreezeFrame;
-      if (isBlocking || !activeRef.current || startedCycleRef.current || typeof freezeFn !== 'function') {
+      if (isBlocking || !activeRef.current || typeof freezeFn !== 'function') {
+        genRef.current += 1;
+        startedCycleRef.current = false;
+        setFreezeSrc(null);
+        setCapturing(false);
         void window.cyberslots?.webSetBounds(sessionId, null).catch(() => undefined);
         return;
       }
+      if (startedCycleRef.current) return;
       startedCycleRef.current = true;
       const gen = genRef.current;
       setCapturing(true);
-      void Promise.resolve()
-        .then(() => freezeFn(sessionId))
-        .then((src) => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-          if (src) setFreezeSrc(src);
-        })
-        .catch(() => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-        })
-        .finally(() => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-          void window.cyberslots?.webSetBounds(sessionId, null).catch(() => undefined);
-        });
+      startWebFreezeCapture(sessionId, freezeFn, (src) => {
+        if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
+        setCapturing(false);
+        if (src) setFreezeSrc(src);
+        void window.cyberslots?.webSetBounds(sessionId, null).catch(() => undefined);
+      });
     },
     [sessionId],
   );

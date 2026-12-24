@@ -60,13 +60,14 @@ const EMPTY: CronTask = {
 
 export default function ScheduledView(): JSX.Element | null {
   const t = useT();
-  const open = useChatStore((s) => s.cronOpen);
+  const shellView = useChatStore((s) => s.shellView);
+  const open = shellView?.kind === 'cron';
   const tasks = useChatStore((s) => s.cronTasks);
   // 任一 run 在执行 → 列表态标题处挂进行态指示（编辑态标题属于具体任务，不混淆语义）。
   const anyRunning = useChatStore((s) => s.cronRuns.some((r) => r.status === 'running'));
   const sessions = useChatStore((s) => s.sessions);
-  const attachSessionId = useChatStore((s) => s.cronAttachSessionId);
-  const listSessionId = useChatStore((s) => s.cronListSessionId);
+  const listSessionId =
+    shellView?.kind === 'cron' && shellView.scope.mode === 'list' ? shellView.scope.sessionId : null;
   const loadCron = useChatStore((s) => s.loadCron);
   const saveCron = useChatStore((s) => s.saveCron);
   const deleteCron = useChatStore((s) => s.deleteCron);
@@ -87,29 +88,26 @@ export default function ScheduledView(): JSX.Element | null {
 
   useEffect(() => {
     if (!open) return;
-    // 只在 cronOpen false→true 跳变时初始化。禁止把 sessions 等易变数据放进依赖：
-    // 首次运行已清空 cronEditTask/cronAttachSessionId，重跑会落进 else 分支
-    // setEditing(null)，把填了一半的新建表单静默打回总览列表（通知弹出/
-    // 其他会话状态变更等任何 sessions 引用更新都会触发）。会话查找改走 getState。
+    // 只在 cron 视图 false→true 跳变时初始化。禁止把 sessions 等易变数据放进依赖：
+    // 首次运行已清空 scope（edit/attach → all），重跑会落进 else 分支
+    // setEditing(null)，把填了一半的新建表单静默打回总览列表。会话查找改走 getState。
     const st = useChatStore.getState();
-    // 优先：编辑既有任务；次选：从对话菜单「添加定时任务」— 预填绑定该会话的新建草稿。
-    const editTask = st.cronEditTask;
-    const attachId = st.cronAttachSessionId;
-    if (editTask) {
-      useChatStore.setState({ cronEditTask: null, cronListSessionId: null });
-      setEditing({ ...editTask });
-    } else if (attachId) {
-      useChatStore.setState({ cronAttachSessionId: null, cronListSessionId: null });
-      const sess = st.sessions.find((m) => m.id === attachId);
+    const scope = st.shellView?.kind === 'cron' ? st.shellView.scope : null;
+    if (scope?.mode === 'edit') {
+      st.clearCronScope();
+      setEditing({ ...scope.task });
+    } else if (scope?.mode === 'attach') {
+      st.clearCronScope();
+      const sess = st.sessions.find((m) => m.id === scope.sessionId);
       setEditing({
         ...EMPTY,
-        sessionId: attachId,
+        sessionId: scope.sessionId,
         engine: sess?.engine ?? 'codex',
         cwd: sess?.cwd ?? '',
         workspaceId: sess?.workspaceId,
       });
     } else {
-      // 「查看本会话定时任务」/侧栏入口：停留在列表（cronListSessionId 保留作为过滤）。
+      // 「查看本会话定时任务」/侧栏入口：停留在列表（list scope 保留作为过滤）。
       setEditing(null);
     }
     setError('');
@@ -121,7 +119,7 @@ export default function ScheduledView(): JSX.Element | null {
   }, [open]);
 
   // 锁存打开期间的会话过滤与作用域：在关闭及离场动画期间（open=false 但动画尚在播放）
-  // 保持锁定，即使 close() 立即清空了 store 中的 cronListSessionId，正在离场的弹窗
+  // 保持锁定，即使 close() 立即清空了 store 中的 cron scope，正在离场的弹窗
   // 内部依然稳定呈现当前会话视图，彻底根除卡片高度在中线上暴涨撕裂后消失的异常。
   const activeListSessionIdRef = useRef<string | null>(null);
   if (open) {
@@ -130,12 +128,7 @@ export default function ScheduledView(): JSX.Element | null {
   const effectiveListSessionId = open ? listSessionId : activeListSessionIdRef.current;
 
   const close = (): void => {
-    useChatStore.setState({
-      cronOpen: false,
-      cronAttachSessionId: null,
-      cronListSessionId: null,
-      cronEditTask: null,
-    });
+    useChatStore.getState().closeShellView('cron');
   };
 
   // Esc：编辑既有任务时退回列表（保草稿）；新建（无 id）或列表态直接关闭面板。
@@ -159,7 +152,7 @@ export default function ScheduledView(): JSX.Element | null {
     ? (): void => {
         // 已归档会话不允许新增定时任务（菜单入口已禁用；这里兜底）。
         if (archivedListSession) return;
-        useChatStore.setState({ cronListSessionId: null });
+        useChatStore.getState().clearCronScope();
         setEditing({
           ...EMPTY,
           sessionId: listSession.id,
@@ -304,7 +297,7 @@ export default function ScheduledView(): JSX.Element | null {
                   onRun={() => runCronNow(t.id)}
                   onDelete={() => void deleteCron(t.id)}
                   onNavigate={() => {
-                    useChatStore.setState({ cronOpen: false, cronAttachSessionId: null });
+                    useChatStore.getState().closeShellView('cron');
                     const firstTarget = taskTargetIds(t)[0];
                     if (firstTarget) useChatStore.getState().selectSession(firstTarget);
                   }}

@@ -79,7 +79,7 @@ beforeEach(() => {
   );
   useChatStore.setState({
     settings,
-    settingsOpen: true,
+    shellView: { kind: 'settings' },
     sessions: [],
     activeSessionId: null,
   } as never);
@@ -90,7 +90,7 @@ afterEach(() => {
     act(() => root.unmount());
   }
   document.body.innerHTML = '';
-  useChatStore.setState({ settingsOpen: false, settings: null });
+  useChatStore.setState({ shellView: null, settings: null });
 });
 
 describe('SettingsView · 输入框功能区设置在通用内', () => {

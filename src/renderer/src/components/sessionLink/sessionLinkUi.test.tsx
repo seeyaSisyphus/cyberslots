@@ -2260,7 +2260,7 @@ describe('sessionLink desktop UI & chip primitives', () => {
           language: 'zh',
           browser: { urlOpenPreference: 'internal' },
         } as never,
-        dashboardOpen: true,
+        homeView: 'dashboard',
         sessions: [
           baseSession('s1', 'Host S1'),
           baseSession('s2', 'Target Live', { archived: false }),

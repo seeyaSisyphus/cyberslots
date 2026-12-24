@@ -104,12 +104,9 @@ beforeEach(() => {
   reset();
   stubBridge(0);
   useChatStore.setState({
-    cronOpen: false,
+    shellView: null,
     cronTasks: [],
     cronRuns: [],
-    cronListSessionId: null,
-    cronAttachSessionId: null,
-    cronEditTask: null,
     sessions: [],
   });
 });
@@ -136,8 +133,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     useChatStore.setState({
       sessions: [s1, s2],
       cronTasks: [t1, t2, t3],
-      cronOpen: true,
-      cronListSessionId: 'sess-1',
+      shellView: { kind: 'cron', scope: { mode: 'list', sessionId: 'sess-1' } },
     });
 
     const container = await renderModal();
@@ -156,8 +152,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     });
 
     // store 层面已立即清空，确保侧栏全局入口不继承旧会话
-    expect(useChatStore.getState().cronOpen).toBe(false);
-    expect(useChatStore.getState().cronListSessionId).toBeNull();
+    expect(useChatStore.getState().shellView).toBeNull();
 
     // 但处于 200ms 离场动画阶段的弹窗视图依然牢牢锁定本会话，绝不突变为全局全量长列表！
     expect(container.textContent).toContain('任务1-绑定项目A');
@@ -173,8 +168,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     useChatStore.setState({
       sessions: [s1],
       cronTasks: [t1],
-      cronOpen: true,
-      cronListSessionId: 'sess-1',
+      shellView: { kind: 'cron', scope: { mode: 'list', sessionId: 'sess-1' } },
     });
 
     const container = await renderModal();
@@ -185,16 +179,15 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
 
-    // Esc 关闭后 store 中的 cronListSessionId 被即刻清理
-    expect(useChatStore.getState().cronOpen).toBe(false);
-    expect(useChatStore.getState().cronListSessionId).toBeNull();
+    // Esc 关闭后 store 中的 cron scope 被即刻清理
+    expect(useChatStore.getState().shellView).toBeNull();
   });
 
   it('任务列表中已关闭任务开关使用精确的 transition-colors 与 transition-transform', async () => {
     const tDisabled = sampleTask('t-off', '已停用任务', undefined, false);
     useChatStore.setState({
       cronTasks: [tDisabled],
-      cronOpen: true,
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
     });
     const container = await renderModal();
 
@@ -216,7 +209,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     const tExisting = sampleTask('t-exist', '已有任务', undefined, true);
     useChatStore.setState({
       cronTasks: [tExisting],
-      cronOpen: false,
+      shellView: null,
     });
 
     const container = await renderModal();
@@ -224,7 +217,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
 
     // 打开弹窗（立即触发 open 跳变，此时 loadCron 仍在 60ms 的在途网络中）
     await act(async () => {
-      useChatStore.setState({ cronOpen: true });
+      useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
     });
 
     // 在异步对账在途期间：直接呈现既有任务，绝无「正在读取计划任务...」或 loading 骨架遮蔽闪现
@@ -245,7 +238,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
   it('root 路径：ScheduledView 落在 window root，带 data-layer-* 与内联 zIndex', async () => {
     useChatStore.setState({
       cronTasks: [sampleTask('t-root', '根路径任务', undefined, true)],
-      cronOpen: true,
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
     });
     const container = await renderModal();
     const surface = container.querySelector('[data-layer-source="view.scheduled"]') as HTMLElement;

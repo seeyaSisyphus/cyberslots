@@ -224,7 +224,7 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
         composerLayout: {},
       } as never,
       activeSessionId: null,
-      dashboardOpen: true,
+      homeView: 'dashboard',
       missionZoomSessionId: null,
       sessions: [],
       ui: {},

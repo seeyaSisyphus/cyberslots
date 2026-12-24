@@ -87,10 +87,8 @@ describe('SettingsAppearance 与外观页拆分', () => {
   it('外观页收纳对话区宽度与 5 项视觉/布局设置，通用页不再重复出现', async () => {
     useChatStore.setState({
       settings: makeSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
-      settingsFocusEngine: null,
-      settingsFocusCategory: null,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
     });
 
@@ -131,7 +129,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     });
     useChatStore.setState({
       settings: makeSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
@@ -200,7 +198,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     const saveSettings = vi.fn();
     useChatStore.setState({
       settings: makeSettings({ chatContentWidth: 1152, zoomFactor: 1 }),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
@@ -256,7 +254,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     const saveSettings = vi.fn();
     useChatStore.setState({
       settings: makeSettings({ language: 'en' }),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,

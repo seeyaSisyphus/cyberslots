@@ -66,7 +66,7 @@ beforeEach(() => {
     sessions: mockSessions,
     activeSessionId: null,
     searchHighlight: null,
-    archivedOpen: true,
+    shellView: { kind: 'archived' },
     settings: { ...useChatStore.getState().settings!, workspaces: [] },
   });
 
@@ -111,7 +111,7 @@ afterEach(async () => {
     });
   }
   document.body.innerHTML = '';
-  useChatStore.setState({ sessions: [], archivedOpen: false, activeSessionId: null, searchHighlight: null });
+  useChatStore.setState({ sessions: [], shellView: null, activeSessionId: null, searchHighlight: null });
   useRaceStore.setState({ races: {}, activeRaceId: null });
   vi.useRealTimers();
 });
@@ -206,17 +206,17 @@ describe('ArchivedView', () => {
     });
     const search = window.cyberslots.sessionSearch as unknown as Mock;
     const calls = search.mock.calls.length;
-    await act(async () => useChatStore.setState({ archivedOpen: false }));
-    await act(async () => useChatStore.setState({ archivedOpen: true }));
+    await act(async () => useChatStore.setState({ shellView: null }));
+    await act(async () => useChatStore.setState({ shellView: { kind: 'archived' } }));
     expect(document.body.querySelector('input')?.value).toBe('needle');
     expect(document.body.textContent).toContain('正文命中 needle 的上下文');
     expect(search).toHaveBeenCalledTimes(calls);
-    await act(async () => useChatStore.setState({ archivedOpen: false }));
+    await act(async () => useChatStore.setState({ shellView: null }));
     search.mockRejectedValueOnce(new Error('offline'));
     const extra = { ...useChatStore.getState().sessions[0]!, id: 's-offline-extra' };
     await act(async () => useChatStore.setState({ sessions: [...useChatStore.getState().sessions, extra] }));
     expect(search).toHaveBeenCalledTimes(calls);
-    await act(async () => useChatStore.setState({ archivedOpen: true }));
+    await act(async () => useChatStore.setState({ shellView: { kind: 'archived' } }));
     expect(search).toHaveBeenCalledTimes(calls + 1);
     expect(document.body.textContent).toContain('正文命中 needle 的上下文');
   });
@@ -351,11 +351,11 @@ describe('ArchivedView', () => {
       });
       expect(selectSessionSpy).toHaveBeenCalledWith('s-1');
       expect(useChatStore.getState().activeSessionId).toBe('s-1');
-      expect(useChatStore.getState().archivedOpen).toBe(false);
+      expect(useChatStore.getState().shellView).toBeNull();
 
       // 会话行头部点击仍是「打开会话」：非折叠行点击头部直达打开，不动既有交互。
       await act(async () => {
-        useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+        useChatStore.setState({ shellView: { kind: 'archived' }, activeSessionId: null });
       });
       const rowAgain = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
       const headerBtn = rowAgain.querySelector<HTMLButtonElement>('button')!;
@@ -794,11 +794,11 @@ describe('ArchivedView', () => {
       s1TitleRow.querySelector<HTMLButtonElement>('button')!.click();
     });
     expect(useChatStore.getState().activeSessionId).toBe('s-1');
-    expect(useChatStore.getState().archivedOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
 
     // 重开后按 Tab 循环切换：仅标题 → 仅消息（输入法组合态下 Tab 不切换）
     await act(async () => {
-      useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+      useChatStore.setState({ shellView: { kind: 'archived' }, activeSessionId: null });
     });
     const inputAfter = document.body.querySelector('input')!;
     await act(async () => {
@@ -918,11 +918,11 @@ describe('ArchivedView', () => {
       openActionBtn.click();
     });
     expect(useChatStore.getState().activeSessionId).toBe('s-1');
-    expect(useChatStore.getState().archivedOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
 
     // 批量模式：点击搜索卡片任意头部（包括全部与仅标题模式）仅切换勾选态，不折叠、不打开会话
     await act(async () => {
-      useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+      useChatStore.setState({ shellView: { kind: 'archived' }, activeSessionId: null });
     });
     await act(async () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="批量选择"]')!.click();

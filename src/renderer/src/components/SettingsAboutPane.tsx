@@ -191,7 +191,8 @@ export function AboutPane(): JSX.Element {
                     .getState()
                     .refreshEngineConfigs(true)
                     .catch(() => undefined);
-                  useChatStore.setState({ settingsOpen: false, onboardingOpen: true });
+                  useChatStore.getState().closeShellView('settings');
+                  useChatStore.setState({ onboardingOpen: true });
                 }}
                 className="flex items-center gap-1.5 rounded-lg border border-line bg-bg px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >

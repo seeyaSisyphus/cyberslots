@@ -25,6 +25,7 @@ import { useLayoutEffect } from 'react';
 import { create } from 'zustand';
 
 import { useChatStore } from './chatStore';
+import { useRaceStore } from './raceStore';
 
 export type AirspaceKind = 'overlay' | 'popover' | 'view';
 
@@ -109,7 +110,9 @@ export function useAirspaceLayer(active: boolean, kind: AirspaceKind, source: st
  * 状态由 HTML 占位顶替、主进程 bounds 归零，原生 view 确实不在屏上，故排除。
  */
 export function useNativeDockPresent(): boolean {
+  const activeRaceId = useRaceStore((s) => s.activeRaceId);
   return useChatStore((s) => {
+    if (activeRaceId || s.shellView !== null) return false;
     const id = s.activeSessionId;
     if (!id) return false;
     const panel = s.rightPanels[id];

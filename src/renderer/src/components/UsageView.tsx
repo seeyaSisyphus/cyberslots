@@ -45,7 +45,7 @@ import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket
 import { windowToDisplay } from '@shared/offpeakWindow';
 import { useLayerEscape } from '../layers/useLayerEscape';
 import { ESCAPE_PRIORITY, Z_CLASS } from '../layers/zIndex';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { BrandHero, BrandSpinner } from './brand';
@@ -118,7 +118,7 @@ const fmtDT = (ms: number): string => {
 
 export default function UsageView(): JSX.Element | null {
   const t = useT();
-  const open = useChatStore((s) => s.usageOpen);
+  const open = useChatStore((s) => s.shellView?.kind === 'usage');
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
@@ -187,17 +187,17 @@ export default function UsageView(): JSX.Element | null {
     }
   }, [engine, availability]);
 
-  useLayerEscape(open, () => useChatStore.setState({ usageOpen: false }), {
+  useLayerEscape(open, () => useChatStore.getState().closeShellView('usage'), {
     scope: 'window',
     priority: ESCAPE_PRIORITY.shellView,
   });
-  const { mounted, stage } = useOverlayTransition(open);
+  const { mounted, stage } = useLayerTransition(open);
   // airspace：用量视图覆盖主区并伸进 dock 区；view 类 reason 不渲染提示。
   useAirspaceLayer(mounted, 'view', 'view.usage');
 
   if (!mounted) return null;
 
-  const close = (): void => useChatStore.setState({ usageOpen: false });
+  const close = (): void => useChatStore.getState().closeShellView('usage');
 
   const totals = data?.totals;
   const freshInput = computeFreshInputTokens(totals?.inputTokens ?? 0, totals?.cachedTokens ?? 0);

@@ -15,6 +15,7 @@ import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { FoldProfile } from '@shared/transcriptFold';
 import type { CanonicalPathOptions } from './rightPanelMemoryStore';
+import type { HomeView, ShellView, ShellViewKind } from './shellRoute';
 import type { WebActionOutcome, WebDebugSendPayload, WebWorkbenchToast } from '../web/host/WebWorkbenchHost';
 import type {
   AppSettings,
@@ -221,17 +222,13 @@ export interface ChatState {
    *  用于 `+` 按钮、入口行与 Toast 持续呈现 loading 态，防重入与丢状态）。 */
   antigravityAccountSwitching: Record<string, AntigravityAccountSlotId | undefined>;
   settings: AppSettings | null;
-  settingsOpen: boolean;
+  /** 互斥全窗壳层视图（settings / usage / archived / cron；关闭时无损显露底层 MainSurface）。 */
+  shellView: ShellView | null;
+  /** 无活动会话且不在赛马页时的 <main> 兜底视图（永不压过 activeSessionId）。 */
+  homeView: HomeView;
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
    *  自动打开判定在 App.tsx 启动蒙层淡出处：!onboardingCompleted && 无会话。 */
   onboardingOpen: boolean;
-  cronOpen: boolean;
-  /** 「从对话菜单进入新建绑定任务」时记录的会话 id；关闭面板后清空。 */
-  cronAttachSessionId: string | null;
-  /** 「查看本会话定时任务」的列表过滤：非空则定时任务面板只显示该会话的任务；关闭面板后清空。 */
-  cronListSessionId: string | null;
-  /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
-  cronEditTask: CronTask | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck; requestId?: number } | null;
@@ -242,14 +239,8 @@ export interface ChatState {
    *  分级双轨——precheck 成功绝不清它（闪失根治）；仅「知道了」/「重试」/ 合流成功
    *  可清。内存级：面板重开保留，应用重启消失。 */
   worktreeMergeActionError: Record<string, { msg: string; ts: number }>;
-  /** 「已归档会话」查看入口（模态）。 */
-  archivedOpen: boolean;
-  /** 用量统计视图（全屏覆盖层）。 */
-  usageOpen: boolean;
   /** 导航代次（每次导航/切换壳层覆盖层单调递增）：防切引擎预检或在途延时回调落地复活已关覆盖层。 */
   navigationEpoch: number;
-  /** 总控制台（Mission Control）看板 — 无活动会话时的首页视图。 */
-  dashboardOpen: boolean;
   /** 总控制台 Quick Zoom 弹窗正在查看的会话 id（null = 关闭）。 */
   missionZoomSessionId: string | null;
   setMissionZoomSessionId: (id: string | null) => void;
@@ -423,9 +414,9 @@ export interface ChatState {
   /** 外部传入的目标项目（如系统右键「通过 CyberSlots 打开」），进入 NewSessionView 预选聚焦态。 */
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
-  /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭设置/用量/归档/
-   *  定时任务/侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
-   *  只看板 dashboardOpen 不在此列 —— 它是主视图而非覆盖层，由调用方自管。 */
+  /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭 shellView（设置/用量/
+   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
+   *  homeView 属主视图而非覆盖层，由调用方自管。 */
   closeNavigationOverlays: () => void;
   /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
    *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
@@ -436,11 +427,13 @@ export interface ChatState {
    *  （对话内「去引擎设置修改」跳转用），category 传入时直达对应工具/主分类页。 */
   openSettings: (opts?: { engine?: EngineId; category?: string }) => void;
   /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：互斥清理其它覆盖层并推进 navigationEpoch。 */
-  openShellView: (view: 'settings' | 'usage' | 'archived' | 'cron') => void;
-  /** 一次性跳转目标：SettingsView 消费后即清（避免下次手动打开仍被拽走）。 */
-  settingsFocusEngine: EngineId | null;
+  openShellView: (view: ShellViewKind) => void;
+  /** 关闭当前壳层视图；传入 expectedKind 时仅在当前打开的就是该类别时才关闭（防旧关闭误关兄弟视图）。 */
+  closeShellView: (expectedKind?: ShellViewKind) => void;
+  /** 清除定时任务壳层的一次性作用域（attach/edit/list → all），仅在当前处于 cron 视图时生效。 */
+  clearCronScope: () => void;
+  /** 消费设置页一次性跳转目标（仅在当前处于 settings 视图时原地清空）。 */
   clearSettingsFocusEngine: () => void;
-  settingsFocusCategory?: string | null;
   clearSettingsFocusCategory?: () => void;
   /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
   openExternalFolder: (folderPath: string) => void;

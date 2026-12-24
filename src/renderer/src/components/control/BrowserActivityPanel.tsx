@@ -65,7 +65,6 @@ export function BrowserActivityPanel({
   const t = useT();
   const sessionsMeta = useChatStore((s) => s.sessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const dashboardOpen = useChatStore((s) => s.dashboardOpen);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
 
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
@@ -246,7 +245,6 @@ export function BrowserActivityPanel({
     const isCurrent =
       Boolean(navSessionId) &&
       navSessionId === activeSessionId &&
-      !dashboardOpen &&
       !activeRaceId;
     return (
       <BrowserActivitySessionRow

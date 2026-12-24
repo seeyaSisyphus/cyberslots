@@ -88,10 +88,7 @@ beforeEach(() => {
     } as AppSettings,
     sidebarSearchOpen: false,
     onboardingOpen: false,
-    settingsOpen: false,
-    usageOpen: false,
-    cronOpen: false,
-    archivedOpen: false,
+    shellView: null,
     activeSessionId: null,
   });
 });

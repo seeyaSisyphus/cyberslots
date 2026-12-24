@@ -45,7 +45,7 @@ function baseSettings(): never {
 /** 打开设置页并切到「费率」，冲净 pricingTable 的 promise。 */
 async function openPricing(): Promise<void> {
   act(() => root.render(<SettingsView />));
-  act(() => useChatStore.setState({ settingsOpen: true }));
+  act(() => useChatStore.setState({ shellView: { kind: 'settings' } }));
   const nav = Array.from(container.querySelectorAll('aside button')).find((b) =>
     (b.textContent ?? '').includes('费率'),
   );
@@ -77,8 +77,7 @@ beforeEach(() => {
   root = createRoot(container);
   useChatStore.setState({
     settings: baseSettings(),
-    settingsOpen: false,
-    settingsFocusEngine: null,
+    shellView: null,
     engineAvailability: null,
     compatAudit: null,
     saveSettings: ((patch: Record<string, unknown>) => {
