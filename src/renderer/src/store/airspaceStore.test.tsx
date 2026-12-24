@@ -23,6 +23,8 @@ import {
   type AirspaceKind,
 } from './airspaceStore';
 import { useChatStore } from './chatStore';
+import { useRaceStore } from './raceStore';
+import type { ShellView } from './shellRoute';
 
 const SID = 's-airspace';
 
@@ -205,12 +207,16 @@ describe('useAirspaceHidden / useAirspaceOverlayActive', () => {
 describe('useNativeDockPresent', () => {
   async function renderWith(overrides: {
     activeSessionId?: string | null;
+    shellView?: ShellView | null;
+    activeRaceId?: string | null;
     panel?: { open: boolean; activeTab: string } | null;
     view?: Partial<WebViewState> | null;
   }): Promise<string> {
     act(() => {
+      useRaceStore.setState({ activeRaceId: overrides.activeRaceId ?? null });
       useChatStore.setState({
         activeSessionId: overrides.activeSessionId === undefined ? SID : overrides.activeSessionId,
+        shellView: overrides.shellView ?? null,
         rightPanels:
           overrides.panel === null ? {} : { [SID]: overrides.panel ?? { open: true, activeTab: 'web' } },
         webViews:
@@ -245,5 +251,11 @@ describe('useNativeDockPresent', () => {
   it('visible=false 不影响判据（反馈环陷阱）', async () => {
     // 隐藏 view 会把 visible 置 false；若判据读它，隐藏动作会反过来否定 dock 存在。
     expect(await renderWith({ view: { visible: false, status: 'ready' } })).toBe('1');
+  });
+
+  it('shellView 打开或处于赛马页 → 不在屏（避免在设置/赛马页误报网页已隐藏提示）', async () => {
+    expect(await renderWith({ shellView: { kind: 'settings' } })).toBe('0');
+    expect(await renderWith({ shellView: { kind: 'usage' } })).toBe('0');
+    expect(await renderWith({ activeRaceId: 'r1' })).toBe('0');
   });
 });

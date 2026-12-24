@@ -683,6 +683,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     vi.useFakeTimers();
 
     try {
+      useChatStore.setState({ activeSessionId: SID });
       await mount(false, { status: 'ready' });
       await act(async () => {
         useChatStore.setState((s) => ({
@@ -749,7 +750,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     } finally {
       vi.useRealTimers();
       useWebPasswordStore.getState().setPending(null);
-      useChatStore.setState({ shellView: null });
+      useChatStore.setState({ activeSessionId: null, shellView: null });
       useAirspaceStore.getState().clear();
     }
   });

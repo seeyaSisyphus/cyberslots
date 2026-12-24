@@ -4,9 +4,8 @@
  *
  * 渲染层只负责 chrome（地址栏/导航钮/视口档位/批注清单）与一个占位 div；
  * 真实页面是主进程 WebContentsView，叠在本窗口内容之上（airspace，附录 E/P1）。
- * 布局同步通道：占位 div 逐帧 diff（RO + window resize + 布局态变更唤起，
- * 收敛即停）→ webSetBounds(rect)——纯位移（侧栏滑动/窗口平移）也能跟上；
- * 任何 HTML overlay 打开（设置/弹窗/下拉）→ webSetBounds(null) 隐藏 view。
+ * 布局同步通道：交由 DockedWebViewController 统一托管（占位 div 逐帧 diff +
+ * 路由白名单 / airspace 隐藏 / 冻帧抓图单一写者），本面板不再直接调 webSetBounds。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -23,7 +22,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 import { useSlotMaxHeightStyle } from '../hooks/useDrawerMaxHeight';
 import { revealHorizontalChild, useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll';
-import { useWebFreezeFrame } from '../web/useWebFreezeFrame';
+import { useDockedWebView } from '../web/useDockedWebView';
 import { useWebReloadControl } from '../web/useWebReloadControl';
 import { WebFreezeOverlay } from '../web/WebFreezeOverlay';
 import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
@@ -89,44 +88,13 @@ class WebWriteFifo {
 const webWriteFifo = new WebWriteFifo();
 import { readUiPreference } from '../store/uiPreferenceStore';
 import { showToast } from '../store/toastStore';
-import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/airspaceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 import { useT } from '../i18n';
 import { formatShortcutText } from '../shortcuts';
-import { rlog } from '../log/logger';
 
 /** 视口档位选择器展示项（id 对齐 shared WEB_VIEWPORT_PRESETS）。 */
-/** 祖先 overflow clip/hidden/auto 裁剪后的实际可见矩形。
- *  DockReveal 在窄轨道上可能裁掉固定宽面板的左缘；只报 getBoundingClientRect
- *  会把原生 WCV 摆到被裁掉、实际不可见的区域上（对话区被网页盖住）。 */
-function visibleRectOf(el: HTMLElement): { x: number; y: number; width: number; height: number } {
-  let r = el.getBoundingClientRect();
-  let node: HTMLElement | null = el.parentElement;
-  while (node) {
-    const cs = getComputedStyle(node);
-    if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
-      const c = node.getBoundingClientRect();
-      const left = Math.max(r.left, c.left);
-      const top = Math.max(r.top, c.top);
-      const right = Math.min(r.right, c.right);
-      const bottom = Math.min(r.bottom, c.bottom);
-      r = {
-        x: left,
-        y: top,
-        width: Math.max(0, right - left),
-        height: Math.max(0, bottom - top),
-        left,
-        top,
-        right,
-        bottom,
-      } as DOMRect;
-    }
-    node = node.parentElement;
-  }
-  return { x: r.left, y: r.top, width: r.width, height: r.height };
-}
 /** Chrome DevTools 经典代码窗口图标（与 popup.html 100% 同款） */
 function DevtoolsIcon({ size = 13 }: { size?: number }): JSX.Element {
   return (
@@ -226,15 +194,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const sendWebAnnotations = useChatStore((s) => s.sendWebAnnotations);
   const dockFocus = useChatStore((s) => Boolean(s.dockFocusBySession[sessionId]));
   const toggleDockFocus = useChatStore((s) => s.toggleDockFocus);
-  // 布局同步通道的唤起源之一：侧栏收展是 300ms 纯位移动画（ResizeObserver 接不住），
-  // 仅作 effect 依赖触发重跑，组件体内不直接消费。
-  const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
-  // 侧栏可拖拽调宽（224~420）：拖拽期每一帧都会改变 dock 的屏幕矩形，必须作为
-  // bounds 同步 effect 的唤起源逐帧重报，否则原生 WebContentsView 会滞后/穿模。
-  const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
-  // 右侧 panel 开合：DockReveal 收窄/展开期间子树仍挂载，但 WebBrowserPanel
-  // 自身 width 不变、ResizeObserver 不触发 —— 把 open 作为唤起源，逐帧跟上
-  // 裁剪矩形，WCV 才能与 panel 动画同步收放（否则动画结束卸载时才突然消失）。
+  // 右侧 panel 开合：供 WebPasswordSaveDialog 停靠门禁与自动收起逻辑消费。
+  // 侧栏折叠/调宽的布局追踪已下沉至 DockedWebViewController（零 React 重渲染）。
   const panelOpen = useChatStore((s) => !!s.rightPanels[sessionId]?.open);
   // 弹出窗「调试数据」按钮：store 在弹出态登记请求并展开本面板（网页不回嵌），挂载后消费开抽屉。
   const debugDrawerRequest = useChatStore((s) => s.webDebugDrawerRequests[sessionId]);
@@ -548,14 +509,12 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
     return false;
   });
 
-  const hidden = airspaceHidden || blocking;
-  const { freezeSrc, capturing: freezeCapturing, hideBounds } = useWebFreezeFrame({
+  const { freezeSrc, capturing: freezeCapturing } = useDockedWebView({
     sessionId,
-    hasView,
-    popped,
-    hidden,
-    blocking,
+    boxRef,
     resetKey: `${sessionId}\0${tabEpoch}\0${activeTabId}`,
+    enabled: hasView && !popped,
+    blocking,
   });
   const roundedWidth = Math.round(width);
   const isAgentTab = activeTabInfo?.owner === 'agent';
@@ -574,65 +533,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
     'web.addressDropdown',
   );
 
-  // ---------- 布局同步通道 ----------
-  useEffect(() => {
-    const el = boxRef.current;
-    rlog.debug('web.panel', 'bounds effect', { sessionId, hasEl: !!el, hasView, hidden, airspaceHidden, blocking });
-    if (!hasView || popped) return;
-    if (hidden) {
-      // blocking（崩溃/卡死/加载错误）直接归零；airspace 临时隐藏先抓瞬时冻帧再归零。
-      hideBounds(blocking);
-      return;
-    }
-    if (!el) return;
-    let raf = 0;
-    let lastKey = '';
-    let calm = 0;
-    // 逐帧 diff 上报：ResizeObserver 只接得住尺寸变化，纯位移（侧栏 300ms 滑动、
-    // 窗口 resize 时面板平移）接不住。唤起后逐帧比对 rect，变了就报并继续跟；
-    // 连续 24 帧无变化视为收敛即停，等下次唤起（RO / window resize / effect 重跑）。
-    const frame = (): void => {
-      raf = 0;
-      // 可见矩形而非布局矩形：被 DockReveal/主区 overflow-clip 裁掉的部分不算。
-      const r = visibleRectOf(el);
-      // 左缘内缩 4px：dock 左缘的 col-resize 把手（w-1）恒在原生 view 之下（airspace），
-      // 让出这条细缝后「网页」tab 激活时把手全高可拖；view 背景透明，细缝不可见。
-      const rect = { x: r.x + 4, y: r.y, width: Math.max(0, r.width - 4), height: r.height };
-      const k = `${rect.x}|${rect.y}|${rect.width}|${rect.height}`;
-      if (k !== lastKey) {
-        lastKey = k;
-        calm = 0;
-        rlog.debug('web.panel', 'report bounds', { sessionId, x: rect.x, y: rect.y, w: rect.width, h: rect.height });
-        void window.cyberslots.webSetBounds(sessionId, rect).catch(() => undefined);
-        raf = requestAnimationFrame(frame);
-      } else if (calm < 24) {
-        calm += 1;
-        raf = requestAnimationFrame(frame);
-      }
-    };
-    const wake = (): void => { if (!raf) { calm = 0; raf = requestAnimationFrame(frame); } };
-    const ro = new ResizeObserver(wake);
-    ro.observe(el);
-    const parent = el.parentElement;
-    let mo: MutationObserver | null = null;
-    if (parent && typeof MutationObserver === 'function') {
-      mo = new MutationObserver(wake);
-      mo.observe(parent, { childList: true });
-    }
-    window.addEventListener('resize', wake);
-    wake();
-    return () => {
-      ro.disconnect();
-      mo?.disconnect();
-      window.removeEventListener('resize', wake);
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [sessionId, hasView, hidden, blocking, hideBounds, popped, sidebarCollapsed, sidebarWidth, panelOpen]);
-
-  // 卸载/切走：确保 view 归零（单可见不变量由主进程兜底，这里主动报 null 更干净）。
-  useEffect(() => () => {
-    void window.cyberslots.webSetBounds(sessionId, null).catch(() => undefined);
-  }, [sessionId]);
+  // 布局同步 / 路由白名单即隐 / 冻帧抓图与卸载清理均由 DockedWebViewController 独占托管。
 
   // 弹出窗「调试数据」：store 已在弹出态登记请求并展开本面板（网页不回嵌）；重挂后消费并开抽屉。
   useEffect(() => {
