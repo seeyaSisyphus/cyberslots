@@ -22,6 +22,7 @@ vi.mock('../log/logger', () => ({
 const h = vi.hoisted(() => ({
   findFreePort: vi.fn(),
   isCdpReady: vi.fn(),
+  isLoopbackPortOpen: vi.fn(),
   parseDevToolsActivePort: vi.fn(),
   spawn: vi.fn(),
   killEngineTree: vi.fn(),
@@ -34,6 +35,7 @@ const h = vi.hoisted(() => ({
 vi.mock('./browserHostUtils', () => ({
   findFreePort: h.findFreePort,
   isCdpReady: h.isCdpReady,
+  isLoopbackPortOpen: h.isLoopbackPortOpen,
   parseDevToolsActivePort: h.parseDevToolsActivePort,
 }));
 vi.mock('./chromePaths', async (importOriginal) => {
@@ -91,6 +93,7 @@ beforeEach(() => {
   h.hasActivePort = false;
   h.findFreePort.mockResolvedValue(47000);
   h.isCdpReady.mockResolvedValue(false);
+  h.isLoopbackPortOpen.mockResolvedValue(false);
 });
 
 describe('EverydayBrowserHost · ensure/stop 代次', () => {
@@ -200,5 +203,69 @@ describe('EverydayBrowserHost · ensure/stop 代次', () => {
     } finally {
       h.targets = prevTargets;
     }
+  });
+
+  it('Chrome 144+/147+ 带合法 wsPath 时走 TCP 探活直连，不调 /json/version 也不跌进 launch，stop 关闭在途 socket', async () => {
+    h.hasActivePort = true;
+    h.parseDevToolsActivePort.mockReturnValue({ port: 9222, wsPath: '/devtools/browser/uuid-1' });
+    h.isLoopbackPortOpen.mockResolvedValue(true);
+
+    const host = new EverydayBrowserHost();
+    await expect(host.ensure()).resolves.toBe(9222);
+    expect(h.isCdpReady).not.toHaveBeenCalled();
+    expect(h.spawn).not.toHaveBeenCalled();
+    expect(host.getAttachCandidate()).toMatchObject({ port: 9222, wsPath: '/devtools/browser/uuid-1' });
+
+    // 二次 ensure 仍用 TCP 探活
+    await expect(host.ensure()).resolves.toBe(9222);
+    expect(h.isCdpReady).not.toHaveBeenCalled();
+
+    const sock = { close: vi.fn(), terminate: vi.fn() };
+    host.registerActiveSocket(sock);
+    host.stop();
+    expect(sock.terminate).toHaveBeenCalledTimes(1);
+    expect(host.getAttachCandidate()).toBeUndefined();
+  });
+
+  it('cancelPendingAttach 仅中止未 OPEN 的握手 socket，保留已 OPEN 连接供 stop() 收口', () => {
+    const host = new EverydayBrowserHost();
+    const pendingSock = { readyState: 0, close: vi.fn(), terminate: vi.fn() };
+    const openSock = { readyState: 1, close: vi.fn(), terminate: vi.fn() };
+    host.registerActiveSocket(pendingSock);
+    host.registerActiveSocket(openSock);
+    host.cancelPendingAttach();
+    expect(pendingSock.terminate).toHaveBeenCalledTimes(1);
+    expect(openSock.terminate).not.toHaveBeenCalled();
+    host.stop();
+    expect(openSock.terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it('并发 ensure() 探活旧端口失效后，后到者不得覆盖新代已附加端口', async () => {
+    h.hasActivePort = true;
+    h.parseDevToolsActivePort
+      .mockReturnValueOnce({ port: 9222, wsPath: '/devtools/browser/old' })
+      .mockReturnValue({ port: 9333, wsPath: '/devtools/browser/new' });
+    const host = new EverydayBrowserHost();
+    h.isLoopbackPortOpen.mockResolvedValueOnce(true);
+    await expect(host.ensure()).resolves.toBe(9222);
+
+    const probeA = deferred<boolean>();
+    const probeB = deferred<boolean>();
+    h.isLoopbackPortOpen
+      .mockImplementationOnce(() => probeA.promise)
+      .mockImplementationOnce(() => probeB.promise)
+      .mockResolvedValue(true);
+
+    const reqA = host.ensure();
+    const reqB = host.ensure();
+    probeA.resolve(false);
+    await expect(reqA).resolves.toBe(9333);
+
+    // Late stale probe for 9222 must re-check against current port 9333, NOT wipe 9333 or re-read DevToolsActivePort!
+    probeB.resolve(false);
+    await expect(reqB).resolves.toBe(9333);
+    expect(host.port).toBe(9333);
+    expect(host.getAttachCandidate()?.port).toBe(9333);
+    expect(h.parseDevToolsActivePort).toHaveBeenCalledTimes(2);
   });
 });

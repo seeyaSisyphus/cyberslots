@@ -19,8 +19,13 @@ import { L } from '../i18n';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
-import { findFreePort, isCdpReady, parseDevToolsActivePort } from './browserHostUtils';
+import { findFreePort, isCdpReady, isLoopbackPortOpen, parseDevToolsActivePort } from './browserHostUtils';
 import { BrowserExecutableNotFoundError, everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chromePaths';
+import {
+  DevToolsAuthTokenStore,
+  type ClosableSocket,
+  type EverydayAttachCandidate,
+} from './connection/devtoolsAuth';
 import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
@@ -40,9 +45,49 @@ export class EverydayBrowserHost implements BrowserHostLike {
    *  不符则绝不写 debugPort、绝不 spawn，避免「stop 期间在途启动」把新连接挂回来。 */
   private lifecycle = 0;
   private exitHook: (() => void) | undefined;
+  private attachedCandidate: EverydayAttachCandidate | undefined;
+  private readonly tokenStore = new DevToolsAuthTokenStore();
+  private readonly activeSockets = new Set<ClosableSocket>();
 
   setExitHook(fn: () => void): void {
     this.exitHook = fn;
+  }
+
+  getAttachCandidate(): EverydayAttachCandidate | undefined {
+    return this.attachedCandidate;
+  }
+
+  getTokenStore(): DevToolsAuthTokenStore {
+    return this.tokenStore;
+  }
+
+  getLifecycleGeneration(): number {
+    return this.lifecycle;
+  }
+
+  registerActiveSocket(socket: ClosableSocket): () => void {
+    this.activeSockets.add(socket);
+    return () => {
+      this.activeSockets.delete(socket);
+    };
+  }
+
+  /** 在 BrowserService.stop() 同步前置段立即作废在途握手，保留已 OPEN 连接供异步优雅清场（host.stop() 统一全关）。 */
+  cancelPendingAttach(): void {
+    this.lifecycle++;
+    for (const socket of [...this.activeSockets]) {
+      if (socket.readyState === 1 /* WebSocket.OPEN */) continue;
+      this.activeSockets.delete(socket);
+      try {
+        socket.terminate ? socket.terminate() : socket.close();
+      } catch {
+        try {
+          socket.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   }
 
   /** 调试端口（0 = 未就绪）。 */
@@ -58,15 +103,18 @@ export class EverydayBrowserHost implements BrowserHostLike {
   ensure(): Promise<number> {
     if (this.debugPort) {
       // 附加模式下没有子进程 exit 事件：用户手关 Chrome 后端口会静默失效。
-      // 每次 ensure 先探活，失效即清态重来（attach/launch 自动续接）。
+      // Chrome 144+/147+ 附着路径的 /json/version 可能返回 404，改走轻量 TCP 探活，避免误判 stale 跌进 launch()。
       const gen = this.lifecycle;
       const port = this.debugPort;
-      return isCdpReady(port).then((alive) => {
+      const probe = this.attachedCandidate?.wsPath ? isLoopbackPortOpen(port) : isCdpReady(port);
+      return probe.then((alive) => {
         // stop() 在探活期间发生：不得回写 0（会踩掉新一代刚拿到的端口）。
         if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
         if (alive) return port;
+        if (this.debugPort !== port) return this.ensure();
         log.warn('browser.host', 'everyday cdp endpoint stale, re-ensuring', { port });
         this.debugPort = 0;
+        this.attachedCandidate = undefined;
         return this.ensure();
       });
     }
@@ -91,22 +139,31 @@ export class EverydayBrowserHost implements BrowserHostLike {
   private async attachRunning(gen: number): Promise<number | undefined> {
     for (const target of everydayBrowserTargets()) {
       if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
-      const port = readDevToolsPort(target.profileDir);
-      if (port === undefined) continue;
-      if (await isCdpReady(port)) {
+      const entry = readDevToolsEntry(target.profileDir);
+      if (!entry) continue;
+      // 带合法 wsPath（Chrome 144+/147+）只做 TCP 探测，避免 /json/version 404 跌进 launch()，
+      // 也不先开探测 WS（避免触发两次 Chrome 授权窗）。
+      const alive = entry.wsPath ? await isLoopbackPortOpen(entry.port) : await isCdpReady(entry.port);
+      if (alive) {
         // stop() 在探活期间发生：不得写 debugPort / 不得留这条新连接。
         if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
-        this.debugPort = port;
+        this.debugPort = entry.port;
+        this.attachedCandidate = {
+          port: entry.port,
+          wsPath: entry.wsPath,
+          profileDir: target.profileDir,
+          label: target.label,
+        };
         log.info('browser.host', 'everyday chrome attached', {
           label: target.label,
-          port,
+          port: entry.port,
           profileDir: target.profileDir,
         });
-        return port;
+        return entry.port;
       }
       log.debug('browser.host', 'DevToolsActivePort stale, skip', {
         label: target.label,
-        port,
+        port: entry.port,
         profileDir: target.profileDir,
       });
     }
@@ -174,6 +231,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
       if (this.child === child) {
         this.child = undefined;
         this.debugPort = 0;
+        this.attachedCandidate = undefined;
         this.exitHook?.();
       }
     });
@@ -230,6 +288,19 @@ export class EverydayBrowserHost implements BrowserHostLike {
     this.lifecycle++;
     // 作废在途启动：stop 后立即 ensure 必须建立新代，而不是复用即将抛错的旧 promise。
     this.starting = undefined;
+    this.attachedCandidate = undefined;
+    for (const socket of this.activeSockets) {
+      try {
+        socket.terminate ? socket.terminate() : socket.close();
+      } catch {
+        try {
+          socket.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.activeSockets.clear();
     const launched = this.child !== undefined;
     this.child = undefined;
     this.debugPort = 0;
@@ -238,11 +309,11 @@ export class EverydayBrowserHost implements BrowserHostLike {
 }
 
 /** 读 profile 根目录 DevToolsActivePort（Chrome 144+ 远程调试开关产物）。 */
-function readDevToolsPort(profileDir: string): number | undefined {
+function readDevToolsEntry(profileDir: string): { port: number; wsPath?: string } | undefined {
   const file = join(profileDir, 'DevToolsActivePort');
   if (!existsSync(file)) return undefined;
   try {
-    return parseDevToolsActivePort(readFileSync(file, 'utf8'))?.port;
+    return parseDevToolsActivePort(readFileSync(file, 'utf8'));
   } catch {
     return undefined;
   }
