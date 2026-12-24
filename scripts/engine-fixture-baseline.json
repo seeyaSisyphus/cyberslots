@@ -1,5 +1,5 @@
 {
-  "base": "6fb9534b00a08f2102f8155e60b77035017dcb9f",
-  "updatedAt": "2026-12-21",
-  "reason": "v1.3.1 发版收口：历史提交 27095389（探针/认证三态）、569c7d9a（Provider 三态与站点 Host）、4605a950（主进程去同步阻塞）改了 claude/dsh/pi/antigravity/omp/opencode 适配器源码，其同批回归分别落在 engineConfigs/ompShared/opencode/renderer 等共享或跨引擎测试面，未命中 G3 逐引擎目录/命名匹配；基线前移至 6fb9534b 以解除历史提交逐提交告警（这些提交的核心行为已有后续引擎测试与全量单测覆盖），不修改历史提交也不放松校验逻辑"
+  "base": "2989fb82534b02008c579a68576250559e4eec3e",
+  "updatedAt": "2026-12-24",
+  "reason": "v1.3.2 发版收口：历史提交 4eba51b1（dev 自动化测试与隔离框架）改动 claude/codex/dsh/kimi/omp/opencode/pi 适配器源码仅为 Harness 隔离环境注入与启动边界，同批回归落在 src/main/devHarness/*.test.ts、src/main/engine/antigravity/resolveAntigravity.test.ts 等跨层测试面，未命中 G3 逐引擎目录/词元匹配口径；基线前移至 2989fb82 解除历史提交逐提交告警，不修改历史提交也不放松校验逻辑"
 }

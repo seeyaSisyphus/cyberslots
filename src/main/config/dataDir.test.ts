@@ -29,6 +29,7 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { canonicalPathOrAncestorOf } from '../util/pathIdentity';
 import { defaultDataDir, resolveUserDataDir } from './dataDir';
 
 beforeEach(() => {
@@ -54,9 +55,10 @@ afterEach(() => {
 describe('CS_STRICT_ISOLATION 启动前硬门禁', () => {
   it('合法仓外目录正常生效', () => {
     const target = join(state.base, 'isolated', 'userdata');
+    const expected = canonicalPathOrAncestorOf(target);
     vi.stubEnv('CS_USER_DATA_DIR', target);
-    expect(resolveUserDataDir()).toBe(target);
-    expect(state.userData).toBe(target);
+    expect(resolveUserDataDir()).toBe(expected);
+    expect(state.userData).toBe(expected);
   });
 
   it('缺失或相对路径在 setPath 前失败', () => {

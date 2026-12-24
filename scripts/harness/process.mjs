@@ -30,9 +30,9 @@ export async function processIdentity(pid) {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CreationDate.ToUniversalTime().ToString("o")`,
+          `$d=$null; try { $d=(Get-Process -Id ${pid} -ErrorAction Stop).StartTime } catch {}; if ($null -ne $d) { $d.ToUniversalTime().ToString("o") } else { try { (Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CreationDate.ToUniversalTime().ToString("o") } catch {} }`,
         ],
-        { windowsHide: true, timeout: 5000 },
+        { windowsHide: true, timeout: 15_000 },
       );
       const created = stdout.trim();
       return created ? `win32:${created}` : undefined;

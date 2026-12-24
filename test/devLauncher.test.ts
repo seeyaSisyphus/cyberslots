@@ -104,14 +104,15 @@ describe('dev 启动器：真实入口与参数', () => {
   });
 
   it('dev 与生产输出目录隔离，Harness 可指定仓外独立目录', () => {
+    const customOut = resolve('/tmp/cs-harness-profile/out');
     expect(resolveDevOutputRoot('serve', {}, ROOT)).toBe(join(ROOT, '.dev', 'electron-vite'));
-    expect(resolveDevOutputRoot('serve', { CS_DEV_OUT_DIR: '/tmp/cs-harness-profile/out' }, ROOT)).toBe('/tmp/cs-harness-profile/out');
+    expect(resolveDevOutputRoot('serve', { CS_DEV_OUT_DIR: customOut }, ROOT)).toBe(customOut);
     expect(resolveDevOutputRoot('build', {}, ROOT)).toBeUndefined();
     expect(resolveDevOutputRoot('serve', {}, ROOT, ['preview'])).toBeUndefined();
     expect(() => resolveDevOutputRoot('serve', { CS_DEV_OUT_DIR: 'out' }, ROOT)).toThrow('must be absolute');
     const { spawn, calls } = fakeSpawn([{ status: 0 }, { status: 0 }]);
-    runDev({ root: ROOT, argv: ['--frozen'], env: { CS_DEV_OUT_DIR: '/tmp/cs-harness-profile/out' }, spawn, ...quiet });
-    expect(calls[1].args).toContain('/tmp/cs-harness-profile/out/main/index.js');
+    runDev({ root: ROOT, argv: ['--frozen'], env: { CS_DEV_OUT_DIR: customOut }, spawn, ...quiet });
+    expect(calls[1].args).toContain(join(customOut, 'main', 'index.js'));
   });
 
   it('CS_DEV_CDP_PORT 合法端口时仅向 electron-vite dev 透传 --remoteDebuggingPort，非法/已手传则跳过并提示无效端口', () => {

@@ -58,11 +58,14 @@ function scanAsar(file) {
   }
   const violations = [];
   for (const entry of asar.listPackage(file)) {
-    if (!TEXT_EXTENSIONS.has(extname(entry))) continue;
-    const normalized = entry.replace(/^[/\\]+/, '');
-    const stat = asar.statFile(file, normalized);
+    // @electron/asar 的 listFiles 用宿主 path.join 生成条目（Windows 为反斜杠）；
+    // 交给 asar.statFile/extractFile 时保留宿主分隔符，输出展示路径统一为正斜杠。
+    const asarPath = entry.replace(/^[/\\]+/, '');
+    const normalized = asarPath.replace(/\\/g, '/');
+    if (!TEXT_EXTENSIONS.has(extname(asarPath))) continue;
+    const stat = asar.statFile(file, asarPath);
     if (!stat || typeof stat !== 'object' || !('size' in stat)) continue;
-    violations.push(...violationsInText(asar.extractFile(file, normalized).toString('utf8'), `${file}#${normalized}`));
+    violations.push(...violationsInText(asar.extractFile(file, asarPath).toString('utf8'), `${file}#${normalized}`));
   }
   return violations;
 }

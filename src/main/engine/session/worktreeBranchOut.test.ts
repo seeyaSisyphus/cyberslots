@@ -12,6 +12,7 @@ vi.mock('../../i18n', () => ({
 
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { EngineEvent, EngineId, SessionMeta, SessionWorktree, UnifiedMessage, WorktreeBranchPathStyle } from '@shared/types';
+import { canonicalWorkspaceRoot } from '../../workspace/workspacePaths';
 import {
   branchSessionToWorktree,
   evaluateWorktreeIsolateEligibility,
@@ -25,8 +26,12 @@ import { attachResiduesToError } from './sessionCreateTransaction';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { makeFakeEngineAdapter, makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-const ROOT = '/repo/alpha';
-const WT_PATH = '/tmp/worktrees/hash/feat-custom';
+const ROOT = canonicalWorkspaceRoot('/repo/alpha');
+const WT_PATH = canonicalWorkspaceRoot('/tmp/worktrees/hash/feat-custom');
+const BETA = canonicalWorkspaceRoot('/repo/beta');
+const BETA_WT = canonicalWorkspaceRoot('/tmp/worktrees/hash/beta-task');
+const GAMMA = canonicalWorkspaceRoot('/repo/gamma');
+const OUTSIDE_ROOT = canonicalWorkspaceRoot('/repo/active-outside-roots');
 
 function makeMeta(partial: Partial<SessionMeta> = {}): SessionMeta {
   return {
@@ -308,7 +313,7 @@ describe('evaluateWorktreeIsolateEligibility', () => {
   });
 
   it('allows a multi-root workspace only when session changes and every source checkout are verified clean', async () => {
-    const roots = [ROOT, '/repo/beta'];
+    const roots = [ROOT, BETA];
     const clean = makeHost({ roots }).host;
     const cleanRes = await evaluateWorktreeIsolateEligibility(clean, 'src-1');
     expect(cleanRes).toMatchObject({ eligible: true, changedCount: 0, sourceDirtyCount: 0 });
@@ -371,12 +376,12 @@ describe('evaluateWorktreeIsolateEligibility', () => {
 
     const probeFailed = makeHost({
       roots,
-      gitInfo: { available: false, probeFailedFolders: ['/repo/beta'] },
+      gitInfo: { available: false, probeFailedFolders: [BETA] },
     }).host;
     expect(await evaluateWorktreeIsolateEligibility(probeFailed, 'src-1')).toMatchObject({
       eligible: false,
       reason: 'git-probe-failed',
-      probeFailedFolders: ['/repo/beta'],
+      probeFailedFolders: [BETA],
     });
   });
 
@@ -697,8 +702,8 @@ describe('branchSessionToWorktree', () => {
   });
 
   it.each([undefined, []])('creates every root and preserves the mapped workspace when legacy workspaceRoots=%s', async (workspaceRoots) => {
-    const beta = '/repo/beta';
-    const betaWt = '/tmp/worktrees/hash/beta-task';
+    const beta = BETA;
+    const betaWt = BETA_WT;
     const roots = [ROOT, beta];
     const { host, mocks } = makeHost({
       live: makeLive(makeMeta({ workspaceRoots })),
@@ -882,17 +887,17 @@ describe('branchSessionToWorktree', () => {
 
   it('rejects with WORKTREE_WORKSPACE_CHANGED and cleans checkout when workspace drifts during handover', async () => {
     const { host, mocks } = makeHost({
-      roots: [ROOT, '/repo/beta'],
-      live: makeLive(makeMeta({ workspaceRoots: [ROOT, '/repo/beta'] })),
+      roots: [ROOT, BETA],
+      live: makeLive(makeMeta({ workspaceRoots: [ROOT, BETA] })),
     });
-    const betaWt = '/tmp/worktrees/hash/beta-task';
+    const betaWt = BETA_WT;
     const wt: SessionWorktree = {
       branch: 'cs/0906-ab12',
       entries: [
         ...makeCreatedWorktree().entries,
         {
-          sourceRepo: '/repo/beta',
-          repoRoot: '/repo/beta',
+          sourceRepo: BETA,
+          repoRoot: BETA,
           branch: 'cs/0906-ab12',
           path: betaWt,
           managed: true,
@@ -904,7 +909,7 @@ describe('branchSessionToWorktree', () => {
     mocks.create.mockResolvedValueOnce({ worktree: wt, warnings: [] });
     host.mapRootToWorktree = (w, root) => w.entries.find((e) => e.sourceRepo === root)?.path ?? root;
     let drift = false;
-    host.effectiveWorkspaceRoots = () => (drift ? [ROOT, '/repo/gamma'] : [ROOT, '/repo/beta']);
+    host.effectiveWorkspaceRoots = () => (drift ? [ROOT, GAMMA] : [ROOT, BETA]);
     host.forkWindowFor = async () => {
       drift = true;
       return 128_000;
@@ -918,7 +923,7 @@ describe('branchSessionToWorktree', () => {
 
 describe('implementPlanInWorktree', () => {
   it('rejects a partial passthrough mapping, cleans created checkouts, and never dispatches the plan prompt', async () => {
-    const roots = [ROOT, '/repo/beta'];
+    const roots = [ROOT, BETA];
     const { host, mocks } = makeHost({
       roots,
       live: makeLive(makeMeta({ status: 'awaiting', planMode: true, workspaceRoots: roots })),
@@ -935,7 +940,7 @@ describe('implementPlanInWorktree', () => {
     const { host, mocks } = makeHost({
       roots: [ROOT],
       live: makeLive(
-        makeMeta({ cwd: '/repo/active-outside-roots', workspaceRoots: [ROOT], status: 'awaiting', planMode: true }),
+        makeMeta({ cwd: OUTSIDE_ROOT, workspaceRoots: [ROOT], status: 'awaiting', planMode: true }),
       ),
     });
 

@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -67,7 +67,7 @@ function makeRepo(): string {
   writeFileSync(join(dir, 'README.md'), 'init\n');
   git(dir, ['add', '.']);
   git(dir, ['commit', '-m', 'init']);
-  return dir;
+  return realpathSync.native(dir);
 }
 
 function makeMeta(partial: Partial<SessionMeta>): SessionMeta {
