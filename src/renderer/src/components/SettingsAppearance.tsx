@@ -3,8 +3,8 @@
  * 1. 全局外观设置分组（主题 / 界面缩放，其中「主题」置于首项）；
  * 2. 对话区宽度卡片（实时等比例微缩预览 + 16px 步进滑块 + 4 刻度预设 + 当前窗口留白上限提示）；
  * 3. 面板与代码布局设置分组（右侧面板默认宽度 / 文件树收起宽度 / 代码折叠行数阈值）；
- * 4. 「详细过程（CLI 风格）」卡（消息流默认开合档位，原「通用」页移入）；
- * 5. 「输入框功能区设置」（双端所见即所得布局，含显示 Provider / host，原「通用」页移入）。
+ * 4. 「输入框功能区设置」（双端所见即所得布局，含显示 Provider / host，原「通用」页移入）；
+ * 5. 「详细过程（CLI 风格）」卡（消息流默认开合档位，原「通用」页移入；用户拍板排在页末）。
  */
 import { useEffect, useRef, useState } from 'react';
 
@@ -474,11 +474,11 @@ export function AppearancePane({ settings, commit }: PaneProps): JSX.Element {
         </SettingRow>
       </SettingGroup>
 
-      <VerboseTranscriptCard settings={settings} commit={commit} />
-
       <Section title={t('composerFeatureSettingsTitle')} hint={t('composerFeatureSettingsHint')}>
         <SettingsComposer settings={settings} commit={commit} />
       </Section>
+
+      <VerboseTranscriptCard settings={settings} commit={commit} />
     </div>
   );
 }

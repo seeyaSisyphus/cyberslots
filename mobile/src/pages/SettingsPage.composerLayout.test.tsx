@@ -155,16 +155,24 @@ async function renderPage(settings: PublicSettings): Promise<HTMLDivElement> {
   roots.push(root);
   await act(async () => root.render(<SettingsPage />));
   await flush();
+  // 与桌面同步：「输入框功能区设置」已从「通用」移入「外观」分类。
+  const appearanceTab = [...host.querySelectorAll<HTMLButtonElement>('.no-scrollbar button')].find(
+    (b) => (b.textContent ?? '').trim() === '外观',
+  );
+  expect(appearanceTab).toBeTruthy();
+  await act(async () => appearanceTab!.click());
+  await flush();
   return host;
 }
 
-describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => {
-  it('不再单独出现「输入框」分类，通用页呈现展开 + 菜单、不含固定控制项且无从电脑复制', async () => {
+describe('SettingsPage · 外观内联 Option B WYSIWYG 功能区设置', () => {
+  it('不再单独出现「输入框」分类，外观页呈现展开 + 菜单、不含固定控制项且无从电脑复制', async () => {
     const host = await renderPage(baseSettings({}, true));
     const catTabs = Array.from(host.querySelectorAll('.no-scrollbar button')).map((b) =>
       (b.textContent ?? '').trim(),
     );
     expect(catTabs).not.toContain('输入框');
+    expect(catTabs).toContain('外观');
     expect(host.textContent).toContain('输入框功能区设置');
     expect(host.textContent).not.toContain('选择引擎');
     expect(host.textContent).not.toContain('从电脑复制');

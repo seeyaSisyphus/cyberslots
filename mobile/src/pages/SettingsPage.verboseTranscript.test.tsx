@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * SettingsPage ·「详细过程（CLI 风格）」手机端独立开关卡：
+ * SettingsPage ·「详细过程（CLI 风格）」手机端独立开关卡（随桌面同步挂在「外观」分类）：
  * ① 桌面投影 `mobileVerboseTranscript` 缺省（undefined = 旧桌面）时**整卡不渲染**；
  * ② 有字段时渲染「总开关 + 逐引擎」，显示「已开启 N/M」；
  * ③ 写入走 `settings.update` 的 `mobileVerboseTranscript`（整表按引擎浅覆盖），
@@ -65,18 +65,27 @@ describe('SettingsPage · 详细过程（CLI 风格）手机端开关', () => {
       await Promise.resolve();
     });
   };
-  const mountPage = async (): Promise<void> => {
-    await act(async () => {
-      root.render(<SettingsPage />);
-    });
-    await flush();
-  };
   const click = async (el: Element | null | undefined): Promise<void> => {
     expect(el).toBeTruthy();
     await act(async () => {
       (el as HTMLElement).click();
     });
     await flush();
+  };
+  /** 切到指定一级分类（与桌面同步：详细过程卡挂在「外观」）。 */
+  const openCategory = async (label: string): Promise<void> => {
+    const tab = [...host.querySelectorAll<HTMLButtonElement>('.no-scrollbar button')].find(
+      (b) => (b.textContent ?? '').trim() === label,
+    );
+    await click(tab);
+  };
+  /** 默认落在「外观」分类（该卡已从「通用」移出）。 */
+  const mountPage = async (): Promise<void> => {
+    await act(async () => {
+      root.render(<SettingsPage />);
+    });
+    await flush();
+    await openCategory('外观');
   };
   const rowOf = (label: string): HTMLElement | undefined =>
     [...host.querySelectorAll<HTMLElement>('[role="button"]')].find(
@@ -121,6 +130,27 @@ describe('SettingsPage · 详细过程（CLI 风格）手机端开关', () => {
   it('桌面投影缺字段（旧桌面）→ 整卡不渲染', async () => {
     await mountPage();
     expect(host.textContent).not.toContain('详细过程（CLI 风格）');
+  });
+
+  it('「通用」分类不再承载该卡（已移入「外观」）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ kimi: true }) });
+    await act(async () => {
+      root.render(<SettingsPage />);
+    });
+    await flush();
+    expect(host.textContent).not.toContain('详细过程（CLI 风格）');
+    await openCategory('外观');
+    expect(host.textContent).toContain('详细过程（CLI 风格）');
+  });
+
+  it('「外观」分类内该卡排在「输入框功能区设置」之后（页末）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ kimi: true }) });
+    await mountPage();
+    const text = host.textContent ?? '';
+    const composerAt = text.indexOf('输入框功能区设置');
+    const verboseAt = text.indexOf('详细过程（CLI 风格）');
+    expect(composerAt).toBeGreaterThanOrEqual(0);
+    expect(verboseAt).toBeGreaterThan(composerAt);
   });
 
   it('有字段 → 渲染总开关 + 逐引擎，并显示「已开启 N/M」', async () => {

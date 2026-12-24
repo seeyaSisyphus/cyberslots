@@ -566,6 +566,7 @@ export interface MobileOnlyTranslations {
   // Settings Page
   settingsTitle: string;
   catGeneral: string;
+  catAppearance: string;
   catPermissions: string;
   catContext: string;
   catEngines: string;

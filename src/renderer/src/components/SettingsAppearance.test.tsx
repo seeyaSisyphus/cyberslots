@@ -121,6 +121,14 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(appearanceText).toContain('输入框功能区设置');
     expect(appearanceText).toContain('输入框显示 Provider 名');
     expect(appearanceText).toContain('显示自定义站点地址（Host）');
+    // 用户拍板：「详细过程（CLI 风格）」排在「外观」页最后一个区块（在输入框功能区之后）
+    const sectionTexts = Array.from(container.querySelectorAll('section[data-settings-section]')).map(
+      (el) => el.textContent ?? '',
+    );
+    expect(sectionTexts.at(-1)).toContain('详细过程（CLI 风格）');
+    expect(sectionTexts.findIndex((t) => t.includes('输入框功能区设置'))).toBeLessThan(
+      sectionTexts.findIndex((t) => t.includes('详细过程（CLI 风格）')),
+    );
     const rows = Array.from(container.querySelectorAll('[data-settings-row]')).map(
       (el) => el.textContent ?? '',
     );

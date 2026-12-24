@@ -577,6 +577,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   // Settings Page
   settingsTitle: 'Settings',
   catGeneral: 'General',
+  catAppearance: 'Appearance',
   catPermissions: 'Permissions',
   catContext: 'Context',
   catEngines: 'Engines',

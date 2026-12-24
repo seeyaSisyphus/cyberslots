@@ -575,6 +575,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   // Settings Page
   settingsTitle: '设置',
   catGeneral: '通用',
+  catAppearance: '外观',
   catPermissions: '权限',
   catContext: '上下文',
   catEngines: '引擎',
