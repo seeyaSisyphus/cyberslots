@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { antigravityAccountPoolSupported, formatAntigravityAccountLabel } from '@shared/antigravity';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { codexProviderScopeMatches, type CodexProviderSessionScope } from '../modelContextWindow';
 import type {
@@ -45,10 +45,17 @@ import {
   estimateNativeTranscriptTokens,
   fitHandoverHistoryForWindow,
   planSwitchMeasurement,
-  prepareFileLevelFork,
   resolveCompactedHistory,
-  serializeHandoverHistory,
+  serializeHandoverForEngine,
 } from '../compactionHistory';
+import {
+  buildBranchFallbackNote,
+  buildForkTextSeed,
+  buildForkWarningsNote,
+  commitForkOrRollback,
+  resolveForkFileLevel,
+  serializeSeedWithSuffixReserve,
+} from './sessionForkHelpers';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { enrichAntigravityUnfinishedSubagentProgress, isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { recoverInterruptedMessages } from '../historyRecovery';
@@ -442,8 +449,14 @@ export class SessionSwitchCoordinator {
 
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
     const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed || !!src.meta.contextSeed;
-    const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
+    const fileFork = resolveForkFileLevel(src.meta, cwd, this.host.usageSnapshotFor(sessionId), {
+      seedOnly,
+      sourceCompacting: this.host.compactingSessions.has(sessionId),
+      slotChanged: inheritedSlot.changed,
+      runtimeEnsureFailed,
+    });
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
+    const createdOmpForkFile = fileFork?.ompForkFile && fileFork.engineSessionId ? fileFork.engineSessionId : undefined;
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
     const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
     const forkable = asForkable(src.adapter);
@@ -457,17 +470,17 @@ export class SessionSwitchCoordinator {
         ? await forkSourceable.forkSource()
         : null;
     const useSeed = !(native || hasFileFork || lazyFork);
-    const effectiveHistory = useSeed
-      ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
-      : history;
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId) : undefined;
-    const forkSeedSource = useSeed ? this.hydrateUnfinishedSubagents(sessionId, effectiveHistory) : effectiveHistory;
-    const forkSeedHistory = useSeed
-      ? (await prepareHandoverDocuments(forkSeedSource, new Set())).messages
-      : forkSeedSource;
-    const forkSeed = useSeed
-      ? fitHandoverHistoryForWindow(forkSeedHistory, forkWindow, src.meta.engine).stats
+    const seedBundle = useSeed
+      ? await buildForkTextSeed({
+          srcMeta: src.meta,
+          history,
+          lookupMeta: (sid) => this.host.sessions.get(sid)?.meta,
+          resolveWindow: () => this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId),
+          hydrateSubagents: (msgs) => this.hydrateUnfinishedSubagents(sessionId, msgs),
+        })
       : undefined;
+    const forkWindow = seedBundle?.forkWindow;
+    const forkSeed = seedBundle?.forkSeed;
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
       | { id: string; text: string }
       | undefined;
@@ -520,38 +533,37 @@ export class SessionSwitchCoordinator {
       bgAlive: 0,
       bgPending: 0,
     });
-    const result = opts?.sidechat ? await this.host.applySidechatDefaults(meta) : meta;
-    this.host.persistMetas();
-    await this.host.saveMessages(id, history, { copyTranscriptsFrom: sessionId });
+    const result = await commitForkOrRollback({
+      id,
+      parentId: sessionId,
+      meta,
+      history,
+      sidechat: !!opts?.sidechat,
+      createdOmpForkFile,
+      forkedWorktree,
+      applySidechatDefaults: (m) => this.host.applySidechatDefaults(m),
+      persistMetas: () => this.host.persistMetas(),
+      persistMetasOrThrow: this.host.persistMetasOrThrow ? () => this.host.persistMetasOrThrow!() : undefined,
+      persistMetasNow: this.host.persistMetasNow ? () => this.host.persistMetasNow!() : undefined,
+      saveMessages: (sid, msgs, saveOpts) => this.host.saveMessages(sid, msgs, saveOpts),
+      deleteSession: (sid) => this.host.sessions.delete(sid),
+      cleanupWorktree: (wt) => this.host.worktree.cleanup(wt),
+    });
     // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
     // 忙源切换公告仅用于普通 fork 对话与切引擎。
     if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
     if (branchFallback && history.length > 0 && inheritedSlot.slot !== undefined) {
-      const slotLabel = formatAntigravityAccountLabel(
-        inheritedSlot.slot,
-        this.host.agyRecovery?.slotEmail?.(inheritedSlot.slot),
-      );
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          `⚠ Antigravity ${slotLabel} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
-          `⚠ Antigravity ${slotLabel} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
+      await this.host.appendSystemNote(
+        id,
+        buildBranchFallbackNote(
+          inheritedSlot.slot,
+          this.host.agyRecovery?.slotEmail?.(inheritedSlot.slot),
+          branchFallback,
         ),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
+      );
     }
     if (forkedWarnings.length > 0) {
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
+      await this.host.appendSystemNote(id, buildForkWarningsNote(forkedWarnings));
     }
     log.info('session', 'session forked', {
       sessionId: id,
@@ -915,7 +927,8 @@ export class SessionSwitchCoordinator {
     const prepared = await prepareHandoverDocuments(history, new Set());
     if (prepared.messages === history) return;
     if (s.meta.contextSeed !== expectedSeed) return;
-    const nextSeed = serializeHandoverHistory(
+    const nextSeed = serializeHandoverForEngine(
+      s.meta.engine,
       prepared.messages,
       this.replaySeedBudgetForSync(sessionId),
     ).text;
@@ -976,10 +989,8 @@ export class SessionSwitchCoordinator {
     const extraSuffix = raceHandover
       ? buildInitialContextSeed(this.host.settings.get().engineDefaults, s.meta.engine)
       : trailingOnly;
-    const extraReserve = extraSuffix ? extraSuffix.length + 2 : 0;
-    if (extraReserve >= budget) return { wrote: false, budget };
-    const effectiveBudget = budget - extraReserve;
-    const stats = serializeHandoverHistory(enrichedHistory, effectiveBudget);
+    const stats = serializeSeedWithSuffixReserve(s.meta.engine, enrichedHistory, budget, extraSuffix);
+    if (!stats) return { wrote: false, budget };
     const seed = stats.text;
     if (!hasHistorySeedBody(seed)) return { wrote: false, stats, budget };
     if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
@@ -1408,14 +1419,7 @@ export class SessionSwitchCoordinator {
       await this.appendBusyHandoverNote(id, !!forkedWorktree);
     }
     if (forkedWarnings.length > 0) {
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
+      await this.host.appendSystemNote(id, buildForkWarningsNote(forkedWarnings));
     }
     log.info('session', 'session forked to engine', {
       sessionId: id,

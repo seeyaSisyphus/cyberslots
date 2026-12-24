@@ -188,7 +188,7 @@ export interface RuntimeLifecycleHost {
     confirm: (engine: EngineId, cwd: string) => Promise<unknown>;
   };
   createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
-  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
   refreshOmpCatalog: () => Promise<{ models?: Array<{ slug: string }> } | null | undefined>;
@@ -452,7 +452,7 @@ export class SessionRuntimeLifecycle {
         s.meta.engineSessionId &&
         !s.meta.forkPendingFromId &&
         !s.meta.nativeHandoverPending &&
-        this.host.isMissingResumeTarget(s.meta.engine, s.meta.engineSessionId)
+        this.host.isMissingResumeTarget(s.meta.engine, s.meta.engineSessionId, s.meta.cwd)
       ) {
         log.warn('session', 'resume target transcript missing — starting fresh with seeded history', {
           sessionId: s.meta.id,

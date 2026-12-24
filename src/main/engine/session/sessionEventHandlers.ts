@@ -13,7 +13,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
 import { asContextWindowAware } from '../EngineAdapter';
-import { serializeHandoverHistory } from '../compactionHistory';
+import { serializeHandoverForEngine } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import {
   commandMayWrite,
@@ -710,7 +710,8 @@ function applyContextLostEvent(
       typeof host.messageStore?.getHydratedSync === 'function'
         ? host.messageStore.getHydratedSync(s.meta.id, (m) => isUnfinishedSubagentCard(m))
         : host.getMessages(s.meta.id);
-    const seed = serializeHandoverHistory(
+    const seed = serializeHandoverForEngine(
+      s.meta.engine,
       seedMessages,
       host.replaySeedBudgetForSync(s.meta.id),
     ).text;

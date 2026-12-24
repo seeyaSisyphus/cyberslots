@@ -48,6 +48,7 @@ import { log } from '../../log/logger';
 import { inspectSwarmMemberAccess } from '../../swarm/swarmSnapshot';
 import { workspacePathKey } from '../../workspace/workspacePaths';
 import { asSubagentInspectable } from '../EngineAdapter';
+import { removeUnsharedSidechatTranscript } from '../compactionHistory';
 import { repairUsageInputNormalization } from '../usageInputNormalization';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import type { MessageStore } from '../messageStore';
@@ -842,6 +843,13 @@ export class SessionPersistenceCoordinator {
     } catch (err) {
       log.warn('session', 'browser payload dir removal failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
     }
+    void removeUnsharedSidechatTranscript(meta, this.host.sessions.values()).then((removedOmp) => {
+      if (removedOmp.status === 'removed') {
+        log.debug('session', 'sidechat omp transcript removed', { sessionId: meta.id });
+      } else if (removedOmp.status === 'failed') {
+        log.warn('session', 'sidechat omp transcript removal failed', { sessionId: meta.id }, removedOmp.error instanceof Error ? removedOmp.error : undefined);
+      }
+    });
     this.contextSeedStore.removeSeedFile(meta.id);
   }
 

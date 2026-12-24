@@ -36,6 +36,7 @@ import {
   findClaudeTranscript,
   forkClaudeTranscript,
   forkOmpTranscript,
+  isValidOmpSessionFile,
   type FileLevelForkResult,
   type NativeCompactionExtract,
 } from './compactionReaders';
@@ -51,9 +52,11 @@ import {
   SEED_RESERVE_RATIO,
   SEED_TIGHT_RATIO,
   estimateSeedTokens,
+  handoverSeedByteBudget,
   handoverSeedCharLimit,
   handoverSeedTokenBudget,
   handoverSinglePromptCharLimit,
+  jsonStringPayloadBytes,
   serializeHistoryFitted,
   serializeHistoryWithStats,
   type SeedStats,
@@ -66,6 +69,7 @@ export {
   findClaudeTranscript,
   forkClaudeTranscript,
   forkOmpTranscript,
+  isValidOmpSessionFile,
   isCompletedCompactionMessage,
 };
 
@@ -491,43 +495,142 @@ function splitLeadingCompactionSummary(
  * 没有摘要轮（未压缩 / 全量档 / 原生摘要不是本地摘要轮）时逐字退化为
  * `serializeHistoryFitted`，行为不变。
  */
+export interface SerializeHandoverOptions {
+  /** 可选 UTF-8 JSON 字符串内容字节硬上限（不含外层双引号），供按字节限帧且出站不分片的引擎（如 omp 1MiB）钳制。 */
+  maxJsonBytes?: number;
+}
+
+/** 按引擎物理单帧 UTF-8 字节预算收口 `serializeHandoverHistory`，消除调用点重复的预算推导分支。 */
+export function serializeHandoverForEngine(
+  engine: EngineId | undefined,
+  messages: UnifiedMessage[],
+  budgetChars: number,
+  opts?: SerializeHandoverOptions,
+): SeedStats {
+  const engineByteBudget = handoverSeedByteBudget(engine);
+  const maxJsonBytes =
+    opts?.maxJsonBytes !== undefined && engineByteBudget !== undefined
+      ? Math.min(opts.maxJsonBytes, engineByteBudget)
+      : (opts?.maxJsonBytes ?? engineByteBudget);
+  return serializeHandoverHistory(messages, budgetChars, maxJsonBytes !== undefined ? { maxJsonBytes } : undefined);
+}
+
+function emptySeedStats(res: SeedStats): SeedStats {
+  return {
+    text: '',
+    turns: res.turns,
+    droppedTurns: res.turns,
+    truncated: res.turns > 0,
+    keptToolOutputs: 0,
+    droppedToolOutputs: res.keptToolOutputs + res.droppedToolOutputs,
+    keptSubagentOutputs: 0,
+    compactedDiffOutputs: 0,
+  };
+}
+
+function clipTextToJsonBytes(text: string, maxJsonBytes: number): string {
+  if (maxJsonBytes <= 0 || !text) return '';
+  if (jsonStringPayloadBytes(text) <= maxJsonBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = cutText(text, mid);
+    if (jsonStringPayloadBytes(candidate) <= maxJsonBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? cutText(text, lo) : '';
+}
+
+/** 将已生成的历史种子（如存量卡死会话）按 UTF-8 JSON 字符串字节上限硬截断，尽量保留 `<history>` 头与结束锚点。 */
+export function clipSeedToJsonBytes(seed: string, maxJsonBytes: number): string {
+  if (!seed || maxJsonBytes <= 0) return '';
+  if (jsonStringPayloadBytes(seed) <= maxJsonBytes) return seed;
+  const closer = L(HISTORY_SEED_CLOSER_ZH, HISTORY_SEED_CLOSER_EN);
+  const suffix = `\n${closer}`;
+  const marker = `${L('\n…（历史种子超出单帧上限已截断）', '\n…(history seed truncated to fit frame limit)')}${suffix}`;
+  const markerBytes = jsonStringPayloadBytes(marker);
+  if (maxJsonBytes >= markerBytes) {
+    const head = clipTextToJsonBytes(seed, maxJsonBytes - markerBytes);
+    if (head.includes('<history>')) return `${head}${marker}`;
+  }
+  const suffixBytes = jsonStringPayloadBytes(suffix);
+  if (maxJsonBytes >= suffixBytes) {
+    const head = clipTextToJsonBytes(seed, maxJsonBytes - suffixBytes);
+    if (head.includes('<history>')) return `${head}${suffix}`;
+  }
+  return '';
+}
+
+function fitHistorySegmentToLimits(
+  messages: UnifiedMessage[],
+  budgetChars: number,
+  maxJsonBytes?: number,
+): SeedStats {
+  const initial = serializeHistoryFitted(messages, budgetChars);
+  // 剩余预算小于 `<history>` 信封固定开销时，不返回超限空信封，严守 budgetChars（含 Antigravity 57.6k 硬限）。
+  if (initial.text.length > budgetChars) return emptySeedStats(initial);
+  if (maxJsonBytes === undefined || !initial.text || jsonStringPayloadBytes(initial.text) <= maxJsonBytes) {
+    return initial;
+  }
+  if (maxJsonBytes <= 0) return emptySeedStats(initial);
+  let cur = initial;
+  let curBudget = budgetChars;
+  for (let round = 0; round < 8; round++) {
+    const actualBytes = jsonStringPayloadBytes(cur.text);
+    if (actualBytes <= maxJsonBytes) return cur;
+    const prevLen = cur.text.length;
+    const baseChars = Math.min(curBudget, prevLen);
+    if (baseChars <= 1) return emptySeedStats(initial);
+    const nextBudget = Math.min(
+      baseChars - 1,
+      Math.max(1, Math.floor((baseChars * maxJsonBytes * 0.96) / actualBytes)),
+    );
+    curBudget = nextBudget;
+    const next = serializeHistoryFitted(messages, curBudget);
+    if (next.text.length > budgetChars) return emptySeedStats(initial);
+    if (!next.text) return next;
+    if (jsonStringPayloadBytes(next.text) <= maxJsonBytes) return next;
+    if (next.text.length >= prevLen) break;
+    cur = next;
+  }
+  return emptySeedStats(initial);
+}
+
 export function serializeHandoverHistory(
   messages: UnifiedMessage[],
   budgetChars: number,
+  opts?: SerializeHandoverOptions,
 ): SeedStats {
+  const maxJsonBytes = opts?.maxJsonBytes;
   const split = splitLeadingCompactionSummary(messages);
   if (!split) {
-    const res = serializeHistoryFitted(messages, budgetChars);
-    // 剩余预算小于 `<history>` 信封固定开销时，不返回超限空信封，严守 budgetChars（含 Antigravity 57.6k 硬限）。
-    if (res.text.length > budgetChars) {
-      return {
-        text: '',
-        turns: res.turns,
-        droppedTurns: res.turns,
-        truncated: res.turns > 0,
-        keptToolOutputs: 0,
-        droppedToolOutputs: res.keptToolOutputs + res.droppedToolOutputs,
-        keptSubagentOutputs: 0,
-        compactedDiffOutputs: 0,
-      };
-    }
-    return res;
+    return fitHistorySegmentToLimits(messages, budgetChars, maxJsonBytes);
   }
   const pinned = serializeHistoryWithStats(split.pinned, { budget: 'full' });
   const restUserTurns = split.rest.filter((m) => m.kind === 'user').length;
-  // 钉住摘要轮自身就超过物理/预算字符上限时必须硬截断，避免突破协议硬限（如 Antigravity 57.6k）或导致收缩循环空转；
+  const pinnedBytes = maxJsonBytes !== undefined ? jsonStringPayloadBytes(pinned.text) : 0;
+  // 钉住摘要轮自身就超过字符/UTF-8 字节上限时必须硬截断，避免突破协议硬限或导致收缩循环空转；
   // 预算容得下时保留末尾 HISTORY_SEED_CLOSER，保证后续 stripPriorHistorySeed 可干净剥离整段旧种子。
-  if (pinned.text.length > budgetChars) {
+  if (pinned.text.length > budgetChars || (maxJsonBytes !== undefined && pinnedBytes > maxJsonBytes)) {
     const closer = L(HISTORY_SEED_CLOSER_ZH, HISTORY_SEED_CLOSER_EN);
     const suffix = `\n${closer}`;
     const marker = `${L('\n…（压缩摘要超出当前预算已截断）', '\n…(compaction summary truncated to fit budget)')}${suffix}`;
+    const maxBytesForHead = (tail: string): number | undefined =>
+      maxJsonBytes === undefined ? undefined : maxJsonBytes - jsonStringPayloadBytes(tail);
     let clipped = '';
-    if (budgetChars >= marker.length) {
-      const head = cutText(pinned.text, budgetChars - marker.length);
+    const markerHeadBytes = maxBytesForHead(marker);
+    if (budgetChars >= marker.length && (markerHeadBytes === undefined || markerHeadBytes >= 0)) {
+      const charClipped = cutText(pinned.text, budgetChars - marker.length);
+      const head =
+        markerHeadBytes !== undefined ? clipTextToJsonBytes(charClipped, markerHeadBytes) : charClipped;
       if (head.includes('<history>')) clipped = `${head}${marker}`;
     }
-    if (!clipped && budgetChars >= suffix.length) {
-      const head = cutText(pinned.text, budgetChars - suffix.length);
+    const suffixHeadBytes = maxBytesForHead(suffix);
+    if (!clipped && budgetChars >= suffix.length && (suffixHeadBytes === undefined || suffixHeadBytes >= 0)) {
+      const charClipped = cutText(pinned.text, budgetChars - suffix.length);
+      const head =
+        suffixHeadBytes !== undefined ? clipTextToJsonBytes(charClipped, suffixHeadBytes) : charClipped;
       if (head.includes('<history>')) clipped = `${head}${suffix}`;
     }
     return {
@@ -542,8 +645,10 @@ export function serializeHandoverHistory(
     };
   }
   const sepLen = split.rest.length ? 2 : 0;
+  const sepBytes = split.rest.length ? jsonStringPayloadBytes('\n\n') : 0;
   const restBudget = budgetChars - pinned.text.length - sepLen;
-  if (restBudget <= 0 || !split.rest.length) {
+  const restMaxBytes = maxJsonBytes !== undefined ? maxJsonBytes - pinnedBytes - sepBytes : undefined;
+  if (restBudget <= 0 || (restMaxBytes !== undefined && restMaxBytes <= 0) || !split.rest.length) {
     return {
       text: pinned.text,
       turns: pinned.turns + restUserTurns,
@@ -555,10 +660,10 @@ export function serializeHandoverHistory(
       compactedDiffOutputs: pinned.compactedDiffOutputs,
     };
   }
-  const rest: SeedStats = serializeHistoryFitted(split.rest, restBudget);
+  const rest: SeedStats = fitHistorySegmentToLimits(split.rest, restBudget, restMaxBytes);
   const combined = [pinned.text, rest.text].filter(Boolean).join('\n\n');
-  // 剩余预算小于 `<history>` 信封与改动清单不可再压底长时，放弃超限余部，严守 budgetChars（含 Antigravity 57.6k 硬限）。
-  if (combined.length > budgetChars) {
+  // 剩余预算小于 `<history>` 信封与改动清单不可再压底长时，放弃超限余部，严守 budgetChars 与 maxJsonBytes。
+  if (combined.length > budgetChars || (maxJsonBytes !== undefined && jsonStringPayloadBytes(combined) > maxJsonBytes)) {
     return {
       text: pinned.text,
       turns: pinned.turns + restUserTurns,
@@ -614,7 +719,13 @@ export function fitHandoverHistoryForWindow(
   const extraTokens = extraText ? estimateSeedTokens(extraText) : 0;
   const rawTokenBudget = handoverSeedTokenBudget(windowTokens);
   const rawCharCap = handoverSeedCharLimit(windowTokens, engine);
-  if (extraChars >= rawCharCap || extraTokens >= rawTokenBudget) {
+  const rawByteCap = handoverSeedByteBudget(engine);
+  const extraJsonBytes = extraText ? jsonStringPayloadBytes(extraText) + jsonStringPayloadBytes('\n\n') : 0;
+  if (
+    extraChars >= rawCharCap ||
+    extraTokens >= rawTokenBudget ||
+    (rawByteCap !== undefined && extraJsonBytes >= rawByteCap)
+  ) {
     const turns = messages.filter((m) => m.kind === 'user').length;
     return {
       stats: {
@@ -633,10 +744,12 @@ export function fitHandoverHistoryForWindow(
   }
   const tokenBudget = rawTokenBudget - extraTokens;
   const charCap = rawCharCap - extraChars;
+  const serializeOpts: SerializeHandoverOptions | undefined =
+    rawByteCap !== undefined ? { maxJsonBytes: rawByteCap - extraJsonBytes } : undefined;
   const usableTokens = windowTokens && windowTokens > 0 ? Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)) : 0;
   // 窗口未知或极小（落 40k 声明地板）：直接使用地板字符上限（扣除附注预留），确保与 UI 披露的保守预算一致。
   if (usableTokens <= SEED_MAX_CHARS) {
-    const stats = serializeHandoverHistory(messages, charCap);
+    const stats = serializeHandoverHistory(messages, charCap, serializeOpts);
     return { stats, budgetChars: charCap, estTokens: estimateSeedTokens(stats.text) };
   }
 
@@ -648,7 +761,7 @@ export function fitHandoverHistoryForWindow(
       ? Math.floor((tokenBudget * fullChars) / fullTokens)
       : tokenBudget;
   let charBudget = Math.max(1, Math.min(charCap, derived));
-  let stats = serializeHandoverHistory(messages, charBudget);
+  let stats = serializeHandoverHistory(messages, charBudget, serializeOpts);
   let estTokens = estimateSeedTokens(stats.text);
 
   // 渲染后 token 复核：防止裁掉早期 ASCII 工具输出后，剩余高密度中文/高熵正文突破 tokenBudget。
@@ -662,7 +775,7 @@ export function fitHandoverHistoryForWindow(
       Math.max(1, Math.floor((baseChars * tokenBudget * 0.98) / estTokens)),
     );
     charBudget = nextBudget;
-    stats = serializeHandoverHistory(messages, charBudget);
+    stats = serializeHandoverHistory(messages, charBudget, serializeOpts);
     estTokens = estimateSeedTokens(stats.text);
     // 已无法进一步缩短时提前跳出，避免空转重渲。
     if (stats.text.length >= prevLen) break;
@@ -675,7 +788,7 @@ export function fitHandoverHistoryForWindow(
     );
     if (worstCaseBudget < charBudget) {
       charBudget = worstCaseBudget;
-      stats = serializeHandoverHistory(messages, charBudget);
+      stats = serializeHandoverHistory(messages, charBudget, serializeOpts);
       estTokens = estimateSeedTokens(stats.text);
     }
   }
@@ -880,7 +993,11 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
   }
 
   const protocolLimit = handoverSinglePromptCharLimit(engine);
-  if (seedChars > protocolLimit) {
+  const byteLimit = handoverSeedByteBudget(engine);
+  const overProtocol =
+    seedChars > protocolLimit ||
+    (byteLimit !== undefined && effectiveHistory.length > 0 && jsonStringPayloadBytes(measured.text) > byteLimit);
+  if (overProtocol) {
     const windowExceeded = Boolean(window && window > 0 && textEstTokens > window * (1 - SEED_RESERVE_RATIO));
     return {
       plan: {
@@ -909,16 +1026,31 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
 }
 
 /** 同引擎分叉的文件级前置（由插件 `fileForkHandler` 统一委派；若父会话自身已超窗则让位给 fitted 种子自愈）。 */
+export function supportsTrimmedFileFork(engine: EngineId): boolean {
+  return enginePlugin(engine)?.supportsTrimmedFileFork === true;
+}
+
+export function removeUnsharedSidechatTranscript(
+  meta: Pick<SessionMeta, 'id' | 'sidechat' | 'engine' | 'cwd' | 'engineSessionId'>,
+  allSessions: Iterable<{ meta: Pick<SessionMeta, 'id' | 'engine' | 'cwd' | 'engineSessionId'> }>,
+): Promise<import('./plugins/types').RemoveTranscriptResult> {
+  return (
+    enginePlugin(meta.engine)?.removeUnsharedSidechatTranscript?.(meta, allSessions) ??
+    Promise.resolve({ status: 'skipped' })
+  );
+}
+
 export function prepareFileLevelFork(
   srcMeta: Pick<SessionMeta, 'engine' | 'engineSessionId' | 'cwd'>,
   targetCwd: string,
   parentUsage: { used: number; size: number } | undefined,
+  opts?: { trimToClosedTurn?: boolean },
 ): FileLevelForkResult {
   if (parentUsage && isContextOverflow(parentUsage.used, parentUsage.size)) {
     return { parentOverflowing: true, claudeForkKind: false, ompForkFile: false };
   }
   const sid = srcMeta.engineSessionId;
-  const forked = sid ? enginePlugin(srcMeta.engine)?.fileForkHandler?.(srcMeta, sid, targetCwd) : undefined;
+  const forked = sid ? enginePlugin(srcMeta.engine)?.fileForkHandler?.(srcMeta, sid, targetCwd, opts) : undefined;
   if (forked) return forked;
   return { parentOverflowing: false, claudeForkKind: false, ompForkFile: false };
 }

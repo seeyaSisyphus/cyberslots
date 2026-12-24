@@ -48,6 +48,7 @@ import {
   prepareFileLevelFork,
   resolveCompactedHistory,
 } from '../compactionHistory';
+import { removeOmpForkFile } from '../compactionReaders';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import { resolveAntigravitySlotModelFallback } from '../engineCatalogFacade';
 import { asForkSourceable } from '../EngineAdapter';
@@ -62,6 +63,7 @@ import {
   commitDerivedSession,
 } from './sessionCreateTransaction';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
+import { resolveForkFileLevel } from './sessionForkHelpers';
 import type { LiveSession } from './sessionTypes';
 import {
   captureWorkspaceIsolateSnapshot,
@@ -178,6 +180,7 @@ interface PreparedBranchHandover {
   readonly branchEffort: SessionMeta['effort'];
   readonly inheritedSlot: SessionMeta['antigravityAccountSlot'];
   readonly engineSessionId?: string;
+  readonly createdOmpForkFile?: string;
   readonly forkPendingFromId?: string;
   readonly forkPendingLastTurnId?: string;
   readonly contextSeed?: string;
@@ -258,15 +261,27 @@ async function prepareBranchHandover(
   let fileFork: ReturnType<typeof prepareFileLevelFork> | undefined;
   let lazyFork: { threadId: string; lastTurnId?: string } | null = null;
 
-  if (!forceSeedOnly) {
-    const fileForkFn = host.prepareFileLevelFork ?? prepareFileLevelFork;
-    const rawFileFork = fileForkFn(src.meta, newCwd, host.usageSnapshotFor(src.meta.id));
+  const fileForkFn = host.prepareFileLevelFork ?? prepareFileLevelFork;
+  const rawFileFork = resolveForkFileLevel(
+    src.meta,
+    newCwd,
+    host.usageSnapshotFor(src.meta.id),
+    {
+      seedOnly: forceSeedOnly,
+      sourceCompacting: host.controlState(src).compacting,
+      slotChanged: inheritedSlot.changed,
+      runtimeEnsureFailed: false,
+      allowTrimmedFork: !opts.forceSeedOnly && manifestSafe,
+    },
+    fileForkFn,
+  );
+  if (rawFileFork) {
     // P1-3：lazy fork (--resume <id> --fork-session) 只在原 cwd 项目目录有效，跨 worktree cwd 找不到源会话文件；
     // 只有真正把会话文件复制到新 cwd 项目的 file fork（claudeForkKind === 'file' 等）才能免文本 seed。
     fileFork = rawFileFork.claudeForkKind === 'lazy' ? undefined : rawFileFork;
     const hasFileFork = Boolean(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const hasForkableHistory = history.length > 0 || Boolean(src.meta.engineSessionId);
-    if (!rawFileFork.parentOverflowing && rawFileFork.claudeForkKind !== 'lazy' && !hasFileFork) {
+    if (!forceSeedOnly && !rawFileFork.parentOverflowing && rawFileFork.claudeForkKind !== 'lazy' && !hasFileFork) {
       // P2-2：无历史且无 engineSessionId 且无活跃 adapter 时，不冷启引擎子进程空查 forkSource。
       if (!src.adapter && hasForkableHistory && host.supportsRuntimeFork(engine)) {
         await host.ensureRuntime(src).catch((err) => {
@@ -285,6 +300,7 @@ async function prepareBranchHandover(
       }
     }
   }
+  const createdOmpForkFile = fileFork?.ompForkFile && fileFork.engineSessionId ? fileFork.engineSessionId : undefined;
 
   const hasNativeHandover = Boolean(
     fileFork?.engineSessionId || fileFork?.forkPendingFromId || lazyFork?.threadId,
@@ -321,6 +337,7 @@ async function prepareBranchHandover(
     branchEffort,
     inheritedSlot: inheritedSlot.slot,
     engineSessionId: fileFork?.engineSessionId,
+    createdOmpForkFile,
     forkPendingFromId: fileFork?.forkPendingFromId ?? lazyFork?.threadId,
     forkPendingLastTurnId: lazyFork?.lastTurnId,
     contextSeed: seedText,
@@ -428,7 +445,7 @@ async function branchSessionToWorktreeLocked(
     return throwWithCleanup(host, childId, created.worktree, err);
   }
 
-  let handover: PreparedBranchHandover;
+  let handover: PreparedBranchHandover | undefined;
   let isolateNote: string;
   try {
     await host.worktree
@@ -460,6 +477,9 @@ async function branchSessionToWorktreeLocked(
       host.createWorktreeError,
     );
   } catch (err) {
+    if (handover?.createdOmpForkFile) {
+      await removeOmpForkFile(handover.createdOmpForkFile).catch(() => undefined);
+    }
     return throwWithCleanup(host, childId, created.worktree, err);
   }
 
@@ -538,35 +558,42 @@ async function branchSessionToWorktreeLocked(
     createdAt: Date.now(),
   };
 
-  await commitDerivedSession(
-    {
-      sessions: host.sessions,
-      saveMessages: host.saveMessages,
-      deleteMessages: host.deleteMessages,
-      dropUsageRowCacheEntry: host.dropUsageRowCacheEntry,
-      removeSeedFile: host.removeSeedFile,
-      persistMetas: host.persistMetas,
-      persistMetasOrThrow: host.persistMetasOrThrow,
-      notifyMetasChanged: host.notifyMetasChanged,
-      cleanupWithReport: makeCleanupWithReport(host),
-      createWorktreeError: host.createWorktreeError,
-      notify: host.notify,
-    },
-    {
-      childId,
-      liveSession: {
-        meta: childMeta,
-        adapter: undefined,
-        adapterEpoch: 0,
-        adapterLastUsedAt: now,
-        bgAlive: 0,
-        bgPending: 0,
+  try {
+    await commitDerivedSession(
+      {
+        sessions: host.sessions,
+        saveMessages: host.saveMessages,
+        deleteMessages: host.deleteMessages,
+        dropUsageRowCacheEntry: host.dropUsageRowCacheEntry,
+        removeSeedFile: host.removeSeedFile,
+        persistMetas: host.persistMetas,
+        persistMetasOrThrow: host.persistMetasOrThrow,
+        notifyMetasChanged: host.notifyMetasChanged,
+        cleanupWithReport: makeCleanupWithReport(host),
+        createWorktreeError: host.createWorktreeError,
+        notify: host.notify,
       },
-      messages: [...handover.history, creationNote],
-      copyTranscriptsFrom: src.meta.id,
-      worktree: created.worktree,
-    },
-  );
+      {
+        childId,
+        liveSession: {
+          meta: childMeta,
+          adapter: undefined,
+          adapterEpoch: 0,
+          adapterLastUsedAt: now,
+          bgAlive: 0,
+          bgPending: 0,
+        },
+        messages: [...handover.history, creationNote],
+        copyTranscriptsFrom: src.meta.id,
+        worktree: created.worktree,
+      },
+    );
+  } catch (err) {
+    if (handover.createdOmpForkFile) {
+      await removeOmpForkFile(handover.createdOmpForkFile).catch(() => undefined);
+    }
+    throw err;
+  }
 
   log.info('worktree', 'session branched to isolated worktree', {
     sourceSessionId: src.meta.id,

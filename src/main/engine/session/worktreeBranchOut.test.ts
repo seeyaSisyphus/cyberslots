@@ -1,3 +1,5 @@
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -1126,5 +1128,76 @@ describe('implementPlanInWorktree', () => {
     expect(merged.message.split('[WORKTREE_RESIDUES]')).toHaveLength(2);
     expect(merged.message).toContain('WORKTREE_SOURCE_DIRTY: /repo-b (1)');
     expect(merged.residues).toEqual([r1, r2]);
+  });
+
+  it('★ OMP 隔离 Worktree 分叉遇中断历史启用 trimToClosedTurn 并在提交失败时清理副本，压缩态/forPlan/带种子时回退字节安全种子', async () => {
+    const tmpForkFile = join('/tmp', `omp-wt-rollback-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
+    writeFileSync(tmpForkFile, '{"type":"session","version":3}\n', 'utf8');
+    const prepareSpy = vi.fn(() => ({
+      parentOverflowing: false,
+      engineSessionId: tmpForkFile,
+      claudeForkKind: false as const,
+      ompForkFile: true,
+    }));
+    const interruptedHistory: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: 'partial', streaming: true, createdAt: 2 },
+    ];
+    const ompRecovered = makeHost({
+      live: makeLive(makeMeta({ engine: 'omp', engineSessionId: 'omp-parent-1' })),
+      messages: { 'src-1': interruptedHistory },
+      prepareFileLevelFork: prepareSpy,
+    });
+    const okRes = await branchSessionToWorktree(ompRecovered.host, { sessionId: 'src-1' });
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(prepareSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ engine: 'omp', engineSessionId: 'omp-parent-1' }),
+      WT_PATH,
+      undefined,
+      { trimToClosedTurn: true },
+    );
+    expect(okRes.meta.engineSessionId).toBe(tmpForkFile);
+    expect(okRes.meta.contextSeedIsHandover).toBeUndefined();
+
+    // 提交失败时必须删掉本次分叉创建的 omp .jsonl 副本。
+    const rollbackHost = makeHost({
+      live: makeLive(makeMeta({ engine: 'omp', engineSessionId: 'omp-parent-1' })),
+      messages: { 'src-1': interruptedHistory },
+      prepareFileLevelFork: prepareSpy,
+    });
+    rollbackHost.mocks.saveMessages.mockRejectedValueOnce(new Error('disk full'));
+    await expect(branchSessionToWorktree(rollbackHost.host, { sessionId: 'src-1' })).rejects.toThrow('disk full');
+    expect(existsSync(tmpForkFile)).toBe(false);
+
+    // 源带未消费 contextSeed / forPlan 时不得走 trimToClosedTurn，改为字节安全的文本种子。
+    const blockedPrepareSpy = vi.fn(() => ({
+      parentOverflowing: false,
+      engineSessionId: '/should/not/be/called.jsonl',
+      claudeForkKind: false as const,
+      ompForkFile: true,
+    }));
+    const hugeCjk: UnifiedMessage[] = [
+      { kind: 'user', id: 'u-huge', turnId: 1, text: '中'.repeat(400_000), createdAt: 1 },
+    ];
+    const seededOmp = makeHost({
+      live: makeLive(
+        makeMeta({
+          engine: 'omp',
+          engineSessionId: 'omp-parent-2',
+          contextSeed: '<history>\nprev\n</history>',
+          contextWindow: 1_000_000,
+        }),
+      ),
+      messages: { 'src-1': hugeCjk },
+      prepareFileLevelFork: blockedPrepareSpy,
+    });
+    const seededRes = await branchSessionToWorktree(seededOmp.host, { sessionId: 'src-1' });
+    expect(blockedPrepareSpy).not.toHaveBeenCalled();
+    expect(seededRes.meta.contextSeedIsHandover).toBe(true);
+    const frameBytes = Buffer.byteLength(
+      `${JSON.stringify({ type: 'prompt', id: 'p1', message: seededRes.meta.contextSeed })}\n`,
+      'utf8',
+    );
+    expect(frameBytes).toBeLessThanOrEqual(1_048_576);
   });
 });

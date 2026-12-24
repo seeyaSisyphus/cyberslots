@@ -81,7 +81,7 @@ export interface SessionRegistryHooks {
   supportsAgentPreset: (engine: EngineId) => boolean;
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   hasNativeAccountRecovery: (engine: EngineId) => boolean;
-  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
   listEngineIds: () => EngineId[];

@@ -26,6 +26,7 @@ vi.mock('./modelContextWindow', () => ({
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
 import { PiAdapter } from './pi/PiAdapter';
 import { FakePiChannel } from './pi/fixtures/fakeChannel';
+import { OMP_PLUGIN } from './plugins/omp.plugin';
 import { PI_PLUGIN } from './plugins/pi.plugin';
 import { SessionManager } from './SessionManager';
 import {
@@ -256,6 +257,21 @@ describe('Pi 延迟建档与毒 id 防重播 / 防双重种子', () => {
     expect(PI_PLUGIN.isMissingResumeTarget?.('   ')).toBe(true);
     expect(PI_PLUGIN.isMissingResumeTarget?.(join(state.dir, 'missing-pi.jsonl'))).toBe(true);
     expect(PI_PLUGIN.isMissingResumeTarget?.(existing)).toBe(false);
+  });
+
+  it('★ OMP_PLUGIN.isMissingResumeTarget：空串/缺失/空文件/坏头均判定缺失，合法 session 头放行', () => {
+    const valid = join(state.dir, 'real-omp.jsonl');
+    const bad = join(state.dir, 'bad-omp.jsonl');
+    const empty = join(state.dir, 'empty-omp.jsonl');
+    writeFileSync(valid, '{"type":"session","version":3}\n');
+    writeFileSync(bad, '{"type":"not-session"}\n');
+    writeFileSync(empty, '');
+    expect(OMP_PLUGIN.isMissingResumeTarget?.('', state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.('   ', state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(join(state.dir, 'missing-omp.jsonl'), state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(empty, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(bad, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(valid, state.dir)).toBe(false);
   });
 
   it('★ 切入 Pi → 休眠回收 → 再次 warmUp（未发首条消息前）：绝不落假 engineSessionId、绝不报 pi-resume-missing、种子不翻倍', async () => {

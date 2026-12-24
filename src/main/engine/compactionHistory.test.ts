@@ -15,10 +15,12 @@ import { ompNativeCodec, ompSessionFileName, ompSessionSlug, uuidv7At, uuidv7Tim
 import { opencodeV2ToolCall } from './codec/opencodeCodec';
 import { zstdCompressFrame } from './codec/zstdFrames';
 import {
+  clipSeedToJsonBytes,
   estimateNativeTranscriptTokens,
   fitHandoverHistoryForWindow,
   forkClaudeTranscript,
   forkOmpTranscript,
+  isValidOmpSessionFile,
   DIGEST_DOCUMENTS_TOTAL_CHARS,
   DIGEST_DOCUMENT_MAX_CHARS,
   planSwitchMeasurement,
@@ -27,7 +29,14 @@ import {
   resolveCompactedHistorySync,
   serializeHandoverHistory,
 } from './compactionHistory';
-import { SEED_MAX_CHARS, serializeHistoryWithStats } from './historySeed';
+import {
+  SEED_MAX_CHARS,
+  handoverSeedByteBudget,
+  handoverSinglePromptByteLimit,
+  jsonStringPayloadBytes,
+  serializeHistoryWithStats,
+  textSeedFits,
+} from './historySeed';
 import { stripPriorHistorySeed } from './sessionRehome';
 
 describe('compactionHistory — 多轮压缩会话上下文切片、文件级分叉与窗口测算', () => {
@@ -1081,5 +1090,123 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(estimateNativeTranscriptTokens([thinkMsg], 'opencode')).toBeGreaterThan(1_500);
     expect(estimateNativeTranscriptTokens([thinkMsg], 'claude')).toBe(0);
     expect(estimateNativeTranscriptTokens([thinkMsg], 'pi')).toBe(0);
+  });
+
+  it('★ OMP 1MiB UTF-8 出站单帧字节闸：中文与转义超长历史均钳制在单帧预算内，且超限 pinned 摘要与 clipSeedToJsonBytes 可安全收窄', () => {
+    const rawLimit = handoverSinglePromptByteLimit('omp');
+    const byteBudget = handoverSeedByteBudget('omp');
+    expect(rawLimit).toBe(1_048_576);
+    expect(byteBudget).toBeDefined();
+    expect(byteBudget!).toBeLessThan(rawLimit!);
+
+    // 450k 中文字符 ≈ 405k tokens（装得进 1M 窗口）且远小于 1.2M 字符上限，但 UTF-8 序列化 > 1.35MB，旧逻辑必然爆单帧。
+    const hugeCjk: UnifiedMessage[] = [
+      { kind: 'user', id: 'u-cjk-1', turnId: 1, text: '中文超长上下文测试'.repeat(50_000), createdAt: 1 },
+      { kind: 'text', id: 'a-cjk-1', turnId: 1, text: '回复\n"转义"\\内容'.repeat(10_000), streaming: false, createdAt: 2 },
+    ];
+    const fullText = serializeHistoryWithStats(hugeCjk, { budget: 'full' }).text;
+    expect(jsonStringPayloadBytes(fullText)).toBeGreaterThan(rawLimit!);
+    expect(textSeedFits(1_000_000, fullText, 'omp')).toBe(false);
+
+    const fitted = fitHandoverHistoryForWindow(hugeCjk, 1_000_000, 'omp');
+    expect(fitted.stats.text.length).toBeGreaterThan(0);
+    expect(jsonStringPayloadBytes(fitted.stats.text)).toBeLessThanOrEqual(byteBudget!);
+    const frameBytes = Buffer.byteLength(
+      `${JSON.stringify({ type: 'prompt', id: 'p1', message: `${fitted.stats.text}\n\n请总结` })}\n`,
+      'utf8',
+    );
+    expect(frameBytes).toBeLessThanOrEqual(rawLimit!);
+
+    // 钉住压缩摘要自身超 UTF-8 字节预算时必须硬截断并保留 <history> 与结束锚点。
+    const hugePinned: UnifiedMessage = {
+      kind: 'user',
+      id: 'compact-summary-omp-bytes',
+      turnId: 1,
+      text: '摘'.repeat(400_000),
+      createdAt: 1,
+    };
+    const pinnedCapped = serializeHandoverHistory([hugePinned], 1_200_000, { maxJsonBytes: byteBudget });
+    expect(jsonStringPayloadBytes(pinnedCapped.text)).toBeLessThanOrEqual(byteBudget!);
+    expect(pinnedCapped.truncated).toBe(true);
+    expect(pinnedCapped.text).toContain('<history>');
+    expect(stripPriorHistorySeed(pinnedCapped.text)).toBeUndefined();
+
+    // clipSeedToJsonBytes 对存量卡死种子同样严守 UTF-8 字节上限。
+    const clipped = clipSeedToJsonBytes(fullText, 300_000);
+    expect(jsonStringPayloadBytes(clipped)).toBeLessThanOrEqual(300_000);
+    expect(clipped).toContain('<history>');
+    expect(stripPriorHistorySeed(clipped)).toBeUndefined();
+
+    // planSwitchMeasurement 在中文文本超 omp 字节上限时标记 over / single-prompt-limit。
+    const measured = planSwitchMeasurement({
+      srcMeta: makeMeta({ engine: 'claude' }),
+      history: hugeCjk,
+      engine: 'omp',
+      targetModel: 'm-1m',
+      window: 1_000_000,
+      nativeCapable: false,
+      targetModelIssue: undefined,
+    });
+    expect(measured.plan.tier).toBe('over');
+    expect(measured.plan.overReason).toBe('single-prompt-limit');
+  });
+
+  it('★ forkOmpTranscript(trimToClosedTurn) 与 isValidOmpSessionFile：忙态副本回退至最后闭合回合，零闭合回合返回 undefined', () => {
+    const cwd = join(fakeHome, 'repo-busy');
+    mkdirSync(cwd, { recursive: true });
+    const ts = 1_760_000_200_000;
+    const parentId = uuidv7At(ts);
+    const dir = join(fakeHome, '.omp', 'agent', 'sessions', ompSessionSlug(cwd, fakeHome, tmpdir()));
+    mkdirSync(dir, { recursive: true });
+    const srcFile = join(dir, ompSessionFileName(parentId, ts));
+
+    const header = { type: 'session', version: 3, id: parentId, timestamp: new Date(ts).toISOString(), cwd };
+    const entries = [
+      { type: 'title', title: '超长对话' },
+      { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'first' }] } },
+      { type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done 1' }] } },
+      { type: 'message', id: 'u2', parentId: 'a1', message: { role: 'user', content: [{ type: 'text', text: 'in flight' }] } },
+      { type: 'message', id: 'a2', parentId: 'u2', message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'call_open', name: 'bash', arguments: { command: 'sleep 10' } }] } },
+    ];
+    writeFileSync(srcFile, `${[header, ...entries].map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+
+    const forked = forkOmpTranscript(cwd, cwd, srcFile, { trimToClosedTurn: true });
+    expect(forked).toBeDefined();
+    expect(isValidOmpSessionFile(forked)).toBe(true);
+    const outLines = readFileSync(forked!, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(outLines.map((l) => l.id ?? l.type)).toEqual([
+      outLines[0]!.id, // 新 session header
+      'title',
+      'u1',
+      'a1',
+    ]);
+    // 源会话文件不得被修改
+    const srcLines = readFileSync(srcFile, 'utf8').trim().split('\n');
+    expect(srcLines).toHaveLength(6);
+
+    // 仅含首轮进行中悬空 toolCall（零闭合回合）→ 返回 undefined 交由字节安全种子回落
+    const onlyOpenId = uuidv7At(ts + 1000);
+    const onlyOpenFile = join(dir, ompSessionFileName(onlyOpenId, ts + 1000));
+    writeFileSync(
+      onlyOpenFile,
+      `${[
+        { ...header, id: onlyOpenId },
+        { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'only open' }] } },
+        { type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'c_open', name: 'read', arguments: {} }] } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    expect(forkOmpTranscript(cwd, cwd, onlyOpenFile, { trimToClosedTurn: true })).toBeUndefined();
+
+    // 文件完整性校验
+    const badHeader = join(dir, 'bad-header.jsonl');
+    writeFileSync(badHeader, '{"type":"other"}\n', 'utf8');
+    const emptyFile = join(dir, 'empty.jsonl');
+    writeFileSync(emptyFile, '', 'utf8');
+    expect(isValidOmpSessionFile(badHeader)).toBe(false);
+    expect(isValidOmpSessionFile(emptyFile)).toBe(false);
+    expect(isValidOmpSessionFile(join(dir, 'nope.jsonl'))).toBe(false);
   });
 });

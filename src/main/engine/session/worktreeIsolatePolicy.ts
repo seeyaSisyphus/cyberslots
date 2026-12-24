@@ -17,7 +17,7 @@ import { canonicalWorkspaceRoot, workspacePathKey } from '../../workspace/worksp
 import type { WorktreeError } from '../../worktree/gitRunner';
 import type { InspectWorktreeForIsolateOptions, InspectWorktreeForIsolateResult } from '../../worktree/worktreeIsolateProbe';
 import type { SessionIsolateChangeCheck } from '../changeTrackerTypes';
-import { resolveCompactedHistory, serializeHandoverHistory } from '../compactionHistory';
+import { resolveCompactedHistory, serializeHandoverForEngine } from '../compactionHistory';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
@@ -410,7 +410,7 @@ export async function evaluateWorktreeIsolatePolicy(
     const seedEffective = host.hydrateUnfinishedSubagents
       ? host.hydrateUnfinishedSubagents(s.meta.id, effective)
       : effective;
-    const stats = serializeHandoverHistory(seedEffective, budget);
+    const stats = serializeHandoverForEngine(s.meta.engine, seedEffective, budget);
     rehomeTrimsContext = stats.truncated || stats.droppedTurns > 0 || stats.droppedToolOutputs > 0;
   }
 

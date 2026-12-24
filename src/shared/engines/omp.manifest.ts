@@ -51,6 +51,7 @@ export const OMP_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.303,
   defaultCliChannel: 'npm',
+  handoverSinglePromptByteLimit: 1_048_576,
   overflowCompactSupported: true,
   cwdBoundResume: true,
   worktreeForkNativeCwdSafe: true,

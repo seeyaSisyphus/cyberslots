@@ -45,7 +45,7 @@ import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
-import { serializeHandoverHistory } from '../compactionHistory';
+import { serializeHandoverForEngine } from '../compactionHistory';
 import { recoverHistoricalChangeEvidence } from '../changeTrackerHistorical';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
@@ -1164,7 +1164,7 @@ export class SessionLifecycleOpsCoordinator {
           : truncated;
       const replaySeed =
         replaySource.length > 0
-          ? serializeHandoverHistory(replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
+          ? serializeHandoverForEngine(s.meta.engine, replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
           : undefined;
       s.meta.contextSeed = replaySeed;
       if (replaySeed) this.host.queueSeedDocumentUpgrade(sessionId, replaySeed);

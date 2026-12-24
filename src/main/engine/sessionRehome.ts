@@ -22,7 +22,7 @@ import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
 import { codecFor, NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { compatAudit } from './compatAudit';
-import { estimateNativeTranscriptTokens, resolveCompactedHistory, serializeHandoverHistory } from './compactionHistory';
+import { estimateNativeTranscriptTokens, resolveCompactedHistory, serializeHandoverForEngine } from './compactionHistory';
 import { isDocumentNativeForced } from './documentPolicy';
 import { prepareHandoverDocuments } from './handoverDocuments';
 import { HISTORY_SEED_CLOSER_EN, HISTORY_SEED_CLOSER_ZH, SEED_RESERVE_RATIO, type SeedStats } from './historySeed';
@@ -300,7 +300,7 @@ export function shouldWarnMergeReturnTrimsContext(params: {
   if (!CWD_BOUND_SESSION_ENGINES.has(params.meta.engine)) return false;
   if (params.nativeCapable) return false;
   if (!hasConversationalHistory(params.messages)) return false;
-  const stats = serializeHandoverHistory([...params.messages], params.budget);
+  const stats = serializeHandoverForEngine(params.meta.engine, [...params.messages], params.budget);
   return isSeedTrimmed(stats);
 }
 

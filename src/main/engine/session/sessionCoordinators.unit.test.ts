@@ -43,6 +43,7 @@ import { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { evaluateLongSilenceInvariantsForSessions, pushOutboxSnapshotToTarget } from './sessionRuntimeFacadeHelpers';
 import { OutboxStore } from '../../outbox/OutboxStore';
 import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
+import { buildForkTextSeed, resolveForkFileLevel } from './sessionForkHelpers';
 import { CommandCausalityTracker } from './commandCausality';
 import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
@@ -2503,5 +2504,205 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         batchedEvents.some((e) => e.sessionId === 's-ack-flush' && e.type === 'session.dispatching' && e.active === false),
       ).toBe(true),
     );
+  });
+
+  it('★ OMP 存量卡死 sidechat（>1MiB contextSeed 且 contextSeedIsHandover:true）：发送前按单帧字节上限自动收窄并成功投递', async () => {
+    const oversizedSeed = `<history>\n${'中'.repeat(400_000)}\n</history>\n请基于以上上下文回答用户接下来的消息。`;
+    const dispatchedTexts: string[] = [];
+    const persistMetasNow = vi.fn(async () => undefined);
+    const session = makeSession({
+      meta: {
+        id: 's-omp-stuck',
+        engine: 'omp',
+        sidechat: true,
+        status: 'idle',
+        permissionMode: 'default',
+        contextSeed: oversizedSeed,
+        contextSeedIsHandover: true,
+        branchSeedTokens: 360_000,
+        contextWindow: 1_000_000,
+      },
+      adapter: {
+        start: async () => ({ engineSessionId: 'eng-omp-stuck' }),
+        prompt: async (text: string) => {
+          dispatchedTexts.push(text);
+        },
+        cancel: async () => undefined,
+        setModel: async () => undefined,
+        setMode: async () => undefined,
+        setPlanMode: async () => undefined,
+        answerPermission: () => undefined,
+        assertReadOnlyEnforced: async () => ({
+          enforcement: 'native-tool-fence',
+          active: true,
+          toolMode: 'read-only-tools',
+        }),
+        dispose: async () => undefined,
+      },
+    });
+    const steerEcho = new SteerEchoTracker({
+      hasSession: () => true,
+      engineOf: () => 'omp',
+      forward: () => undefined,
+      recordAudit: () => undefined,
+    });
+    const turnClock = new TurnClock({ isActiveTurn: () => false, now: () => 1000, newId: () => 'c-omp-stuck' });
+    const host: PromptHost = {
+      sessions: new Map([[session.meta.id, session]]),
+      settings: { get: () => ({ documentAttachments: { kimiKap: 'auto', opencodePdf: 'auto', overrides: [] } }) },
+      messageStore: { remove: () => true },
+      changes: { dropMark: async () => undefined, markPrompt: async () => undefined },
+      agyRecovery: {
+        pending: async () => undefined,
+        notePrompt: () => undefined,
+        cancel: async () => undefined,
+        noteSteer: () => undefined,
+        noteGoal: () => undefined,
+      },
+      turnClock,
+      steerEcho,
+      turnOrdering: {
+        hasPendingSteer: () => false,
+        dispatchOwnerFor: () => undefined,
+        clearDispatchOwner: () => undefined,
+        setDispatchOwner: () => undefined,
+        waitCancelQuiescence: async () => undefined,
+        armCancelQuiescence: () => undefined,
+        flushAcceptedBoundaryAfterTurnClose: () => undefined,
+        queueBoundarySteer: () => undefined,
+      },
+      dispatchingCount: new Map(),
+      worktreeOpsBusy: new Set(),
+      pendingDispatchAborts: new Map(),
+      pendingDispatchMeta: new Map(),
+      retiredPromptMarks: new Map(),
+      undoingSessions: new Set(),
+      userStopPending: new Set(),
+      turnOpen: new Set(),
+      seedInflight: new Map(),
+      seedPreserve: new Set(),
+      seedErroredTurns: new Set(),
+      handoverReceipts: new Map(),
+      usageSeedCache: new Map(),
+      lastUsageSnapshot: new Map(),
+      runtimeSnaps: new Map(),
+      retryPromptMarkers: new Map(),
+      steerCancelInFlight: new Map(),
+      goalDispatchInFlight: new Set(),
+      goalStatus: new Map(),
+      markPromptTimeoutMs: 100,
+      documentFailureCache: { rememberFromError: () => undefined },
+      sharesWorktree: () => false,
+      mapRootToWorktree: (_wt, root) => root,
+      hasNativeAccountRecovery: () => false,
+      activeTurnIdForCancel: () => 0,
+      notifyBuiltinMcpTurnEnded: () => undefined,
+      require: () => session,
+      ensureRuntime: async () => undefined,
+      cancelTurnRetry: () => undefined,
+      turnRetryOf: () => undefined,
+      appendUserMessageFromPrompt: () => undefined,
+      effectiveWorkspaceRoots: () => [],
+      replaySeedBudgetForSync: () => 500_000,
+      getMessages: () => [],
+      persistMetas: () => undefined,
+      persistMetasNow,
+      forward: () => undefined,
+      touch: () => undefined,
+      refreshTowerSnapshot: async () => emptyTowerSnapshot(),
+    };
+    const coord = new SessionPromptCoordinator(host);
+    await coord.prompt(session.meta.id, '请帮我总结', undefined, undefined, 'u-omp-stuck', 'user');
+
+    expect(dispatchedTexts).toHaveLength(1);
+    const frameBytes = Buffer.byteLength(
+      `${JSON.stringify({ type: 'prompt', id: 'p1', message: dispatchedTexts[0] })}\n`,
+      'utf8',
+    );
+    expect(frameBytes).toBeLessThanOrEqual(1_048_576);
+    expect(dispatchedTexts[0]).toContain('请帮我总结');
+    expect(persistMetasNow).toHaveBeenCalled();
+    expect(session.meta.contextSeed).toBeUndefined();
+    expect(session.meta.branchSeedTokens).toBeLessThan(360_000);
+  });
+
+  it('★ 非 sidechat fork() 辅助器：OMP 忙态/中断收敛走 trimToClosedTurn，禁态跳过且文本种子钳制在 1MiB UTF-8 帧预算内', async () => {
+    const spy = vi.fn(() => ({
+      parentOverflowing: false,
+      engineSessionId: '/tmp/fork-omp.jsonl',
+      claudeForkKind: false as const,
+      ompForkFile: true,
+    }));
+    const ompMeta: SessionMeta = {
+      id: 'p-omp',
+      engine: 'omp',
+      title: 'long',
+      cwd: '/tmp/repo',
+      chatMode: 'work',
+      modelId: 'm-1m',
+      permissionMode: 'default',
+      planMode: false,
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+      pinned: false,
+      locked: false,
+      engineSessionId: 'omp-src',
+      contextWindow: 1_000_000,
+    };
+
+    const trimmed = resolveForkFileLevel(
+      ompMeta,
+      '/tmp/repo',
+      undefined,
+      { seedOnly: true, sourceCompacting: false, slotChanged: false, runtimeEnsureFailed: false },
+      spy,
+    );
+    expect(trimmed?.ompForkFile).toBe(true);
+    expect(spy).toHaveBeenCalledWith(ompMeta, '/tmp/repo', undefined, { trimToClosedTurn: true });
+
+    spy.mockClear();
+    expect(
+      resolveForkFileLevel(
+        ompMeta,
+        '/tmp/repo',
+        undefined,
+        { seedOnly: true, sourceCompacting: true, slotChanged: false, runtimeEnsureFailed: false },
+        spy,
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveForkFileLevel(
+        { ...ompMeta, contextSeed: '<history>pending</history>' },
+        '/tmp/repo',
+        undefined,
+        { seedOnly: true, sourceCompacting: false, slotChanged: false, runtimeEnsureFailed: false },
+        spy,
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveForkFileLevel(
+        ompMeta,
+        '/tmp/repo',
+        undefined,
+        { seedOnly: true, sourceCompacting: false, slotChanged: false, runtimeEnsureFailed: true },
+        spy,
+      ),
+    ).toBeUndefined();
+    expect(spy).not.toHaveBeenCalled();
+
+    const bundle = await buildForkTextSeed({
+      srcMeta: ompMeta,
+      history: [{ kind: 'user', id: 'u1', turnId: 1, text: '中文超长'.repeat(120_000), createdAt: 1 }],
+      lookupMeta: () => undefined,
+      resolveWindow: async () => 1_000_000,
+      hydrateSubagents: (msgs) => msgs,
+    });
+    expect(bundle.forkSeed.text.length).toBeGreaterThan(0);
+    const frameBytes = Buffer.byteLength(
+      `${JSON.stringify({ type: 'prompt', id: 'p1', message: `${bundle.forkSeed.text}\n\n继续提问` })}\n`,
+      'utf8',
+    );
+    expect(frameBytes).toBeLessThanOrEqual(1_048_576);
   });
 });

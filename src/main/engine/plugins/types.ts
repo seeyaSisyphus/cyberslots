@@ -155,10 +155,26 @@ export interface FileLevelForkResult {
   ompForkFile: boolean;
 }
 
+export type RemoveTranscriptResult =
+  | { status: 'skipped' }
+  | { status: 'removed' }
+  | { status: 'failed'; error: unknown };
+
+export type SidechatTranscriptRemover = (
+  meta: Pick<SessionMeta, 'id' | 'sidechat' | 'engine' | 'cwd' | 'engineSessionId'>,
+  allSessions: Iterable<{ meta: Pick<SessionMeta, 'id' | 'engine' | 'cwd' | 'engineSessionId'> }>,
+) => Promise<RemoveTranscriptResult>;
+
+export interface FileForkHandlerOptions {
+  /** 源会话忙态或历史发生中断收敛时，允许在副本上回退至最近闭合回合边界。 */
+  trimToClosedTurn?: boolean;
+}
+
 export type FileForkHandler = (
   meta: Pick<SessionMeta, 'cwd'>,
   sid: string,
   targetCwd: string,
+  opts?: FileForkHandlerOptions,
 ) => FileLevelForkResult | undefined;
 
 export interface OpencodeCatalogHostPort {
@@ -242,7 +258,7 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly stripsImplausibleContextUsed: boolean;
   readonly supportsHostSubagentTranscript: boolean;
   readonly isResumeBlockedByCwd: (meta: SessionMeta, resumeId?: string) => boolean;
-  readonly isMissingResumeTarget?: (engineSessionId: string) => boolean;
+  readonly isMissingResumeTarget?: (engineSessionId: string, cwd?: string) => boolean;
   readonly matchesLiveSessionRef?: (cwd: string, priorId: string, newId: string) => boolean;
   readonly stripLegacyStaleCapabilities?: (meta: SessionMeta) => boolean;
   readonly reconcileToolHistory?: (messages: UnifiedMessage[], sessionId?: string) => UnifiedMessage[];
@@ -280,5 +296,9 @@ export interface MainEnginePlugin<Id extends EngineId = EngineId> extends Engine
   readonly trustDriver?: EngineTrustDriver;
   readonly compactionReader?: NativeCompactionReader;
   readonly fileForkHandler?: FileForkHandler;
+  /** 源会话忙态/中断收敛时，是否支持在原生会话文件副本上回退至闭合回合边界。 */
+  readonly supportsTrimmedFileFork?: boolean;
+  /** 删除不再被其他会话共享的 sidechat 专属原生转录副本。 */
+  readonly removeUnsharedSidechatTranscript?: SidechatTranscriptRemover;
   readonly probeSkillProposals?: (settings: AppSettings, force?: boolean) => Promise<ClaudeSkillProposalsProbeResult>;
 }

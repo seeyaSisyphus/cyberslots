@@ -195,6 +195,8 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly cliPathSettingKey?: EngineCliPathSettingKey;
   readonly documentChannel?: 'kimiKap' | 'opencodePdf';
   readonly handoverSinglePromptLimit?: number;
+  /** 出站单帧序列化 UTF-8 字节硬上限（含 JSON 转义/信封/尾随换行）；仅按字节限帧且出站不分片的引擎声明（如 omp 1MiB）。 */
+  readonly handoverSinglePromptByteLimit?: number;
   /** 目标引擎的 `/compact` 是否支持在活跃上下文已超模型窗口时分片/降预算压缩（仅 `omp` 为 true）。 */
   readonly overflowCompactSupported: boolean;
   readonly cwdBoundResume: boolean;

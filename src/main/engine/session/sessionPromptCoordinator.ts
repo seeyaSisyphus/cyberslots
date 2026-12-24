@@ -41,7 +41,6 @@ import {
 import { inlineImageMime } from '../attachments';
 import { assertAutomatedPromptAllowed, automatedPromptBlockedError, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
 import type { ChangeTracker } from '../changeTracker';
-import { serializeHandoverHistory } from '../compactionHistory';
 import { resolveNativeDocumentExtensions } from '../documentPolicy';
 import { documentExtension, enrichTextWithDocuments } from '../documents';
 import {
@@ -57,12 +56,9 @@ import {
   asTowerable,
   type SteerCancelResult,
 } from '../EngineAdapter';
-import { prepareHandoverDocuments } from '../handoverDocuments';
-import { estimateSeedTokens } from '../historySeed';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
-import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { requestNativeContinue } from '../nativeContinue';
 import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
 import type { RuntimeSnap } from './sessionEventRouter';
@@ -84,6 +80,7 @@ import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession 
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { applyXAgentDispatchEnvelope } from './xagentPromptEnvelope';
+import { clampPromptSeedToFrameLimit, shrinkContextSeedIfNeeded } from './sessionSeedShrink';
 
 export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
@@ -965,56 +962,12 @@ export class SessionPromptCoordinator {
       const remaining = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
       return { text: doc.text, attachments: remaining };
     };
-    const shrinkContextSeedIfNeeded = async (): Promise<void> => {
-      if (!s.meta.contextSeed) return;
-      if (this.host.handoverReceipts.has(s.meta.id) || s.meta.contextSeedIsHandover === true) return;
-      const budgetNow = this.host.replaySeedBudgetForSync(s.meta.id);
-      if (s.meta.contextSeed.length <= budgetNow) return;
-      const shrinkSource =
-        typeof this.host.messageStore?.getHydratedSync === 'function'
-          ? this.host.messageStore.getHydratedSync(s.meta.id, (m) => isUnfinishedSubagentCard(m))
-          : this.host.getMessages(s.meta.id);
-      const shrunkHistory = (await this.abortable(signal, prepareHandoverDocuments(shrinkSource, new Set()))).messages;
-      throwIfAborted(signal);
-      const shrunk = serializeHandoverHistory(shrunkHistory, budgetNow);
-      log.warn('session', 'contextSeed exceeds current window budget — regenerating narrower', {
-        sessionId: s.meta.id,
-        seedChars: s.meta.contextSeed.length,
-        budget: budgetNow,
-      });
-      const prevSeedTokens = estimateSeedTokens(s.meta.contextSeed);
-      const prevSeedChars = s.meta.contextSeed.length;
-      s.meta.contextSeed = shrunk.text;
-      if (s.meta.branchSeedTokens !== undefined) {
-        const prevBranch = s.meta.branchSeedTokens;
-        // 兼容升级前按 1:1 字符数落盘的旧 branchSeedTokens：避免把 `prevSeedChars - prevSeedTokens` 误当原生增量；
-        // 同时保留 imported-unverified 等无 engineSessionId 但携带原生 E+S 上界的 E 部分（不乐观下调）。
-        const basePrevSeed = prevBranch === prevSeedChars ? prevSeedChars : prevSeedTokens;
-        const nativePart = Math.max(0, prevBranch - basePrevSeed);
-        s.meta.branchSeedTokens = nativePart + estimateSeedTokens(shrunk.text);
-        this.host.usageSeedCache.delete(s.meta.id);
-        const snap = this.host.lastUsageSnapshot.get(s.meta.id);
-        if (snap && snap.used === prevBranch) {
-          const size = s.meta.contextWindow && s.meta.contextWindow > 0 ? s.meta.contextWindow : snap.size;
-          this.host.lastUsageSnapshot.set(s.meta.id, { used: s.meta.branchSeedTokens, size });
-          if (size > 0) {
-            this.host.forward(s.meta.id, {
-              type: 'usage.update',
-              used: s.meta.branchSeedTokens,
-              size,
-              origin: 'resume-seed',
-            });
-          }
-        }
-      }
-      this.host.persistMetas();
-    };
     const pendingSeedWrite = this.host.seedInflight.get(s.meta.id);
     if (pendingSeedWrite) {
       await this.abortable(signal, pendingSeedWrite);
       throwIfAborted(signal);
     }
-    await shrinkContextSeedIfNeeded();
+    await shrinkContextSeedIfNeeded(this.host, s, signal, (sig, p) => this.abortable(sig, p));
     if (isSlashInput && nextExpandForFacts() !== routedExpandForFacts) {
       recomputeSlashContext();
       route = await this.abortable(signal, routeCurrentSlash());
@@ -1113,7 +1066,7 @@ export class SessionPromptCoordinator {
         throwIfAborted(signal);
       }
       if (s.meta.contextSeed !== lastAppliedSeed) {
-        await shrinkContextSeedIfNeeded();
+        await shrinkContextSeedIfNeeded(this.host, s, signal, (sig, p) => this.abortable(sig, p));
         if (isSlashInput && nextExpandForFacts() !== routedExpandForFacts) {
           recomputeSlashContext();
           initialRoute = await this.abortable(signal, routeCurrentSlash());
@@ -1210,6 +1163,17 @@ export class SessionPromptCoordinator {
       this.host.touch(s.meta);
       engineText = withWorkspaceFacts(engineText, facts);
       engineText = withReadOnlyTurnConstraint(engineText, readOnlyTurnConstraintFor(s.meta));
+      const clamped = await clampPromptSeedToFrameLimit({
+        host: this.host,
+        session: s,
+        signal,
+        abortable: (sig, p) => this.abortable(sig, p),
+        engineText,
+        seedAttached,
+        attachments: engineAttachments,
+      });
+      engineText = clamped.engineText;
+      seedAttached = clamped.seedAttached;
       const promptStart = Date.now();
       log.info('session', 'prompt dispatched', {
         sessionId,

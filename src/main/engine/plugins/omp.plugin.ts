@@ -4,7 +4,12 @@ import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { OMP_BASE_EFFORTS } from '@shared/types';
 import { ompNativeCodec } from '../codec/ompCodec';
-import { forkOmpTranscript, readOmpCompaction } from '../compactionReaders';
+import {
+  forkOmpTranscript,
+  isValidOmpSessionFile,
+  readOmpCompaction,
+  removeUnsharedSidechatOmpTranscript,
+} from '../compactionReaders';
 import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from '../omp/resumeTarget';
 import { lastOmpVersionError, fetchOmpCatalogCached, resolveOmpCli } from '../ompShared/resolveOmp';
@@ -86,9 +91,16 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
     },
   },
   compactionReader: (sid, cwd) => readOmpCompaction(cwd, sid),
-  fileForkHandler: (meta, sid, targetCwd) => {
-    const copied = forkOmpTranscript(meta.cwd, targetCwd, sid);
+  fileForkHandler: (meta, sid, targetCwd, opts) => {
+    const copied = forkOmpTranscript(meta.cwd, targetCwd, sid, opts);
     return copied ? { parentOverflowing: false, engineSessionId: copied, claudeForkKind: false, ompForkFile: true } : undefined;
+  },
+  supportsTrimmedFileFork: true,
+  removeUnsharedSidechatTranscript: removeUnsharedSidechatOmpTranscript,
+  isMissingResumeTarget: (engineSessionId, cwd) => {
+    if (!engineSessionId.trim()) return true;
+    const resolved = resolveOmpResumeTarget(cwd ?? '', engineSessionId);
+    return !isValidOmpSessionFile(resolved);
   },
   matchesLiveSessionRef: (cwd, priorId, newId) => sameOmpSessionRef(cwd, priorId, newId),
   stripLegacyStaleCapabilities: (meta) => {

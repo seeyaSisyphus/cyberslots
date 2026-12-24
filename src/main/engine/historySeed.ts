@@ -65,6 +65,8 @@ export const SEED_REPLAY_MAX_CHARS = 600_000;
  *  取值 = 2 × SEED_REPLAY_MAX_CHARS（现实最大窗口 1M 的两倍余量，超出即无窗口可容）。 */
 export const SEED_ABSOLUTE_MAX_CHARS = 1_200_000;
 /** Antigravity ACP 单次文本投递上限已在 EngineManifest.handoverSinglePromptLimit 声明（57_600）。 */
+/** 字节限帧引擎（如 omp 1MiB）在种子生成阶段预留给 JSON 信封、工作区事实、只读约束、附件注记与用户提问的 UTF-8 字节余量。 */
+export const SEED_FRAME_RESERVE_BYTES = 64 * 1024;
 /** 「丢上下文 → 重播」的种子预算（字符）：取本会话已知窗口的一半（另一半留给
  *  系统提示/工具定义/本轮消息/输出），夹在 [SEED_MAX_CHARS, SEED_REPLAY_MAX_CHARS]。
  *  窗口未知（引擎从未上报）→ 回落缺省预算 —— 宁可少带，不可发不出去。 */
@@ -634,6 +636,24 @@ export function handoverSinglePromptCharLimit(engine?: EngineId): number {
   return (engine ? engineManifest(engine)?.handoverSinglePromptLimit : undefined) ?? SEED_ABSOLUTE_MAX_CHARS;
 }
 
+/** 引擎出站单帧的 UTF-8 JSON 字节硬上限（含信封/转义/尾随换行）；未按字节限帧的引擎返回 undefined。 */
+export function handoverSinglePromptByteLimit(engine?: EngineId): number | undefined {
+  const limit = engine ? engineManifest(engine)?.handoverSinglePromptByteLimit : undefined;
+  return typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : undefined;
+}
+
+/** 一段文本在 JSON 字符串字面量内占用的精确 UTF-8 字节数（不含外层双引号）。 */
+export function jsonStringPayloadBytes(text: string): number {
+  if (!text) return 0;
+  return Math.max(0, Buffer.byteLength(JSON.stringify(text), 'utf8') - 2);
+}
+
+/** 文本种子生成阶段的 UTF-8 JSON 字节预算（扣除信封、facts、约束、附件注记与提问余量）。 */
+export function handoverSeedByteBudget(engine?: EngineId): number | undefined {
+  const limit = handoverSinglePromptByteLimit(engine);
+  return limit === undefined ? undefined : Math.max(0, limit - SEED_FRAME_RESERVE_BYTES);
+}
+
 /** 「正文全留」档的字符硬上限：窗口未知或落 40k 地板时取 min(SEED_MAX_CHARS, 协议硬限)，
  *  窗口已知且大于地板时取协议/物理硬限（具体字符预算再由内容密度推导）。 */
 export function handoverSeedCharLimit(windowTokens: number | undefined, engine?: EngineId): number {
@@ -664,6 +684,10 @@ export function textSeedFits(
   const chars = typeof seedOrChars === 'string' ? seedOrChars.length : seedOrChars;
   const protocolLimit = handoverSinglePromptCharLimit(engine);
   if (chars > protocolLimit) return false;
+  if (typeof seedOrChars === 'string') {
+    const byteLimit = handoverSeedByteBudget(engine);
+    if (byteLimit !== undefined && jsonStringPayloadBytes(seedOrChars) > byteLimit) return false;
+  }
   if (windowTokens && windowTokens > 0) {
     const estTokens =
       estTokensOverride ?? (typeof seedOrChars === 'string' ? estimateSeedTokens(seedOrChars) : chars);
