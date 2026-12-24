@@ -32,7 +32,7 @@
 
 ## 五、开发验收流程
 
-- **Skill**：`.agents/skills/dev-test/SKILL.md` 规定功能完成后的单实例可视化验收、并发边界与强制测试结论格式；`.agents/skills/test-diagnostics/SKILL.md` 规定只读分析 run、日志、ACK、性能、截图与 flaky 归因。
+- **Skill**：`.agents/skills/dev-test/SKILL.md` 规定功能完成后的单实例可视化验收、并发边界与强制测试结论格式，并硬性约束**只测不改**（2026-12-24 收窄）：仅执行既有测试与证据收集，不改业务代码、测试与场景、脚本、配置、注释与文档，也不做「改坏实现」自检，问题保留证据后统一在结论汇报；`.agents/skills/test-diagnostics/SKILL.md` 规定只读分析 run、日志、ACK、性能、截图与 flaky 归因。
 - **真实 E2E**：`npm run test:e2e` 启动隔离 Electron，按串行场景执行；场景位于 `test/e2e/scenarios/*.scenario.ts`，SDK 在 `test/e2e/sdk/harness.ts`。现有 11 个场景文件覆盖会话持久化/重启、HANG/settle、基准 IPC、隔离拒绝、布局公理、回放、日志 ACK、失败证据、AX 驱动、主输入框提示词、定时任务/SideChat/赛马表单插入，以及真实移动配对与提示词插入。
 - **常用命令**：`npm run dev:test -- up` → `snap/find/act` → `layout` → `screenshot` → `settle` → `logs` → `down`；单场景 `npm run test:e2e -- test/e2e/scenarios/<name>.scenario.ts`；自检 `npm run dev:test:selftest`。
 
@@ -43,4 +43,5 @@
 - **单测与门禁**：接缝回归 22 文件 **247/247** 通过；`dev:test:selftest`、`analyze --selftest`、`artifact-guard --selftest`、`run-gates/run-seam-tests/verify-tracked-artifacts/check-reuse/land` 自检通过；变更文件 `oxlint` 0 errors；测试 TypeScript 检查通过；settle、recorder、dev entry、移动覆盖均做受控变异确认会红。
 - **构建**：生产构建与 desktop-only 构建通过，`artifact-guard` 确认 `out/` 无 Harness 控制面/脚本引擎/Renderer Hook 残留。按契约 417 **未跑全量 Vitest**。
 - **已知边界**：移动端为 Chromium 移动仿真而非真机；popup / pet / notify 与裸 IPC 通道按 manifest 显式保留 blind/coverage 状态，不冒充已覆盖；完整 `typecheck:node` 仅剩并行会话 Codex 测试类型错误，与本框架无关。
-- **行为口诀**：**「开发者显式开 Harness、生产构建物理缺席；同一 profile 单实例、不同 profile 可并行；默认离线脚本引擎；证据 expected 与真实失败分流，清理失败也判失败；截图与日志必须能回指具体动作」**。
+- **只测不改收口（2026-12-24，代码提交 `efd53c00d`）**：skill 移除「编写活体场景」与「契约 203 改坏自检」的执行指引（改为只跑既有场景、覆盖缺口留待汇报，章节更名「场景执行纪律」），并新增「只测不改」强制约束与失败证据保留、结论集中汇报口径。验证 `node scripts/test-policy-guard.mjs` 与 `npm run scope:check` 通过，接缝包 `dev-harness-e2e` 22 文件 **253 例** + 2 项脚本全绿，按契约 417 未跑全量（11 个活体 E2E 目标仅命中未启动）。
+- **行为口诀**：**「开发者显式开 Harness、生产构建物理缺席；同一 profile 单实例、不同 profile 可并行；默认离线脚本引擎；证据 expected 与真实失败分流，清理失败也判失败；测试只测不改、问题集中到结论；截图与日志必须能回指具体动作」**。

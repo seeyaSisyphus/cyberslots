@@ -170,3 +170,7 @@
    - 验证场景：手机端修改某一设置（如启用 `errorRetry`）→ 主进程落盘 → 桌面渲染层同步收到 `settingsChanged` 并更新 `chatStore` → 随后在桌面端修改另一引擎默认模型 → 提交后检查 `settings.json`：手机端修改的 `errorRetry` 依然完好保留，其他引擎默认配置均未被冲刷；
 4. **类型检查与静态守卫**：
    - `npm run typecheck`（Node + Web 双配置 + hooks-guard 静态守卫）全量通过，无类型错误，无违规 Hook 调用。
+
+## 5. 2026-12-24 追加：手机端新增「外观」分类并与桌面同序
+
+桌面端已将「详细过程（CLI 风格）」与「输入框功能区设置」从「通用」移入「外观」页后，手机端同步新增 `appearance` 分类（`通用 → 外观 → 权限`），承载 **主题 + 输入框功能区设置（含显示 Provider / Host）+ 详细过程（CLI 风格）**；「通用」页摘除这三项。两端「外观」页顺序统一为 主题 → 输入框功能区设置 → 详细过程（CLI 风格），详细过程排页末。i18n 新增 `catAppearance`（外观 / Appearance）；settings 字段与落盘路径零改动，无迁移。验证：`mobile/src/pages/SettingsPage.verboseTranscript.test.tsx` 与 `SettingsPage.composerLayout.test.tsx` 先切「外观」并断言页末顺序；桌面 `SettingsAppearance.test.tsx` 同步加顺序断言；定向 20 例、`npm run typecheck:quick`、接缝回归 `top-rails-composer` 全绿（按契约 417 未跑全量）。详见 [04-10-settings.md](04-10-settings.md) 同日条目。

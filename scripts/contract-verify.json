@@ -6388,6 +6388,35 @@
         "src/main/engine/session/sessionSeedShrink.ts",
         "src/main/engine/session/sessionForkHelpers.ts"
       ]
+    },
+    "877": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/web/dockedWebViewController.test.tsx",
+        "src/renderer/src/store/shellRoute.test.ts",
+        "src/renderer/src/components/WebBrowserPanel.airspace.test.tsx",
+        "src/main/webbrowser/webBounds.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/shellRoute.ts",
+        "src/renderer/src/web/dockedWebViewController.ts",
+        "src/renderer/src/web/useDockedWebView.ts",
+        "src/renderer/src/web/useWebFreezeFrame.ts",
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/renderer/src/store/airspaceStore.ts",
+        "src/main/webbrowser/WebBrowserService.ts"
+      ]
+    },
+    "878": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/SessionToolbar.singleEffort.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SessionToolbar.tsx",
+        "mobile/src/pages/session/useSessionComposerLayout.ts",
+        "mobile/src/hooks/useMobileSideChatBarLayout.ts"
+      ]
     }
   }
 }

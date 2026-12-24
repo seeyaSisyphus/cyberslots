@@ -38,8 +38,9 @@
 - **字阶微差与中性色板**：
   - 所有思考深度档位（含最大档 Max / xhigh）统一为小半号 `text-[10.5px] font-medium text-ink-soft hover:text-ink`，与模型名称（`text-[11.5px] font-medium`）形成优雅柔和的次级参数字阶层次；
   - **2026-09-17 演进（去流光 · 去加粗 · 全档位统一中性墨色，详见 §4.239）**：最大思考深度文字彻底去掉流光动效与特异金色高亮，全档位（含最大档 Max）统一保持标准 `text-[10.5px] font-medium text-ink-soft`，不加粗、不带金色、无流光动效，纯白及各主题下保持纯净自然，彻底杜绝静态配置占用进行态动效隐喻与视觉噪点；
-- **单模型无深度状态**：
-  - 当当前模型或引擎无多档思考深度时（`!hasEffort`），右侧组件自动隐藏，左侧模型名平滑独立展示。
+- **无档位面隐藏 / 单档显示（2026-12-24 收口）**：
+  - 当前模型或引擎无思考档位面（`available` 为空）时（`!hasEffort`），右侧组件自动隐藏，左侧模型名平滑独立展示；
+  - 单档模型（如 pi / omp 仅 `high`）不再整块隐藏：底栏胶囊显示档位后缀，抽屉内显示档位名 + 「该模型只有一个思考深度」灰字（不渲染滑轨），与桌面 `ModelPickerDashboard` 同口径，详见 §5。
 
 ### 2.4 根除末字羽化发虚缺陷（标准 truncate 与宽度预算放宽）
 - **彻底废除 `.fade-text-right` 伪羽化**：
@@ -77,3 +78,17 @@
 - **自动化测试**：运行 `npm test -- mobile`，移动端 44 个测试套件（186 项测试）全量 100% 通过；
 - **类型检查**：运行 `npm run typecheck`，Node 与 Web 双配置全部零错误通过；
 - **PWA 编译打包**：运行 `npm run build:mobile`，高精度图标生成、TypeScript 类型检查与 Vite 生产构建全部完成。
+
+---
+
+## 5. 单档思考深度显示收口（2026-12-24）
+
+**问题**：用户附手机截图反馈「pi 里面这个模型只有 high 一个深度，桌面可以显示只有一个，手机直接不显示了」，追问后补充 omp 同样。桌面 `ModelPickerDashboard` 只要有档位面就渲染（单档时 `EffortSlider` 输出「该模型只有一个思考深度」），手机 `ModelEffortPicker` 却以 `hasEffort = available.length >= 2` 把单档思考区整块吞掉，底栏胶囊后缀也按「至少两档」隐藏 —— 与桌面同源数据却两种呈现，属**多入口设计不一致收口（功能设计遗漏补齐）**。
+
+**落地**（`mobile/src/components/SessionToolbar.tsx` / `mobile/src/pages/session/useSessionComposerLayout.ts` / `mobile/src/hooks/useMobileSideChatBarLayout.ts`）：
+
+- **可见性判据同源**：`hasEffort` 由 `>= 2` 改为 `>= 1` —— 底栏胶囊后缀与抽屉内思考深度区块统一为「值域非空即显示」，零档（模型无思考面）仍不渲染；单档时抽屉显示档位名与 `EffortSlider` 的「该模型只有一个思考深度」，不渲染滑轨。
+- **单档不重复档名**：首末档刻度行只在 `effortAvailable.length > 1` 时渲染（与桌面 `options.length > 1` 同口径），单档不再把同一档位名印两遍。
+- **宽度接线同步**：会话底栏与 SideChat 底栏的宽度求解接线把单档后缀一并喂给 `resolveComposerBarLayout`：宽卡显示，窄卡（低于 `effortMinCardWidthPx`）仍按既有 `hideEffort` 退避隐藏，抽屉内照常可见，能力不丢。
+- **验证（按契约 417 未跑全量）**：新增 `mobile/src/components/SessionToolbar.singleEffort.test.tsx` 8 例（pi 单档 / omp 单档 / 未报当前档 / 零档 / 多档 / `hideEffort` 退避 / 两处宽度接线的宽窄卡），回退实现 6 例红；定向 vitest 11 文件 **79 例**全绿，UI 接缝包 vitest 14 项 + scripts 2 项全绿；`typecheck:quick` 4 套 tsc、`oxlint --type-aware` 4 文件 0 诊断。**待用户实测**：重新部署手机端后进 pi / omp 单档模型会话，底栏胶囊应显示 `High`、抽屉显示「思考深度　High」+「该模型只有一个思考深度」。
+- **行为口诀**：**「有档位面就显示，不按档位数藏；单档只说一次档名，窄卡交给宽度求解器退避」**。

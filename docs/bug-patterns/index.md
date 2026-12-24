@@ -17,6 +17,9 @@
 
 | ID | 症状（≤40字） | 次数 | 域 | 修复模式（≤60字） | 状态 | 最后出现 |
 |---|---|---:|---|---|---|---|
+| BP-BROWSER-019 | 原生 WCV 停靠隐藏走 passive effect + 全屏视图仍等冻帧抓图，新画面先上屏才慢半拍消失 | 1 | browser | 单一路由白名单 + 唯一 IPC 写者，store 变化 t=0ms 同步归零、恢复经 rAF；整页 view 跳冻帧 | ✅ 契约 877 + 单测锚点（`dockedWebViewController.test.tsx` / `shellRoute.test.ts`） | 2026-12-24 |
+| BP-BROWSER-020 | 归零隐藏只置 OFF 未清 dockRect，后台切 tab/重建按旧矩形把已隐藏网页重弹 | 1 | browser | `clearAndHideDocked` 同步清 `dockRect`/`dockCssRect`（留 `lastKnownDockCssRect`）、跳过 popped、`dom-ready` 清孤儿 | ✅ 契约 877 + 单测锚点（`webBounds.test.ts`） | 2026-12-24 |
+| BP-ENG-056 | Electron 下 stat/realpath 命中 `.asar` 子路径：归档句柄永久泄漏且 mtime 失真 | 2 | engine | `.asar` 子路径跳过 stat，指纹只锚外层归档本体；探测缓存键纳入最终解析来源 | ✅ 单测锚点（`cliVersionProbe.test.ts` / `resolveDsh.node.test.ts` / `cliExecutable.test.ts`） | 2026-12-24 |
 | BP-ENG-055 | 异步链路嵌同步探测，配置页冻结主进程 | 1 | engine | 命令解析与版本门一并异步化；用禁 spawnSync 回归守住计划与快照 | ✅ 契约 860 + 单测回归 | 2026-12-23 |
 | BP-ENG-054 | 目录缓存用完成时新 revision/代次给旧快照背书 | 2 | engine | 入口快照定 revision/代次，回调复核同源再写缓存；无快照回退入口起点 revision | ✅ 契约 872 + 单测（`engineCatalogFacade` / `KapServerHost`） | 2026-12-23 |
 | BP-ENG-053 | 空待办误当历史致空白分叉 | 1 | engine | 仅滤前导空 plan，复检同判据并留后续清空快照 | ✅ engineSwitch 单测 | 2026-12-23 |
@@ -38,16 +41,13 @@
 | BP-BROWSER-016 | 跨窗待决状态先清后推且无归属回退 fail-open，密码卡丢失/越权代答/非法决策落保存 | 1 | browser | 迁移先建后清再推状态；无归属请求 fail-closed；枚举非法一律拒绝 | ✅ 单测锚点（`passwordStore.test.ts` / `webHostAuth.test.ts` / `webBrowserIpc.test.ts`） | 2026-12-16 |
 | BP-UI-025 | 独立窗自建 Tailwind 入口漏 base 默认值与动画，`.border` 全失效、backdrop/transform 静默失效 | 1 | ui | 仅 utilities 时作用域内补 `--tw-*` 默认值 + `border-style: solid` + 缺失 keyframes，禁引全局 Preflight | ⚠️ 观察中 | 2026-12-16 |
 | BP-UI-026 | 多层浮层 z-index 与 Esc/焦点各自为政：视觉顶层与键盘顶层相反、发送中 Esc 穿透、挂载顺序定优先级 | 3 | ui | 语义档位 dialog/confirm/critical 封顶 + 三端层带真源与 `<main isolate>` + Esc 归属仲裁与 Z5 门禁 | ✅ 单测锚点（`crossTreeConfirm` / `useEscClose` / `zIndex` / `layerContract`）+ `z-layer-guard` Z5 | 2026-12-22 |
-| BP-PROC-019 | 静态守卫只扫入口目录/静态字面量，传递共享组件与 DOM API/动态 className 绕过 | 1 | process | 沿 import 闭包扫传递依赖 + 覆盖 DOM API/动态 className + 反例 selftest | ✅ selftest（`popup-airspace-guard.mjs --selftest`） | 2026-12-16 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 12 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 有界条件轮询（禁固定 sleep、禁取末条事件）+ ≥60s 预算 | ✅ 单测锚点（`opencode.replay` 冻住 `Date.now()`） | 2026-12-07 |
 | BP-ENG-052 | 后台账本 pending 永久卡死与未登记任务假计数、无标题公告 | 1 | engine | TTL 早醒重排最近 deadline；keyed 结算必传 key 禁匿名补偿，清 alive 迁墓碑 | ✅ 单测锚点（`backgroundLedger.test.ts` 等）+ 契约 654 | 2026-12-22 |
 | BP-ENG-049 | 流式重连迟到快照按内容指纹去重：误吞新 step 回答又放行旧基线二次重放 | 1 | engine | 迟到帧只按身份水位判新旧（revision 单调不减 → seq 全序 → turn/step → 同 attempt 文本兜底）；正文后思考暂存待正文后置冲刷 | ✅ 单测锚点（`DshAdapter.liveText.test.ts` / `dshSubagentRuntime.test.ts` / `protocol.wire.test.ts`） | 2026-12-21 |
 | BP-ENG-050 | shell 拼接截断含空格路径/参数 | 2 | engine | 最终 spawn 边界转义清 args；%* shim 二次展开 | ✅ 契约 408/652 + 单测 | 2026-12-22 |
 | BP-BROWSER-011 | 在途安装/清理交错无代次校验：幽灵拦截器、复活已清策略、跨代误删 | 8 | browser | 在途表带代次且返回后复核 epoch/身份，清理等在途收口，回收按组身份 | ✅ 单测锚点 | 2026-12-16 |
 | BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | ⚠️ 观察中 | 2026-12-01 |
-| BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | ⚠️ 观察中 | 2026-11-15 |
-| BP-ENG-013 | 录制器按内容嗅探决定脱敏，把审批选项令牌化，回放把伪影固化成期望 | 1 | engine | 脱敏只按帧类型/字段名/枚举白名单，禁按 title 文案分支；`snapshot.json` 记脱敏策略版本，重录后逐条人审期望 | ⚠️ 已重录纠偏，嗅探待收敛 | 2026-11-11 |
 
 ## 历史归档入口
 
-> 已归档模式（共 120 条）独立存放于 [archive.md](archive.md)，默认不加载；按需 grep 检索。
+> 已归档模式（共 122 条）独立存放于 [archive.md](archive.md)，默认不加载；按需 grep 检索。
