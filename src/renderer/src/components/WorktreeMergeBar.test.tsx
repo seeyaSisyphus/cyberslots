@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorktreeMergePrecheck, WorktreeMergePrecheckEntry } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetWorktreeMergePrecheckCacheForTest } from '../hooks/useWorktreeMergePrecheck';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 
 /** TopRails 同款接法：hook 供状态（可见性判定），组件纯呈现。 */
@@ -104,10 +105,12 @@ const mockPrecheck = vi.fn();
 
 beforeEach(() => {
   mockPrecheck.mockReset();
+  resetWorktreeMergePrecheckCacheForTest();
   useChatStore.setState({
     sessions: [wtSession()],
     activeSessionId: 's-wt',
     worktreeMergeSessionId: null,
+    worktreeDirtyNonce: 0,
   });
   window.cyberslots = {
     ...window.cyberslots,
@@ -172,7 +175,7 @@ describe('WorktreeMergeBar', () => {
     expect(container.textContent).toContain('隔离区有 2 个提交待合流');
   });
 
-  it('回合收尾（busy → idle）自动重拉 precheck', async () => {
+  it('回合收尾（busy → idle）自动重拉 precheck；idle → running 不重拉', async () => {
     useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
     mockPrecheck.mockResolvedValue(precheckOf([entry()]));
     await mount();
@@ -182,5 +185,25 @@ describe('WorktreeMergeBar', () => {
       useChatStore.setState({ sessions: [wtSession({ status: 'idle' })] });
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('后续刷新失败时忽略陈旧缓存数据并隐藏合流条', async () => {
+    useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ commitsAhead: 2 })]))
+      .mockRejectedValueOnce(new Error('ipc down'));
+
+    const container = await mount();
+    expect(container.textContent).toContain('隔离区有 2 个提交待合流');
+
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'idle' })] });
+    });
+    expect(container.innerHTML).toBe('');
   });
 });

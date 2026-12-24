@@ -9,6 +9,7 @@ import type { EngineEvent, ShadowRefusal } from '@shared/types';
 import { dirSize } from '../../fs/dirSize';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { throwIfAborted } from '../../util/async';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
 import { isPathWithin, isSamePath, pathKeyOf } from '../../util/pathFlavor';
 import { canonicalPathOrAncestorOf } from '../../util/pathIdentity';
@@ -38,11 +39,32 @@ export interface ShadowSessionInfo {
   hasWorktreeMeta?: boolean;
 }
 
+export interface ShadowMaintenanceOptions {
+  /** 可选取消信号：仓库间检查 throwIfAborted 并向 gcShadow 边界透传（不吞中止、不写成功标记）。 */
+  signal?: AbortSignal;
+  /** 仅后台 `startup` 模式生效：跳过此刻正忙的影子仓库（显式 clean / gc / prune-archived / destroyRepo 永不跳过）。 */
+  skipIfBusy?: boolean;
+}
+
 export interface ShadowGcSingleResult {
   beforeBytes: number;
   afterBytes: number;
   skippedLowDisk?: boolean;
   skippedUnchanged?: boolean;
+  skippedBusy?: boolean;
+}
+
+export interface ShadowMaintGcResult extends ShadowGcResult {
+  /** 后台 startup 模式下因仓库正忙而跳过的仓库数（仅 > 0 时附加）。 */
+  skippedBusyRepos?: number;
+}
+
+export interface ShadowMaintRunResult extends ShadowMaintResult {
+  gc: ShadowMaintGcResult | null;
+  /** 后台 startup 模式下因仓库正忙而跳过的仓库数（仅 > 0 时附加）。 */
+  skippedBusyRepos?: number;
+  /** 维护汇总态：skipped-busy 明确区分于 success（不推进 7 天标记）。 */
+  status?: 'success' | 'skipped-busy' | 'warn' | 'error';
 }
 
 export function sessionCatalogReadyFromFile(metaFile: string): boolean {
@@ -76,7 +98,13 @@ export interface ShadowGitGuardHost {
       skipIfUnchanged?: boolean;
       caller?: string;
     },
+    control?: {
+      signal?: AbortSignal;
+      skipIfBusy?: boolean;
+    },
   ): Promise<ShadowGcSingleResult | null>;
+  /** 可选：判定某 root 的影子仓库此刻是否正持锁（仅用于 startup 模式的 skipIfBusy 快路径）。 */
+  isRepoLocked?(root: string): boolean;
   /** 列出磁盘上现存的影子仓库目录名（可选：用于设置页按仓巡检）。 */
   listShadowRepos?(): Promise<string[]>;
   /** 按目录名删除单个影子仓库（可选：用于设置页手动清仓）。 */
@@ -169,7 +197,10 @@ export class ShadowGitGuard {
    *  「状态变化才广播」的去重，避免每次 ensure 命中都刷事件）。 */
   private readonly refusals = new Map<string, ShadowRefusal>();
   /** 按模式分槽的维护单飞表 + 跨维护/手动清仓共享的在途计数与严格串行队尾。 */
-  private readonly pendingByMode = new Map<ShadowMaintenanceMode, Promise<ShadowMaintResult>>();
+  private readonly pendingByMode = new Map<
+    ShadowMaintenanceMode,
+    { promise: Promise<ShadowMaintRunResult>; skipIfBusy: boolean }
+  >();
   private queuePending = 0;
   private queueTail: Promise<unknown> = Promise.resolve();
   private readonly now: () => number;
@@ -202,20 +233,81 @@ export class ShadowGitGuard {
     }
   }
 
-  maintenance(mode: ShadowMaintenanceMode): Promise<ShadowMaintResult> {
+  maintenance(mode: ShadowMaintenanceMode, opts?: ShadowMaintenanceOptions): Promise<ShadowMaintRunResult> {
+    const signal = opts?.signal;
+    const allowSkipIfBusy = mode === 'startup' && opts?.skipIfBusy === true;
+    if (signal?.aborted) {
+      try {
+        throwIfAborted(signal);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
     const existing = this.pendingByMode.get(mode);
-    if (existing) return existing;
+    const canCoalesce =
+      existing !== undefined &&
+      !signal &&
+      (allowSkipIfBusy || !existing.skipIfBusy);
+    if (canCoalesce) return existing.promise;
     const prevTail = this.queueTail;
     const startImmediately = this.queuePending === 0;
     this.queuePending += 1;
-    const exec = (): Promise<ShadowMaintResult> => this.run(mode);
-    const p = (startImmediately ? exec() : prevTail.then(exec, exec)).finally(() => {
+    let callerStarted = false;
+    let detachQueueAbort: (() => void) | undefined;
+    const exec = (): Promise<ShadowMaintRunResult> => {
+      callerStarted = true;
+      detachQueueAbort?.();
+      try {
+        throwIfAborted(signal);
+        return this.run(mode, { signal, allowSkipIfBusy });
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const slot = (startImmediately ? exec() : prevTail.then(exec, exec)).finally(() => {
       this.queuePending -= 1;
-      if (this.pendingByMode.get(mode) === p) this.pendingByMode.delete(mode);
+      if (this.pendingByMode.get(mode)?.promise === slot) this.pendingByMode.delete(mode);
     });
-    this.pendingByMode.set(mode, p);
-    this.queueTail = p.then(() => undefined, () => undefined);
-    return p;
+    if (!signal) {
+      this.pendingByMode.set(mode, { promise: slot, skipIfBusy: allowSkipIfBusy });
+    }
+    this.queueTail = slot.then(() => undefined, () => undefined);
+    if (!signal || startImmediately) return slot;
+    return new Promise<ShadowMaintRunResult>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        if (detachQueueAbort) {
+          signal.removeEventListener('abort', onAbort);
+          detachQueueAbort = undefined;
+        }
+      };
+      const onAbort = (): void => {
+        if (settled || callerStarted) return;
+        settled = true;
+        cleanup();
+        try {
+          throwIfAborted(signal);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      detachQueueAbort = cleanup;
+      signal.addEventListener('abort', onAbort, { once: true });
+      slot.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
   }
 
   /** 列出磁盘上全部影子仓库的体积与归属分类（按体积降序，供设置页按仓管理；catalog 不可信时 fail-closed 抛明确错误）。 */
@@ -359,7 +451,12 @@ export class ShadowGitGuard {
     return byRoot;
   }
 
-  private async run(mode: ShadowMaintenanceMode): Promise<ShadowMaintResult> {
+  private async run(
+    mode: ShadowMaintenanceMode,
+    runOpts?: { signal?: AbortSignal; allowSkipIfBusy: boolean },
+  ): Promise<ShadowMaintRunResult> {
+    const signal = runOpts?.signal;
+    const allowSkipIfBusy = mode === 'startup' && runOpts?.allowSkipIfBusy === true;
     const traceId = this.nextTraceId();
     const startedAt = Date.now();
     const initialSessions = this.host.listSessions();
@@ -386,6 +483,7 @@ export class ShadowGitGuard {
       return { clean, gc: null };
     }
     try {
+      throwIfAborted(signal);
       const userDataDir = this.host.userDataDir();
       const initialByRoot = this.groupByRoot(initialSessions);
       // 按 pathKeyOf 聚合同物理目录的全部会话再做死 worktree 判定（防大小写/斜杠变体漏判 hasWorktreeMeta）。
@@ -400,6 +498,7 @@ export class ShadowGitGuard {
       const deadRoots = new Set<string>();
       const deadKeyCache = new Map<string, boolean>();
       for (const root of initialByRoot.keys()) {
+        throwIfAborted(signal);
         const rk = pathKeyOf(root);
         let isDead = deadKeyCache.get(rk);
         if (isDead === undefined) {
@@ -412,6 +511,7 @@ export class ShadowGitGuard {
         if (isDead) deadRoots.add(root);
       }
 
+      throwIfAborted(signal);
       const orphanRemovalEnabled = mode === 'clean';
       // 显式 clean：死托管 worktree 退出 liveRoots，交由 sweepShadow 整仓清除并落 removedRepoNames（契约 501）；
       // startup/gc/prune-archived：只清陈旧 tmp_pack，绝不删整仓目录。
@@ -421,10 +521,12 @@ export class ShadowGitGuard {
         sweepLiveRoots.add(root);
       }
       const clean = await this.host.sweepShadow(sweepLiveRoots, { removeOrphans: orphanRemovalEnabled });
+      throwIfAborted(signal);
 
-      let gc: ShadowGcResult | null = null;
+      let gc: ShadowMaintGcResult | null = null;
       let failedRepos = 0;
       let skippedLowDiskRepos = 0;
+      let skippedBusyRepos = 0;
       const due = this.now() - this.readMarker() > SHADOW_GC_INTERVAL_MS;
       const shouldGc = mode === 'gc' || mode === 'prune-archived' || (mode === 'startup' && due);
       if (shouldGc) {
@@ -453,13 +555,29 @@ export class ShadowGitGuard {
         gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
         let attempted = 0;
         let compactedRepos = 0;
+        const control =
+          allowSkipIfBusy || signal
+            ? { ...(signal ? { signal } : {}), ...(allowSkipIfBusy ? { skipIfBusy: true } : {}) }
+            : undefined;
         for (const root of orderedRoots) {
+          throwIfAborted(signal);
+          // 阶段一（等待前快检）：仅后台 startup + skipIfBusy 时跳过正持锁仓库，避免阻塞启动维护。
+          if (allowSkipIfBusy && this.host.isRepoLocked?.(root)) {
+            skippedBusyRepos += 1;
+            continue;
+          }
           // 逐仓现查最新会话集合，消除多仓 GC 耗时期间新建/换根/派生会话被遗漏的竞态（Blocker B-2）。
           const freshRootKey = pathKeyOf(root);
           const freshEntries = this.host.listSessions().filter((s) => s.cwd && pathKeyOf(s.cwd) === freshRootKey);
           const deadNow =
             isDeadManagedWorktreeCandidate(root, freshEntries, userDataDir) &&
             (await isDeadManagedWorktree(root, freshEntries, userDataDir));
+          throwIfAborted(signal);
+          // 阶段二（执行前复检）：isDeadManagedWorktree 异步等待期间若仓库变忙，同样跳过而不抢锁。
+          if (allowSkipIfBusy && this.host.isRepoLocked?.(root)) {
+            skippedBusyRepos += 1;
+            continue;
+          }
           const nowCur = this.now();
           const ids: string[] = [];
           const modes = new Map<string, KeepHashMode>();
@@ -498,11 +616,16 @@ export class ShadowGitGuard {
                     caller: `shadowGuard:${mode}`,
                   }
                 : undefined;
-            const r = opts
-              ? await this.host.gcShadow(root, ids, opts)
-              : await this.host.gcShadow(root, ids);
+            const r = control
+              ? await this.host.gcShadow(root, ids, opts, control)
+              : opts
+                ? await this.host.gcShadow(root, ids, opts)
+                : await this.host.gcShadow(root, ids);
+            throwIfAborted(signal);
             if (r) {
-              if (r.skippedLowDisk) {
+              if (allowSkipIfBusy && r.skippedBusy) {
+                skippedBusyRepos += 1;
+              } else if (r.skippedLowDisk) {
                 skippedLowDiskRepos += 1;
               } else {
                 gc.repos += 1;
@@ -512,16 +635,19 @@ export class ShadowGitGuard {
               }
             }
           } catch (err) {
+            if (signal?.aborted) throw err;
             failedRepos += 1;
             log.warn('session', 'shadow-git gc failed for root; continuing', { mode, root }, err);
           }
         }
         if (failedRepos > 0) gc.failedRepos = failedRepos;
         if (skippedLowDiskRepos > 0) gc.skippedLowDiskRepos = skippedLowDiskRepos;
+        if (skippedBusyRepos > 0) gc.skippedBusyRepos = skippedBusyRepos;
 
         // prune-archived 只扫含归档仓，不推进全局 7 天启动节流 marker；
-        // startup/gc 下，仅当存在未跳过的真实压包成功（或无任何失败/低磁盘阻塞）才推进 7 天，否则写 24h 退避（防止小仓 skippedUnchanged 掩盖大仓失败）。
-        if (mode !== 'prune-archived') {
+        // 后台 startup 有跳过忙仓（skippedBusyRepos > 0）时绝不推进 7 天标记（避免假成功延迟整周）；
+        // 其余 startup/gc 下，仅当存在未跳过的真实压包成功（或无任何失败/低磁盘阻塞）才推进 7 天，否则写 24h 退避。
+        if (mode !== 'prune-archived' && skippedBusyRepos === 0) {
           const allBlocked = attempted > 0 && compactedRepos === 0 && (failedRepos > 0 || skippedLowDiskRepos > 0);
           if (allBlocked) {
             this.writeMarker(this.now() - SHADOW_GC_INTERVAL_MS + SHADOW_GC_FAILURE_BACKOFF_MS);
@@ -534,6 +660,7 @@ export class ShadowGitGuard {
           repos: gc.repos,
           failedRepos,
           skippedLowDiskRepos,
+          skippedBusyRepos,
           deadWorktreeRoots: deadRoots.size,
           beforeBytes: gc.beforeBytes,
           afterBytes: gc.afterBytes,
@@ -543,7 +670,7 @@ export class ShadowGitGuard {
       const maintStatus: 'success' | 'warn' | 'error' =
         failedRepos > 0 && (gc?.repos ?? 0) === 0
           ? 'error'
-          : failedRepos > 0 || skippedLowDiskRepos > 0
+          : failedRepos > 0 || skippedLowDiskRepos > 0 || skippedBusyRepos > 0
             ? 'warn'
             : 'success';
       const maintReason =
@@ -551,7 +678,9 @@ export class ShadowGitGuard {
           ? 'all-repos-failed'
           : failedRepos > 0
             ? 'partial-gc-failed'
-            : undefined;
+            : skippedBusyRepos > 0
+              ? 'skipped-busy'
+              : undefined;
       this.host.emitShadowEvent?.({
         timestamp: Date.now(),
         traceId,
@@ -566,6 +695,7 @@ export class ShadowGitGuard {
         reposProcessed: gc?.repos ?? 0,
         ...(failedRepos > 0 ? { failedRepos } : {}),
         ...(skippedLowDiskRepos > 0 ? { skippedLowDiskRepos } : {}),
+        ...(skippedBusyRepos > 0 ? { skippedBusyRepos } : {}),
         ...(deadRoots.size > 0 ? { deadWorktreeRoots: deadRoots.size } : {}),
         ...(maintReason ? { reason: maintReason } : {}),
         removedRepos: clean.removedRepos,
@@ -573,6 +703,14 @@ export class ShadowGitGuard {
         removedRepoNames: clean.removedRepoNames,
         freedBytes: clean.freedBytes + (gc ? gc.beforeBytes - gc.afterBytes : 0),
       });
+      if (skippedBusyRepos > 0) {
+        return {
+          clean,
+          gc,
+          skippedBusyRepos,
+          status: failedRepos > 0 || skippedLowDiskRepos > 0 ? 'warn' : 'skipped-busy',
+        };
+      }
       return { clean, gc };
     } catch (error) {
       this.host.emitShadowEvent?.({

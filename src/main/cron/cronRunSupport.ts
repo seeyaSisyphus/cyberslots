@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 
-import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover } from '@shared/types';
+import type { CronRun, CronRunItem, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover } from '@shared/types';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
@@ -12,6 +12,7 @@ import { mergeEngineAvailabilityFromSnapshot } from '@shared/engineAvailability'
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
+import { engineConfigProbeKey, engineProbeStore } from '../config/engineProbeStore';
 import { normalizeCronHandover } from './cronHandover';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -353,18 +354,42 @@ export function awaitCronQueuedTurn(
   });
 }
 
-/** switchEngine 目标引擎可用性探测。 */
+const CRON_ENGINE_PROBE_CACHE_TTL_MS = 10_000;
+
+function entryHasUnknownProbe(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const rec = entry as { probeState?: string; authProbeState?: string; catalogProbeState?: string };
+  return rec.probeState === 'unknown' || rec.authProbeState === 'unknown' || rec.catalogProbeState === 'unknown';
+}
+
+/** switchEngine 目标引擎可用性探测（复用 engineProbeStore full 单引擎槽位 + 10s TTL，避开冷全量 8 引擎探测）。 */
 export async function probeCronEngineUsable(settings: SettingsStore, engine: EngineId): Promise<boolean> {
   try {
     const s = settings.get();
-    const snap = await readEngineConfigs({
+    const opts = {
       claudeCliPath: s.claudeCliPath,
       dshCliPath: s.dshCliPath,
       dshSourceDir: s.dshSourceDir,
       piCliPath: s.piCliPath,
       antigravityCliPath: s.antigravityCliPath,
-    });
-    return mergeEngineAvailabilityFromSnapshot(null, snap)[engine];
+    };
+    const configKey = engineConfigProbeKey('full', opts);
+    const cached = engineProbeStore.getCell('full', engine);
+    if (cached && cached.configKey === configKey && Date.now() - cached.storedAt < CRON_ENGINE_PROBE_CACHE_TTL_MS) {
+      const snap = {} as EngineConfigsSnapshot;
+      Object.assign(snap, { [engine]: cached.value });
+      return mergeEngineAvailabilityFromSnapshot(null, snap)[engine];
+    }
+    const res = await engineProbeStore.load(
+      {
+        tier: 'full',
+        configKey,
+        engines: [engine],
+        shouldCommitCell: (_id, value) => !entryHasUnknownProbe(value),
+      },
+      () => readEngineConfigs({ ...opts, tier: 'full', engines: [engine] }),
+    );
+    return mergeEngineAvailabilityFromSnapshot(null, res.snap)[engine];
   } catch {
     return true;
   }

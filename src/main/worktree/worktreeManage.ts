@@ -21,6 +21,7 @@ import {
   WorktreeError,
 } from './gitRunner';
 import { readOwnership } from './ownership';
+import { withWorktreeWrite } from './worktreeMerge';
 
 /** 宿主操作接口：复用 WorktreeService 的仓库级互斥锁与安全拆链删除逻辑。 */
 export interface WorktreeManageHost {
@@ -226,7 +227,7 @@ export async function manageRemoveCheckout(
     );
   }
   const mutexKey = repoAlive ? repoRoot : path;
-  return host.repoMutex(mutexKey, async () => {
+  return withWorktreeWrite(() => host.repoMutex(mutexKey, async () => {
     if (repoAlive) await host.removeCheckout(repoRoot, path);
     else await rm(path, { recursive: true, force: true }).catch(() => undefined);
     let branchKept = true;
@@ -241,7 +242,7 @@ export async function manageRemoveCheckout(
     }
     log.info('worktree', 'manage checkout removed', { path, branch, branchKept, keepBranch: opts.keepBranch, force: !!opts.force });
     return { branch, branchKept };
-  });
+  }));
 }
 
 /**
@@ -256,7 +257,7 @@ export async function manageDeleteBranch(host: WorktreeManageHost, repoRoot: str
   if (!existsSync(repoRoot) || !(await gitOk(repoRoot, ['rev-parse', '--git-dir']))) {
     throw new Error(L(`源仓库已不存在：${repoRoot}`, `Source repo is gone: ${repoRoot}`));
   }
-  await host.repoMutex(repoRoot, async () => {
+  await withWorktreeWrite(() => host.repoMutex(repoRoot, async () => {
     if (!(await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]))) {
       await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
       return;
@@ -283,5 +284,5 @@ export async function manageDeleteBranch(host: WorktreeManageHost, repoRoot: str
     await git(repoRoot, ['branch', '-D', branch]);
     await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
     log.info('worktree', 'manage branch deleted', { repoRoot, branch, base, ahead, merged, forced: !!force });
-  });
+  }));
 }

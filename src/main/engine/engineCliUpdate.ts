@@ -81,6 +81,7 @@ import {
   cancelEngineCliUpdate,
   cancelQueuedEngineCliUpdate,
   cancelledEngines,
+  CliUpdateWaitCancelledError,
   clearEngineCliTerminal,
   emitEngineCliUpdateOutcome,
   emitProgress,
@@ -107,6 +108,7 @@ import {
   resetEngineCliUpdateRunning,
   resetEngineCliUpdateStableInfo,
   running,
+  runWithGlobalCliUpdateLock,
   SELF_UPDATE_STALL_TIMEOUT_MS,
   setEngineCliUpdateOutcomeListener,
   setEngineCliUpdateProgressListener,
@@ -293,6 +295,31 @@ async function runEngineCliUpdateCore(
     settleRollbackOutcome(engine, deps, failure, patch, () => {
       shouldInvalidate = false;
     });
+  const handleUpgradeError = async (err: unknown): Promise<EngineCliUpdateOutcome> => {
+    log.warn('engine.update', 'engine CLI upgrade threw', { engine, method }, err);
+    const patch: RollbackPatch =
+      destructiveStarted && plan !== undefined
+        ? await rollbackDestructiveFailure({
+            engine,
+            method,
+            plan,
+            execCommand: updaterCommand,
+            npmExecuted,
+            reason: 'upgrade-threw',
+            backupPath: selfBackup?.backupPath,
+            preTargetIdentity: selfBackup?.targetIdentity,
+            npmBackup,
+          })
+        : {};
+    const failure: EngineCliUpdateOutcome = {
+      ok: false,
+      engine,
+      code: method === 'self' ? 'updater-failed' : 'npm-failed',
+      reason: 'upgrade-threw',
+      message: err instanceof Error ? err.message : String(err),
+    };
+    return await finishWithRollback(failure, patch);
+  };
   try {
     resetNpmGlobalPrefixCache();
     resetNpmRegistryCache();
@@ -395,6 +422,7 @@ async function runEngineCliUpdateCore(
     }
 
     const runUpgradeCriticalSection = async (): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> => {
+      try {
       aborters.set(engine, () => undefined);
       if (cancelledEngines.has(engine)) {
         return {
@@ -914,57 +942,47 @@ async function runEngineCliUpdateCore(
       });
       succeeded = true;
       return { ok: true, engine, from: plan!.from, to };
+      } catch (err) {
+        // 破坏性阶段已开始时必须在释放 prefix 锁与全局信号量前完成回滚，防并发踩踏。
+        return await handleUpgradeError(err);
+      }
     };
 
-    if (method === 'npm' && plan.prefix) {
-      try {
+    const runLockedUpgrade = async (): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> => {
+      // 锁顺序契约：globalCliUpdateSemaphore(1) -> withNpmPrefixLock(prefix)
+      if (method === 'npm' && plan!.prefix) {
         return await withNpmPrefixLock(
-          plan.prefix,
+          plan!.prefix,
           {
             isCancelled: () => cancelledEngines.has(engine),
             onWaitRegister: (cancelWait) => aborters.set(engine, cancelWait),
           },
           runUpgradeCriticalSection,
         );
-      } catch (lockErr) {
-        if (lockErr instanceof NpmPrefixWaitCancelledError || cancelledEngines.has(engine)) {
-          return {
-            ok: false,
-            engine,
-            from: plan.from,
-            to: plan.to,
-            code: 'cancelled',
-            message: L('已取消升级', 'Upgrade cancelled'),
-          };
-        }
-        throw lockErr;
       }
-    }
-    return await runUpgradeCriticalSection();
-  } catch (err) {
-    log.warn('engine.update', 'engine CLI upgrade threw', { engine, method }, err);
-    const patch: RollbackPatch =
-      destructiveStarted && plan !== undefined
-        ? await rollbackDestructiveFailure({
-            engine,
-            method,
-            plan,
-            execCommand: updaterCommand,
-            npmExecuted,
-            reason: 'upgrade-threw',
-            backupPath: selfBackup?.backupPath,
-            preTargetIdentity: selfBackup?.targetIdentity,
-            npmBackup,
-          })
-        : {};
-    const failure: EngineCliUpdateOutcome = {
-      ok: false,
-      engine,
-      code: method === 'self' ? 'updater-failed' : 'npm-failed',
-      reason: 'upgrade-threw',
-      message: err instanceof Error ? err.message : String(err),
+      return await runUpgradeCriticalSection();
     };
-    return await finishWithRollback(failure, patch);
+    try {
+      return await runWithGlobalCliUpdateLock(engine, runLockedUpgrade);
+    } catch (lockErr) {
+      if (
+        lockErr instanceof CliUpdateWaitCancelledError ||
+        lockErr instanceof NpmPrefixWaitCancelledError ||
+        cancelledEngines.has(engine)
+      ) {
+        return {
+          ok: false,
+          engine,
+          from: plan.from,
+          to: plan.to,
+          code: 'cancelled',
+          message: L('已取消升级', 'Upgrade cancelled'),
+        };
+      }
+      throw lockErr;
+    }
+  } catch (err) {
+    return await handleUpgradeError(err);
   } finally {
     if (succeeded || !destructiveStarted || cancelledEngines.has(engine)) {
       await cleanupNpmPackageBackup(npmBackup);

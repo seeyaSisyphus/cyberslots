@@ -7,6 +7,7 @@
  */
 
 import { log } from '../log/logger';
+import { createScopedDirRealpathCache } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import {
   dirtyFilesFor,
@@ -196,6 +197,7 @@ export async function inspectWorktreeForIsolate(
       }
     } else if (mode === 'multi-root-zero-change') {
       const nestedCache = new Map<string, boolean>();
+      const dirCache = createScopedDirRealpathCache();
       const externalKeys = new Set<string>();
       let inWorkspace = Math.max(0, totalReported - sessionPaths.length);
       for (const rawAbs of sessionPaths) {
@@ -208,6 +210,7 @@ export async function inspectWorktreeForIsolate(
             rawAbs,
             folderPairs,
             nestedCache,
+            dirCache,
           );
           if (classified.kind !== 'external') {
             allExternal = false;

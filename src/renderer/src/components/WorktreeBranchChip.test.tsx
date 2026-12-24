@@ -16,7 +16,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorktreeMergePrecheck, WorktreeMergePrecheckEntry } from '@shared/ipc';
 import type { SessionMeta, SessionWorktree } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetWorktreeMergePrecheckCacheForTest } from '../hooks/useWorktreeMergePrecheck';
 import WorktreeBranchChip from './WorktreeBranchChip';
+import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 
 const WT: SessionWorktree = {
   branch: 'cs/task-1',
@@ -98,6 +100,7 @@ const chipButton = (c: HTMLDivElement): HTMLButtonElement => c.querySelector('bu
 
 beforeEach(() => {
   mockPrecheck.mockReset();
+  resetWorktreeMergePrecheckCacheForTest();
   useChatStore.setState({ sessions: [wtSession()], worktreeDirtyNonce: 0 });
   window.cyberslots = {
     ...window.cyberslots,
@@ -165,5 +168,57 @@ describe('WorktreeBranchChip 待处理高亮', () => {
       useChatStore.setState({ worktreeDirtyNonce: 1 });
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('与 WorktreeMergeBar 同会话共挂时：挂载、busy→idle 与 nonce 翻转均只发 1 次 IPC', async () => {
+    function Both(): JSX.Element {
+      const bar = useWorktreeMergeBarState('s-wt');
+      return (
+        <>
+          <WorktreeBranchChip sessionId="s-wt" worktree={WT} />
+          {bar ? <WorktreeMergeBar sessionId="s-wt" state={bar} /> : null}
+        </>
+      );
+    }
+
+    useChatStore.setState({ sessions: [wtSession({ status: 'running' })], worktreeDirtyNonce: 0 });
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 2 })]));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<Both />);
+    });
+    await act(async () => {});
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('隔离区有 2 个提交待合流');
+    expect(chipButton(container).className).toContain('text-accent');
+
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'idle' })] });
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      useChatStore.setState({ worktreeDirtyNonce: 1 });
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
+  });
+
+  it('刷新失败后忽略陈旧缓存数据，待处理/冲突高亮回退中性', async () => {
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ mergeInProgress: true, commitsAhead: 2 })]))
+      .mockRejectedValueOnce(new Error('ipc down'));
+
+    const c = await mount();
+    expect(chipButton(c).className).toContain('text-warn');
+
+    await act(async () => {
+      useChatStore.setState({ worktreeDirtyNonce: 1 });
+    });
+    expect(chipButton(c).className).not.toContain('text-warn');
+    expect(chipButton(c).className).not.toContain('text-accent');
   });
 });

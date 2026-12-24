@@ -2,12 +2,13 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { pathKeyOf } from './pathFlavor';
 import {
   canonicalPathKey,
   canonicalPathOf,
+  createScopedDirRealpathCache,
   isPathWithinIdentity,
   isPathWithinPhysical,
   pathIdentityKey,
@@ -146,6 +147,55 @@ describe('pathIdentity realpath', () => {
       const upper = join(base, 'MixedParent');
       mkdirSync(upper, { recursive: true });
       expect(isPathWithinPhysical(join(upper, 'NewChild'), upper, { platform: 'darwin' })).toBe(true);
+    }
+  });
+});
+
+describe('createScopedDirRealpathCache', () => {
+  it('仅解析祖先目录并缓存命中与作用域内负结果（不跟随末段叶节点符号链接）', () => {
+    const base = tempDir('cs-scoped-dir-cache-');
+    const realDir = join(base, 'realDir');
+    const linkDir = join(base, 'linkDir');
+    const missingLeaf = join(linkDir, 'missing', 'leaf-link');
+    mkdirSync(realDir, { recursive: true });
+
+    const realpath = vi.fn((p: string) => {
+      if (p === linkDir) return realDir;
+      if (p === realDir) return realDir;
+      throw new Error('ENOENT');
+    });
+
+    const cache1 = createScopedDirRealpathCache({ realpath });
+    expect(cache1.canonicalizeAncestorDir(missingLeaf)).toBe(join(realDir, 'missing', 'leaf-link'));
+    expect(cache1.canonicalizeAncestorDir(join(linkDir, 'missing', 'other-leaf'))).toBe(
+      join(realDir, 'missing', 'other-leaf'),
+    );
+    // 仅调用过 missing 与 linkDir 各一次，未对 leaf-link / other-leaf 调用 realpath。
+    expect(realpath).toHaveBeenCalledTimes(2);
+    expect(realpath).not.toHaveBeenCalledWith(missingLeaf);
+    expect(cache1.realpathDir(join(linkDir, 'missing'))).toBeNull();
+    expect(realpath).toHaveBeenCalledTimes(2);
+
+    // 新建作用域实例不得共享旧实例的负缓存。
+    const cache2 = createScopedDirRealpathCache({
+      realpath: vi.fn((p: string) => (p === join(linkDir, 'missing') ? join(realDir, 'now-exists') : realDir)),
+    });
+    expect(cache2.canonicalizeAncestorDir(missingLeaf)).toBe(join(realDir, 'now-exists', 'leaf-link'));
+  });
+
+  it('仅 Windows 形态键折叠大小写，POSIX/darwin 严格区分大小写', () => {
+    const winRealpath = vi.fn(() => 'C:\\Real\\Work');
+    const winCache = createScopedDirRealpathCache({ realpath: winRealpath });
+    expect(winCache.realpathDir('C:\\Work\\Sub')).toBe('C:\\Real\\Work');
+    expect(winCache.realpathDir('c:/work/sub')).toBe('C:\\Real\\Work');
+    expect(winRealpath).toHaveBeenCalledTimes(1);
+
+    if (!winHost) {
+      const posixRealpath = vi.fn((p: string) => `/real${p}`);
+      const posixCache = createScopedDirRealpathCache({ realpath: posixRealpath });
+      expect(posixCache.realpathDir('/Volumes/Work')).toBe('/real/Volumes/Work');
+      expect(posixCache.realpathDir('/Volumes/work')).toBe('/real/Volumes/work');
+      expect(posixRealpath).toHaveBeenCalledTimes(2);
     }
   });
 });

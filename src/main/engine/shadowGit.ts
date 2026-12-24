@@ -26,6 +26,8 @@ import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
+import { throwIfAborted } from '../util/async';
+import { createKeyedMutex } from '../util/concurrency';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import { canonicalPathOf } from '../util/pathIdentity';
 import { shadowEventBus, generateTraceId } from './shadowGitObserver';
@@ -274,8 +276,8 @@ export class ShadowGit {
   private readonly base = join(app.getPath('userData'), 'shadow-git');
   /** root → gitdir（已初始化）| null（不可用）。 */
   private readonly ready = new Map<string, Promise<string | null>>();
-  /** root → 串行锁，避免并发 git 操作抢 index 锁。 */
-  private readonly locks = new Map<string, Promise<unknown>>();
+  /** root → 串行互斥锁（排空即自动回收 Map 条目），避免并发 git 操作抢 index 锁。 */
+  private readonly locks = createKeyedMutex<string>();
   /** root → 判拒原因（进程生命周期内缓存；判拒后 ensure 直接返 null）。 */
   private readonly refusals = new Map<string, ShadowRefusal>();
   /** root → scan-timeout 判拒时刻（冷却判据；见 ensure 的瞬时判据分支）。 */
@@ -325,26 +327,67 @@ export class ShadowGit {
   }
 
   private lockRepo<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(repoKey) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    this.locks.set(repoKey, next.then(() => undefined, () => undefined));
-    return next;
+    return this.locks.run(repoKey.toLowerCase(), fn);
+  }
+
+  /** 判定指定仓库键（sha1(root) 目录名，大小写无关）此刻是否正持有串行锁。 */
+  isRepoLocked(repoKey: string): boolean {
+    return this.locks.isLocked(repoKey.toLowerCase());
   }
 
   private lock<T>(root: string, fn: () => Promise<T>): Promise<T> {
     return this.lockRepo(ShadowGit.repoNameFor(root), fn);
   }
 
+  private findCanonicalKey(
+    keys: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+    root: string,
+  ): string | undefined {
+    if (keys.size === 0) return undefined;
+    if (keys.has(root)) return root;
+    const canonKey = pathKeyOf(canonicalPathOf(root));
+    for (const k of keys.keys()) {
+      if (pathKeyOf(canonicalPathOf(k)) === canonKey) return k;
+    }
+    return undefined;
+  }
+
+  private findRefusalEntry(
+    map: ReadonlyMap<string, ShadowRefusal>,
+    root: string,
+  ): { key: string; refusal: ShadowRefusal } | null {
+    const key = this.findCanonicalKey(map, root);
+    return key !== undefined ? { key, refusal: map.get(key)! } : null;
+  }
+
   hadRecentDiffFailure(root: string): boolean {
-    return this.diffFailedRoots.has(root);
+    return this.findCanonicalKey(this.diffFailedRoots, root) !== undefined;
+  }
+
+  private deleteMatchingKeys(
+    target: { delete(k: string): unknown; keys(): Iterable<string> },
+    root: string,
+    canonKey: string,
+  ): string[] {
+    const removed: string[] = [];
+    for (const k of [...target.keys()]) {
+      if (k === root || pathKeyOf(canonicalPathOf(k)) === canonKey) {
+        target.delete(k);
+        removed.push(k);
+      }
+    }
+    return removed;
   }
 
   private clearSnapshotFailure(root: string): void {
-    this.addFailures.delete(root);
-    this.diffFailedRoots.delete(root);
-    if (this.snapshotRefusals.delete(root) && !this.refusals.has(root)) {
-      log.info('changes', 'shadow git snapshot recovered', { root });
-      this.onRecovered?.(root);
+    if (!(this.addFailures.size + this.diffFailedRoots.size + this.snapshotRefusals.size)) return;
+    const canonKey = pathKeyOf(canonicalPathOf(root));
+    this.deleteMatchingKeys(this.addFailures, root, canonKey);
+    this.deleteMatchingKeys(this.diffFailedRoots, root, canonKey);
+    const clearedRefusalKeys = this.deleteMatchingKeys(this.snapshotRefusals, root, canonKey);
+    if (clearedRefusalKeys.length > 0 && !this.findRefusalEntry(this.refusals, root)) {
+      log.info('changes', 'shadow git snapshot recovered', { root, clearedAliases: clearedRefusalKeys.length });
+      for (const k of new Set([root, ...clearedRefusalKeys])) this.onRecovered?.(k);
     }
   }
 
@@ -551,21 +594,22 @@ export class ShadowGit {
   }
 
   private ensure(root: string): Promise<string | null> {
-    // 拒绝态在 ready 记忆化之外先查：判拒后的每次调用都触发回调
-    // （SessionManager 按 root 去重公告），且不再触碰磁盘。
-    const refused = this.refusals.get(root);
-    if (refused) {
+    // 拒绝态在 ready 记忆化之外先查（先 O(1) 原键、未命中再按规范化物理键兜底，防 Windows 大小写/斜杠变体反复重扫 too-large）。
+    const refusedEntry = this.findRefusalEntry(this.refusals, root);
+    if (refusedEntry) {
+      const { key: refusedKey, refusal: refused } = refusedEntry;
       // scan-timeout 是**瞬时**判据（没扫完 ≠ 太大）：冷却到期即摘除拒绝态与
       // ready 记忆化，让本次调用重新扫一遍。真超限/drive-root 仍恒拒（它们的
       // 判据由工作树规模决定，不会自己变好；规模真变了由用户重启或改设置触发）。
-      if (refused.reason === 'scan-timeout' && Date.now() - (this.scanTimeoutAt.get(root) ?? 0) > SCAN_TIMEOUT_RETRY_MS) {
-        this.refusals.delete(root);
-        this.scanTimeoutAt.delete(root);
+      if (refused.reason === 'scan-timeout' && Date.now() - (this.scanTimeoutAt.get(refusedKey) ?? 0) > SCAN_TIMEOUT_RETRY_MS) {
+        this.refusals.delete(refusedKey);
+        this.scanTimeoutAt.delete(refusedKey);
+        this.ready.delete(refusedKey);
         this.ready.delete(root);
         log.info('changes', 'shadow git scan-timeout cooldown elapsed; retrying assessment', { root });
         // 通知调用方撤下「暂时不可用」的行条/pill —— 重扫若再失败会照常重新判拒，
         // 故这里先撤后判是安全的（失败即立刻再广播一次判拒，UI 不会漏）。
-        this.onRecovered?.(root);
+        for (const k of new Set([refusedKey, root])) this.onRecovered?.(k);
       } else {
         this.onRefused?.(root, refused);
         return Promise.resolve(null);
@@ -705,9 +749,13 @@ export class ShadowGit {
     this.onRefused?.(root, refusal);
   }
 
-  /** 该 root 的判拒原因（null = 未拒用）。 */
+  /** 该 root 的判拒原因（null = 未拒用；兼容 Windows 大小写/斜杠/realpath 变体）。 */
   refusalReason(root: string): ShadowRefusal | null {
-    return this.refusals.get(root) ?? this.snapshotRefusals.get(root) ?? null;
+    return (
+      this.findRefusalEntry(this.refusals, root)?.refusal ??
+      this.findRefusalEntry(this.snapshotRefusals, root)?.refusal ??
+      null
+    );
   }
 
   /** 暴露 refusalReason 供 ChangeTracker 调用（用于 baseline 自愈门禁）。 */
@@ -717,37 +765,16 @@ export class ShadowGit {
 
   /** 隔离预检专用双口径影子状态查询（双向匹配原路径与 realpath，防 symlink 根与规范根间漏报拒用）。 */
   getIsolateShadowStatus(root: string): { refusal: ShadowRefusal | null; diffFailed: boolean } {
-    let refusal = this.refusalReason(root);
+    const refusal = this.refusalReason(root);
     let diffFailed = this.diffFailedRoots.has(root);
-    if (
-      (refusal && diffFailed) ||
-      (this.refusals.size === 0 && this.snapshotRefusals.size === 0 && this.diffFailedRoots.size === 0)
-    ) {
+    if (diffFailed || this.diffFailedRoots.size === 0) {
       return { refusal, diffFailed };
     }
     const canonKey = pathKeyOf(canonicalPathOf(root));
-    if (!refusal) {
-      for (const [k, v] of this.refusals) {
-        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
-          refusal = v;
-          break;
-        }
-      }
-    }
-    if (!refusal) {
-      for (const [k, v] of this.snapshotRefusals) {
-        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
-          refusal = v;
-          break;
-        }
-      }
-    }
-    if (!diffFailed) {
-      for (const k of this.diffFailedRoots) {
-        if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
-          diffFailed = true;
-          break;
-        }
+    for (const k of this.diffFailedRoots) {
+      if (pathKeyOf(canonicalPathOf(k)) === canonKey) {
+        diffFailed = true;
+        break;
       }
     }
     return { refusal, diffFailed };
@@ -1811,7 +1838,7 @@ export class ShadowGit {
   }
 
   private existingGitdir(root: string): string | null {
-    if (this.refusals.has(root)) return null;
+    if (this.findRefusalEntry(this.refusals, root)) return null;
     const gitdir = this.gitdirFor(root);
     return existsSync(join(gitdir, 'HEAD')) ? gitdir : null;
   }
@@ -2115,8 +2142,14 @@ export class ShadowGit {
       canClearEmptyIndex?: () => boolean;
       skipIfUnchanged?: boolean;
     },
-  ): Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean } | null> {
-    return this.lock(root, () => {
+    control?: {
+      signal?: AbortSignal;
+      skipIfBusy?: boolean;
+    },
+  ): Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean; skippedBusy?: boolean } | null> {
+    const repoKey = ShadowGit.repoNameFor(root).toLowerCase();
+    const run = () => {
+      throwIfAborted(control?.signal);
       // 入口即递增代次，防止前序快照的异步 dirSize 在 repack 临时膨胀期回写误报 repo-too-large。
       this.bumpRepoSizeGen(root);
       return runShadowGc(
@@ -2147,6 +2180,15 @@ export class ShadowGit {
         keepHashes,
         ctx,
       );
-    });
+    };
+    if (control?.skipIfBusy) {
+      throwIfAborted(control.signal);
+      const attempt = await this.locks.tryRunIfIdle(repoKey, run);
+      if (!attempt.acquired) {
+        return { beforeBytes: 0, afterBytes: 0, skippedBusy: true };
+      }
+      return attempt.value;
+    }
+    return this.locks.run(repoKey, run, control?.signal);
   }
 }

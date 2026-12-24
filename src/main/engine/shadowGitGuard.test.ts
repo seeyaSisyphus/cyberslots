@@ -215,4 +215,44 @@ describe('ShadowGit 容量闸门', () => {
     await expect(shadow.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
     expect(shadow.refusalReason(root)).toBeNull();
   });
+
+  it('★ lockRepo 委托 KeyedMutex：持锁期间 isRepoLocked 为真（大小写无关），resolve/reject 后立即回收', async () => {
+    const root = mkRoot('lock-repo-cleanup', { 'a.txt': '1' });
+    const repoKey = ShadowGit.repoNameFor(root);
+    const shadow = new ShadowGit();
+    const lockRepo = Reflect.get(shadow, 'lockRepo') as <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+
+    expect(shadow.isRepoLocked(repoKey)).toBe(false);
+    let lockedInside = false;
+    await lockRepo.call(shadow, repoKey, async () => {
+      lockedInside = shadow.isRepoLocked(repoKey.toUpperCase());
+    });
+    expect(lockedInside).toBe(true);
+    expect(shadow.isRepoLocked(repoKey)).toBe(false);
+
+    await expect(
+      lockRepo.call(shadow, repoKey, async () => {
+        expect(shadow.isRepoLocked(repoKey)).toBe(true);
+        throw new Error('lock boom');
+      }),
+    ).rejects.toThrow('lock boom');
+    expect(shadow.isRepoLocked(repoKey)).toBe(false);
+  });
+
+  it('★ too-large 判拒跨路径别名（尾斜杠/规范化等价）复用缓存，不再重复建库重扫', async () => {
+    const root = mkRoot('too-large-alias', { 'a.txt': '1', 'b.txt': '2', 'c.txt': '3' });
+    const alias = `${root}${process.platform === 'win32' ? '\\' : '/'}`;
+    const shadow = new ShadowGit();
+    shadow.limits = { ...loose, maxFiles: 1 };
+    const assessSpy = vi.spyOn(shadow as unknown as { assessRoot: () => Promise<unknown> }, 'assessRoot');
+
+    await expect(shadow.snapshot(root)).resolves.toBeNull();
+    expect(shadow.refusalReason(root)?.reason).toBe('too-large');
+    expect(shadow.refusalReason(alias)?.reason).toBe('too-large');
+    expect(assessSpy).toHaveBeenCalledTimes(1);
+
+    await expect(shadow.snapshot(alias)).resolves.toBeNull();
+    expect(assessSpy).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(userData, 'shadow-git', ShadowGit.repoNameFor(alias)))).toBe(false);
+  });
 });

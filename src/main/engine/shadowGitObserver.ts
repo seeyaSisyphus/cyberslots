@@ -116,12 +116,13 @@ interface MaintainEvent extends ShadowGitEvent {
   reposProcessed?: number;
   failedRepos?: number;
   skippedLowDiskRepos?: number;
+  skippedBusyRepos?: number;
   deadWorktreeRoots?: number;
   removedRepos?: number;
   removedTmpPacks?: number;
   removedRepoNames?: string[];
   freedBytes?: number;
-  reason?: 'session-catalog-not-ready' | 'all-repos-failed' | 'partial-gc-failed';
+  reason?: 'session-catalog-not-ready' | 'all-repos-failed' | 'partial-gc-failed' | 'skipped-busy';
   error?: string;
   durationMs?: number;
 }
@@ -382,6 +383,7 @@ const LOG_DETAIL_FIELDS = [
   'reposProcessed',
   'failedRepos',
   'skippedLowDiskRepos',
+  'skippedBusyRepos',
   'deadWorktreeRoots',
   'removedRepos',
   'removedTmpPacks',

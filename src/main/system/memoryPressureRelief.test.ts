@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   classifyMemoryPressureLevel,
+  classifyPressureLevel,
+  classifyProcessPressureLevel,
   createMemoryPressureRelief,
   MEMORY_PRESSURE_RELIEF_MSG,
 } from './memoryPressureRelief';
@@ -30,8 +32,24 @@ describe('classifyMemoryPressureLevel', () => {
   });
 });
 
+describe('classifyPressureLevel', () => {
+  it('dispatches memory pressure and process bloat with independent thresholds', () => {
+    expect(classifyProcessPressureLevel(makeSample({ processCount: 23, processMemoryMb: 2047 }))).toBeNull();
+    expect(classifyProcessPressureLevel(makeSample({ processCount: 24, processMemoryMb: 300 }))).toBe('warn');
+    expect(classifyProcessPressureLevel(makeSample({ processCount: 4, processMemoryMb: 2048 }))).toBe('warn');
+    expect(classifyProcessPressureLevel(makeSample({ processCount: 48, processMemoryMb: 300 }))).toBe('critical');
+    expect(classifyProcessPressureLevel(makeSample({ processCount: 4, processMemoryMb: 4096 }))).toBe('critical');
+
+    // 高堆内存不触发 process bloat；高进程数不触发 memory pressure
+    expect(classifyPressureLevel('process bloat', makeSample({ heapUsedMb: 2000, largeObjectMb: 500, processCount: 4, processMemoryMb: 300 }), 4096)).toBeNull();
+    expect(classifyPressureLevel('memory pressure', makeSample({ heapUsedMb: 120, largeObjectMb: 8, processCount: 50, processMemoryMb: 5000 }), 4096)).toBeNull();
+    expect(classifyPressureLevel('process bloat', makeSample({ processCount: 30, processMemoryMb: 500 }), 4096)).toBe('warn');
+    expect(classifyPressureLevel('memory pressure', makeSample({ heapUsedMb: 600 }), 4096)).toBe('warn');
+  });
+});
+
 describe('createMemoryPressureRelief', () => {
-  it('ignores process bloat and growth-only pressure without crossing warn bounds', () => {
+  it('ignores below-threshold process bloat and growth-only memory pressure, and handles process bloat above threshold', () => {
     const reclaim = vi.fn(() => ({ cleared: 1 }));
     const logger = { warn: vi.fn() };
     const relief = createMemoryPressureRelief({
@@ -40,10 +58,71 @@ describe('createMemoryPressureRelief', () => {
       logger,
     });
 
-    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 30, largeObjectMb: 300 }) })).toBeNull();
-    expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 260, largeObjectMb: 4 }) })).toBeNull();
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 10, largeObjectMb: 300 }) })).toBeNull();
+    expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 260, largeObjectMb: 4, processCount: 40 }) })).toBeNull();
     expect(reclaim).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
+
+    const bloat = relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 30, processMemoryMb: 1200 }) });
+    expect(bloat).toMatchObject({ kind: 'process bloat', level: 'warn', processCount: 30, processMemoryMb: 1200 });
+    expect(reclaim).toHaveBeenCalledWith('warn');
+    expect(logger.warn).toHaveBeenCalledWith(
+      'perf.main',
+      MEMORY_PRESSURE_RELIEF_MSG,
+      expect.objectContaining({ kind: 'process bloat', level: 'warn', processCount: 30, processMemoryMb: 1200 }),
+    );
+  });
+
+  it('dispatches process bloat warn/critical by processMemoryMb even when processCount is low', () => {
+    let clock = 100_000;
+    const reclaim = vi.fn(() => ({ cleared: 1 }));
+    const relief = createMemoryPressureRelief({
+      reclaimers: [{ name: 'webBrowser', reclaim }],
+      now: () => clock,
+      heapLimitMb: () => 4096,
+      logger: { warn: vi.fn() },
+      cooldownMs: 30_000,
+    });
+
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 4, processMemoryMb: 2047 }) })).toBeNull();
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 4, processMemoryMb: 2048 }) })).toMatchObject({
+      kind: 'process bloat',
+      level: 'warn',
+      processCount: 4,
+      processMemoryMb: 2048,
+    });
+    clock += 5_000;
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 4, processMemoryMb: 4096 }) })).toMatchObject({
+      kind: 'process bloat',
+      level: 'critical',
+      processCount: 4,
+      processMemoryMb: 4096,
+    });
+    expect(reclaim).toHaveBeenNthCalledWith(1, 'warn');
+    expect(reclaim).toHaveBeenNthCalledWith(2, 'critical');
+  });
+
+  it('tracks independent cooldown and escalation per pressure kind', () => {
+    let clock = 100_000;
+    const reclaim = vi.fn(() => ({ cleared: 1 }));
+    const relief = createMemoryPressureRelief({
+      reclaimers: [{ name: 'webBrowser', reclaim }],
+      now: () => clock,
+      heapLimitMb: () => 4096,
+      logger: { warn: vi.fn() },
+      cooldownMs: 30_000,
+    });
+
+    expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 600 }) })?.level).toBe('warn');
+    // 同窗口内 memory pressure 被冷却拦下，但 process bloat 不受影响
+    clock += 5_000;
+    expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 620 }) })).toBeNull();
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 30 }) })?.level).toBe('warn');
+    // process bloat 自身冷却生效，但 critical 立即穿透
+    clock += 5_000;
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 32 }) })).toBeNull();
+    expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 50 }) })?.level).toBe('critical');
+    expect(reclaim).toHaveBeenCalledTimes(3);
   });
 
   it('runs reclaimers on warn/critical, enforces cooldown, and escalates warn->critical immediately', () => {
@@ -127,7 +206,7 @@ describe('createMemoryPressureRelief', () => {
     expect(logger.warn).toHaveBeenCalledWith(
       'perf.main',
       'memory pressure reclaimer failed',
-      { reclaimer: 'broken', level: 'warn' },
+      { kind: 'memory pressure', reclaimer: 'broken', level: 'warn' },
       expect.any(Error),
     );
     expect(logger.warn).toHaveBeenCalledWith(
@@ -187,6 +266,28 @@ describe('createMemoryPressureRelief', () => {
     } finally {
       handle?.stop();
       delete process.env.CS_PERF_LOG;
+    }
+  });
+
+  it('uses optional collectSample hook in fallback mode and dispatches process bloat', () => {
+    vi.useFakeTimers();
+    process.env.CS_PERF_LOG = 'off';
+    const reclaim = vi.fn(() => ({ tabsTouched: 1 }));
+    const relief = createMemoryPressureRelief({
+      reclaimers: [{ name: 'webBrowser', reclaim }],
+      collectSample: () => makeSample({ processCount: 30, processMemoryMb: 500 }),
+      heapLimitMb: () => 4096,
+      logger: { warn: vi.fn() },
+    });
+    const handle = relief.startFallbackIfPerfLogOff();
+    try {
+      expect(handle).toBeDefined();
+      vi.advanceTimersByTime(30_000);
+      expect(reclaim).toHaveBeenCalledWith('warn');
+    } finally {
+      handle?.stop();
+      delete process.env.CS_PERF_LOG;
+      vi.useRealTimers();
     }
   });
 });

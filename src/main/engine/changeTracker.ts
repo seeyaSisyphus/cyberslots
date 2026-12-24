@@ -816,10 +816,14 @@ export class ChangeTracker {
     opts?: { includeSuspects?: boolean; fresh?: boolean },
   ): Promise<SessionChangeEntry[]> {
     if (opts?.fresh) this.clearDiffCaches();
-    const audited = opts?.includeSuspects ? (await this.auditList(sessionId, root)).entries : undefined;
+    // auditList 已内部执行 runListChanges；复用其前缀作为 own，消除 includeSuspects 时的双跑。
+    const auditResult = opts?.includeSuspects ? await this.auditList(sessionId, root) : undefined;
+    const own = auditResult
+      ? auditResult.entries.slice(0, Math.max(0, auditResult.entries.length - auditResult.widened))
+      : await this.list(sessionId, root);
     return mergeChanges({
-      own: await this.list(sessionId, root),
-      audited,
+      own,
+      audited: auditResult?.entries,
       getLinked: (id) => {
         this.ensureLoaded(id);
         return this.sessions.get(id)?.linked;
@@ -1490,6 +1494,11 @@ export class ChangeTracker {
    *  **锁内动态采集**：把 `keepHashes` 采集做成回调传入 `shadow.gc()`，在 `shadow.lock(root)` 内
    *  连同 `gcLiveSessionIdsForRoot`、`ephemeralPinnedHashes` 与全部在途回合会话现算保活集（契约 615）。
    */
+  /** 判定根对应的影子仓库此刻是否正持有串行锁（供启动期 `skipIfBusy` 两段快检）。 */
+  isShadowRepoLocked(root: string): boolean {
+    return this.shadow.isRepoLocked(ShadowGit.repoNameFor(root));
+  }
+
   async gcShadow(
     root: string,
     keepSessionIds: string[],
@@ -1499,7 +1508,11 @@ export class ChangeTracker {
       skipIfUnchanged?: boolean;
       caller?: string;
     },
-  ): Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean } | null> {
+    control?: {
+      signal?: AbortSignal;
+      skipIfBusy?: boolean;
+    },
+  ): Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean; skippedBusy?: boolean } | null> {
     let lastHashCount = 0;
     let lastSessionCount = keepSessionIds.length;
     const collect = (): string[] => {
@@ -1521,20 +1534,32 @@ export class ChangeTracker {
       lastSessionCount = sessionCount;
       return hashes;
     };
-    const result = await this.shadow.gc(root, collect, {
-      caller: opts?.caller ?? 'gcShadow',
-      canClearEmptyIndex: () => !this.hasActiveTurnWorkForRoot(root),
-      skipIfUnchanged: opts?.skipIfUnchanged,
-    });
-    log.info('changes', 'shadow git gc done', {
+    const result = await this.shadow.gc(
       root,
-      sessionIds: lastSessionCount,
-      keptHashes: lastHashCount,
-      beforeBytes: result?.beforeBytes ?? 0,
-      afterBytes: result?.afterBytes ?? 0,
-      ...(result?.skippedLowDisk ? { skippedLowDisk: true } : {}),
-      ...(result?.skippedUnchanged ? { skippedUnchanged: true } : {}),
-    });
+      collect,
+      {
+        caller: opts?.caller ?? 'gcShadow',
+        canClearEmptyIndex: () => !this.hasActiveTurnWorkForRoot(root),
+        skipIfUnchanged: opts?.skipIfUnchanged,
+      },
+      control,
+    );
+    if (result?.skippedBusy) {
+      log.info('changes', 'shadow git gc skipped (busy)', {
+        root,
+        skippedBusy: true,
+      });
+    } else {
+      log.info('changes', 'shadow git gc done', {
+        root,
+        sessionIds: lastSessionCount,
+        keptHashes: lastHashCount,
+        beforeBytes: result?.beforeBytes ?? 0,
+        afterBytes: result?.afterBytes ?? 0,
+        ...(result?.skippedLowDisk ? { skippedLowDisk: true } : {}),
+        ...(result?.skippedUnchanged ? { skippedUnchanged: true } : {}),
+      });
+    }
     return result;
   }
 

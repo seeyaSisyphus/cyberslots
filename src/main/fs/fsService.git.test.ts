@@ -131,4 +131,30 @@ describe('gitStatusWithIgnored', () => {
       invalidateGitStatusCache(dir);
     }
   });
+
+  it('重命名与尾随空格/非 ASCII 文件名在 -z --no-renames 下准确保留原路径不串键', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cs-fsrename-'));
+    try {
+      await execAsync('git init', { cwd: repo });
+      await execAsync('git config user.email t@t', { cwd: repo });
+      await execAsync('git config user.name t', { cwd: repo });
+      writeFileSync(join(repo, 'old.txt'), 'same content\n');
+      await execAsync('git add old.txt', { cwd: repo });
+      await execAsync('git commit -m init', { cwd: repo });
+      await execAsync('git mv old.txt "中文新名.txt"', { cwd: repo });
+      const spaced = 'trailing space ';
+      writeFileSync(join(repo, spaced), 'x');
+
+      resetGitStatusCacheForTest();
+      const { status, ignored } = await gitStatusWithIgnored(repo);
+      // --no-renames 下 git mv 拆为 D old.txt + A 中文新名.txt，且无 R/C origPath 污染。
+      expect(status[join(repo, 'old.txt')]).toBe('D');
+      expect(status[join(repo, '中文新名.txt')]).toBe('A');
+      expect(status[join(repo, spaced)]).toBe('U');
+      expect(ignored).toHaveLength(0);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      invalidateGitStatusCache(repo);
+    }
+  });
 });

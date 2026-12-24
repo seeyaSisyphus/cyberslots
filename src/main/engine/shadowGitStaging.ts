@@ -14,6 +14,13 @@ import { join } from 'node:path';
 import type { ShadowRefusal } from '@shared/types';
 import { log } from '../log/logger';
 import { writeJsonAtomic } from '../util/atomicFile';
+import {
+  chunkPathspecs,
+  DEFAULT_PATHSPEC_MAX_CHARS,
+  fitsSinglePathspec,
+  parsePorcelainV1Z,
+  PathspecTooLongError,
+} from '../util/gitPathspec';
 import { pathKeyOf } from '../util/pathFlavor';
 import type { InFlightTurnStart, PendingTurn } from './changeTrackerTypes';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
@@ -438,6 +445,8 @@ async function removeIndexEntries(
   return res;
 }
 
+const PATHSPEC_ARGV_LIMIT_ERR = 'pathspec exceeds argv limit';
+
 async function stageFilteredPaths(
   host: ShadowStageHost,
   gitdir: string,
@@ -457,16 +466,56 @@ async function stageFilteredPaths(
     { deferFailureRecord: true, deferClearFailure: true },
   );
   if (add.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(add.stderr)) {
-    for (let i = 0; i < okPaths.length; i += 200) {
+    const addPrefix = ['add', '-A', '--'];
+    const prefixCost = addPrefix.reduce((sum, arg) => sum + arg.length + 3, 0);
+    let chunks: string[][];
+    const oversizedPaths: string[] = [];
+    try {
+      chunks = chunkPathspecs(okPaths, { prefixArgs: addPrefix });
+    } catch (err) {
+      if (!(err instanceof PathspecTooLongError)) throw err;
+      // 仅把满足单路径与整批预算的正常路径分片送入 argv；超限路径显式失败记录，绝不透传 argv。
+      const validPaths: string[] = [];
+      for (const p of okPaths) {
+        if (fitsSinglePathspec(p) && prefixCost + p.length + 3 <= DEFAULT_PATHSPEC_MAX_CHARS) {
+          validPaths.push(p);
+        } else {
+          oversizedPaths.push(p);
+        }
+      }
+      chunks = validPaths.length > 0 ? chunkPathspecs(validPaths, { prefixArgs: addPrefix }) : [];
+    }
+    let chunkFailed = false;
+    for (const chunk of chunks) {
       add = await host.runAddWithLockRecovery(
         gitdir,
         root,
-        ['add', '-A', '--', ...okPaths.slice(i, i + 200)],
+        [...addPrefix, ...chunk],
         scoped,
         undefined,
         { deferFailureRecord: true, deferClearFailure: true },
       );
-      if (add.code !== 0) break;
+      if (add.code !== 0) {
+        chunkFailed = true;
+        break;
+      }
+    }
+    if (!chunkFailed && oversizedPaths.length > 0) {
+      const maxLen = Math.max(...oversizedPaths.map((p) => p.length));
+      log.warn('changes', 'legacy git add rejected oversized pathspecs', {
+        root,
+        scoped,
+        count: oversizedPaths.length,
+        maxLen,
+      });
+      add = {
+        code: 1,
+        stdout: '',
+        stderr: `${PATHSPEC_ARGV_LIMIT_ERR} (${oversizedPaths.length} oversized path(s), maxLen=${maxLen})`,
+        timedOut: false,
+        lockBlocked: false,
+        failureRecorded: false,
+      };
     }
   }
   if (add.code === 0) {
@@ -529,20 +578,26 @@ export async function stageShadowChanges(
     await host.skippedPaths.record(gitdir, root, skippedRels, host.normalizeRel, host.isValidRel, winFlavor);
     if (okPaths.length === 0) return { code: 0, stdout: '', stderr: '', timedOut: false };
     const add = await stageFilteredPaths(host, gitdir, root, okPaths, true);
-    if (add.code === 0 || add.timedOut || add.lockBlocked) return add;
+    if (add.code === 0 || add.timedOut || add.lockBlocked || add.stderr.startsWith(PATHSPEC_ARGV_LIMIT_ERR)) return add;
     const retryPaths: string[] = [];
     for (const path of okPaths) {
+      if (!fitsSinglePathspec(path)) {
+        retryPaths.push(path);
+        continue;
+      }
       const status = await host.git(gitdir, root, [
         'status',
         '--ignored',
         '--porcelain=v1',
         '-z',
         '--untracked-files=all',
+        '--no-renames',
         '--',
         path,
       ]);
-      const entries = status.stdout.split('\0').filter(Boolean);
-      if (status.code === 0 && entries.every((entry) => entry.startsWith('!! '))) continue;
+      const hasRaw = status.stdout.split('\0').some(Boolean);
+      const records = parsePorcelainV1Z(status.stdout);
+      if (status.code === 0 && (!hasRaw || (records.length > 0 && records.every((rec) => rec.xy === '!!')))) continue;
       retryPaths.push(path);
     }
     if (retryPaths.length === okPaths.length) return add;

@@ -445,8 +445,22 @@ export function removePendingMessage(set: ChatSetFn, sessionId: string, messageI
   set((s) => removePendingMessageFromState(s, sessionId, messageId));
 }
 
+/** 秒级量化更新 lastActivityAt：同一秒内复用原引用，让 mutateUi / mutateUiBatch 的
+ *  `updated === prev` 短路真正命中（UI 心跳本就按秒展示）。 */
+export function touchActivity(ui: SessionUiState, now: number): SessionUiState {
+  if (ui.lastActivityAt && Math.floor(ui.lastActivityAt / 1000) === Math.floor(now / 1000)) {
+    return ui;
+  }
+  return { ...ui, lastActivityAt: now };
+}
+
 export function mutateUi(set: ChatSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
-  set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
+  set((s) => {
+    const prev = s.ui[sessionId];
+    const updated = fn(prev ?? emptyUi());
+    if (updated === prev) return s;
+    return { ui: { ...s.ui, [sessionId]: updated } };
+  });
 }
 
 /** 批量合并多个会话的 `ui` 更新为单次 Zustand `set()` 广播：消除 16+ 路交错流式信封每条触发一次全树 selector 重算。 */

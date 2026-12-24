@@ -13,6 +13,7 @@ import type {
   PartialEngineMap,
 } from '@shared/types';
 import { log } from '../log/logger';
+import { createAsyncSemaphore } from '../util/concurrency';
 import { blockersForLog } from './cliUpdateBusyGate';
 import type { ReleaseAsset } from './engineResumableDownload';
 import type { SpawnProbeResult } from './spawnProbe';
@@ -265,6 +266,47 @@ export const stableInfo = new Map<EngineId, EngineCliVersionInfo>();
 export const aborters = new Map<EngineId, () => void>();
 export const cancelledEngines = new Set<EngineId>();
 export const flushing = new Set<EngineId>();
+
+/** 全局引擎 CLI 升级/回退串行信号量（并发上限 1；锁顺序恒为 global -> withNpmPrefixLock）。 */
+export const globalCliUpdateSemaphore = createAsyncSemaphore(1);
+
+export class CliUpdateWaitCancelledError extends Error {
+  constructor(engine: EngineId) {
+    super(`Cancelled while waiting for global CLI update lock: ${engine}`);
+    this.name = 'CliUpdateWaitCancelledError';
+  }
+}
+
+/**
+ * 在全局 CLI 升级/回退信号量（limit=1）内执行临界区。
+ * 调用前必须已完成 `running` / `beginProgress` / `aborters` 初始化，以便等待期间取消 API 可命中。
+ * 取消仅在等待槽位阶段生效；取得槽位后改为协作式取消，绝不提前放行释放槽位。
+ */
+export async function runWithGlobalCliUpdateLock<T>(
+  engine: EngineId,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (cancelledEngines.has(engine)) {
+    throw new CliUpdateWaitCancelledError(engine);
+  }
+  const waitController = new AbortController();
+  const cancelWait = (): void => {
+    if (!waitController.signal.aborted) {
+      waitController.abort(new CliUpdateWaitCancelledError(engine));
+    }
+  };
+  aborters.set(engine, cancelWait);
+  return globalCliUpdateSemaphore.run(async () => {
+    // 取得槽位后立刻撤掉排队 abort 回调；此后取消转为临界区协作式检查。
+    if (aborters.get(engine) === cancelWait) {
+      aborters.set(engine, () => undefined);
+    }
+    if (cancelledEngines.has(engine)) {
+      throw new CliUpdateWaitCancelledError(engine);
+    }
+    return fn();
+  }, waitController.signal);
+}
 const observedEngineVersions = new Map<EngineId, string>();
 
 /** 记录本进程最新观测到的引擎 CLI 版本（零 spawn 供 FlightRecorder 判定是否高于实测基线）。 */

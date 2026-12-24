@@ -3,11 +3,35 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const fsMockState = vi.hoisted(() => ({
+  lstatMissingSuffix: null as string | null,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    lstatSync: ((target: Parameters<typeof actual.lstatSync>[0], options?: Parameters<typeof actual.lstatSync>[1]) => {
+      if (
+        typeof target === 'string' &&
+        fsMockState.lstatMissingSuffix !== null &&
+        target.endsWith(fsMockState.lstatMissingSuffix)
+      ) {
+        throw Object.assign(new Error(`ENOENT: ${target}`), { code: 'ENOENT' });
+      }
+      return actual.lstatSync(target, options as never);
+    }) as typeof actual.lstatSync,
+  };
+});
+
+import { createScopedDirRealpathCache } from '../util/pathIdentity';
+import * as gitRunner from './gitRunner';
 import {
   classifySessionChangeGitStates,
   classifySessionChangeGitStatesDetailed,
+  classifySessionPathCandidate,
   readBaselineGitHead,
 } from './sessionGitState';
 
@@ -600,6 +624,129 @@ exit $rc
     } finally {
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;
+    }
+  });
+
+  it('classifySessionPathCandidate 复用请求作用域祖先目录 realpath 缓存且保持叶节点行为', () => {
+    const repo = makeTempDir('cs-gitstate-dircache-');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'a.ts'), 'a\n');
+    writeFileSync(join(repo, 'src', 'b.ts'), 'b\n');
+    const calls: string[] = [];
+    const dirCache = createScopedDirRealpathCache({
+      realpath: (dir) => {
+        calls.push(dir);
+        return dir;
+      },
+    });
+    const nestedCache = new Map<string, boolean>();
+    const r1 = classifySessionPathCandidate(repo, repo, join(repo, 'src', 'a.ts'), [], nestedCache, dirCache);
+    const r2 = classifySessionPathCandidate(repo, repo, join(repo, 'src', 'b.ts'), [], nestedCache, dirCache);
+    expect(r1).toEqual({ kind: 'in-repo', rels: ['src/a.ts'] });
+    expect(r2).toEqual({ kind: 'in-repo', rels: ['src/b.ts'] });
+    expect(calls.filter((d) => d === join(repo, 'src'))).toHaveLength(1);
+  });
+
+  it('单条 pathspec 超预算时 scanIgnoredDirty 与 unborn ls-tree 回落全树查询而不是抛 PathspecTooLongError', async () => {
+    const repo = makeTempDir('cs-gitstate-longspec-');
+    initRepo(repo);
+    const longRel = `${'d'.repeat(4200)}.ts`;
+    const longAbs = join(repo, longRel);
+    const longHead = 'a'.repeat(40);
+    const exactCalls: string[][] = [];
+    const rawCalls: string[][] = [];
+
+    const exactSpy = vi.spyOn(gitRunner, 'gitReadExact').mockImplementation(async (_cwd, args) => {
+      exactCalls.push([...args]);
+      if (args.includes('--ignored=traditional')) return `!! ${longRel}\0`;
+      return '';
+    });
+    const probeSpy = vi.spyOn(gitRunner, 'probeRepoHead').mockResolvedValue({ kind: 'sha', sha: longHead });
+    const rawSpy = vi.spyOn(gitRunner, 'gitReadRaw').mockImplementation(async (_cwd, args) => {
+      rawCalls.push([...args]);
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return { code: 0, stdout: `${repo}\n`, stderr: '' };
+      if (args[0] === 'ls-tree') return { code: 0, stdout: `${longRel}\0unrelated.ts\0`, stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    });
+
+    fsMockState.lstatMissingSuffix = longRel;
+    try {
+      // 1) unborn 基线 → 新 commit 后的 ls-tree 触发 PathspecTooLongError 并回落全树 ls-tree。
+      const committedRes = await classifySessionChangeGitStatesDetailed(
+        [{ path: longAbs, status: 'added' }],
+        [repo],
+        { baselineGitHead: '', baselineGitRoot: repo, fresh: true },
+      );
+      expect(committedRes.checkFailed).toBe(false);
+      expect(rawCalls.some((c) => c[0] === 'ls-tree' && !c.includes('--'))).toBe(true);
+      expect(committedRes.states.get(longAbs)).toBe('committed');
+
+      // 2) existsOnDisk 需要返回 true 才进入 scanIgnoredDirty；这里同时 mock existsOnDisk 验证 --ignored=traditional 全树回落。
+      const existsSpy = vi.spyOn(gitRunner, 'existsOnDisk').mockReturnValue(true);
+      try {
+        const ignoredRes = await classifySessionChangeGitStatesDetailed(
+          [{ path: longAbs, status: 'added' }],
+          [repo],
+          { baselineGitHead: longHead, baselineGitRoot: repo, fresh: true },
+        );
+        expect(ignoredRes.checkFailed).toBe(false);
+        expect(exactCalls.some((c) => c.includes('--ignored=traditional') && !c.includes('--'))).toBe(true);
+        expect(ignoredRes.states.get(longAbs)).toBe('ignored');
+      } finally {
+        existsSpy.mockRestore();
+      }
+    } finally {
+      fsMockState.lstatMissingSuffix = null;
+      probeSpy.mockRestore();
+      exactSpy.mockRestore();
+      rawSpy.mockRestore();
+    }
+  });
+
+  it('单条 pathspec 超预算触发全树回落时，若回落命令本身失败则 fail-closed 返回 checkFailed=true', async () => {
+    const repo = makeTempDir('cs-gitstate-longspec-fail-');
+    initRepo(repo);
+    const longRel = `${'e'.repeat(4200)}.ts`;
+    const longAbs = join(repo, longRel);
+    const longHead = 'b'.repeat(40);
+
+    const probeSpy = vi.spyOn(gitRunner, 'probeRepoHead').mockResolvedValue({ kind: 'sha', sha: longHead });
+    const existsSpy = vi.spyOn(gitRunner, 'existsOnDisk').mockReturnValue(true);
+    const rawSpy = vi.spyOn(gitRunner, 'gitReadRaw').mockImplementation(async (_cwd, args) => {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return { code: 0, stdout: `${repo}\n`, stderr: '' };
+      if (args[0] === 'ls-tree') return { code: 128, stdout: '', stderr: 'fatal: ls-tree failed' };
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const exactSpy = vi.spyOn(gitRunner, 'gitReadExact').mockImplementation(async (_cwd, args) => {
+      if (args.includes('--ignored=traditional')) throw new Error('status timeout');
+      return '';
+    });
+
+    fsMockState.lstatMissingSuffix = longRel;
+    try {
+      // 1) unborn ls-tree 全树回落返回非零码 → fail-closed
+      const lsFail = await classifySessionChangeGitStatesDetailed(
+        [{ path: longAbs, status: 'added' }],
+        [repo],
+        { baselineGitHead: '', baselineGitRoot: repo, fresh: true },
+      );
+      expect(lsFail.checkFailed).toBe(true);
+      expect(lsFail.states.size).toBe(0);
+
+      // 2) scanIgnoredDirty 全树回落抛错/超时 → fail-closed
+      const statusFail = await classifySessionChangeGitStatesDetailed(
+        [{ path: longAbs, status: 'added' }],
+        [repo],
+        { baselineGitHead: longHead, baselineGitRoot: repo, fresh: true },
+      );
+      expect(statusFail.checkFailed).toBe(true);
+      expect(statusFail.states.size).toBe(0);
+    } finally {
+      fsMockState.lstatMissingSuffix = null;
+      probeSpy.mockRestore();
+      existsSpy.mockRestore();
+      exactSpy.mockRestore();
+      rawSpy.mockRestore();
     }
   });
 });

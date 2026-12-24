@@ -111,6 +111,26 @@ function isSensitiveKey(key: string): boolean {
 }
 const REDACTED = '<redacted>';
 
+/** 零依赖白名单：按字段名登记已知安全的精确字面量（如 IPC 通道名），避免被行内脱敏误伤。 */
+const safeFieldValues = new Map<string, Set<string>>();
+
+export function registerSafeLogFieldValues(field: string, values: readonly string[]): void {
+  if (typeof field !== 'string' || !field) return;
+  let set = safeFieldValues.get(field);
+  if (!set) {
+    set = new Set<string>();
+    safeFieldValues.set(field, set);
+  }
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 0) set.add(value);
+  }
+}
+
+function isSafeFieldValue(field: string | undefined, value: string): boolean {
+  if (!field) return false;
+  return safeFieldValues.get(field)?.has(value) ?? false;
+}
+
 let dirReady = false;
 let writeFailureReported = false;
 
@@ -202,21 +222,45 @@ function tsString(d: Date): string {
   );
 }
 
-/** 递归脱敏：敏感字段名整体打码；字符串值保留（调用侧自律不放正文）。 */
-function sanitize(value: unknown, depth = 0, stringMax = 500, arrayMax = 50): unknown {
+/** 递归脱敏并记录是否发生字符串/数组截断（避免额外一次无界 reference 遍历）。 */
+function sanitizeTrack(
+  value: unknown,
+  depth: number,
+  stringMax: number,
+  arrayMax: number,
+  field: string | undefined,
+  state: { truncated: boolean },
+): unknown {
   if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    const safe = redactLogText(value);
-    return safe.length > stringMax ? `${cutText(safe, Math.max(0, stringMax - 1))}…` : safe;
+    const safe = isSafeFieldValue(field, value) ? value : redactLogText(value);
+    if (safe.length > stringMax) {
+      state.truncated = true;
+      return `${cutText(safe, Math.max(0, stringMax - 1))}…`;
+    }
+    return safe;
   }
   if (typeof value !== 'object') return value;
   if (depth > 4) return '<deep>';
-  if (Array.isArray(value)) return value.slice(0, arrayMax).map((v) => sanitize(v, depth + 1, stringMax, arrayMax));
+  if (Array.isArray(value)) {
+    if (value.length > arrayMax) state.truncated = true;
+    const limit = Math.min(value.length, arrayMax);
+    const out = new Array<unknown>(limit);
+    for (let i = 0; i < limit; i += 1) {
+      out[i] = sanitizeTrack(value[i], depth + 1, stringMax, arrayMax, undefined, state);
+    }
+    return out;
+  }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = isSensitiveKey(k) ? REDACTED : sanitize(v, depth + 1, stringMax, arrayMax);
+    out[k] = isSensitiveKey(k) ? REDACTED : sanitizeTrack(v, depth + 1, stringMax, arrayMax, k, state);
   }
   return out;
+}
+
+/** 递归脱敏：敏感字段名整体打码；字符串值保留（调用侧自律不放正文）。 */
+function sanitize(value: unknown, depth = 0, stringMax = 500, arrayMax = 50): unknown {
+  return sanitizeTrack(value, depth, stringMax, arrayMax, undefined, { truncated: false });
 }
 
 function redactLogText(text: string): string {
@@ -273,17 +317,18 @@ function fitData(data: LogData): { value: unknown; truncated: boolean; chars: nu
     [32, 2],
     [16, 1],
   ];
-  const reference = JSON.stringify(sanitize(data, 0, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER));
   let first = '';
   for (const [stringMax, arrayMax] of variants) {
-    const value = sanitize(data, 0, stringMax, arrayMax);
+    const state = { truncated: false };
+    const value = sanitizeTrack(data, 0, stringMax, arrayMax, undefined, state);
     const json = JSON.stringify(value);
     if (first === '') first = json;
-    if (json.length <= DATA_MAX_CHARS) return { value, truncated: json !== reference, chars: json.length };
+    if (json.length <= DATA_MAX_CHARS) return { value, truncated: state.truncated, chars: json.length };
   }
+  const keys = Object.keys(data);
   const value = {
-    keys: Object.keys(data).slice(0, 32),
-    keyCount: Object.keys(data).length,
+    keys: keys.slice(0, 32),
+    keyCount: keys.length,
     summary: `${cutText(first, 1024)}…`,
   };
   return { value, truncated: true, chars: JSON.stringify(value).length };
@@ -316,6 +361,31 @@ function buildLine(
   return { line: JSON.stringify(line), dataTruncated };
 }
 
+type AdmitResult = { ok: true; level: LogLevel } | { ok: false; reason: 'perf' | 'level' | 'shape' };
+
+/** 统一准入门控（record 与 writeEntries 共享同一条校验顺序与计数口径）。 */
+function admit(scope: unknown, msg: unknown, level: unknown, counts: LogWriteCounts): AdmitResult {
+  if (typeof msg !== 'string' || typeof scope !== 'string') {
+    counts.filteredShape += 1;
+    return { ok: false, reason: 'shape' };
+  }
+  counts.accepted += 1;
+  if (scope.startsWith('perf.') && !perfLoggingEnabled()) {
+    counts.filteredPerf += 1;
+    return { ok: false, reason: 'perf' };
+  }
+  if (typeof level !== 'string' || !Object.prototype.hasOwnProperty.call(LEVEL_ORDER, level)) {
+    counts.filteredShape += 1;
+    return { ok: false, reason: 'shape' };
+  }
+  const typedLevel = level as LogLevel;
+  if (LEVEL_ORDER[typedLevel] < LEVEL_ORDER[FILE_LEVEL]) {
+    counts.filteredLevel += 1;
+    return { ok: false, reason: 'level' };
+  }
+  return { ok: true, level: typedLevel };
+}
+
 function record(
   stream: LogStream,
   ts: Date,
@@ -326,19 +396,13 @@ function record(
   err?: unknown,
 ): LogWriteCounts {
   const counts = emptyWriteCounts();
-  counts.accepted = 1;
+  // mirror 必须先于 perf/level 文件门控，确保 console 诊断不会静默消失。
   if (stream === 'main') mirror(level, scope, msg, data, err);
-  if (scope.startsWith('perf.') && !perfLoggingEnabled()) {
-    counts.filteredPerf = 1;
-    return counts;
-  }
-  if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) {
-    counts.filteredLevel = 1;
-    return counts;
-  }
+  const admitted = admit(scope, msg, level, counts);
+  if (!admitted.ok) return counts;
   let built: ReturnType<typeof buildLine>;
   try {
-    built = buildLine(ts, level, scope, msg, data, err);
+    built = buildLine(ts, admitted.level, scope, msg, data, err);
     counts.dataTruncated = built.dataTruncated ? 1 : 0;
   } catch {
     counts.failedBuild = 1;
@@ -383,6 +447,7 @@ function writeEntries(stream: LogStream, entries: RendererLogEntry[]): LogWriteC
     return counts;
   }
   const ackEntries: RendererLogEntry[] = [];
+  const batches = new Map<string, { lines: string[]; logIds: Array<string | undefined> }>();
   let businessIndex = 0;
   for (const e of entries) {
     if (stream === 'renderer' && e?.scope === 'harness.ack' && typeof e.data?.token === 'string' && e.data.token) {
@@ -395,49 +460,59 @@ function writeEntries(stream: LogStream, entries: RendererLogEntry[]): LogWriteC
       continue;
     }
     businessIndex += 1;
-    if (!e || typeof e.msg !== 'string' || typeof e.scope !== 'string') {
+    if (!e || typeof e !== 'object') {
       counts.filteredShape += 1;
-      if (e?.logId) (counts.droppedLogIds ??= []).push(e.logId);
       continue;
     }
-    counts.accepted += 1;
-    if (e.scope.startsWith('perf.') && !perfLoggingEnabled()) {
-      counts.filteredPerf += 1;
-      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
-      continue;
-    }
-    if (typeof e.level !== 'string' || !Object.prototype.hasOwnProperty.call(LEVEL_ORDER, e.level)) {
-      counts.filteredShape += 1;
-      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
-      continue;
-    }
-    const level: LogLevel = e.level;
-    if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) {
-      counts.filteredLevel += 1;
+    const admitted = admit(e.scope, e.msg, e.level, counts);
+    if (!admitted.ok) {
       if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
       continue;
     }
     const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? new Date(e.ts) : new Date();
     let built: ReturnType<typeof buildLine>;
     try {
-      built = buildLine(ts, level, e.scope, e.msg, e.data, e.err);
+      built = buildLine(ts, admitted.level, e.scope, e.msg, e.data, e.err);
     } catch {
       counts.failedBuild += 1;
       if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
       continue;
     }
     if (built.dataTruncated) counts.dataTruncated += 1;
+    let file: string;
     try {
-      if (writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), built.line)) {
-        counts.written += 1;
-        if (e.logId) (counts.writtenLogIds ??= []).push(e.logId);
-      } else {
-        counts.failedWrite += 1;
-        if (e.logId) (counts.failedLogIds ??= []).push(e.logId);
-      }
+      file = join(logDir(), `${stream}-${dayKey(ts)}.jsonl`);
     } catch {
       counts.failedWrite += 1;
       if (e.logId) (counts.failedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    let batch = batches.get(file);
+    if (!batch) {
+      batch = { lines: [], logIds: [] };
+      batches.set(file, batch);
+    }
+    batch.lines.push(built.line);
+    batch.logIds.push(e.logId);
+  }
+  // 按天分批一次 writeLine 落盘（复用原 appendFileSync 调用形状，单分片失败只标记该分片 logId）。
+  for (const [file, batch] of batches) {
+    let ok = false;
+    try {
+      ok = writeLine(file, batch.lines.join('\n'));
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      counts.written += batch.lines.length;
+      for (const logId of batch.logIds) {
+        if (logId) (counts.writtenLogIds ??= []).push(logId);
+      }
+    } else {
+      counts.failedWrite += batch.lines.length;
+      for (const logId of batch.logIds) {
+        if (logId) (counts.failedLogIds ??= []).push(logId);
+      }
     }
   }
   for (const e of ackEntries) {

@@ -10,6 +10,12 @@ import { bootstrapCliIdentityOf } from '@shared/bootstrapDisplay';
 import { IPC } from '@shared/ipc';
 import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
 import { readCodexConfigAsync, readEngineConfigs } from '../config/engineConfigs';
+import {
+  engineConfigProbeKey,
+  engineProbeStore,
+  type EngineProbeOpts,
+  type EngineProbeTier,
+} from '../config/engineProbeStore';
 import { codexProviderCatalogsWithActiveProfile, discoverCodexProviderCatalog } from '../config/codexProviders';
 import { getBootstrapDisplayStore } from '../engine/bootstrapDisplayStore';
 import { invalidateFailedCliVersionProbes } from '../engine/cliVersionProbe';
@@ -49,27 +55,17 @@ import { getProviderQuotas } from '../usage/providerQuota';
 import { handleIpc as handle, summarizeIpcArgs } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
 
-/** engineConfigsGet 的短 TTL 分槽缓存（fast/full 彻底隔离，互不污染、full 绝不合流 fast）。 */
-type EngineConfigsTier = 'fast' | 'full';
-const engineConfigsCacheByTier = new Map<EngineConfigsTier, { at: number; key: string; snap: EngineConfigsSnapshot }>();
-const engineConfigsLoadingByTier = new Map<
-  EngineConfigsTier,
-  { promise: Promise<EngineConfigsSnapshot>; key: string; force: boolean }
->();
-/** 缓存代数：升级尝试后作废时 ++，作废前发出的读取不得再写回（哪怕它后来才落定）。 */
-let engineConfigsGen = 0;
+/** engineConfigsGet 的短 TTL（10s）策略常量；存储本体归 `engineProbeStore`。 */
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
 
 /**
- * 作废 engineConfigs 分槽快照缓存 —— 连在途读取一起清理并用代数拒绝迟到写回。
+ * 作废 engineConfigs 全部 16 个分槽快照缓存 —— 连在途读取一起清理并用世代闸拒绝迟到写回。
  */
 export function invalidateEngineConfigsSnapshot(): void {
-  engineConfigsGen++;
-  engineConfigsCacheByTier.clear();
-  engineConfigsLoadingByTier.clear();
+  engineProbeStore.invalidate();
 }
 
-function engineConfigProbeOpts(s: ReturnType<IpcRegisterContext['settings']['get']>) {
+function engineConfigProbeOpts(s: ReturnType<IpcRegisterContext['settings']['get']>): EngineProbeOpts {
   return {
     claudeCliPath: s.claudeCliPath ?? '',
     dshCliPath: s.dshCliPath,
@@ -79,15 +75,10 @@ function engineConfigProbeOpts(s: ReturnType<IpcRegisterContext['settings']['get
   };
 }
 
-function snapHasUnknownProbe(snap: EngineConfigsSnapshot): boolean {
-  for (const entry of Object.values(snap)) {
-    if (!entry || typeof entry !== 'object') continue;
-    const rec = entry as { probeState?: string; authProbeState?: string; catalogProbeState?: string };
-    if (rec.probeState === 'unknown' || rec.authProbeState === 'unknown' || rec.catalogProbeState === 'unknown') {
-      return true;
-    }
-  }
-  return false;
+function entryHasUnknownProbe(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const rec = entry as { probeState?: string; authProbeState?: string; catalogProbeState?: string };
+  return rec.probeState === 'unknown' || rec.authProbeState === 'unknown' || rec.catalogProbeState === 'unknown';
 }
 
 function persistBootstrapDisplayEntry(
@@ -116,13 +107,15 @@ function persistBootstrapDisplayEntry(
 function persistBootstrapDisplayFromSnapshot(
   snap: EngineConfigsSnapshot,
   opts: { claudeCliPath?: string; dshCliPath?: string; piCliPath?: string; antigravityCliPath?: string },
+  onlyEngines?: ReadonlySet<EngineId>,
 ): void {
   const store = getBootstrapDisplayStore();
   if (!store) return;
+  const allow = (engine: EngineId): boolean => !onlyEngines || onlyEngines.has(engine);
   const isConfirmedUninstalled = (entry: { installed?: boolean; probeState?: string } | undefined): boolean =>
     entry?.installed === false && entry.probeState !== 'unknown';
   const clearIfConfirmedUninstalled = (engine: EngineId, entry: { installed?: boolean; probeState?: string } | undefined): void => {
-    if (isConfirmedUninstalled(entry)) {
+    if (allow(engine) && isConfirmedUninstalled(entry)) {
       void store.clearEngine(engine).catch(() => undefined);
     }
   };
@@ -133,11 +126,11 @@ function persistBootstrapDisplayFromSnapshot(
   clearIfConfirmedUninstalled('omp', snap.omp);
   clearIfConfirmedUninstalled('dsh', snap.dsh);
   clearIfConfirmedUninstalled('antigravity', snap.antigravity);
-  if (snap.kimi.exists === false && snap.kimi.kap?.installed === false && snap.kimi.probeState !== 'unknown') {
+  if (allow('kimi') && snap.kimi.exists === false && snap.kimi.kap?.installed === false && snap.kimi.probeState !== 'unknown') {
     void store.clearEngine('kimi').catch(() => undefined);
   }
 
-  if (!isConfirmedUninstalled(snap.codex)) {
+  if (allow('codex') && !isConfirmedUninstalled(snap.codex)) {
     const codexLabels: Record<string, string> = {};
     for (const m of snap.codex.catalogModels ?? []) {
       if (m.slug && m.displayName) codexLabels[m.slug] = m.displayName;
@@ -145,18 +138,20 @@ function persistBootstrapDisplayFromSnapshot(
     persistBootstrapDisplayEntry('codex', opts, codexLabels);
   }
 
-  if (!isConfirmedUninstalled(snap.claude) && snap.claude.modelLabels) {
+  if (allow('claude') && !isConfirmedUninstalled(snap.claude) && snap.claude.modelLabels) {
     persistBootstrapDisplayEntry('claude', opts, snap.claude.modelLabels);
   }
-  const kimiLabels: Record<string, string> = {};
-  for (const p of snap.kimi.providers ?? []) {
-    for (const m of p.models) {
-      if (m.alias && m.model && m.alias !== m.model) kimiLabels[m.alias] = m.model;
+  if (allow('kimi')) {
+    const kimiLabels: Record<string, string> = {};
+    for (const p of snap.kimi.providers ?? []) {
+      for (const m of p.models) {
+        if (m.alias && m.model && m.alias !== m.model) kimiLabels[m.alias] = m.model;
+      }
     }
+    persistBootstrapDisplayEntry('kimi', opts, kimiLabels, undefined, true);
   }
-  persistBootstrapDisplayEntry('kimi', opts, kimiLabels, undefined, true);
 
-  if (!isConfirmedUninstalled(snap.pi)) {
+  if (allow('pi') && !isConfirmedUninstalled(snap.pi)) {
     const piLabels: Record<string, string> = {};
     for (const m of snap.pi.models ?? []) {
       if (m.slug && m.displayName) piLabels[m.slug] = m.displayName;
@@ -168,44 +163,44 @@ function persistBootstrapDisplayFromSnapshot(
 /** 快照 → 单引擎计划读数（版本 + 安装态）的映射在 `engine/engineCliReadings`。 */
 function readEngineConfigsCached(
   force: boolean,
-  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string },
-  tier: EngineConfigsTier = 'full',
+  opts: EngineProbeOpts,
+  tier: EngineProbeTier = 'full',
 ): Promise<EngineConfigsSnapshot> {
+  const configKey = engineConfigProbeKey(tier, opts);
   if (force) {
     const clearedProbes = invalidateFailedCliVersionProbes() > 0;
-    const inFlight = engineConfigsLoadingByTier.get(tier);
-    if (clearedProbes || (inFlight && !inFlight.force)) {
+    if (clearedProbes) {
       invalidateEngineConfigsSnapshot();
+    } else if (!engineProbeStore.hasInFlight(tier, configKey, ENGINE_IDS, { forceOnly: true })) {
+      engineProbeStore.invalidateTier(tier);
     }
   }
-  const key = `${tier}\0${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
   const now = Date.now();
-  const cached = engineConfigsCacheByTier.get(tier);
-  if (!force && cached && cached.key === key && now - cached.at < ENGINE_CONFIGS_CACHE_TTL) {
-    return Promise.resolve(cached.snap);
-  }
-  const inFlight = engineConfigsLoadingByTier.get(tier);
-  if (inFlight && inFlight.key === key && (!force || inFlight.force)) {
-    return inFlight.promise;
-  }
-  const gen = engineConfigsGen;
-  const loaded = readEngineConfigs({ ...opts, force, tier }).then((snap) => {
-    if (gen === engineConfigsGen) {
-      // 含未确认（unknown）探针结果的 full 快照不钉入 10s 缓存，允许下次读取即时自愈。
-      if (tier === 'fast' || !snapHasUnknownProbe(snap)) {
-        engineConfigsCacheByTier.set(tier, { at: Date.now(), key, snap });
-      }
-      if (tier === 'full') persistBootstrapDisplayFromSnapshot(snap, opts);
+  if (!force) {
+    const cached = engineProbeStore.getFullSnapshot(tier, { configKey });
+    if (cached && now - cached.oldestStoredAt < ENGINE_CONFIGS_CACHE_TTL) {
+      return Promise.resolve(cached.snap);
     }
-    return snap;
-  });
-  const tracked = loaded.finally(() => {
-    if (engineConfigsLoadingByTier.get(tier)?.promise === tracked) {
-      engineConfigsLoadingByTier.delete(tier);
-    }
-  });
-  engineConfigsLoadingByTier.set(tier, { promise: tracked, key, force });
-  return tracked;
+  }
+  return engineProbeStore
+    .load(
+      {
+        tier,
+        configKey,
+        force,
+        // 含未确认（unknown）探针结果的 full 单元不钉入 10s 缓存，允许下次读取即时自愈；fast tier 保留 unknown 缓存 10s。
+        shouldCommitCell: (_id, value) => tier === 'fast' || !entryHasUnknownProbe(value),
+        onSettled: ({ snap, currentEngines }) => {
+          if (tier === 'full' && currentEngines.length > 0) {
+            const onlyEngines =
+              currentEngines.length === ENGINE_IDS.length ? undefined : new Set<EngineId>(currentEngines);
+            persistBootstrapDisplayFromSnapshot(snap, opts, onlyEngines);
+          }
+        },
+      },
+      () => readEngineConfigs({ ...opts, force, tier }),
+    )
+    .then((res) => res.snap);
 }
 
 export function registerEngineIpc({
@@ -295,8 +290,22 @@ export function registerEngineIpc({
       externalRunning: (e: EngineId) => sessions.externalEngineRunning(e),
     },
     readCurrent: async (e: EngineId) => {
-      const snap = await readEngineConfigsCached(true, engineConfigProbeOpts(settings.get()));
-      return engineCliReadingFromSnapshot(snap, e).version;
+      const opts = engineConfigProbeOpts(settings.get());
+      invalidateFailedCliVersionProbes();
+      engineProbeStore.invalidateEngine(e);
+      const configKey = engineConfigProbeKey('full', opts);
+      const res = await engineProbeStore.load(
+        {
+          tier: 'full',
+          configKey,
+          engines: [e],
+          force: true,
+          bypassInFlight: true,
+          shouldCommitCell: (_id, value) => !entryHasUnknownProbe(value),
+        },
+        () => readEngineConfigs({ ...opts, force: true, tier: 'full', engines: [e] }),
+      );
+      return engineCliReadingFromSnapshot(res.snap, e).version;
     },
   };
   /** 排队升级的低频兜底扫描句柄（见下方 setInterval 注释）。 */
@@ -396,6 +405,7 @@ export function registerEngineIpc({
     });
     // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照与设置页目录聚合缓存必须失效，
     // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」或旧版本目录。
+    engineProbeStore.invalidateEngine(engine);
     invalidateCliSnapshots();
     return result;
   });
@@ -404,6 +414,7 @@ export function registerEngineIpc({
       return { ok: false, engine, action: 'rollback' as const, code: 'not-upgradable' as const };
     }
     const result = await runEngineCliRollback(engine, targetVersion, settings.get(), cliUpdateDeps);
+    engineProbeStore.invalidateEngine(engine);
     invalidateCliSnapshots();
     return result;
   });

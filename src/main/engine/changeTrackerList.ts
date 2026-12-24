@@ -9,6 +9,7 @@ import { existsSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import type { SessionChangeEntry, SessionRevertResult } from '@shared/ipc';
+import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated } from './changeTrackerAttribution';
 import * as fallback from './changeTrackerFallback';
@@ -37,6 +38,7 @@ import type {
 import { isHeavyShadowExcludedRel, type ShadowGit, type ShadowOpContext } from './shadowGit';
 
 const DIFFSTAT_SCOPE_MAX_PATHS = 200;
+const DIFFSTAT_SCOPE_MAX_CHARS = 16_000;
 
 export interface ChangeListHost {
   readonly shadow: ShadowGit;
@@ -165,22 +167,34 @@ function worktreeSignature(root: string, paths: readonly string[]): string {
   return parts.join(',');
 }
 
-/** list() 的 diffStat 路径域：只要本会话碰过的文件；超上限退回整树口径。 */
+/** list() 的 diffStat 路径域：只要本会话碰过的文件；超数量(200)或字符预算(16K)退回整树口径。 */
 export function computeDiffScopeFor(
   relOf: (root: string, abs: string) => string,
   root: string,
   paths: Iterable<string>,
 ): string[] | undefined {
   const rels: string[] = [];
-  let over = false;
+  let totalChars = 0;
   for (const abs of paths) {
     const rel = relOf(root, abs);
-    if (!isOutsideRootRel(rel)) rels.push(rel);
-    if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) over = true;
+    if (isOutsideRootRel(rel)) continue;
+    rels.push(rel);
+    totalChars += rel.length + 3;
+    if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS || totalChars > DIFFSTAT_SCOPE_MAX_CHARS) {
+      return undefined;
+    }
   }
   if (rels.length === 0) return [];
-  if (over) return undefined;
-  return rels;
+  try {
+    const chunks = chunkPathspecs(rels, {
+      maxPaths: DIFFSTAT_SCOPE_MAX_PATHS,
+      maxChars: DIFFSTAT_SCOPE_MAX_CHARS,
+    });
+    return chunks.length === 1 ? chunks[0]! : undefined;
+  } catch (err) {
+    if (err instanceof PathspecTooLongError) return undefined;
+    throw err;
+  }
 }
 
 export function hasSessionTurnStats(

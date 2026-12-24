@@ -1270,8 +1270,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     sessionCatalogReady: () => sessionCatalogReadyFromFile(deps.metaFile),
     forward: deps.forward,
     sweepShadow: (liveRoots, opts) => deps.getChanges().sweepShadow(liveRoots, opts),
-    gcShadow: (root, keepSessionIds, opts) =>
-      opts ? deps.getChanges().gcShadow(root, keepSessionIds, opts) : deps.getChanges().gcShadow(root, keepSessionIds),
+    isRepoLocked: (root) => deps.getChanges().isShadowRepoLocked(root),
+    gcShadow: (root, keepSessionIds, opts, control) =>
+      deps.getChanges().gcShadow(root, keepSessionIds, opts, control),
     listShadowRepos: () => deps.getChanges().listShadowRepos(),
     destroyShadowRepo: (name) => deps.getChanges().destroyShadowRepo(name),
     userDataDir: deps.getUserDataDir,

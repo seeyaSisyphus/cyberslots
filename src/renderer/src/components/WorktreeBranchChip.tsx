@@ -8,7 +8,7 @@
  * 样式跟随旁边的 cwd 路径 chip。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { GitBranch, GitMerge } from 'lucide-react';
 
 import type { SessionWorktree } from '@shared/types';
@@ -16,13 +16,12 @@ import { deriveWorktreeMergeRail, hasDirtyWorktreeEntries } from '@shared/worktr
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
-import { BUSY_STATUSES } from './WorktreeMergeBar';
+import { useWorktreeMergePrecheck } from '../hooks/useWorktreeMergePrecheck';
 import { Tip } from './Tip';
 
 export default function WorktreeBranchChip({ sessionId, worktree }: { sessionId: string; worktree: SessionWorktree }): JSX.Element {
   const t = useT();
   const [branch, setBranch] = useState(worktree.branch);
-  const [pending, setPending] = useState<{ ahead: number; dirty: boolean; merging: boolean } | null>(null);
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const dirtyNonce = useChatStore((s) => s.worktreeDirtyNonce);
   useEffect(() => {
@@ -39,44 +38,19 @@ export default function WorktreeBranchChip({ sessionId, worktree }: { sessionId:
     };
   }, [sessionId, worktree.branch]);
 
-  // 待处理探测：token 丢弃切会话后的迟到响应（合流条同款手法）。
-  const toneReq = useRef(0);
-  const pullTone = useCallback((): void => {
-    const token = ++toneReq.current;
-    window.cyberslots
-      .worktreeMergePrecheck(sessionId)
-      .then((r) => {
-        if (toneReq.current !== token) return;
-        if (!r) {
-          setPending(null);
-          return;
-        }
-        const rail = deriveWorktreeMergeRail(r.entries);
-        const merging = rail?.mergeInProgress ?? false;
-        const ahead = rail?.totalAhead ?? 0;
-        const dirty = hasDirtyWorktreeEntries(r.entries);
-        setPending(merging || ahead > 0 || dirty ? { merging, ahead, dirty } : null);
-      })
-      .catch(() => {
-        if (toneReq.current === token) setPending(null);
-      });
-  }, [sessionId]);
-  // 进入/切换会话拉一次；回合收尾（busy → 其它）与程序化提交（nonce 翻转）重拉。
-  useEffect(() => {
-    pullTone();
-  }, [pullTone]);
-  const prevStatus = useRef(status);
-  useEffect(() => {
-    const prev = prevStatus.current;
-    prevStatus.current = status;
-    if (prev && BUSY_STATUSES.has(prev) && !(status && BUSY_STATUSES.has(status))) pullTone();
-  }, [status, pullTone]);
-  const prevNonce = useRef(dirtyNonce);
-  useEffect(() => {
-    const prev = prevNonce.current;
-    prevNonce.current = dirtyNonce;
-    if (prev !== dirtyNonce) pullTone();
-  }, [dirtyNonce, pullTone]);
+  // 待处理探测走共享 precheck 缓存（与 WorktreeMergeBar / Panel 复用同一份响应与在途请求）。
+  const precheckSnapshot = useWorktreeMergePrecheck(sessionId, {
+    enabled: true,
+    status,
+    dirtyNonce,
+    worktree,
+  });
+  const precheck = precheckSnapshot.hasError ? null : precheckSnapshot.data;
+  const rail = deriveWorktreeMergeRail(precheck?.entries);
+  const merging = rail?.mergeInProgress ?? false;
+  const ahead = rail?.totalAhead ?? 0;
+  const dirty = hasDirtyWorktreeEntries(precheck?.entries);
+  const pending = merging || ahead > 0 || dirty ? { merging, ahead, dirty } : null;
 
   const tone: 'conflict' | 'pending' | null = pending?.merging ? 'conflict' : pending ? 'pending' : null;
   return (

@@ -7,9 +7,17 @@ import {
   formatWorktreeResiduesBlock,
   type WorktreeCleanupResidue,
 } from '@shared/worktreeIsolate';
+import { createAsyncSemaphore } from '../util/concurrency';
+import { chunkPathspecs, parsePorcelainV1Z } from '../util/gitPathspec';
 import { listSharedDepLinks } from './sharedDeps';
 
+export { chunkPathspecs };
+
 const execFileAsync = promisify(execFile);
+
+/** 只读 git 子进程并发上限：抑制多根/预检/变更态并发扫描打爆 Windows NTFS 与事件循环 I/O，同时保留足够并行度覆盖多仓读盘。 */
+const GIT_READ_CONCURRENCY = 6;
+const gitReadSemaphore = createAsyncSemaphore(GIT_READ_CONCURRENCY);
 
 /** 删除预检脏文件清单截断（porcelain 可能上千行，确认框只需样本）。 */
 export const DIRTY_LIST_CAP = 50;
@@ -90,25 +98,29 @@ export async function gitExact(cwd: string, args: string[], timeoutMs = 15000): 
 
 /** 只读 git：GIT_OPTIONAL_LOCKS=0 —— 不与 AI 自己并发的 commit 抢
  *  .git/index.lock（status/diff 默认会刷新 index 可选锁）。 */
-export async function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    timeout: timeoutMs,
-    windowsHide: true,
-    env: gitEnv({ GIT_OPTIONAL_LOCKS: '0' }),
+export function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
+  return gitReadSemaphore.run(async () => {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      env: gitEnv({ GIT_OPTIONAL_LOCKS: '0' }),
+    });
+    return stdout.trim();
   });
-  return stdout.trim();
 }
 
 /** 只读 git 且保留原样输出：-z 记录可能以前导空格开头（porcelain 的 ` M`）或以
  *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。 */
-export async function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    timeout: timeoutMs,
-    windowsHide: true,
-    maxBuffer: 256 * 1024 * 1024,
-    env: gitEnv({ GIT_OPTIONAL_LOCKS: '0', ...extraEnv }),
+export function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
+  return gitReadSemaphore.run(async () => {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 256 * 1024 * 1024,
+      env: gitEnv({ GIT_OPTIONAL_LOCKS: '0', ...extraEnv }),
+    });
+    return stdout;
   });
-  return stdout;
 }
 
 /** 路径一律按字面量处理（GIT_LITERAL_PATHSPECS=1）：隔离区服务于任意用户仓库，
@@ -135,19 +147,22 @@ export async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, ext
   }
 }
 
-/** 只读且固定英文 locale 的原始 git 调用（非零退出不抛）：保证 NOT_GIT_REPO_RE / BAD_OBJECT_RE 在中文 OS 下稳定匹配。 */
+/** 只读且固定英文 locale 的原始 git 调用（非零退出不抛）：保证 NOT_GIT_REPO_RE / BAD_OBJECT_RE 在中文 OS 下稳定匹配。
+ *  仅在叶子只读入口持信号量，gitRaw 写路径绝不受只读并发闸阻塞且不发生双层获取。 */
 export function gitReadRaw(
   cwd: string,
   args: string[],
   timeoutMs = 8000,
   extraEnv: Record<string, string> = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  return gitRaw(cwd, args, timeoutMs, {
-    GIT_OPTIONAL_LOCKS: '0',
-    LC_ALL: 'C',
-    LANGUAGE: 'C',
-    ...extraEnv,
-  });
+  return gitReadSemaphore.run(() =>
+    gitRaw(cwd, args, timeoutMs, {
+      GIT_OPTIONAL_LOCKS: '0',
+      LC_ALL: 'C',
+      LANGUAGE: 'C',
+      ...extraEnv,
+    }),
+  );
 }
 
 export type HeadProbeResult = { kind: 'sha'; sha: string } | { kind: 'unborn' } | { kind: 'error' };
@@ -193,16 +208,68 @@ export function porcelainFiles(out: string): string[] {
 }
 
 /** 从 porcelain 原始输出剔除共享依赖软链条目（只剔 `??` 未跟踪形 —— 已跟踪
- *  路径的改动照常算脏）。软链是 git 视角的非目录条目，仓库 `node_modules/`
- *  目录型 ignore 覆盖不到；兼容 Windows junction 被 git 报成目录形（尾部斜杠）与 CRLF。 */
+ *  路径的改动照常算脏）。优先按 `-z`（含 NUL）解析以避免非 ASCII/空格/引号路径被 C 转义，
+ *  兼容无 NUL 的 CRLF 行式输出。兼容 Windows junction 被 git 报成目录形（尾部斜杠）。 */
+function decodeGitQuotedPath(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const inner = raw.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1]!;
+      if (next >= '0' && next <= '7' && i + 3 < inner.length) {
+        const oct = inner.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/.test(oct)) {
+          const val = parseInt(oct, 8);
+          if (val <= 0xff) {
+            bytes.push(val);
+            i += 3;
+            continue;
+          }
+        }
+      }
+      const esc =
+        next === 'n' ? 0x0a :
+        next === 'r' ? 0x0d :
+        next === 't' ? 0x09 :
+        next === 'b' ? 0x08 :
+        next === 'f' ? 0x0c :
+        next === 'v' ? 0x0b :
+        next === 'a' ? 0x07 :
+        next.charCodeAt(0);
+      bytes.push(esc);
+      i += 1;
+      continue;
+    }
+    const cp = inner.codePointAt(i)!;
+    const charStr = String.fromCodePoint(cp);
+    for (const b of Buffer.from(charStr, 'utf8')) bytes.push(b);
+    if (cp > 0xffff) i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 export function filterDepLinks(raw: string, links: string[]): string[] {
-  if (!raw || links.length === 0) return porcelainFiles(raw);
-  const linkSet = new Set(links);
+  if (!raw) return [];
+  const linkSet = new Set(links.map((l) => (l.endsWith('/') ? l.slice(0, -1) : l)));
+  if (raw.includes('\0')) {
+    const kept: string[] = [];
+    for (const rec of parsePorcelainV1Z(raw)) {
+      if (rec.xy === '??' && linkSet.size > 0) {
+        const p = rec.path.endsWith('/') ? rec.path.slice(0, -1) : rec.path;
+        if (linkSet.has(p)) continue;
+      }
+      kept.push(rec.path);
+    }
+    return kept;
+  }
+  if (links.length === 0) return porcelainFiles(raw);
   const kept = raw
     .split(/\r?\n/)
     .filter((line) => {
       if (!line.startsWith('??')) return true;
-      const p = line.slice(3).replace(/^"|"$/g, '');
+      const p = decodeGitQuotedPath(line.slice(3));
       return !linkSet.has(p.endsWith('/') ? p.slice(0, -1) : p);
     })
     .join('\n');
@@ -213,9 +280,8 @@ export function filterDepLinks(raw: string, links: string[]): string[] {
  *  --no-renames 下每条记录恰好 `XY path`，rename 展开为独立 A/D 条）。 */
 export function porcelainStatus(out: string): Map<string, string> {
   const map = new Map<string, string>();
-  for (const rec of out.split('\0')) {
-    if (rec.length < 4) continue;
-    map.set(rec.slice(3), rec.slice(0, 2));
+  for (const rec of parsePorcelainV1Z(out)) {
+    map.set(rec.path, rec.xy);
   }
   return map;
 }
@@ -293,7 +359,7 @@ export async function listCheckouts(cwd: string): Promise<{ path: string; branch
  *  甚至被 quickCommit 的 add -A 收进任务分支（软链随合流写进基线的灾难口子）。 */
 export async function dirtyFilesFor(checkoutPath: string): Promise<string[]> {
   return filterDepLinks(
-    await gitReadExact(checkoutPath, ['status', '--porcelain'], 30000),
+    await gitReadExact(checkoutPath, ['status', '--porcelain', '-z', '--no-renames'], 30000),
     await listSharedDepLinks(checkoutPath),
   );
 }

@@ -12,7 +12,7 @@ import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 
 import { rlog } from '../log/logger';
 import { applyEnvelope, applyEnvelopeBatch, useChatStore } from './chatStore';
-import { hasPromptDispatchTrackForTest, sessionTurnBusy } from './chatStoreHelpers';
+import { hasPromptDispatchTrackForTest, mutateUi, mutateUiBatch, sessionTurnBusy, touchActivity } from './chatStoreHelpers';
 import { cleanupSessionRuntime, resetQueueDispatchForTest } from './chatStoreRuntime';
 import { buildStorePatchForRemovedSessions } from './sessionMemoryLifecycle';
 import type { ChatSetFn } from './chatStoreTypes';
@@ -1512,5 +1512,79 @@ describe('desktopEventProjector batch coalescing & sequence continuity', () => {
     rejectPrompt(new Error('UNTRUSTED_WORKSPACE'));
     await sendUntrusted;
     expect(useChatStore.getState().dispatchAcked?.[SID]).toBeUndefined();
+  });
+
+  it('touchActivity quantizes lastActivityAt to whole seconds so mutateUi and mutateUiBatch short-circuit same-second no-ops', () => {
+    const base = {
+      hydrated: true,
+      messages: [],
+      models: { current: 'm0', available: ['m0'] },
+      modes: { current: 'default' as const, available: ['default' as const], planMode: false },
+      commands: [],
+      lastActivityAt: 0,
+    };
+    const first = touchActivity(base, 1_234);
+    expect(first).not.toBe(base);
+    expect(first.lastActivityAt).toBe(1_234);
+
+    // Same second returns exact same object reference.
+    expect(touchActivity(first, 1_999)).toBe(first);
+    // Next second returns a new object with updated timestamp.
+    const nextSec = touchActivity(first, 2_000);
+    expect(nextSec).not.toBe(first);
+    expect(nextSec.lastActivityAt).toBe(2_000);
+    // Sentinel 0 still updates even inside second 0.
+    const fromZero = touchActivity(base, 500);
+    expect(fromZero.lastActivityAt).toBe(500);
+    expect(touchActivity(fromZero, 999)).toBe(fromZero);
+
+    // mutateUi short-circuits when fn returns the exact same state reference.
+    let state = { ui: { [SID]: first } };
+    let notifications = 0;
+    const fakeSet: ChatSetFn = (partial) => {
+      const next = typeof partial === 'function' ? partial(state as never) : partial;
+      if (next !== state) {
+        notifications += 1;
+        state = { ...state, ...next } as typeof state;
+      }
+    };
+    mutateUi(fakeSet, SID, (ui) => touchActivity(ui, 1_500));
+    expect(notifications).toBe(0);
+    expect(state.ui[SID]).toBe(first);
+
+    mutateUi(fakeSet, SID, (ui) => touchActivity(ui, 2_500));
+    expect(notifications).toBe(1);
+    expect(state.ui[SID].lastActivityAt).toBe(2_500);
+
+    // mutateUiBatch skips same-second no-op envelopes without broadcasting.
+    mutateUiBatch(fakeSet, new Map([[SID, (ui) => touchActivity(ui, 2_999)]]));
+    expect(notifications).toBe(1);
+    mutateUiBatch(fakeSet, new Map([[SID, (ui) => touchActivity(ui, 3_000)]]));
+    expect(notifications).toBe(2);
+    expect(state.ui[SID].lastActivityAt).toBe(3_000);
+
+    // End-to-end resync envelope in the same second triggers zero store updates.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_100);
+      useChatStore.setState({ sessions: [baseSession()], ui: { [SID]: { ...base, lastActivityAt: 10_050 } } } as never);
+      let storeNotifications = 0;
+      const unsub = useChatStore.subscribe(() => {
+        storeNotifications += 1;
+      });
+      try {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 10_100,
+          resync: true,
+          event: { type: 'text.delta', turnId: 1, text: 'x', messageId: 'm1' },
+        });
+        expect(storeNotifications).toBe(0);
+      } finally {
+        unsub();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

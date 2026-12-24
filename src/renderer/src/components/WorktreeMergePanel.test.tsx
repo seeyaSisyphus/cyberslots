@@ -26,6 +26,11 @@ import type {
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useToastStore } from '../store/toastStore';
+import {
+  refreshWorktreeMergePrecheck,
+  resetWorktreeMergePrecheckCacheForTest,
+  worktreeMergePrecheckQuery,
+} from '../hooks/useWorktreeMergePrecheck';
 import WorktreeMergePanel from './WorktreeMergePanel';
 
 const roots: Root[] = [];
@@ -119,6 +124,7 @@ const mockSend = vi.fn(async (_sessionId: string, _text: string) => {});
 
 beforeEach(() => {
   mockPrecheck.mockReset();
+  resetWorktreeMergePrecheckCacheForTest();
   mockApply.mockReset();
   mockAbort.mockReset();
   mockFinalize.mockReset();
@@ -130,6 +136,7 @@ beforeEach(() => {
     activeSessionId: 's-wt',
     worktreeMergeSessionId: 's-wt',
     worktreeMergeActionError: {},
+    worktreeDirtyNonce: 0,
     sendPromptTo: mockSend,
   });
   window.cyberslots = {
@@ -500,5 +507,118 @@ describe('WorktreeMergePanel', () => {
     });
     await mount();
     expect(document.body.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
+
+  it('重开面板立即显示上次共享缓存快照，后台强制刷新完成后无缝更新', async () => {
+    worktreeMergePrecheckQuery.seed('s-wt', precheckOf([entry({ commitsAhead: 4 })]));
+    let resolveFresh!: (v: WorktreeMergePrecheck) => void;
+    mockPrecheck.mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((r) => { resolveFresh = r; }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<WorktreeMergePanel />);
+    });
+
+    expect(document.body.textContent).toContain('4 个提交 → main');
+    expect(findButton(container, '合并回 main').disabled).toBe(true);
+
+    await act(async () => {
+      resolveFresh(precheckOf([entry({ commitsAhead: 7 })]));
+    });
+    expect(document.body.textContent).toContain('7 个提交 → main');
+    expect(findButton(container, '合并回 main').disabled).toBe(false);
+  });
+
+  it('写操作后 invalidate 作废写前在途请求，迟到的脏快照不会覆盖提交后结果', async () => {
+    const mockQuickCommit = vi.fn(async () => ({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
+      ok: true,
+    }));
+    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
+
+    let resolvePreWrite!: (v: WorktreeMergePrecheck) => void;
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
+      .mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((r) => { resolvePreWrite = r; }))
+      .mockResolvedValueOnce(precheckOf([entry({ commitsAhead: 1 })]));
+
+    await mount();
+    // 模拟提交前已发出但未返回的在途预检请求
+    const stalePromise = refreshWorktreeMergePrecheck('s-wt', { force: true });
+
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+    });
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
+    });
+
+    expect(document.body.textContent).toContain('1 个提交 → main');
+
+    await act(async () => {
+      resolvePreWrite(precheckOf([entry({ dirtyFiles: ['stale-prewrite.ts'], commitsAhead: 0 })]));
+      await stalePromise;
+    });
+
+    expect(document.body.textContent).toContain('1 个提交 → main');
+    expect(document.body.textContent).not.toContain('stale-prewrite.ts');
+    expect(worktreeMergePrecheckQuery.peek('s-wt').data?.entries[0]?.commitsAhead).toBe(1);
+  });
+
+  it('重开时强制刷新失败：不再用陈旧缓存驱动 merge/dirty 可操作按钮或派发', async () => {
+    worktreeMergePrecheckQuery.seed('s-wt', precheckOf([entry({ dirtyFiles: ['stale.ts'], commitsAhead: 2 })]));
+    let rejectFresh!: (err: unknown) => void;
+    mockPrecheck.mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((_res, rej) => { rejectFresh = rej; }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<WorktreeMergePanel />);
+    });
+
+    // 刷新在途中：缓存预览可见，但动作按钮保持禁用。
+    expect(findButton(container, '立即提交').disabled).toBe(true);
+    expect(findButton(container, '让 AI 提交').disabled).toBe(true);
+
+    await act(async () => {
+      rejectFresh(new Error('precheck offline'));
+    });
+
+    // 刷新失败后：显示错误与可点重试钮，陈旧 dirty/merge 操作按钮被撤下且不派发。
+    expect(document.body.textContent).toContain('precheck offline');
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('立即提交'))).toBeUndefined();
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('让 AI 提交'))).toBeUndefined();
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('合并回'))).toBeUndefined();
+    expect(findButton(container, '重试').disabled).toBe(false);
+    expect(mockApply).not.toHaveBeenCalled();
+    expect(mockMergeDispatch).not.toHaveBeenCalled();
+  });
+
+  it('已有 controllerData 后二次刷新失败：动作按钮保持禁用，错误条重试仍可点', async () => {
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ commitsAhead: 2 })]))
+      .mockRejectedValueOnce(new Error('refresh failed'));
+
+    await mount();
+    expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(false);
+
+    // 触发 busy → idle 二次刷新并失败
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
+    });
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'idle' })] });
+    });
+
+    expect(document.body.textContent).toContain('refresh failed');
+    expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(true);
+    expect(findButton(document.body as unknown as HTMLDivElement, '重试').disabled).toBe(false);
   });
 });

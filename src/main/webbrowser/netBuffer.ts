@@ -26,6 +26,8 @@ export const GLOBAL_NET_BODY_BUDGET = 24 * 1024 * 1024;
 export const GLOBAL_NET_BODY_TARGET = 16 * 1024 * 1024;
 /** 单条请求体（postData）保留上限：只是展示/排障用，不占正文预算。 */
 export const POST_DATA_MAX = 8192;
+/** 全局正文跨 tab 清理的最小净增长步长（64KiB）。 */
+export const GLOBAL_TRIM_STEP_BYTES = 64 * 1024;
 
 /** 正文被回收的真实原因；与 bodyTruncated（展示兼容标志）分开保存，避免统一误报为 8MiB 预算。 */
 export type NetBodyDropReason = 'tab-budget' | 'old-document' | 'stream-dropped' | 'global-pressure';
@@ -212,4 +214,481 @@ export function dropNetBodiesWhere<T extends NetBudgetEntry>(
     e.bodyDropBudgetBytes = undefined;
   }
   return { bodyBytes: Math.max(0, bytes), droppedCount, reclaimedBytes };
+}
+
+/**
+ * UTF-8 字节边界与 UTF-16 代理对安全的尾段截断并剥离 V8 父串引用。
+ * 二分查找避免对数 MB 载荷反复复制前缀，仅对最终 ≤ maxBytes 尾串做 detach。
+ */
+export function trimUtf8TailSafe(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return detachDisplayText(text);
+  let lo = 0;
+  let hi = Math.min(text.length, maxBytes);
+  let best = '';
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = cutTail(text, mid);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return detachDisplayText(best);
+}
+
+export interface StreamRingPushResult {
+  /** Accepted (possibly truncated) raw frame bytes; 0 if dropped. */
+  bytes: number;
+  /** True if the incoming frame itself exceeded `maxBytes` and was truncated. */
+  itemTruncated: boolean;
+  /** Number of frames evicted or dropped during this push. */
+  evictedFrames: number;
+  /** Total raw bytes evicted during this push (excluding incoming truncation). */
+  evictedBytes: number;
+  /** True if the incoming frame could not be stored and was dropped. */
+  dropped: boolean;
+}
+
+export interface BoundedStreamRingOptions<TRaw = string> {
+  /** Total retained raw byte budget (UTF-8 bytes when using default string sizer). */
+  maxBytes: number;
+  /** Maximum retained frame count (default: Infinity). */
+  maxFrames?: number;
+  /** Custom byte size function; required for non-string items. */
+  byteSize?: (raw: TRaw) => number;
+  /** Custom hard truncation hook when a single incoming item exceeds `maxBytes`.
+   *  When omitted together with `byteSize`, string items default to `trimUtf8TailSafe`. */
+  truncate?: (raw: TRaw, maxBytes: number) => TRaw;
+}
+
+export interface StreamRingMaterializeOptions<TRaw = string> {
+  /** Transform run lazily ONLY on surviving frames inside the requested window. */
+  transform?: (raw: TRaw) => string;
+  /** Frame separator when joining transformed strings. Default: `'\n'`. */
+  separator?: string;
+  /** Append trailing separator when non-empty. Default: `false`. */
+  trailingSeparator?: boolean;
+  /** Max frames to materialize from the chosen anchor. Default: all retained frames. */
+  limit?: number;
+  /** Anchor for `limit`/`offset`: `'head'` (oldest first) or `'tail'` (newest window, still emitted oldest→newest). */
+  from?: 'head' | 'tail';
+  /** Skip this many frames from the anchor before collecting. Default: 0. */
+  offset?: number;
+}
+
+export interface StreamRingWindowResult {
+  text: string;
+  frameCount: number;
+  totalFrames: number;
+  droppedCount: number;
+  truncated: boolean;
+  bytes: number;
+}
+
+const DEFAULT_RING_CAPACITY = 16;
+const RING_SHRINK_MIN_CAPACITY = 256;
+
+function defaultStringByteSize<TRaw>(raw: TRaw): number {
+  if (typeof raw !== 'string') {
+    throw new TypeError('BoundedStreamRing requires byteSize option for non-string items');
+  }
+  return Buffer.byteLength(raw, 'utf8');
+}
+
+function defaultStringTransform<TRaw>(raw: TRaw): string {
+  return typeof raw === 'string' ? raw : String(raw);
+}
+
+/**
+ * 环形流式帧缓冲（head/tail 指针，均摊 O(1) push 与淘汰，延迟物化）。
+ *
+ * 写入阶段只保存原始帧与增量字节账，不执行正则脱敏或整串拼接；
+ * 仅在 `materialize()` / `readWindow()` 时对存活窗口按时间序调用 `transform`。
+ */
+export class BoundedStreamRing<TRaw = string> {
+  public readonly maxBytes: number;
+  public readonly maxFrames: number;
+  private readonly byteSize: (raw: TRaw) => number;
+  private readonly truncate?: (raw: TRaw, maxBytes: number) => TRaw;
+  private readonly initialCapacity: number;
+  private slots: Array<TRaw | undefined>;
+  private slotBytes: number[];
+  private head = 0;
+  private tail = 0;
+  private count = 0;
+  private totalBytes = 0;
+  private _droppedCount = 0;
+  private _truncated = false;
+
+  constructor(options: BoundedStreamRingOptions<TRaw>) {
+    if (!Number.isFinite(options.maxBytes) || options.maxBytes < 0) {
+      throw new RangeError(`BoundedStreamRing maxBytes must be a finite non-negative number, got ${options.maxBytes}`);
+    }
+    const maxFrames = options.maxFrames ?? Number.POSITIVE_INFINITY;
+    if (Number.isNaN(maxFrames) || maxFrames < 0 || (Number.isFinite(maxFrames) && !Number.isInteger(maxFrames))) {
+      throw new RangeError(`BoundedStreamRing maxFrames must be a non-negative integer or Infinity, got ${maxFrames}`);
+    }
+    this.maxBytes = Math.floor(options.maxBytes);
+    this.maxFrames = maxFrames;
+    this.byteSize = options.byteSize ?? defaultStringByteSize;
+    this.truncate =
+      options.truncate ??
+      (options.byteSize === undefined
+        ? (raw: TRaw, limit: number) => (typeof raw === 'string' ? (trimUtf8TailSafe(raw, limit) as TRaw) : raw)
+        : undefined);
+    this.initialCapacity =
+      this.maxFrames === 0
+        ? 1
+        : Number.isFinite(this.maxFrames)
+          ? Math.max(1, Math.min(DEFAULT_RING_CAPACITY, this.maxFrames))
+          : DEFAULT_RING_CAPACITY;
+    this.slots = new Array<TRaw | undefined>(this.initialCapacity);
+    this.slotBytes = new Array<number>(this.initialCapacity).fill(0);
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  get droppedCount(): number {
+    return this._droppedCount;
+  }
+
+  get truncated(): boolean {
+    return this._truncated;
+  }
+
+  push(raw: TRaw): StreamRingPushResult {
+    if (this.maxBytes === 0 || this.maxFrames === 0) {
+      this._droppedCount += 1;
+      this._truncated = true;
+      return { bytes: 0, itemTruncated: false, evictedFrames: 1, evictedBytes: 0, dropped: true };
+    }
+
+    let value = raw;
+    let bytes = Math.max(0, this.byteSize(value));
+    let itemTruncated = false;
+
+    if (bytes > this.maxBytes) {
+      if (!this.truncate) {
+        this._droppedCount += 1;
+        this._truncated = true;
+        return { bytes: 0, itemTruncated: false, evictedFrames: 1, evictedBytes: 0, dropped: true };
+      }
+      value = this.truncate(value, this.maxBytes);
+      bytes = Math.max(0, this.byteSize(value));
+      itemTruncated = true;
+      this._truncated = true;
+      if (bytes > this.maxBytes) {
+        this._droppedCount += 1;
+        return { bytes: 0, itemTruncated: true, evictedFrames: 1, evictedBytes: 0, dropped: true };
+      }
+    }
+
+    let evictedFrames = 0;
+    let evictedBytes = 0;
+    while (this.count > 0 && (this.count >= this.maxFrames || this.totalBytes + bytes > this.maxBytes)) {
+      evictedBytes += this.evictHead();
+      evictedFrames += 1;
+    }
+
+    if (this.count === this.slots.length) this.grow();
+    this.slots[this.tail] = value;
+    this.slotBytes[this.tail] = bytes;
+    this.tail = (this.tail + 1) % this.slots.length;
+    this.count += 1;
+    this.totalBytes += bytes;
+
+    if (
+      this.slots.length > Math.max(RING_SHRINK_MIN_CAPACITY, this.initialCapacity * 2) &&
+      this.count * 4 <= this.slots.length
+    ) {
+      this.resize(Math.max(this.initialCapacity, this.slots.length >> 1));
+    }
+
+    return { bytes, itemTruncated, evictedFrames, evictedBytes, dropped: false };
+  }
+
+  readWindow(opts: StreamRingMaterializeOptions<TRaw> = {}): StreamRingWindowResult {
+    const transform = opts.transform ?? defaultStringTransform;
+    const separator = opts.separator ?? '\n';
+    const trailingSeparator = opts.trailingSeparator ?? false;
+    const from = opts.from ?? 'head';
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const limit = opts.limit !== undefined ? Math.max(0, Math.floor(opts.limit)) : undefined;
+
+    if (this.count === 0 || limit === 0 || offset >= this.count) {
+      return {
+        text: '',
+        frameCount: 0,
+        totalFrames: this.count,
+        droppedCount: this._droppedCount,
+        truncated: this._truncated || this.count > 0,
+        bytes: this.totalBytes,
+      };
+    }
+
+    let start: number;
+    let end: number;
+    if (from === 'tail') {
+      end = Math.max(0, this.count - offset);
+      start = limit === undefined ? 0 : Math.max(0, end - limit);
+    } else {
+      start = Math.min(this.count, offset);
+      end = limit === undefined ? this.count : Math.min(this.count, start + limit);
+    }
+
+    const parts: string[] = [];
+    const cap = this.slots.length;
+    for (let i = start; i < end; i += 1) {
+      parts.push(transform(this.slots[(this.head + i) % cap] as TRaw));
+    }
+    const text =
+      parts.length === 0 ? '' : trailingSeparator ? `${parts.join(separator)}${separator}` : parts.join(separator);
+
+    return {
+      text,
+      frameCount: parts.length,
+      totalFrames: this.count,
+      droppedCount: this._droppedCount,
+      truncated: this._truncated || start > 0 || end < this.count,
+      bytes: this.totalBytes,
+    };
+  }
+
+  materialize(opts?: StreamRingMaterializeOptions<TRaw>): string {
+    return this.readWindow(opts).text;
+  }
+
+  toArray(): TRaw[] {
+    const out = new Array<TRaw>(this.count);
+    const cap = this.slots.length;
+    for (let i = 0; i < this.count; i += 1) {
+      out[i] = this.slots[(this.head + i) % cap] as TRaw;
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.slots = new Array<TRaw | undefined>(this.initialCapacity);
+    this.slotBytes = new Array<number>(this.initialCapacity).fill(0);
+    this.head = 0;
+    this.tail = 0;
+    this.count = 0;
+    this.totalBytes = 0;
+    this._droppedCount = 0;
+    this._truncated = false;
+  }
+
+  private evictHead(): number {
+    const b = this.slotBytes[this.head] ?? 0;
+    this.slots[this.head] = undefined;
+    this.slotBytes[this.head] = 0;
+    this.head = (this.head + 1) % this.slots.length;
+    this.count -= 1;
+    this.totalBytes = Math.max(0, this.totalBytes - b);
+    this._droppedCount += 1;
+    this._truncated = true;
+    return b;
+  }
+
+  private grow(): void {
+    const doubled = this.slots.length * 2;
+    const nextCap = Number.isFinite(this.maxFrames) ? Math.min(this.maxFrames, doubled) : doubled;
+    this.resize(Math.max(this.count + 1, nextCap));
+  }
+
+  private resize(nextCap: number): void {
+    const nextSlots = new Array<TRaw | undefined>(nextCap);
+    const nextBytes = new Array<number>(nextCap).fill(0);
+    const cap = this.slots.length;
+    for (let i = 0; i < this.count; i += 1) {
+      const idx = (this.head + i) % cap;
+      nextSlots[i] = this.slots[idx];
+      nextBytes[i] = this.slotBytes[idx] ?? 0;
+    }
+    this.slots = nextSlots;
+    this.slotBytes = nextBytes;
+    this.head = 0;
+    this.tail = this.count % nextCap;
+  }
+}
+
+export interface NetLogIndexOptions<T> {
+  /** Maximum retained entries; pushing past this evicts the oldest entries. Default: `NET_LOG_CAP`. */
+  maxEntries?: number;
+  /** Stable key extractor (default: `entry.id`). Callers must not mutate an entry's id after push. */
+  getId?: (entry: T) => string;
+}
+
+export interface NetLogPushResult<T> {
+  evicted: T[];
+  replaced: boolean;
+}
+
+/**
+ * 有序有界数组 + `Map<string, T>` 双结构同步索引（O(1) `getById` / 淘汰 / 删除 / 清空）。
+ * 用于替换 `netLog.find(...)` 线性扫描，并从单一封装消除数组与 Map 失步风险。
+ */
+export class NetLogIndex<T extends { id: string } = NetBudgetEntry> {
+  private readonly maxEntries: number;
+  private readonly getId: (entry: T) => string;
+  private readonly byId = new Map<string, T>();
+  private ordered: T[] = [];
+  private head = 0;
+
+  constructor(options: NetLogIndexOptions<T> = {}) {
+    const maxEntries = options.maxEntries ?? NET_LOG_CAP;
+    if (!Number.isInteger(maxEntries) || maxEntries < 0) {
+      throw new RangeError(`NetLogIndex maxEntries must be a non-negative integer, got ${maxEntries}`);
+    }
+    this.maxEntries = maxEntries;
+    this.getId = options.getId ?? ((entry) => entry.id);
+  }
+
+  get size(): number {
+    return this.byId.size;
+  }
+
+  get capacity(): number {
+    return this.maxEntries;
+  }
+
+  getById(id: string): T | undefined {
+    return this.byId.get(id);
+  }
+
+  has(id: string): boolean {
+    return this.byId.has(id);
+  }
+
+  push(entry: T): NetLogPushResult<T> {
+    if (this.maxEntries === 0) {
+      return { evicted: [entry], replaced: false };
+    }
+    const id = this.getId(entry);
+    if (this.byId.has(id)) {
+      this.byId.set(id, entry);
+      for (let i = this.head; i < this.ordered.length; i += 1) {
+        if (this.getId(this.ordered[i]!) === id) {
+          this.ordered[i] = entry;
+          break;
+        }
+      }
+      return { evicted: [], replaced: true };
+    }
+    this.ordered.push(entry);
+    this.byId.set(id, entry);
+    return { evicted: this.evict(this.maxEntries), replaced: false };
+  }
+
+  evict(maxEntries: number = this.maxEntries): T[] {
+    if (Number.isNaN(maxEntries) || maxEntries < 0) {
+      throw new RangeError(`NetLogIndex evict maxEntries must be non-negative, got ${maxEntries}`);
+    }
+    const limit = Number.isFinite(maxEntries) ? Math.floor(maxEntries) : this.ordered.length - this.head;
+    const evicted: T[] = [];
+    while (this.ordered.length - this.head > limit) {
+      const gone = this.ordered[this.head]!;
+      this.ordered[this.head] = undefined as unknown as T;
+      this.head += 1;
+      this.byId.delete(this.getId(gone));
+      evicted.push(gone);
+    }
+    this.maybeCompact();
+    return evicted;
+  }
+
+  delete(id: string): T | undefined {
+    if (!this.byId.has(id)) return undefined;
+    const existing = this.byId.get(id);
+    this.byId.delete(id);
+    if (this.head < this.ordered.length && this.getId(this.ordered[this.head]!) === id) {
+      this.ordered[this.head] = undefined as unknown as T;
+      this.head += 1;
+      this.maybeCompact();
+      return existing;
+    }
+    for (let i = this.head + 1; i < this.ordered.length; i += 1) {
+      if (this.getId(this.ordered[i]!) === id) {
+        this.ordered.splice(i, 1);
+        this.maybeCompact();
+        break;
+      }
+    }
+    return existing;
+  }
+
+  clear(): void {
+    this.byId.clear();
+    this.ordered = [];
+    this.head = 0;
+  }
+
+  toArray(): T[] {
+    return this.ordered.slice(this.head);
+  }
+
+  forEach(fn: (entry: T, index: number) => void): void {
+    let idx = 0;
+    for (let i = this.head; i < this.ordered.length; i += 1) {
+      fn(this.ordered[i]!, idx);
+      idx += 1;
+    }
+  }
+
+  *[Symbol.iterator](): IterableIterator<T> {
+    for (let i = this.head; i < this.ordered.length; i += 1) {
+      yield this.ordered[i]!;
+    }
+  }
+
+  private maybeCompact(): void {
+    if (this.head === 0) return;
+    if (this.head >= this.ordered.length) {
+      this.ordered = [];
+      this.head = 0;
+      return;
+    }
+    if (this.head >= 64 && this.head * 2 >= this.ordered.length) {
+      this.ordered = this.ordered.slice(this.head);
+      this.head = 0;
+    }
+  }
+}
+
+/**
+ * 字节净增长门控：超过高水位线且距上次检查/清理水位净增长达到步长（默认 64KiB）才放行，
+ * 避免活跃正文长期停留在高水位附近时每来一帧就全量扫描所有 tab。
+ */
+export class ByteWatermarkGate {
+  private lastCheckedBytes = 0;
+
+  constructor(
+    public readonly highWatermark: number,
+    public readonly minGrowthBytes: number = GLOBAL_TRIM_STEP_BYTES,
+  ) {}
+
+  shouldRun(currentBytes: number): boolean {
+    if (currentBytes <= this.highWatermark) {
+      if (currentBytes < this.lastCheckedBytes) this.lastCheckedBytes = Math.max(0, currentBytes);
+      return false;
+    }
+    return currentBytes - this.lastCheckedBytes >= this.minGrowthBytes;
+  }
+
+  record(postTrimBytes: number): void {
+    this.lastCheckedBytes = Math.max(0, postTrimBytes);
+  }
+
+  reset(): void {
+    this.lastCheckedBytes = 0;
+  }
 }

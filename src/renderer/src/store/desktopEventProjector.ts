@@ -43,6 +43,7 @@ import {
   clearDispatchAckRecord,
   clearPromptDispatchEpoch,
   clearSessionSwarmDismiss,
+  touchActivity,
 } from './chatStoreHelpers';
 import {
   appendLiveTailNote,
@@ -291,7 +292,7 @@ function processBatchableEnvelopes(
         ? resolveSessionPlanContext(sessionsSnapshot, sessionId, plan.runtimeSteps[0]!.event)
         : undefined;
     updaters.set(sessionId, (ui) => {
-      let next: SessionUiState = { ...ui, lastActivityAt: now };
+      let next: SessionUiState = touchActivity(ui, now);
       if (plan.ops.length > 0) {
         next = {
           ...next,
@@ -993,7 +994,7 @@ function processDesktopEnvelope(
   const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
 
   if (resync) {
-    host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
+    host.mutateUi(set, sessionId, (ui) => touchActivity(ui, Date.now()));
     if (get().ui[sessionId]?.hydrated) {
       triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
     } else {
@@ -1021,7 +1022,7 @@ function processDesktopEnvelope(
   const statusEnteringBusy = isStatusEvent && !wasTurnBusy && host.isBusyStatus(event.status);
   const statusSettlingIdle = isStatusEvent && STATUS_SETTLING_IDLE.has(event.status);
   host.mutateUi(set, sessionId, (ui) => {
-    let next: SessionUiState = { ...ui, lastActivityAt: now };
+    let next: SessionUiState = touchActivity(ui, now);
     if (ops?.length) {
       next = {
         ...next,

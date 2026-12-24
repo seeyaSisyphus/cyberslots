@@ -20,7 +20,16 @@ import { Check, GitBranch, GitMerge, Info, TriangleAlert, X } from 'lucide-react
 import type { WorktreeMergePrecheckEntry } from '@shared/ipc';
 import { baseName } from '@shared/format';
 import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
-import { useWorktreeMergeController, worktreeEntryKey } from '@shared-ui/hooks/useWorktreeMergeController';
+import {
+  deriveWorktreeMergeState,
+  useWorktreeMergeController,
+  worktreeEntryKey,
+} from '@shared-ui/hooks/useWorktreeMergeController';
+import {
+  invalidateWorktreeMergePrecheck,
+  refreshWorktreeMergePrecheck,
+  useWorktreeMergePrecheck,
+} from '../hooks/useWorktreeMergePrecheck';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -180,9 +189,12 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   // 末引用才允许 cleanup（主进程同口径硬卡口）。
   const lastRef = !!(wt && sessionId && isLastWorktreeRef(sessions, sessionId, wt));
   const status = meta?.status;
+  // 只读订阅共享缓存：面板重开立即呈现上次快照（controller 仍发起强制刷新）。
+  const cachedPrecheck = useWorktreeMergePrecheck(sessionId, { enabled: false });
 
   const {
-    data,
+    data: controllerData,
+    lastRef: controllerLastRef,
     checking,
     busy,
     error,
@@ -195,15 +207,15 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     commitTitle,
     setCommitTitle,
     commitOutcome,
-    actionDisabled,
+    actionDisabled: controllerActionDisabled,
     sessionBusy,
-    entries,
-    mergeBases: bases,
-    dirtyEntries,
-    conflictPreview,
-    totalAhead,
-    effectiveCleanup,
-    view,
+    entries: controllerEntries,
+    mergeBases: controllerBases,
+    dirtyEntries: controllerDirtyEntries,
+    conflictPreview: controllerConflictPreview,
+    totalAhead: controllerTotalAhead,
+    effectiveCleanup: controllerEffectiveCleanup,
+    view: controllerView,
     refresh,
     retry,
     doFinalize,
@@ -222,7 +234,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     isCurrentSession: (sid) => useChatStore.getState().worktreeMergeSessionId === sid,
     closeOnDispatch: true,
     fetchPrecheck: async (sid) => ({
-      precheck: await window.cyberslots.worktreeMergePrecheck(sid),
+      precheck: await refreshWorktreeMergePrecheck(sid, { force: true }),
     }),
     applyMerge: (sid) => window.cyberslots.worktreeMergeApply(sid),
     finalizeMerge: (sid, cl) =>
@@ -241,9 +253,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     },
     setActionError: (sid, msg) => useChatStore.getState().setWorktreeMergeActionError(sid, msg),
     clearActionError: (sid) => useChatStore.getState().clearWorktreeMergeActionError(sid),
-    onPrecheckError: (sid, err) => {
-      rlog.error('chat', 'worktreeMergePrecheck ipc failed', { sessionId: sid }, err);
-    },
+    // precheck 失败日志已由 worktreeMergePrecheckQuery.onError 统一记录，避免重复落盘。
     onActionError: (action, sid, err) => {
       const tag =
         action === 'apply'
@@ -267,16 +277,42 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         useChatStore.getState().closeWorktreeMerge();
       }, 600);
     },
-    onAfterMutate: () => {
+    onAfterMutate: (sid) => {
+      // 写操作后先作废共享缓存并淘汰写前在途请求，防止 Bar / Chip / Panel 读到旧快照。
+      invalidateWorktreeMergePrecheck(sid);
       void useChatStore.getState().refreshWorktreePending();
       useChatStore.getState().bumpWorktreeDirty();
-      if (sessionId) useChatStore.getState().refreshSessionChanges(sessionId);
+      useChatStore.getState().refreshSessionChanges(sid);
     },
   });
+  const precheckErrorMsg = error ?? (cachedPrecheck.hasError ? errMsg(cachedPrecheck.error) : null);
+  const precheckError = precheckErrorMsg !== null;
+  const retryDisabled = checking || !!busy;
+  const actionDisabled = controllerActionDisabled || !controllerData || precheckError;
+  const data =
+    controllerData ?? (cachedPrecheck.hasData && !precheckError ? (cachedPrecheck.data ?? null) : null);
+  const derived =
+    data === controllerData
+      ? null
+      : deriveWorktreeMergeState({
+          data,
+          result,
+          busy,
+          cleanup,
+          lastRef: controllerLastRef,
+          chatTitle: meta?.title,
+        });
+  const entries = derived ? derived.entries : controllerEntries;
+  const bases = derived ? derived.mergeBases : controllerBases;
+  const dirtyEntries = derived ? derived.dirtyEntries : controllerDirtyEntries;
+  const conflictPreview = derived ? derived.conflictPreview : controllerConflictPreview;
+  const totalAhead = derived ? derived.totalAhead : controllerTotalAhead;
+  const effectiveCleanup = derived ? derived.effectiveCleanup : controllerEffectiveCleanup;
+  const view = derived ? derived.view : controllerView;
   confirmAbortRef.current = confirmAbort;
 
   const doAiCommit = (): void => {
-    if (!sessionId || !data || dirtyEntries.length === 0) return;
+    if (!sessionId || actionDisabled || !controllerData || dirtyEntries.length === 0) return;
     const title = dirtyEntries.length === 1 ? commitTitle : undefined;
     void doDispatch('commit', title).then((dispatchErr) => {
       if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
@@ -370,7 +406,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         );
         return (
           <>
-            <button onClick={retry} disabled={actionDisabled} className={ghostBtn}>
+            <button onClick={retry} disabled={retryDisabled} className={ghostBtn}>
               {checking && <BrandSpinner size={13} color="var(--accent)" />}
               {t('worktreeMergeRefresh')}
             </button>
@@ -399,7 +435,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         return (
           <>
             <button onClick={close} disabled={!!busy} className={ghostBtn}>{t('worktreeMergeClose')}</button>
-            <button data-autofocus onClick={retry} disabled={actionDisabled} className={ghostBtn}>
+            <button data-autofocus onClick={retry} disabled={retryDisabled} className={ghostBtn}>
               {checking && <BrandSpinner size={13} color="var(--accent)" />}
               {t('worktreeMergeRetry')}
             </button>
@@ -481,10 +517,10 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         })()}
 
         {/* 预检拉取失败（轻量）：行内 error 文本 + 重试；动作失败走上方常驻卡 */}
-        {error && (
+        {precheckErrorMsg && (
           <div className="mb-3 flex items-baseline gap-2 rounded-lg bg-err/10 px-3 py-2">
-            <span className="min-w-0 flex-1 break-all text-ui leading-[20px] text-err">{error}</span>
-            <button onClick={retry} className="shrink-0 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-err transition hover:bg-err/10">
+            <span className="min-w-0 flex-1 break-all text-ui leading-[20px] text-err">{precheckErrorMsg}</span>
+            <button onClick={retry} disabled={retryDisabled} className="shrink-0 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-err transition hover:bg-err/10">
               {t('worktreeMergeRetry')}
             </button>
           </div>

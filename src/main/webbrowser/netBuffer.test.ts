@@ -13,8 +13,9 @@ import { buildSync } from 'esbuild';
 import { describe, expect, it } from 'vitest';
 
 import {
-  appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, dropNetBodiesWhere,
-  POST_DATA_MAX, redactAndCapText, trimNetBuffer,
+  appendBodyLine, applyPostData, applyResponseBody, BoundedStreamRing, ByteWatermarkGate,
+  clearResponseBody, dropNetBodiesWhere, GLOBAL_TRIM_STEP_BYTES, NetLogIndex,
+  POST_DATA_MAX, redactAndCapText, trimNetBuffer, trimUtf8TailSafe,
   type NetBudgetEntry,
 } from './netBuffer';
 
@@ -292,5 +293,324 @@ describe('父串剥离与按条件释放正文', () => {
     expect(stats.n).toBe(120);
     expect(stats.loMb).toBeLessThan(20);
     expect(stats.heapMb).toBeLessThan(45);
+  });
+});
+
+describe('trimUtf8TailSafe', () => {
+  it('按 UTF-8 字节截断且不劈开多字节中文与代理对 emoji', () => {
+    expect(trimUtf8TailSafe('中文a', 3)).toBe('a');
+    expect(trimUtf8TailSafe('中文中文', 10)).toBe('文中文');
+    expect(trimUtf8TailSafe('a😀', 3)).toBe('');
+    expect(trimUtf8TailSafe('a😀', 4)).toBe('😀');
+    expect(trimUtf8TailSafe('hello', 0)).toBe('');
+    expect(trimUtf8TailSafe('', 16)).toBe('');
+  });
+});
+
+describe('BoundedStreamRing · 环形缓冲与延迟物化', () => {
+  it('push 与淘汰保持 FIFO 顺序、增量字节账精确、不触发 Array.shift', () => {
+    const ring = new BoundedStreamRing<string>({ maxBytes: 10, maxFrames: 3 });
+    expect(ring.push('abc')).toEqual({ bytes: 3, itemTruncated: false, evictedFrames: 0, evictedBytes: 0, dropped: false });
+    expect(ring.push('defg')).toEqual({ bytes: 4, itemTruncated: false, evictedFrames: 0, evictedBytes: 0, dropped: false });
+    expect(ring.push('hi')).toEqual({ bytes: 2, itemTruncated: false, evictedFrames: 0, evictedBytes: 0, dropped: false });
+    expect(ring.length).toBe(3);
+    expect(ring.bytes).toBe(9);
+    expect(ring.droppedCount).toBe(0);
+    expect(ring.truncated).toBe(false);
+
+    // maxFrames=3 满 -> 淘汰 'abc'（3B），再装 'j'（1B） => ['defg', 'hi', 'j'] (7B)
+    expect(ring.push('j')).toEqual({ bytes: 1, itemTruncated: false, evictedFrames: 1, evictedBytes: 3, dropped: false });
+    expect(ring.toArray()).toEqual(['defg', 'hi', 'j']);
+    expect(ring.bytes).toBe(7);
+    expect(ring.droppedCount).toBe(1);
+    expect(ring.truncated).toBe(true);
+
+    // maxBytes=10 超出（7+6=13 > 10）-> 仅淘汰 'defg'(4B)，剩 ['hi', 'j', '123456'](9B)
+    const r = ring.push('123456');
+    expect(r).toEqual({ bytes: 6, itemTruncated: false, evictedFrames: 1, evictedBytes: 4, dropped: false });
+    expect(ring.toArray()).toEqual(['hi', 'j', '123456']);
+    expect(ring.bytes).toBe(9);
+    expect(ring.droppedCount).toBe(2);
+
+    // 再推 8B（9+8=17 > 10）-> 淘汰 'hi'(2B)、'j'(1B)、'123456'(6B)，剩 ['12345678'](8B)
+    const r2 = ring.push('12345678');
+    expect(r2).toEqual({ bytes: 8, itemTruncated: false, evictedFrames: 3, evictedBytes: 9, dropped: false });
+    expect(ring.toArray()).toEqual(['12345678']);
+    expect(ring.bytes).toBe(8);
+    expect(ring.droppedCount).toBe(5);
+  });
+
+  it('单帧超 maxBytes 执行硬截断（UTF-8 代理对安全）且维持 bytes <= maxBytes', () => {
+    const ring = new BoundedStreamRing<string>({ maxBytes: 10 });
+    const r = ring.push('中文中文中文'); // 18B -> 截尾得 '文中文'(9B)
+    expect(r.itemTruncated).toBe(true);
+    expect(r.dropped).toBe(false);
+    expect(r.bytes).toBe(9);
+    expect(ring.bytes).toBe(9);
+    expect(ring.bytes).toBeLessThanOrEqual(10);
+    expect(ring.materialize()).toBe('文中文');
+    expect(ring.truncated).toBe(true);
+  });
+
+  it('延迟物化：transform 仅在 materialize/readWindow 时对存活窗口帧执行', () => {
+    const seen: string[] = [];
+    const ring = new BoundedStreamRing<string>({ maxBytes: 100, maxFrames: 3 });
+    ring.push('secret-1');
+    ring.push('secret-2');
+    ring.push('ok-3');
+    ring.push('ok-4');
+    // 尚未物化：transform 完全未执行
+    expect(seen).toEqual([]);
+
+    const win = ring.readWindow({
+      from: 'tail',
+      limit: 2,
+      transform: (raw) => {
+        seen.push(raw);
+        return raw.toUpperCase();
+      },
+    });
+    // 只转换了窗口内最后 2 帧（按时间正序），secret-1（已淘汰）与 secret-2（窗口外）都没碰
+    expect(seen).toEqual(['ok-3', 'ok-4']);
+    expect(win).toEqual({
+      text: 'OK-3\nOK-4',
+      frameCount: 2,
+      totalFrames: 3,
+      droppedCount: 1,
+      truncated: true,
+      bytes: Buffer.byteLength('secret-2ok-3ok-4', 'utf8'),
+    });
+
+    const full = ring.materialize({ trailingSeparator: true, separator: '|' });
+    expect(full).toBe('secret-2|ok-3|ok-4|');
+  });
+
+  it('自定义对象帧（byteSize + truncate）与超限无 truncate 安全丢弃', () => {
+    const truncRing = new BoundedStreamRing<{ payload: string }>({
+      maxBytes: 5,
+      byteSize: (x) => Buffer.byteLength(x.payload, 'utf8'),
+      truncate: (x, limit) => ({ payload: trimUtf8TailSafe(x.payload, limit) }),
+    });
+    expect(truncRing.push({ payload: '12345678' })).toMatchObject({ bytes: 5, itemTruncated: true, dropped: false });
+    expect(truncRing.materialize({ transform: (x) => x.payload })).toBe('45678');
+
+    const dropRing = new BoundedStreamRing<{ payload: string }>({
+      maxBytes: 4,
+      byteSize: (x) => x.payload.length,
+    });
+    expect(dropRing.push({ payload: '12345' })).toEqual({
+      bytes: 0,
+      itemTruncated: false,
+      evictedFrames: 1,
+      evictedBytes: 0,
+      dropped: true,
+    });
+    expect(dropRing.length).toBe(0);
+    expect(dropRing.droppedCount).toBe(1);
+    expect(dropRing.truncated).toBe(true);
+  });
+
+  it('高频扩容/回绕/clear 保持字节账与顺序完全一致', () => {
+    const ring = new BoundedStreamRing<string>({ maxBytes: 1024 * 1024, maxFrames: 100 });
+    for (let i = 0; i < 5_000; i += 1) ring.push(`f${i}`);
+    expect(ring.length).toBe(100);
+    expect(ring.droppedCount).toBe(4_900);
+    const items = ring.toArray();
+    expect(items[0]).toBe('f4900');
+    expect(items[99]).toBe('f4999');
+    expect(ring.bytes).toBe(items.reduce((sum, s) => sum + Buffer.byteLength(s, 'utf8'), 0));
+
+    ring.clear();
+    expect(ring.length).toBe(0);
+    expect(ring.bytes).toBe(0);
+    expect(ring.droppedCount).toBe(0);
+    expect(ring.truncated).toBe(false);
+    expect(ring.toArray()).toEqual([]);
+  });
+
+  it('maxBytes=0 或 maxFrames=0 时安全丢弃；负数抛出 RangeError', () => {
+    const zero = new BoundedStreamRing<string>({ maxBytes: 0 });
+    expect(zero.push('x').dropped).toBe(true);
+    expect(zero.length).toBe(0);
+    const zeroFrames = new BoundedStreamRing<string>({ maxBytes: 100, maxFrames: 0 });
+    expect(zeroFrames.push('x').dropped).toBe(true);
+    expect(() => new BoundedStreamRing<string>({ maxBytes: -1 })).toThrow(RangeError);
+    expect(() => new BoundedStreamRing<string>({ maxBytes: 10, maxFrames: -1 })).toThrow(RangeError);
+  });
+
+  it('扩容超过 256 槽位后大量淘汰会触发缩容，且顺序/字节账与后续回绕保持一致', () => {
+    const ring = new BoundedStreamRing<string>({ maxBytes: 1024 });
+    for (let i = 0; i < 400; i += 1) ring.push('a');
+    const slotLen = () => (ring as unknown as { slots: unknown[] }).slots.length;
+    expect(slotLen()).toBe(512);
+    expect(ring.length).toBe(400);
+    expect(ring.bytes).toBe(400);
+
+    // 推入 1000B 大帧：仅需淘汰 376 帧（留 24 帧 'a' + big = 25 帧 / 1024B）；
+    // 512 > 256 且 25*4=100 <= 512 -> 缩容至 256，顺序与字节账保持精确
+    const big = 'Z'.repeat(1000);
+    expect(ring.push(big)).toEqual({
+      bytes: 1000,
+      itemTruncated: false,
+      evictedFrames: 376,
+      evictedBytes: 376,
+      dropped: false,
+    });
+    expect(slotLen()).toBe(256);
+    expect(ring.length).toBe(25);
+    expect(ring.bytes).toBe(1024);
+    expect(ring.toArray()).toEqual([...Array(24).fill('a'), big]);
+
+    // 缩容后继续写入 6B（需淘汰 6 帧 'a'），再推 1020B 触发清光旧帧
+    expect(ring.push('tail-1')).toMatchObject({ evictedFrames: 6, evictedBytes: 6, bytes: 6 });
+    expect(ring.length).toBe(20);
+    expect(ring.bytes).toBe(1024);
+    expect(ring.push('W'.repeat(1020))).toMatchObject({ evictedFrames: 20, evictedBytes: 1024, bytes: 1020 });
+    expect(ring.toArray()).toEqual(['W'.repeat(1020)]);
+    expect(ring.bytes).toBe(1020);
+    expect(ring.droppedCount).toBe(402);
+  });
+
+  it('readWindow 支持 from: head 搭配 offset 与 limit，且仅转换命中窗口帧', () => {
+    const ring = new BoundedStreamRing<string>({ maxBytes: 200 });
+    for (let i = 0; i < 5; i += 1) ring.push(`f${i}`);
+    const seen: string[] = [];
+    const win = ring.readWindow({
+      from: 'head',
+      offset: 1,
+      limit: 2,
+      transform: (raw) => {
+        seen.push(raw);
+        return raw.toUpperCase();
+      },
+    });
+    expect(seen).toEqual(['f1', 'f2']);
+    expect(win).toEqual({
+      text: 'F1\nF2',
+      frameCount: 2,
+      totalFrames: 5,
+      droppedCount: 0,
+      truncated: true,
+      bytes: 10,
+    });
+
+    // 边界：offset 越界 / limit=0 返回空文本且 truncated=true（环非空），transform 零调用
+    const seenEdge: string[] = [];
+    expect(
+      ring.readWindow({ from: 'head', offset: 5, limit: 2, transform: (r) => (seenEdge.push(r), r) }),
+    ).toEqual({
+      text: '',
+      frameCount: 0,
+      totalFrames: 5,
+      droppedCount: 0,
+      truncated: true,
+      bytes: 10,
+    });
+    expect(
+      ring.readWindow({ from: 'head', offset: 0, limit: 0, transform: (r) => (seenEdge.push(r), r) }),
+    ).toEqual({
+      text: '',
+      frameCount: 0,
+      totalFrames: 5,
+      droppedCount: 0,
+      truncated: true,
+      bytes: 10,
+    });
+    expect(seenEdge).toEqual([]);
+  });
+});
+
+describe('NetLogIndex · 数组与 Map 严格同步 O(1) 索引', () => {
+  it('push/replace/evict/delete/clear 全程保持 ordered 与 Map 严格一致', () => {
+    const index = new NetLogIndex<{ id: string; tag: string }>({ maxEntries: 3 });
+    expect(index.push({ id: 'a', tag: '1' })).toEqual({ evicted: [], replaced: false });
+    expect(index.push({ id: 'b', tag: '2' })).toEqual({ evicted: [], replaced: false });
+    expect(index.push({ id: 'c', tag: '3' })).toEqual({ evicted: [], replaced: false });
+    expect(index.getById('b')?.tag).toBe('2');
+
+    // 同 id 覆盖：原地替换、不增长、不淘汰
+    expect(index.push({ id: 'b', tag: '2-new' })).toEqual({ evicted: [], replaced: true });
+    expect(index.size).toBe(3);
+    expect(index.getById('b')?.tag).toBe('2-new');
+    expect(index.toArray().map((x) => `${x.id}:${x.tag}`)).toEqual(['a:1', 'b:2-new', 'c:3']);
+
+    // 超上限淘汰最旧 'a'
+    const pushed = index.push({ id: 'd', tag: '4' });
+    expect(pushed.evicted.map((x) => x.id)).toEqual(['a']);
+    expect(index.has('a')).toBe(false);
+    expect(index.getById('a')).toBeUndefined();
+    expect(index.toArray().map((x) => x.id)).toEqual(['b', 'c', 'd']);
+
+    // 删除中间项与头项
+    expect(index.delete('c')?.tag).toBe('3');
+    expect(index.delete('missing')).toBeUndefined();
+    expect(index.size).toBe(2);
+    expect([...index].map((x) => x.id)).toEqual(['b', 'd']);
+    expect(index.delete('b')?.tag).toBe('2-new');
+    expect(index.size).toBe(1);
+    expect(index.toArray().map((x) => x.id)).toEqual(['d']);
+
+    // 显式 evict(0) 与 clear
+    expect(index.evict(0).map((x) => x.id)).toEqual(['d']);
+    expect(index.size).toBe(0);
+    expect(index.toArray()).toEqual([]);
+
+    index.push({ id: 'x', tag: '9' });
+    index.clear();
+    expect(index.size).toBe(0);
+    expect(index.getById('x')).toBeUndefined();
+    expect(index.toArray()).toEqual([]);
+  });
+
+  it('大量淘汰触发 head 压缩后仍与 Map 一一对应，且支持自定义 getId', () => {
+    const index = new NetLogIndex<{ id: string; session: string }>({
+      maxEntries: 5,
+      getId: (entry) => `${entry.session}:${entry.id}`,
+    });
+    for (let i = 0; i < 300; i += 1) {
+      index.push({ id: `r${i}`, session: 's1' });
+    }
+    expect(index.size).toBe(5);
+    expect(index.toArray().map((x) => x.id)).toEqual(['r295', 'r296', 'r297', 'r298', 'r299']);
+    expect(index.getById('s1:r294')).toBeUndefined();
+    expect(index.getById('s1:r299')?.id).toBe('r299');
+  });
+
+  it('maxEntries=0 时拒绝驻留并原样作为 evicted 返回', () => {
+    const index = new NetLogIndex<{ id: string; tag: string }>({ maxEntries: 0 });
+    expect(index.capacity).toBe(0);
+    expect(index.size).toBe(0);
+    const entry = { id: 'e1', tag: 'v1' };
+    expect(index.push(entry)).toEqual({ evicted: [entry], replaced: false });
+    expect(index.size).toBe(0);
+    expect(index.has('e1')).toBe(false);
+    expect(index.getById('e1')).toBeUndefined();
+    expect(index.toArray()).toEqual([]);
+    expect(index.delete('e1')).toBeUndefined();
+    expect(index.evict()).toEqual([]);
+    index.clear();
+    expect(index.size).toBe(0);
+  });
+});
+
+describe('ByteWatermarkGate · 高水位与净增长门控', () => {
+  it('默认步长 64KiB；未越线不放行，越线后按净增长防抖，回落低位后重置基线', () => {
+    expect(GLOBAL_TRIM_STEP_BYTES).toBe(64 * 1024);
+    const gate = new ByteWatermarkGate(1000, 100);
+    expect(gate.shouldRun(500)).toBe(false);
+    expect(gate.shouldRun(1000)).toBe(false);
+    expect(gate.shouldRun(1001)).toBe(true);
+
+    // 清理后仍高于高水位（例如都是活跃页），需净增长 >= 100B 才再次放行
+    gate.record(1050);
+    expect(gate.shouldRun(1149)).toBe(false);
+    expect(gate.shouldRun(1150)).toBe(true);
+
+    // 回落到高水位以下后基线跟着下调，下次跃过立刻放行
+    expect(gate.shouldRun(400)).toBe(false);
+    expect(gate.shouldRun(1001)).toBe(true);
+
+    gate.reset();
+    expect(gate.shouldRun(1001)).toBe(true);
   });
 });

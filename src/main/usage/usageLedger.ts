@@ -19,6 +19,7 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 
 import type { EngineId, UsageModelSegment } from '@shared/types';
 import { LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
@@ -190,6 +191,8 @@ export class UsageLedger {
   /** 台账异步写串行链：读-改-写整文件，防并发删除/回退丢失更新。 */
   private writeChain: Promise<void> = Promise.resolve();
   private cache: { mtimeMs: number; entries: UsageLedgerEntry[] } | null = null;
+  /** 会话 ID 增量索引（实例内维护，严禁提升为模块顶层缓存）：恒与 cache.entries 同步。 */
+  private readonly bySessionId = new Map<string, UsageLedgerEntry>();
 
   constructor(private readonly file: string) {}
 
@@ -205,20 +208,23 @@ export class UsageLedger {
     const file = this.file;
     const run = async (): Promise<void> => {
       try {
-        let entries = this.readEntries(file);
-        // 幂等：同名会话去重（异常重试/重复删除不双计）；merge 模式先取下旧行合并。
-        const existing = opts.merge ? entries.find((e) => e.sessionId === sessionId) : undefined;
-        entries = entries.filter((e) => e.sessionId !== sessionId);
+        const entries = this.readEntries(file);
+        const index = this.buildSessionIndex(entries);
+        // 幂等：同名会话去重（异常重试/重复删除不双计）；merge 模式先经索引 O(1) 取旧行合并。
+        const existing = opts.merge ? index.get(sessionId) : undefined;
+        const nextEntries = index.has(sessionId) ? entries.filter((e) => e.sessionId !== sessionId) : entries;
         const existingRows = existing && Array.isArray(existing.rows) ? existing.rows : [];
         const mergedRows = opts.merge ? mergeUsageRows(existingRows, rows) : rows;
-        entries.push({ sessionId, engine, rows: mergedRows });
-        await writeFileAtomic(file, JSON.stringify(entries));
-        this.cache = null;
+        const nextEntry: UsageLedgerEntry = { sessionId, engine, rows: mergedRows };
+        nextEntries.push(nextEntry);
+        index.set(sessionId, nextEntry);
+        await writeFileAtomic(file, JSON.stringify(nextEntries));
+        await this.syncCacheAfterWrite(file, nextEntries, index);
         log.info('session', 'usage ledger appended', {
           file,
           sessionId,
           rows: mergedRows.length,
-          entries: entries.length,
+          entries: nextEntries.length,
           merge: opts.merge === true,
         });
       } catch (err) {
@@ -231,17 +237,18 @@ export class UsageLedger {
 
   /** 全部台账条目（mtime 命中复用缓存；文件缺失/损坏按空表对待）。 */
   entries(): UsageLedgerEntry[] {
-    const file = this.file;
-    let mtimeMs: number;
-    try {
-      mtimeMs = statSync(file).mtimeMs;
-    } catch {
-      return [];
-    }
-    if (this.cache && this.cache.mtimeMs === mtimeMs) return this.cache.entries;
-    const entries = this.readEntries(file);
-    this.cache = { mtimeMs, entries };
-    return entries;
+    return this.ensureLoaded();
+  }
+
+  /** 按 sessionId O(1) 查询台账条目（经实例内增量索引，避免全表线性扫描）。 */
+  getBySessionId(sessionId: string): UsageLedgerEntry | undefined {
+    this.ensureLoaded();
+    return this.bySessionId.get(sessionId);
+  }
+
+  /** 测试专用：清空内存缓存与会话索引，强制下次读取重新加载磁盘文件。 */
+  resetForTest(): void {
+    this.clearCache();
   }
 
   /** 等待在途写入完成（app 退出前 flush，防丢尾部沉淀）。 */
@@ -261,16 +268,27 @@ export class UsageLedger {
     const run = async (): Promise<void> => {
       try {
         const entries = this.readEntries(file);
-        const entry = entries.find((e) => e.sessionId === sessionId);
+        const index = this.buildSessionIndex(entries);
+        const entry = index.get(sessionId);
         if (!entry || !Array.isArray(entry.rows)) return;
         const rows = entry.rows.filter((r) => !(r.turnId !== undefined && turnIds.includes(r.turnId)));
         if (rows.length === entry.rows.length) return;
-        const next =
-          rows.length > 0
-            ? entries.map((e) => (e.sessionId === sessionId ? { ...e, rows } : e))
-            : entries.filter((e) => e.sessionId !== sessionId);
+        let next: UsageLedgerEntry[];
+        if (rows.length > 0) {
+          let updated: UsageLedgerEntry | undefined;
+          next = entries.map((e) => {
+            if (e.sessionId !== sessionId) return e;
+            const copy: UsageLedgerEntry = { ...e, rows };
+            if (!updated) updated = copy;
+            return copy;
+          });
+          if (updated) index.set(sessionId, updated);
+        } else {
+          next = entries.filter((e) => e.sessionId !== sessionId);
+          index.delete(sessionId);
+        }
         await writeFileAtomic(file, JSON.stringify(next));
-        this.cache = null;
+        await this.syncCacheAfterWrite(file, next, index);
         log.info('session', 'usage ledger turns removed', {
           file,
           sessionId,
@@ -283,6 +301,57 @@ export class UsageLedger {
     };
     this.writeChain = this.writeChain.then(run, run);
     return this.writeChain;
+  }
+
+  private ensureLoaded(): UsageLedgerEntry[] {
+    const file = this.file;
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(file).mtimeMs;
+    } catch {
+      this.clearCache();
+      return [];
+    }
+    if (this.cache && this.cache.mtimeMs === mtimeMs) return this.cache.entries;
+    const entries = this.readEntries(file);
+    this.setCache(mtimeMs, entries, this.buildSessionIndex(entries));
+    return entries;
+  }
+
+  private buildSessionIndex(entries: readonly UsageLedgerEntry[]): Map<string, UsageLedgerEntry> {
+    const index = new Map<string, UsageLedgerEntry>();
+    for (const entry of entries) {
+      if (!index.has(entry.sessionId)) index.set(entry.sessionId, entry);
+    }
+    return index;
+  }
+
+  private setCache(
+    mtimeMs: number,
+    entries: UsageLedgerEntry[],
+    index: ReadonlyMap<string, UsageLedgerEntry>,
+  ): void {
+    this.cache = { mtimeMs, entries };
+    this.bySessionId.clear();
+    for (const [sid, entry] of index) this.bySessionId.set(sid, entry);
+  }
+
+  private clearCache(): void {
+    this.cache = null;
+    this.bySessionId.clear();
+  }
+
+  private async syncCacheAfterWrite(
+    file: string,
+    entries: UsageLedgerEntry[],
+    index: ReadonlyMap<string, UsageLedgerEntry>,
+  ): Promise<void> {
+    try {
+      const st = await stat(file);
+      this.setCache(st.mtimeMs, entries, index);
+    } catch {
+      this.clearCache();
+    }
   }
 
   private readEntries(file: string): UsageLedgerEntry[] {

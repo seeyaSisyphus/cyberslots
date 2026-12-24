@@ -2858,8 +2858,11 @@ export class SessionManager implements SessionPort {
     return this.shadowGuard.refusalForCwd(cwd);
   }
 
-  shadowMaintenance(mode: 'startup' | 'clean' | 'gc' | 'prune-archived'): Promise<ShadowMaintResult> {
-    return this.shadowGuard.maintenance(mode);
+  shadowMaintenance(
+    mode: 'startup' | 'clean' | 'gc' | 'prune-archived',
+    opts?: import('./session/shadowGitGuard').ShadowMaintenanceOptions,
+  ): Promise<ShadowMaintResult> {
+    return this.shadowGuard.maintenance(mode, opts);
   }
 
   listShadowRepos(): Promise<import('@shared/ipc').ShadowRepoInfo[]> {

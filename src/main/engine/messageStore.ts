@@ -37,6 +37,12 @@ import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonArrayStringsAtomic } from '../util/atomicFile';
+import {
+  AUTO_SNAPSHOT_MIN_DELAY_MS,
+  decideSnapshotSchedule,
+  mergeEarliestDeadline,
+  type SnapshotWriteReason,
+} from './messageSnapshotPolicy';
 import { normalizeKeepTurns, readRecentTurnsFromSnapshotFile } from './messageTailReader';
 import {
   appendJournalFileWithRetry,
@@ -78,17 +84,6 @@ export type { MessageLoadReconcile, MessageStartupFacts };
 
 /** journal 攒批冲刷间隔（流式期的崩溃丢失窗口上限）。 */
 const JOURNAL_FLUSH_MS = 250;
-/** 快照触发基线阈值：小历史（<=4 MiB）沿用 2000 ops / 1 MiB；大历史按当前快照体量自适应放大，
- *  避免 56 MB 历史每攒 1 MB journal 就触发 ~56 倍写放大。 */
-const SNAPSHOT_OPS_THRESHOLD = 2000;
-const SNAPSHOT_OPS_MAX_THRESHOLD = 10_000;
-const SNAPSHOT_BYTES_THRESHOLD = 1 * 1024 * 1024;
-const SNAPSHOT_ADAPTIVE_RATIO = 0.25;
-const SNAPSHOT_BYTES_MAX_THRESHOLD = 16 * 1024 * 1024;
-/** 大历史自动压缩快照冷却（仅在已有快照 >=4 MiB 时生效；显式 snapshot()/evict() 不受限）。 */
-const LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES = 4 * 1024 * 1024;
-const AUTO_SNAPSHOT_COOLDOWN_MS = 15_000;
-const AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER = 2;
 /** 存量旧快照首次冷加载命中可外置终态大转录后的后台一次性瘦身延迟（ms）：
  *  既避开 warmup 瞬时扫描即淘汰的短命读，又让用户打开的旧大会话迅速释放百 MB 级堆与磁盘体积。 */
 const LEGACY_OFFLOAD_DELAY_MS = 100;
@@ -102,7 +97,6 @@ const RESIDENT_STATS_HEAP_WARN_MB = 512;
 const RESIDENT_STATS_SNAP_COUNT_WARN = 10;
 const RESIDENT_STATS_SNAP_BYTES_WARN = 32 * 1024 * 1024;
 
-type SnapshotWriteReason = 'explicit' | 'auto' | 'evict' | 'replaceAll' | 'reconciled' | 'legacy-offload';
 interface SnapshotWriteMeta {
   reason: SnapshotWriteReason;
   journalOps?: number;
@@ -159,8 +153,9 @@ interface SessionState {
    *  任何后续补写（journal）都必须从水位之后开始，否则 appendText 双倍。 */
   snapshotWatermark: number;
   flushTimer?: ReturnType<typeof setTimeout>;
-  /** 大历史自动压缩快照冷却定时器（冷却到期后复检阈值再决定是否压缩）。 */
+  /** 大历史自动压缩快照冷却定时器与对应截止时间戳（冷却到期后复检阈值再决定是否压缩）。 */
   autoSnapTimer?: ReturnType<typeof setTimeout>;
+  autoSnapDeadlineAt?: number;
   /** 存量旧快照的一次性终态大转录外置定时器（淘汰/删除/退出前立即清理）。 */
   legacyOffloadTimer?: ReturnType<typeof setTimeout>;
   /** 冷却期间是否收到过非 awaitFresh 显式压缩请求（如大历史 turn.ended）：到期只要仍脏就落一次快照。 */
@@ -954,24 +949,27 @@ export class MessageStore {
     const st = this.states.get(sessionId);
     if (!st) return;
     const reason = opts?.reason ?? (st.reconciledPending ? 'reconciled' : 'explicit');
-    const isLegacyOffload = reason === 'legacy-offload';
-    // 大历史（>=4 MiB 且已有磁盘快照）的非 awaitFresh 压缩（含 turn.ended 触发）：
-    //  1) 干净态直接零写入跳过（避免 58 MB 空转 stringify/重写）；
-    //  2) 15s 冷却窗内且 journal 未破 2x 硬上限时：立即冲刷 journal 保障崩溃安全，并延后到冷却到期再压快照。
-    //  `legacy-offload` 绕过 !dirty 与冷却；`reconciled` 一次性绕过 15s 冷却把加载期整理尽快落盘。
-    if (!opts?.awaitFresh && !isLegacyOffload && st.bytes >= LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES && st.lastSnapshotAt > 0) {
-      if (!st.dirty) return;
-      if (reason !== 'reconciled') {
-        const { bytes: bytesLimit } = this.snapshotThresholds(st.bytes);
-        const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
-        const elapsed = Date.now() - st.lastSnapshotAt;
-        if (elapsed < AUTO_SNAPSHOT_COOLDOWN_MS && st.journalBytes <= hardBytesLimit) {
-          this.flushJournalNow(sessionId, st);
-          st.deferredCompactPending = true;
-          this.armAutoSnapTimer(sessionId, st, AUTO_SNAPSHOT_COOLDOWN_MS - elapsed);
-          return;
-        }
-      }
+    const decision = decideSnapshotSchedule({
+      mode: 'request',
+      now: Date.now(),
+      historyBytes: st.bytes,
+      journalOps: st.journalOps,
+      journalBytes: st.journalBytes,
+      dirty: st.dirty,
+      lastSnapshotAt: st.lastSnapshotAt,
+      snapInFlight: st.snapInFlight,
+      deferredCompactPending: st.deferredCompactPending,
+      autoSnapDeadlineAt: st.autoSnapDeadlineAt,
+      reason,
+      awaitFresh: Boolean(opts?.awaitFresh),
+      shuttingDown: this.shuttingDown,
+    });
+    if (decision.action === 'skip') return;
+    if (decision.action === 'defer') {
+      if (decision.flushJournal) this.flushJournalNow(sessionId, st);
+      st.deferredCompactPending = decision.deferredCompactPending;
+      this.armAutoSnapTimer(sessionId, st, decision.deadlineAt);
+      return;
     }
     this.clearAutoSnapTimer(st);
     // 在飞快照闸：已有快照在链上排队/执行时，本次请求由那一遍覆盖。
@@ -1808,14 +1806,19 @@ export class MessageStore {
       clearTimeout(st.autoSnapTimer);
       st.autoSnapTimer = undefined;
     }
+    st.autoSnapDeadlineAt = undefined;
     st.deferredCompactPending = false;
   }
 
-  private armAutoSnapTimer(sessionId: string, st: SessionState, remainingMs: number): void {
-    if (st.autoSnapTimer) return;
-    const delay = Math.max(50, remainingMs);
+  private armAutoSnapTimer(sessionId: string, st: SessionState, deadlineAt: number): void {
+    const merged = mergeEarliestDeadline(st.autoSnapDeadlineAt, deadlineAt);
+    if (merged === undefined || (st.autoSnapTimer && st.autoSnapDeadlineAt === merged)) return;
+    if (st.autoSnapTimer) clearTimeout(st.autoSnapTimer);
+    st.autoSnapDeadlineAt = merged;
+    const delay = Math.max(AUTO_SNAPSHOT_MIN_DELAY_MS, merged - Date.now());
     st.autoSnapTimer = setTimeout(() => {
       st.autoSnapTimer = undefined;
+      st.autoSnapDeadlineAt = undefined;
       const cur = this.states.get(sessionId);
       if (cur !== st) return;
       if (cur.deferredCompactPending) {
@@ -1830,32 +1833,28 @@ export class MessageStore {
     st.autoSnapTimer.unref?.();
   }
 
-  private snapshotThresholds(snapshotBytes: number): { ops: number; bytes: number } {
-    const bytes = Math.min(
-      SNAPSHOT_BYTES_MAX_THRESHOLD,
-      Math.max(SNAPSHOT_BYTES_THRESHOLD, Math.round(snapshotBytes * SNAPSHOT_ADAPTIVE_RATIO)),
-    );
-    const scale = bytes / SNAPSHOT_BYTES_THRESHOLD;
-    const ops = Math.min(
-      SNAPSHOT_OPS_MAX_THRESHOLD,
-      Math.max(SNAPSHOT_OPS_THRESHOLD, Math.round(SNAPSHOT_OPS_THRESHOLD * scale)),
-    );
-    return { ops, bytes };
-  }
-
   /** 自动压缩快照调度：按当前快照体量自适应阈值 + 大历史（>=4 MiB）最小冷却间隔。 */
   private maybeScheduleAutoSnapshot(sessionId: string, st: SessionState): void {
-    if (this.shuttingDown || st.snapInFlight) return;
-    const { ops: opsLimit, bytes: bytesLimit } = this.snapshotThresholds(st.bytes);
-    if (st.journalOps <= opsLimit && st.journalBytes <= bytesLimit) return;
-
-    if (st.bytes >= LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES && st.lastSnapshotAt > 0) {
-      const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
-      const elapsed = Date.now() - st.lastSnapshotAt;
-      if (elapsed < AUTO_SNAPSHOT_COOLDOWN_MS && st.journalBytes <= hardBytesLimit) {
-        this.armAutoSnapTimer(sessionId, st, AUTO_SNAPSHOT_COOLDOWN_MS - elapsed);
-        return;
-      }
+    const decision = decideSnapshotSchedule({
+      mode: 'auto',
+      now: Date.now(),
+      historyBytes: st.bytes,
+      journalOps: st.journalOps,
+      journalBytes: st.journalBytes,
+      dirty: st.dirty,
+      lastSnapshotAt: st.lastSnapshotAt,
+      snapInFlight: st.snapInFlight,
+      deferredCompactPending: st.deferredCompactPending,
+      autoSnapDeadlineAt: st.autoSnapDeadlineAt,
+      reason: 'auto',
+      awaitFresh: false,
+      shuttingDown: this.shuttingDown,
+    });
+    if (decision.action === 'skip') return;
+    if (decision.action === 'defer') {
+      st.deferredCompactPending = decision.deferredCompactPending;
+      this.armAutoSnapTimer(sessionId, st, decision.deadlineAt);
+      return;
     }
     this.clearAutoSnapTimer(st);
     void this.snapshot(sessionId, { reason: 'auto' });

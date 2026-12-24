@@ -21,6 +21,7 @@ import { extractEngineArtifactRoot, isBrowserDocumentPath } from '@shared/localL
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { parsePorcelainV1Z } from '../util/gitPathspec';
 import { isPathWithin } from '../util/pathFlavor';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
@@ -633,7 +634,7 @@ export function resetGitStatusCacheForTest(): void {
 
 export async function gitStatus(root: string): Promise<Record<string, string>> {
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z', '-uall'], {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z', '-uall', '--no-renames'], {
       cwd: root,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
@@ -691,7 +692,7 @@ export async function findNestedRepos(root: string): Promise<string[]> {
 async function gitStatusInRepo(root: string): Promise<GitStatusWithIgnored> {
   const [status, ignored] = await Promise.all([
     gitStatus(root),
-    execFileAsync('git', ['status', '--porcelain', '-z', '--ignored=matching'], {
+    execFileAsync('git', ['status', '--porcelain', '-z', '--ignored=matching', '--no-renames'], {
       cwd: root,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
@@ -757,16 +758,15 @@ export async function gitStatusWithIgnored(root: string, opts?: { fresh?: boolea
   return entry.promise;
 }
 
-/** Porcelain `-z` 字节流（状态部分）→ { 绝对路径: 单字母码 }。非 git 仓库 /
- *  git 缺失由调用方 catch，这里只做纯解析。 */
+/** Porcelain `-z` 字节流（状态部分）→ { 绝对路径: 单字母码 }。复用 parsePorcelainV1Z
+ *  保留原始路径空白并安全消费 R/C 双段记录；非 git 仓库 / git 缺失由调用方 catch。 */
 function parsePorcelainStatus(root: string, stdout: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const entry of stdout.split('\0')) {
-    if (entry.length < 4) continue;
-    const code = entry.slice(0, 2).trim();
-    const rel = entry.slice(3);
+  for (const rec of parsePorcelainV1Z(stdout)) {
+    const code = rec.xy.trim();
+    if (!code) continue;
     const short = code[0] === ' ' ? code[1]! : code[0]!;
-    out[resolve(root, rel)] = short === '?' ? 'U' : short;
+    out[resolve(root, rec.path)] = short === '?' ? 'U' : short;
   }
   return out;
 }
@@ -774,9 +774,9 @@ function parsePorcelainStatus(root: string, stdout: string): Record<string, stri
 /** Porcelain `-z` 字节流 → `!!` 条目的绝对路径列表（其余状态条目丢弃）。 */
 function parsePorcelainIgnored(root: string, stdout: string): string[] {
   const out: string[] = [];
-  for (const entry of stdout.split('\0')) {
-    if (entry.length < 4 || entry.slice(0, 2) !== '!!') continue;
-    out.push(resolve(root, entry.slice(3)));
+  for (const rec of parsePorcelainV1Z(stdout)) {
+    if (rec.xy !== '!!') continue;
+    out.push(resolve(root, rec.path));
   }
   return out;
 }

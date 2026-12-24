@@ -19,16 +19,21 @@ export interface MemoryReclaimer {
 }
 
 export interface MemoryPressureReliefResult {
+  kind?: PerfPressure['kind'];
   level: MemoryPressureLevel;
   heapUsedMb: number;
   largeObjectMb: number;
   heapLimitMb: number;
+  processCount?: number;
+  processMemoryMb?: number;
   reclaimed: Record<string, Record<string, number>>;
 }
 
 export const MEMORY_PRESSURE_RELIEF_MSG = 'memory pressure relief';
 
 const CRITICAL_HEAP_LIMIT_RATIO = 0.7;
+export const PROCESS_MEMORY_WARN_MB = 2048;
+export const PROCESS_MEMORY_CRITICAL_MB = PROCESS_MEMORY_WARN_MB * 2;
 
 /** 按 V8 large_object_space / heapUsed 与堆上限比例划分主进程内存压力档位（仅增长预警不触发清理）。 */
 export function classifyMemoryPressureLevel(
@@ -50,10 +55,36 @@ export function classifyMemoryPressureLevel(
   return null;
 }
 
+/** 按 Electron 进程总数与总工作集内存划分进程膨胀档位（与 V8 堆阈值独立）。 */
+export function classifyProcessPressureLevel(
+  sample: Pick<MainPerfSample, 'processCount' | 'processMemoryMb'>,
+): MemoryPressureLevel | null {
+  const warnCount = PERF_BUDGETS['main.processCount'].warnCount;
+  if (sample.processCount >= warnCount * 2 || sample.processMemoryMb >= PROCESS_MEMORY_CRITICAL_MB) {
+    return 'critical';
+  }
+  if (sample.processCount >= warnCount || sample.processMemoryMb >= PROCESS_MEMORY_WARN_MB) {
+    return 'warn';
+  }
+  return null;
+}
+
+/** 按现有 `PerfPressure['kind']` 分发内存压力或进程膨胀档位判断。 */
+export function classifyPressureLevel(
+  kind: PerfPressure['kind'],
+  sample: Pick<MainPerfSample, 'heapUsedMb' | 'largeObjectMb' | 'processCount' | 'processMemoryMb'>,
+  heapLimitMb: number,
+): MemoryPressureLevel | null {
+  if (kind === 'process bloat') return classifyProcessPressureLevel(sample);
+  return classifyMemoryPressureLevel(sample, heapLimitMb);
+}
+
 export interface MemoryPressureReliefDeps {
   reclaimers: readonly MemoryReclaimer[];
   now?: () => number;
   heapLimitMb?: () => number;
+  /** 可选完整采样器（供关闭 perf 日志后的兜底轮询获取真实 processCount/processMemoryMb）。 */
+  collectSample?: () => MainPerfSample;
   logger?: Pick<typeof log, 'warn'>;
   cooldownMs?: number;
   logThrottleMs?: number;
@@ -85,24 +116,36 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
   const now = deps.now ?? (() => Date.now());
   const logger = deps.logger ?? log;
 
-  let lastRunAt = Number.NEGATIVE_INFINITY;
-  let lastLevel: MemoryPressureLevel | null = null;
-  let lastLogAt = Number.NEGATIVE_INFINITY;
-  let lastLoggedLevel: MemoryPressureLevel | null = null;
+  interface KindState {
+    lastRunAt: number;
+    lastLevel: MemoryPressureLevel | null;
+    lastLogAt: number;
+    lastLoggedLevel: MemoryPressureLevel | null;
+  }
+  const createKindState = (): KindState => ({
+    lastRunAt: Number.NEGATIVE_INFINITY,
+    lastLevel: null,
+    lastLogAt: Number.NEGATIVE_INFINITY,
+    lastLoggedLevel: null,
+  });
+  const stateByKind: Record<PerfPressure['kind'], KindState> = {
+    'memory pressure': createKindState(),
+    'process bloat': createKindState(),
+  };
 
   const handlePressure = (pressure: PerfPressure): MemoryPressureReliefResult | null => {
-    if (pressure.kind !== 'memory pressure') return null;
     const limit = heapLimitMb();
-    const level = classifyMemoryPressureLevel(pressure.sample, limit);
+    const level = classifyPressureLevel(pressure.kind, pressure.sample, limit);
     if (!level) return null;
 
+    const state = stateByKind[pressure.kind];
     const t = now();
-    const inCooldown = t >= lastRunAt && t - lastRunAt < cooldownMs;
-    const escalated = level === 'critical' && lastLevel !== 'critical';
+    const inCooldown = t >= state.lastRunAt && t - state.lastRunAt < cooldownMs;
+    const escalated = level === 'critical' && state.lastLevel !== 'critical';
     if (inCooldown && !escalated) return null;
 
-    lastRunAt = t;
-    lastLevel = level;
+    state.lastRunAt = t;
+    state.lastLevel = level;
 
     const reclaimed: Record<string, Record<string, number>> = {};
     let totalReclaimed = 0;
@@ -124,7 +167,7 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
           logger.warn(
             'perf.main',
             'memory pressure reclaimer failed',
-            { reclaimer: r.name, level },
+            { kind: pressure.kind, reclaimer: r.name, level },
             err instanceof Error ? err : undefined,
           );
         }
@@ -133,34 +176,44 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
 
     const shouldLog =
       perfLoggingEnabled() &&
-      (totalReclaimed > 0 || level !== lastLoggedLevel || t < lastLogAt || t - lastLogAt >= logThrottleMs);
+      (totalReclaimed > 0 || level !== state.lastLoggedLevel || t < state.lastLogAt || t - state.lastLogAt >= logThrottleMs);
     if (shouldLog) {
-      lastLogAt = t;
-      lastLoggedLevel = level;
+      state.lastLogAt = t;
+      state.lastLoggedLevel = level;
       logger.warn('perf.main', MEMORY_PRESSURE_RELIEF_MSG, {
+        kind: pressure.kind,
         level,
         heapUsedMb: pressure.sample.heapUsedMb,
         largeObjectMb: pressure.sample.largeObjectMb,
         heapLimitMb: limit,
+        ...(pressure.kind === 'process bloat'
+          ? { processCount: pressure.sample.processCount, processMemoryMb: pressure.sample.processMemoryMb }
+          : {}),
         reclaimed,
       });
     }
 
     return {
+      kind: pressure.kind,
       level,
       heapUsedMb: pressure.sample.heapUsedMb,
       largeObjectMb: pressure.sample.largeObjectMb,
       heapLimitMb: limit,
+      ...(pressure.kind === 'process bloat'
+        ? { processCount: pressure.sample.processCount, processMemoryMb: pressure.sample.processMemoryMb }
+        : {}),
       reclaimed,
     };
   };
 
   return {
     handlePressure,
-    startFallbackIfPerfLogOff(sampleFn = sampleHeapPressureFallback): ManagedIntervalHandle | undefined {
+    startFallbackIfPerfLogOff(sampleFn = deps.collectSample ?? sampleHeapPressureFallback): ManagedIntervalHandle | undefined {
       if (perfLoggingEnabled()) return undefined;
       return registerManagedInterval('memory-pressure-guard', PERF_MAIN_SAMPLE_MS, () => {
-        handlePressure({ kind: 'memory pressure', sample: sampleFn() });
+        const sample = sampleFn();
+        handlePressure({ kind: 'memory pressure', sample });
+        handlePressure({ kind: 'process bloat', sample });
       });
     },
   };

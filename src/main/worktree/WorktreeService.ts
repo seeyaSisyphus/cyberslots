@@ -63,6 +63,7 @@ import { L } from '../i18n';
 import { findNestedRepos } from '../fs/fsService';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
+import { createKeyedMutex } from '../util/concurrency';
 import { canonicalPathOf } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../workspace/workspacePaths';
 import {
@@ -111,6 +112,7 @@ import {
   runPendingSummary,
   runQuickCommit,
   runStashResidues,
+  withWorktreeWrite,
 } from './worktreeMerge';
 
 export { gitEnv, WorktreeError };
@@ -232,8 +234,8 @@ export function sharesWorktree(a: SessionWorktree | undefined, b: SessionWorktre
 }
 
 class WorktreeService {
-  /** 同仓库创建/合流互斥锁（G5）：git worktree add / update-ref 并发会抢锁。 */
-  private repoLocks = new Map<string, Promise<unknown>>();
+  /** 同仓库创建/合流互斥锁（G5）：git worktree add / update-ref 并发会抢锁；排空即自动回收 Map 条目。 */
+  private readonly repoLocks = createKeyedMutex<string>();
   private readonly manageHost: WorktreeManageHost = {
     repoMutex: (key, fn) => this.repoMutex(key, fn),
     removeCheckout: (repoRoot, path) => this.removeCheckout(repoRoot, path),
@@ -253,17 +255,7 @@ class WorktreeService {
   }
 
   private repoMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const normalizedKey = this.mutexKey(key);
-    const prev = this.repoLocks.get(normalizedKey) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    this.repoLocks.set(
-      normalizedKey,
-      next.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
-    return next;
+    return this.repoLocks.run(this.mutexKey(key), () => withWorktreeWrite(fn));
   }
 
   /** worktree 开关可用性预查：逐目录 git 判定（v2 混合模式 = 至少一个 git 目录即可用，
@@ -389,6 +381,7 @@ class WorktreeService {
     const built: { path: string; branch: string; repoRoot: string; checkoutTop: string }[] = [];
     const preHeads = new Map<string, { headKind: 'sha' | 'unborn'; headSha: string }>();
     const drifted: string[] = [];
+    await withWorktreeWrite(async () => {
     try {
       for (const repo of repos) {
         await this.repoMutex(repo.repoRoot, async () => {
@@ -481,6 +474,7 @@ class WorktreeService {
         residues.length > 0 ? residues : undefined,
       );
     }
+    });
     const worktree: SessionWorktree = {
       branch: entries[0]?.branch ?? wanted,
       entries,
@@ -592,13 +586,15 @@ class WorktreeService {
           ),
         );
       }
-      await mkdir(dirname(e.path), { recursive: true });
-      await this.repoMutex(e.repoRoot, async () => {
-        if (!existsSync(e.path)) {
-          await git(e.repoRoot, ['worktree', 'add', e.path, e.branch], 60000);
-        }
+      await withWorktreeWrite(async () => {
+        await mkdir(dirname(e.path), { recursive: true });
+        await this.repoMutex(e.repoRoot, async () => {
+          if (!existsSync(e.path)) {
+            await git(e.repoRoot, ['worktree', 'add', e.path, e.branch], 60000);
+          }
+        });
+        await linkSharedDeps(e.path, sourceTopOf(e));
       });
-      await linkSharedDeps(e.path, sourceTopOf(e));
       log.info('worktree', 'worktree restored from branch', { branch: e.branch, path: e.path });
     }
   }
@@ -700,6 +696,7 @@ class WorktreeService {
   async cleanupWithReport(wt: SessionWorktree): Promise<{ residues: WorktreeCleanupResidue[] }> {
     const managedRoot = join(app.getPath('userData'), 'worktrees');
     const residues: WorktreeCleanupResidue[] = [];
+    await withWorktreeWrite(async () => {
     for (const e of uniqueByPath(wt.entries)) {
       const repoAlive = existsSync(e.repoRoot) && (await gitOk(e.repoRoot, ['rev-parse', '--git-dir']));
       const checkoutOurs = isSameWorkspacePath(dirname(e.path), join(managedRoot, createHash('sha1').update(e.repoRoot).digest('hex').slice(0, 8)));
@@ -784,6 +781,7 @@ class WorktreeService {
         }
       }
     }
+    });
     return { residues };
   }
 
@@ -996,6 +994,13 @@ class WorktreeService {
     return runManageDeleteBranch(this.manageHost, repoRoot, branch, force);
   }
 
+  /** 迁徙后单仓双向修复指针（走规范化 repoMutex 与写世代跟踪）。 */
+  repairWorktreePointer(repoRoot: string, path: string): Promise<void> {
+    return this.repoMutex(repoRoot, async () => {
+      await git(repoRoot, ['worktree', 'repair', path]);
+    });
+  }
+
   /** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）。 */
   mergeCleanupEntry(e: WorktreeEntry, expectedTip: string): Promise<'removed' | 'kept'> {
     return runMergeCleanupEntry(this.manageHost, e, expectedTip);
@@ -1012,11 +1017,13 @@ class WorktreeService {
    */
   async carryChanges(entries: WorktreeEntry[]): Promise<{ warnings: string[] }> {
     const warnings: string[] = [];
-    for (const e of uniqueByPath(entries)) {
-      const info = await repoInfo(e.sourceRepo);
-      if (!info) continue; // 直通目录无携带语义
-      await this.carryOne(info.checkoutTop, e.path, e.sourceRepo, warnings);
-    }
+    await withWorktreeWrite(async () => {
+      for (const e of uniqueByPath(entries)) {
+        const info = await repoInfo(e.sourceRepo);
+        if (!info) continue; // 直通目录无携带语义
+        await this.carryOne(info.checkoutTop, e.path, e.sourceRepo, warnings);
+      }
+    });
     return { warnings };
   }
 
@@ -1090,6 +1097,7 @@ class WorktreeService {
     const pathMap: { from: string; to: string }[] = [];
     // 依赖清单漂移的 package 根（未共享 node_modules，fork 警告透出）。
     const drifted: string[] = [];
+    await withWorktreeWrite(async () => {
     try {
       for (const pe of uniqueByPath(parent.entries)) {
         await this.repoMutex(pe.repoRoot, async () => {
@@ -1169,6 +1177,7 @@ class WorktreeService {
       log.warn('worktree', 'worktree fork failed, rolled back', { engine, rolledBack: built.length });
       throw err instanceof WorktreeError ? err : new WorktreeError('CREATE_FAILED', err instanceof Error ? err.message : String(err));
     }
+    });
     const worktree: SessionWorktree = { branch: entries[0]?.branch ?? wanted, entries };
     const targets = [...new Set(entries.map((e) => mapRootToWorktree(worktree, e.sourceRepo)))];
     await trustService.inheritTrusted(engine, targets);
@@ -1216,21 +1225,23 @@ export async function repairMigratedWorktrees(targetUserData: string): Promise<n
   if (!Array.isArray(metas)) return 0;
   const seen = new Set<string>();
   let repaired = 0;
-  for (const m of metas as { worktree?: SessionWorktree }[]) {
-    for (const e of m?.worktree?.entries ?? []) {
-      if (!e.managed || !e.repoRoot || !e.path) continue;
-      const key = `${e.repoRoot}|${e.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (!existsSync(e.repoRoot) || !existsSync(e.path)) continue;
-      try {
-        await git(e.repoRoot, ['worktree', 'repair', e.path]);
-        repaired += 1;
-      } catch (err) {
-        log.warn('worktree', 'worktree repair after migration failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
+  await withWorktreeWrite(async () => {
+    for (const m of metas as { worktree?: SessionWorktree }[]) {
+      for (const e of m?.worktree?.entries ?? []) {
+        if (!e.managed || !e.repoRoot || !e.path) continue;
+        const key = `${e.repoRoot}|${e.path}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!existsSync(e.repoRoot) || !existsSync(e.path)) continue;
+        try {
+          await worktreeService.repairWorktreePointer(e.repoRoot, e.path);
+          repaired += 1;
+        } catch (err) {
+          log.warn('worktree', 'worktree repair after migration failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
+        }
       }
     }
-  }
+  });
   if (repaired > 0) log.info('worktree', 'worktrees repaired after data dir migration', { repaired });
   return repaired;
 }

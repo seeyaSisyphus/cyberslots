@@ -13,9 +13,17 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const written: { file: string; line: string }[] = [];
 let existingFiles: string[] = [];
+let failWriteFor: ((file: string) => boolean) | undefined;
+let onAppend: (() => void) | undefined;
+let getPathError: Error | undefined;
 
 vi.mock('electron', () => ({
-  app: { getPath: () => 'C:/tmp/cyberslots-logger-test' },
+  app: {
+    getPath: () => {
+      if (getPathError) throw getPathError;
+      return 'C:/tmp/cyberslots-logger-test';
+    },
+  },
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -23,7 +31,10 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...actual,
     appendFileSync: (file: string, line: string) => {
-      written.push({ file: String(file), line: String(line) });
+      const target = String(file);
+      if (failWriteFor?.(target)) throw new Error('disk full');
+      written.push({ file: target, line: String(line) });
+      onAppend?.();
     },
     existsSync: () => true,
     mkdirSync: () => undefined,
@@ -36,12 +47,23 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-import { setLogRunContext, subscribeLogWriteAck, sweepOldShards, writeMobileLogs, writeRendererLogs } from './logger';
+import {
+  log,
+  registerSafeLogFieldValues,
+  setLogRunContext,
+  subscribeLogWriteAck,
+  sweepOldShards,
+  writeMobileLogs,
+  writeRendererLogs,
+} from './logger';
 
 describe('桌面日志 — mobile 流', () => {
   beforeEach(() => {
     written.length = 0;
     existingFiles = [];
+    failWriteFor = undefined;
+    onAppend = undefined;
+    getPathError = undefined;
     setLogRunContext(undefined);
   });
 
@@ -254,6 +276,145 @@ describe('桌面日志 — mobile 流', () => {
       off();
       vi.unstubAllEnvs();
       vi.resetModules();
+    }
+  });
+
+  it('registerSafeLogFieldValues 仅豁免对应字段的精确字面量，敏感键与其他字段仍严格打码', () => {
+    registerSafeLogFieldValues('channel', ['session:changes-list']);
+    registerSafeLogFieldValues('token', ['session:changes-list']);
+    log.warn('perf.ipc', 'ipc slow session:changes-list', {
+      channel: 'session:changes-list',
+      other: 'session:changes-list',
+      token: 'session:changes-list',
+      args: [{ channel: 'session:changes-list' }],
+      nestedList: ['session:changes-list'],
+    });
+    const parsed = JSON.parse(written[0]!.line) as {
+      msg: string;
+      data: {
+        channel: string;
+        other: string;
+        token: string;
+        args: Array<{ channel: string }>;
+        nestedList: string[];
+      };
+    };
+    expect(parsed.data.channel).toBe('session:changes-list');
+    expect(parsed.data.args[0]!.channel).toBe('session:changes-list');
+    expect(parsed.data.other).toBe('session:chan********');
+    expect(parsed.data.nestedList[0]).toBe('session:chan********');
+    expect(parsed.data.token).toBe('<redacted>');
+    expect(parsed.msg).toBe('ipc slow session:chan********');
+
+    // 非精确匹配（拼入真实凭据）仍须打码
+    written.length = 0;
+    log.warn('perf.ipc', 'bad', { channel: 'session:changes-list token=super-secret-value' });
+    expect(written[0]!.line).not.toContain('super-secret-value');
+  });
+
+  it('fitData 在未超 4KB 但发生字符串/数组裁剪时标记 dataTruncated，depth 超限不误标截断', () => {
+    const clippedCounts = writeRendererLogs([
+      {
+        ts: Date.now(),
+        level: 'info',
+        scope: 'chat',
+        msg: 'clip-string',
+        data: { text: 'a'.repeat(520) },
+      },
+      {
+        ts: Date.now(),
+        level: 'info',
+        scope: 'chat',
+        msg: 'clip-array',
+        data: { items: Array.from({ length: 55 }, (_, i) => i) },
+      },
+    ]);
+    expect(clippedCounts.dataTruncated).toBe(2);
+    const lines = written[0]!.line.trim().split('\n').map((l) => JSON.parse(l) as { dataTruncated?: boolean; dataTruncatedChars?: number });
+    expect(lines[0]!.dataTruncated).toBe(true);
+    expect(lines[0]!.dataTruncatedChars).toBeLessThanOrEqual(4096);
+    expect(lines[1]!.dataTruncated).toBe(true);
+
+    written.length = 0;
+    const deepCounts = writeRendererLogs([
+      {
+        ts: Date.now(),
+        level: 'info',
+        scope: 'chat',
+        msg: 'deep-only',
+        data: { a: { b: { c: { d: { e: { f: 'x' } } } } } },
+      },
+    ]);
+    expect(deepCounts.dataTruncated).toBe(0);
+    const deepLine = JSON.parse(written[0]!.line) as { dataTruncated?: boolean };
+    expect(deepLine.dataTruncated).toBeUndefined();
+    expect(written[0]!.line).toContain('<deep>');
+  });
+
+  it('按天分批写盘：同天合并一次 appendFileSync，单天失败只把该天 logId 标为 failed，且 ACK 在落盘后触发', () => {
+    const dayA = Date.UTC(2026, 8, 10, 12);
+    const dayB = Date.UTC(2026, 8, 11, 12);
+    const order: string[] = [];
+    onAppend = () => order.push(`write:${written.length}`);
+    failWriteFor = (file) => file.includes('2026-09-10');
+    const acks: Array<{ writtenLogIds?: string[]; failedLogIds?: string[]; written: number; failedWrite: number }> = [];
+    const off = subscribeLogWriteAck((ack) => {
+      order.push('ack');
+      acks.push(ack.counts);
+    });
+    try {
+      const counts = writeRendererLogs([
+        { ts: dayA, level: 'info', scope: 'chat', msg: 'a1', logId: 'a1' },
+        { ts: dayB, level: 'info', scope: 'chat', msg: 'b1', logId: 'b1' },
+        { ts: dayA, level: 'info', scope: 'chat', msg: 'a2', logId: 'a2' },
+        { ts: dayB, level: 'info', scope: 'chat', msg: 'b2', logId: 'b2' },
+        { ts: dayB, level: 'info', scope: 'harness.ack', msg: 'flush', data: { token: 'batch-ack' } },
+      ]);
+      expect(written).toHaveLength(1);
+      expect(written[0]!.file).toContain('2026-09-11');
+      expect(written[0]!.line.trim().split('\n')).toHaveLength(2);
+      expect(order).toEqual(['write:1', 'ack']);
+      expect(counts).toMatchObject({ written: 2, failedWrite: 2, writtenLogIds: ['b1', 'b2'], failedLogIds: ['a1', 'a2'] });
+      expect(acks).toHaveLength(1);
+      expect(acks[0]).toMatchObject({ written: 2, failedWrite: 2, writtenLogIds: ['b1', 'b2'], failedLogIds: ['a1', 'a2'] });
+    } finally {
+      off();
+    }
+  });
+
+  it('主进程 mirror 先于 perf/level 文件门控执行（console 诊断不静默消失）', () => {
+    const spyLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    process.env.CS_PERF_LOG = 'off';
+    try {
+      log.debug('session', 'debug-visible');
+      log.info('perf.main', 'perf-visible');
+      expect(written).toHaveLength(0);
+      expect(spyLog).toHaveBeenCalledTimes(2);
+    } finally {
+      delete process.env.CS_PERF_LOG;
+      spyLog.mockRestore();
+    }
+  });
+
+  it('app.getPath(userData) 抛错时 writeEntries 不外抛，计入 failedWrite/failedLogIds 并照常发送 harness.ack', () => {
+    getPathError = new Error('userData unavailable');
+    const acks: Array<{ written: number; failedWrite: number; failedLogIds?: string[] }> = [];
+    const off = subscribeLogWriteAck((ack) => acks.push(ack.counts));
+    try {
+      let counts: ReturnType<typeof writeRendererLogs> | undefined;
+      expect(() => {
+        counts = writeRendererLogs([
+          { ts: Date.now(), level: 'info', scope: 'chat', msg: 'm1', logId: 'id-1' },
+          { ts: Date.now(), level: 'warn', scope: 'chat', msg: 'm2', logId: 'id-2' },
+          { ts: Date.now(), level: 'info', scope: 'harness.ack', msg: 'flush', data: { token: 'ack-err' } },
+        ]);
+      }).not.toThrow();
+      expect(written).toHaveLength(0);
+      expect(counts).toMatchObject({ accepted: 2, written: 0, failedWrite: 2, failedLogIds: ['id-1', 'id-2'] });
+      expect(acks).toHaveLength(1);
+      expect(acks[0]).toMatchObject({ accepted: 2, written: 0, failedWrite: 2, failedLogIds: ['id-1', 'id-2'] });
+    } finally {
+      off();
     }
   });
 });

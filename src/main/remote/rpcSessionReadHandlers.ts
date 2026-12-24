@@ -579,24 +579,36 @@ export async function sessionGetUserImages(host: RpcSessionReadHost, params: Rec
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const rawIds = params.messageIds;
   if (!Array.isArray(rawIds)) throw new RemoteError(-32602, 'invalid_params: messageIds');
+  if (rawIds.length > 100) throw new RemoteError(-32602, 'invalid_params: too many messageIds');
   const ids = rawIds.filter((x): x is string => typeof x === 'string');
-  if (ids.length > 100) throw new RemoteError(-32602, 'invalid_params: too many messageIds');
   if (ids.length === 0) return {};
   const wanted = new Set(ids);
-  const all = host.deps.sessions.getMessages(meta.id);
+  let all: UnifiedMessage[] | undefined;
+  let lastDegraded = false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const preStamp = await readStampAsyncForRemote(host.deps.sessions, meta);
+    const { messages, degraded } = await readMessagesForRemote(host.deps.sessions, meta.id);
+    const postStamp = await readStampAsyncForRemote(host.deps.sessions, meta);
+    if (degraded || postStamp !== preStamp) {
+      lastDegraded = degraded;
+      if (attempt < 2) continue;
+      break;
+    }
+    all = messages;
+    break;
+  }
+  if (!all) {
+    throw new RemoteError(5001, lastDegraded ? 'session_messages_degraded' : 'session_messages_unstable');
+  }
   const out: Record<string, string[]> = {};
   for (const m of all) {
     if (m.kind !== 'user' || !wanted.has(m.id)) continue;
     const urls: string[] = [];
     for (const p of m.attachments ?? []) {
       if (!inlineImageMime(p)) continue;
-      try {
-        if ((await stat(p)).size > USER_IMAGE_RETURN_MAX_BYTES) continue;
-        const url = await inlineImageDataUrlAsync(p, USER_IMAGE_RETURN_MAX_BYTES);
-        if (url) urls.push(url);
-      } catch {
-        // 文件被移动/删除时跳过该图，保留其它图。
-      }
+      // inlineImageDataUrlAsync 内含异步 stat(isFile + size <= maxBytes) 与 readFile，避免重复 stat。
+      const url = await inlineImageDataUrlAsync(p, USER_IMAGE_RETURN_MAX_BYTES);
+      if (url) urls.push(url);
     }
     if (urls.length) out[m.id] = urls;
   }

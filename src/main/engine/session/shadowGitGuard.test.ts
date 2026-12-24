@@ -73,6 +73,8 @@ interface Harness {
   ) => void;
   setListRepos: (impl: () => Promise<string[]>) => void;
   setDestroyRepo: (impl: (name: string) => Promise<number>) => void;
+  setIsRepoLocked: (impl: (root: string) => boolean) => void;
+  gcControls: Array<{ root: string; control?: { signal?: AbortSignal; skipIfBusy?: boolean } }>;
 }
 
 let dirs: string[] = [];
@@ -90,6 +92,7 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
     dropSessionIds?: ReadonlySet<string>;
     skipIfUnchanged?: boolean;
   }> = [];
+  const gcControls: Array<{ root: string; control?: { signal?: AbortSignal; skipIfBusy?: boolean } }> = [];
   let catalogReady = true;
   let sweepImpl: (liveRoots: ReadonlySet<string>, opts: { removeOrphans: boolean }) => Promise<ShadowCleanResult> = async () => EMPTY_CLEAN;
   let gcImpl: (
@@ -100,12 +103,13 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
       dropSessionIds?: ReadonlySet<string>;
       skipIfUnchanged?: boolean;
     },
-  ) => Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean } | null> = async () => ({
+  ) => Promise<{ beforeBytes: number; afterBytes: number; skippedLowDisk?: boolean; skippedUnchanged?: boolean; skippedBusy?: boolean } | null> = async () => ({
     beforeBytes: 10,
     afterBytes: 5,
   });
   let listReposImpl: () => Promise<string[]> = async () => [];
   let destroyRepoImpl: (name: string) => Promise<number> = async () => 0;
+  let isRepoLockedImpl: (root: string) => boolean = () => false;
   const host: ShadowGitGuardHost = {
     listSessions: () => sessions,
     sessionCatalogReady: () => catalogReady,
@@ -114,7 +118,7 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
       sweepCalls.push({ liveRoots, removeOrphans: opts.removeOrphans });
       return sweepImpl(liveRoots, opts);
     },
-    gcShadow: (root, ids, opts) => {
+    gcShadow: (root, ids, opts, control) => {
       gcCalls.push({
         root,
         ids,
@@ -122,8 +126,10 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
         ...(opts?.dropSessionIds ? { dropSessionIds: opts.dropSessionIds } : {}),
         ...(opts?.skipIfUnchanged !== undefined ? { skipIfUnchanged: opts.skipIfUnchanged } : {}),
       });
+      if (control !== undefined) gcControls.push({ root, control });
       return gcImpl(root, ids, opts);
     },
+    isRepoLocked: (root) => isRepoLockedImpl(root),
     listShadowRepos: () => listReposImpl(),
     destroyShadowRepo: (name) => destroyRepoImpl(name),
     userDataDir: () => dir,
@@ -136,6 +142,7 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
     sessions,
     sweepCalls,
     gcCalls,
+    gcControls,
     setNow: (value) => {
       nowMs = value;
     },
@@ -153,6 +160,9 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
     },
     setDestroyRepo: (impl) => {
       destroyRepoImpl = impl;
+    },
+    setIsRepoLocked: (impl) => {
+      isRepoLockedImpl = impl;
     },
   };
 }
@@ -654,5 +664,227 @@ describe('ShadowGitGuard 维护', () => {
       error: 'active turn blocks destroy',
       removedRepos: 0,
     });
+  });
+
+  it('startup skipIfBusy 两阶段跳过忙仓、不推进 7 天标记并返回显式 skipped-busy 状态；显式 gc/clean/prune-archived 永不跳过', async () => {
+    const base = dirs[0]!;
+    mkdirSync(join(base, 'shadow-git'), { recursive: true });
+    mkdirSync(join(base, 'worktrees', 'dead0001'), { recursive: true });
+    const deadWt = join(base, 'worktrees', 'dead0001', 'cs-phase2');
+    const busyRoot = '/busy-root';
+    const idleRoot = '/idle-root';
+    const prevMarker = nowMs - SHADOW_GC_INTERVAL_MS - 10_000;
+    writeMarker(base, prevMarker);
+
+    const h = makeHarness();
+    h.sessions.push(
+      { id: 's-busy', cwd: busyRoot },
+      { id: 's-idle', cwd: idleRoot },
+      { id: 's-dead', cwd: deadWt, hasWorktreeMeta: false },
+    );
+    let deadChecks = 0;
+    h.setIsRepoLocked((root) => {
+      if (root === busyRoot) return true; // 阶段一：等待前直接跳过
+      if (root === deadWt) {
+        deadChecks += 1;
+        return deadChecks >= 2; // 阶段二：isDeadManagedWorktree 异步完成后变忙
+      }
+      return false;
+    });
+    h.setGc(async (root) => {
+      if (root === idleRoot) return { beforeBytes: 100, afterBytes: 40 };
+      return { beforeBytes: 50, afterBytes: 50, skippedBusy: true };
+    });
+
+    const events: ShadowGitAllEvent[] = [];
+    const onEv = (ev: ShadowGitAllEvent): void => {
+      if (ev.scope === 'maintain' && ev.phase === 'startup') events.push(ev);
+    };
+    shadowEventBus.on('shadow-git-event', onEv);
+    let res;
+    try {
+      res = await h.guard.maintenance('startup', { skipIfBusy: true });
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEv);
+    }
+    expect(h.gcCalls.map((c) => c.root)).toEqual([idleRoot]);
+    expect(h.gcControls).toEqual([{ root: idleRoot, control: { skipIfBusy: true } }]);
+    expect(res.skippedBusyRepos).toBe(2);
+    expect(res.status).toBe('skipped-busy');
+    expect(res.gc).toEqual({ repos: 1, beforeBytes: 100, afterBytes: 40, skippedBusyRepos: 2 });
+    // 有忙仓被跳过时绝不推进 7 天标记
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: prevMarker });
+    expect(events[0]?.status).toBe('warn');
+
+    // gcShadow 返回 skippedBusy:true 时同样计入 skippedBusyRepos 且不推进标记
+    const hHostBusy = makeHarness();
+    hHostBusy.sessions.push({ id: 's1', cwd: idleRoot });
+    hHostBusy.setGc(async () => ({ beforeBytes: 100, afterBytes: 100, skippedBusy: true }));
+    const rHostBusy = await hHostBusy.guard.maintenance('startup', { skipIfBusy: true });
+    expect(rHostBusy).toMatchObject({
+      skippedBusyRepos: 1,
+      status: 'skipped-busy',
+      gc: { repos: 0, beforeBytes: 0, afterBytes: 0, skippedBusyRepos: 1 },
+    });
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: prevMarker });
+
+    // 显式 gc / clean / prune-archived 即使传入 skipIfBusy:true 且仓库持锁也绝不跳过
+    const hExplicit = makeHarness();
+    hExplicit.sessions.push({ id: 's1', cwd: busyRoot, archived: true, archivedAt: nowMs - 2 * DAY_MS });
+    hExplicit.setIsRepoLocked(() => true);
+    hExplicit.setGc(async () => ({ beforeBytes: 100, afterBytes: 50, skippedBusy: true }));
+    const rGc = await hExplicit.guard.maintenance('gc', { skipIfBusy: true });
+    expect(hExplicit.gcCalls.map((c) => c.root)).toEqual([busyRoot]);
+    expect(hExplicit.gcControls).toEqual([]);
+    expect(rGc.skippedBusyRepos).toBeUndefined();
+    expect(rGc.gc).toEqual({ repos: 1, beforeBytes: 100, afterBytes: 50 });
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: nowMs });
+
+    await hExplicit.guard.maintenance('prune-archived', { skipIfBusy: true });
+    expect(hExplicit.gcCalls).toHaveLength(2);
+    await hExplicit.guard.maintenance('clean', { skipIfBusy: true });
+    expect(hExplicit.sweepCalls[hExplicit.sweepCalls.length - 1]?.removeOrphans).toBe(true);
+  });
+
+  it('startup 单飞合并方向正确：不跳过调用方不合并进跳过运行；跳过调用方可合并进完整运行', async () => {
+    const base = dirs[0]!;
+    const prevMarker = nowMs - SHADOW_GC_INTERVAL_MS - 10_000;
+    writeMarker(base, prevMarker);
+
+    // Case 1: existing.skipIfBusy=true, incoming skipIfBusy=false -> 绝不合并，必须排队补跑完整 startup
+    const h1 = makeHarness();
+    h1.sessions.push({ id: 's1', cwd: '/r1' });
+    let locked = true;
+    h1.setIsRepoLocked(() => locked);
+    let releaseFirstSweep!: () => void;
+    let sweepCount = 0;
+    h1.setSweep(async () => {
+      sweepCount += 1;
+      if (sweepCount === 1) {
+        await new Promise<void>((r) => {
+          releaseFirstSweep = r;
+        });
+      } else {
+        locked = false;
+      }
+      return EMPTY_CLEAN;
+    });
+    const pSkip = h1.guard.maintenance('startup', { skipIfBusy: true });
+    const pFull = h1.guard.maintenance('startup');
+    expect(pFull).not.toBe(pSkip);
+    releaseFirstSweep();
+    const [rSkip, rFull] = await Promise.all([pSkip, pFull]);
+    expect(rSkip.status).toBe('skipped-busy');
+    expect(rSkip.skippedBusyRepos).toBe(1);
+    expect(rFull.skippedBusyRepos).toBeUndefined();
+    expect(h1.gcCalls.map((c) => c.root)).toEqual(['/r1']);
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: nowMs });
+
+    // Case 2: existing.skipIfBusy=false, incoming skipIfBusy=true -> 直接合并进完整运行，不重复排队
+    const h2 = makeHarness();
+    h2.sessions.push({ id: 's1', cwd: '/r1' });
+    let releaseFullSweep!: () => void;
+    h2.setSweep(async () => {
+      await new Promise<void>((r) => {
+        releaseFullSweep = r;
+      });
+      return EMPTY_CLEAN;
+    });
+    const pFullFirst = h2.guard.maintenance('startup');
+    const pSkipSecond = h2.guard.maintenance('startup', { skipIfBusy: true });
+    expect(pSkipSecond).toBe(pFullFirst);
+    releaseFullSweep();
+    await Promise.all([pFullFirst, pSkipSecond]);
+    expect(h2.sweepCalls).toHaveLength(1);
+  });
+
+  it('AbortSignal 预中止/仓间中止/gc 中止均不吞错、不标 success、不推进 7 天标记，且排队中止不误伤在途维护', async () => {
+    const base = dirs[0]!;
+    const prevMarker = nowMs - SHADOW_GC_INTERVAL_MS - 10_000;
+    writeMarker(base, prevMarker);
+
+    // 1. 预中止：零副作用立即拒绝
+    const hPre = makeHarness();
+    hPre.sessions.push({ id: 's1', cwd: '/r1' });
+    const acPre = new AbortController();
+    acPre.abort(new DOMException('pre-aborted', 'AbortError'));
+    await expect(hPre.guard.maintenance('startup', { signal: acPre.signal })).rejects.toThrow(/pre-aborted/);
+    expect(hPre.sweepCalls).toHaveLength(0);
+    expect(hPre.gcCalls).toHaveLength(0);
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: prevMarker });
+
+    // 2. 仓间中止：停止处理后续仓库、发 status:'error' 事件、不推进 marker
+    const hMid = makeHarness();
+    hMid.sessions.push({ id: 's1', cwd: '/r1' }, { id: 's2', cwd: '/r2' });
+    const acMid = new AbortController();
+    hMid.setGc(async (root) => {
+      if (root === '/r1') acMid.abort(new DOMException('mid-abort', 'AbortError'));
+      return { beforeBytes: 100, afterBytes: 50 };
+    });
+    const events: ShadowGitAllEvent[] = [];
+    const onEv = (ev: ShadowGitAllEvent): void => {
+      if (ev.scope === 'maintain' && ev.phase === 'startup') events.push(ev);
+    };
+    shadowEventBus.on('shadow-git-event', onEv);
+    try {
+      await expect(hMid.guard.maintenance('startup', { signal: acMid.signal })).rejects.toThrow(/mid-abort/);
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEv);
+    }
+    expect(hMid.gcCalls.map((c) => c.root)).toEqual(['/r1']);
+    expect(events[0]?.status).toBe('error');
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: prevMarker });
+
+    // 3. gcShadow 执行中抛中止：绝不吞进 failedRepos，原样拒绝
+    const hInGc = makeHarness();
+    hInGc.sessions.push({ id: 's1', cwd: '/r1' }, { id: 's2', cwd: '/r2' });
+    const acInGc = new AbortController();
+    hInGc.setGc(async () => {
+      const err = new DOMException('gc-aborted', 'AbortError');
+      acInGc.abort(err);
+      throw err;
+    });
+    await expect(hInGc.guard.maintenance('startup', { signal: acInGc.signal })).rejects.toThrow(/gc-aborted/);
+    expect(hInGc.gcCalls).toHaveLength(1);
+    expect(JSON.parse(readFileSync(markerPath(base), 'utf8'))).toEqual({ lastGc: prevMarker });
+
+    // 4. 排队等待期间中止：作业 #2 在作业 #1 仍阻塞时**立即**拒绝，不破坏作业 #1，也不影响后续作业 #3
+    const hQueue = makeHarness();
+    hQueue.sessions.push({ id: 's1', cwd: '/r1' });
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    let firstEntered!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+    let sweepIdx = 0;
+    hQueue.setSweep(async (_roots, opts) => {
+      sweepIdx += 1;
+      const tag = opts.removeOrphans ? `clean-${sweepIdx}` : `other-${sweepIdx}`;
+      order.push(`${tag}:start`);
+      if (sweepIdx === 1) {
+        firstEntered();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      order.push(`${tag}:end`);
+      return EMPTY_CLEAN;
+    });
+    const acQueued = new AbortController();
+    const pFirst = hQueue.guard.maintenance('clean');
+    await firstStarted;
+    const pSecond = hQueue.guard.maintenance('startup', { signal: acQueued.signal });
+    const pThird = hQueue.guard.maintenance('gc');
+    acQueued.abort(new DOMException('queued-abort', 'AbortError'));
+    // 关键：releaseFirst 尚未调用，pSecond 必须已立即拒绝
+    await expect(pSecond).rejects.toThrow(/queued-abort/);
+    expect(order).toEqual(['clean-1:start']);
+
+    releaseFirst();
+    await expect(pFirst).resolves.toEqual({ clean: EMPTY_CLEAN, gc: null });
+    await pThird;
+    expect(order).toEqual(['clean-1:start', 'clean-1:end', 'other-2:start', 'other-2:end']);
+    expect((hQueue.guard as unknown as { queuePending: number }).queuePending).toBe(0);
   });
 });

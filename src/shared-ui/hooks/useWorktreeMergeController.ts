@@ -188,6 +188,7 @@ export function useWorktreeMergeController({
   onImpactLight,
 }: UseWorktreeMergeControllerOptions) {
   const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
+  const [dataSessionId, setDataSessionId] = useState<string | null>(null);
   const [fetchedLastRef, setFetchedLastRef] = useState(true);
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState<WorktreeMergeBusyKind | null>(null);
@@ -257,6 +258,7 @@ export function useWorktreeMergeController({
         const res = await cbRef.current.fetchPrecheck(sid);
         if (!isAlive(sid, token)) return;
         setData(res.precheck);
+        setDataSessionId(sid);
         if (res.lastRef !== undefined) setFetchedLastRef(res.lastRef);
         setError(null);
       } catch (err) {
@@ -279,6 +281,7 @@ export function useWorktreeMergeController({
   useEffect(() => {
     if (!open || !sessionId) return;
     setData(null);
+    setDataSessionId(null);
     setResult(null);
     setError(null);
     setEntryErrors({});
@@ -479,8 +482,9 @@ export function useWorktreeMergeController({
     }
   };
 
+  const scopedData = dataSessionId === sessionId ? data : null;
   const derived = deriveWorktreeMergeState({
-    data,
+    data: scopedData,
     result,
     busy,
     cleanup,
@@ -493,7 +497,8 @@ export function useWorktreeMergeController({
     sessionStatus === 'running' || sessionStatus === 'awaiting' || sessionStatus === 'starting';
 
   return {
-    data,
+    data: scopedData,
+    dataSessionId: scopedData ? dataSessionId : null,
     lastRef,
     checking,
     busy,

@@ -19,10 +19,45 @@
 import { ipcMain } from 'electron';
 
 import { checkChannelPayload, ipcBudgetFor, PerfBudgetViolationError, perfStrictEnabled } from '@shared/channelPerfPolicy';
+import { IPC } from '@shared/ipc';
 import { PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
 import { PerfWindowRegistry, perfNow } from '@shared/perfWindow';
-import { log } from '../log/logger';
+import * as loggerModule from '../log/logger';
+
+const { log } = loggerModule;
+
+let safeLogFieldsRegistered = false;
+function ensureSafeLogFieldsRegistered(): void {
+  if (safeLogFieldsRegistered) return;
+  safeLogFieldsRegistered = true;
+  // 部分既有单测只 mock 了 `{ log }`；保留属性读取保护，避免破坏无关测试替身。
+  try {
+    const register = loggerModule.registerSafeLogFieldValues;
+    if (typeof register === 'function') {
+      const channels = Object.values(IPC);
+      const ipcActivities = channels.map((ch) => `ipc:${ch}`);
+      register('channel', channels);
+      register('kind', ipcActivities);
+      register('last', ipcActivities);
+    }
+  } catch {
+    // 替身未提供 registerSafeLogFieldValues 时跳过登记。
+  }
+}
+ensureSafeLogFieldsRegistered();
 import { registerManagedInterval, type ManagedIntervalHandle } from '../system/managedRuntime';
+import * as perfMonitorModule from '../system/perfMonitor';
+
+function recordIpcActivity(channel: string): void {
+  if (!perfLoggingEnabled()) return;
+  // 部分既有单测可能只 mock 了 perfMonitor 的部分导出；保护读取避免破坏无关测试替身。
+  try {
+    const note = perfMonitorModule.noteMainActivity;
+    if (typeof note === 'function') note(`ipc:${channel}`);
+  } catch {
+    // 替身未导出 noteMainActivity 时安全跳过。
+  }
+}
 import {
   assertHarnessIpcAllowed,
   beginHarnessIpc,
@@ -249,6 +284,7 @@ export function handleIpc(
   ensureIpcPerfTimer();
   ipcMain.handle(channel, async (e, ...args) => {
     beginHarnessIpc();
+    recordIpcActivity(channel);
     try {
       assertHarnessIpcAllowed(channel, args);
       const result = await ipcPerformance.measure(

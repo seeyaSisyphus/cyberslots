@@ -224,4 +224,48 @@ describe('UsageLedger', () => {
     expect(r.input).toBe(90);
     expect(r.output).toBe(18);
   });
+
+  it('getBySessionId 增量索引与 entries() 全程一致（加载/覆盖/合并/部分删除/整条删除/删文件/resetForTest）', async () => {
+    const { ledger, file } = makeLedger();
+    expect(ledger.getBySessionId('s1')).toBeUndefined();
+
+    // 写入与覆盖
+    await ledger.append('s1', 'dsh', [row({ turnId: 1, input: 10 })]);
+    await ledger.append('s2', 'claude', [row({ turnId: 2, input: 20 })]);
+    expect(ledger.getBySessionId('s1')).toBe(ledger.entries().find((e) => e.sessionId === 's1'));
+    expect(ledger.getBySessionId('s2')?.rows[0]?.input).toBe(20);
+
+    // 默认覆盖
+    await ledger.append('s1', 'dsh', [row({ turnId: 3, input: 30 })]);
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([3]);
+
+    // merge 合并更新
+    await ledger.append('s1', 'dsh', [row({ turnId: 4, input: 40 })], { merge: true });
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([3, 4]);
+
+    // removeTurns 部分删除与整条删除
+    await ledger.removeTurns('s1', [3]);
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([4]);
+    await ledger.removeTurns('s1', [4]);
+    expect(ledger.getBySessionId('s1')).toBeUndefined();
+    expect(ledger.getBySessionId('s2')?.rows[0]?.turnId).toBe(2);
+
+    // 磁盘出现重复 sessionId 时保留首条（与 entries().find 语义一致），resetForTest 后重新加载
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { sessionId: 'dup', engine: 'dsh', rows: [row({ turnId: 1, input: 1 })] },
+        { sessionId: 'dup', engine: 'claude', rows: [row({ turnId: 2, input: 2 })] },
+      ]),
+      'utf8',
+    );
+    ledger.resetForTest();
+    expect(ledger.getBySessionId('dup')?.rows[0]?.input).toBe(1);
+    expect(ledger.getBySessionId('dup')).toBe(ledger.entries().find((e) => e.sessionId === 'dup'));
+
+    // 文件被删除后缓存与索引同步清空
+    rmSync(file, { force: true });
+    expect(ledger.getBySessionId('dup')).toBeUndefined();
+    expect(ledger.entries()).toEqual([]);
+  });
 });

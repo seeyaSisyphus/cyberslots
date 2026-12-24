@@ -33,7 +33,9 @@ vi.mock('../trust/trustService', () => ({
 }));
 vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
+import * as gitRunner from './gitRunner';
 import { mapWorktreeToRoot, WorktreeError, worktreeService } from './WorktreeService';
+import { getWorktreeWriteState, gitRawPathspec, runMergePrecheck, withWorktreeWrite } from './worktreeMerge';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -1187,5 +1189,247 @@ describe("carryChanges trim 回归", () => {
     await worktreeService.carryChanges(wt.entries);
     expect(readFileSync(join(wt.entries[0]!.path, "a.txt"), "utf8")).toBe("hello\nCHANGED\n\n");
     await worktreeService.cleanup(wt);
+  });
+});
+
+describe('mergePrecheck 单飞 / 写世代 / 并发与 repoMutex 回收', () => {
+  it('共享检出的两条会话（含逆序 entries 与尾斜杠）合并为同一次在途 precheck；落定后不缓存（外部提交立即可见）', async () => {
+    const repoA = await makeRepo();
+    const repoB = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repoA, repoB], 'codex');
+    const [eA, eB] = wt.entries;
+    commitIn(eA!.path, 'a1.txt', 'v1', 'task A');
+    commitIn(eB!.path, 'b1.txt', 'v1', 'task B');
+
+    const wtVariant = {
+      branch: wt.branch,
+      entries: [
+        { ...eB!, sourceRepo: `${eB!.sourceRepo}/` },
+        { ...eA!, path: `${eA!.path}/` },
+      ],
+    };
+
+    const origGitRead = gitRunner.gitRead;
+    const seenPaths = new Set<string>();
+    let releaseParallel!: () => void;
+    const bothEntered = new Promise<void>((resolve) => {
+      releaseParallel = resolve;
+    });
+    const branchReadCalls: string[] = [];
+    const spy = vi.spyOn(gitRunner, 'gitRead').mockImplementation(async (cwd, args, timeoutMs) => {
+      if (args[0] === 'branch' && args[1] === '--show-current') {
+        branchReadCalls.push(cwd);
+        seenPaths.add(cwd);
+        if (seenPaths.size >= 2) releaseParallel();
+        // 只有 Promise.all 并行执行两个 entry 才能在限时前共同进入此处。
+        await Promise.race([bothEntered, new Promise<void>((r) => setTimeout(r, 1500))]);
+      }
+      return origGitRead(cwd, args, timeoutMs);
+    });
+    try {
+      const [r1, r2] = await Promise.all([runMergePrecheck(wt), runMergePrecheck(wtVariant)]);
+      expect(seenPaths.size).toBe(2); // 两仓并行探测
+      expect(branchReadCalls).toHaveLength(2); // 两条会话共享同一次飞行（而非 4 次）
+      expect(r1.entries.map((r) => r.branch)).toEqual(wt.entries.map((e) => e.branch));
+      expect(r2.entries).toHaveLength(2);
+      expect(r1.entries[0]!.commitsAhead).toBe(1);
+      expect(r2.entries[0]!.commitsAhead).toBe(1);
+
+      // 落定后绝不做 TTL 缓存：外部/AI 新提交在下一次 precheck 必须立刻可见。
+      commitIn(eA!.path, 'a2.txt', 'v2', 'external AI commit');
+      const r3 = await runMergePrecheck(wt);
+      expect(r3.entries[0]!.commitsAhead).toBe(2);
+      expect(branchReadCalls).toHaveLength(4);
+    } finally {
+      spy.mockRestore();
+    }
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('飞行期间发生写世代漂移：写后调用方不复用旧飞行、触发至多 1 次有界重试且旧飞行收尾不误删新飞行', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'x.txt', 'v1', 'task');
+
+    const origGitRead = gitRunner.gitRead;
+    let calls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+    const spy = vi.spyOn(gitRunner, 'gitRead').mockImplementation(async (cwd, args, timeoutMs) => {
+      if (args[0] === 'branch' && args[1] === '--show-current') {
+        calls += 1;
+        if (calls === 1) {
+          firstEntered();
+          await firstGate;
+        }
+      }
+      return origGitRead(cwd, args, timeoutMs);
+    });
+    try {
+      const pOld = runMergePrecheck(wt);
+      await firstStarted;
+      // 模拟飞行期间完成一次写提交，推进 worktreeWriteEpoch
+      await withWorktreeWrite(async () => {
+        commitIn(e.path, 'y.txt', 'v2', 'after flight start');
+      });
+      // 写后调用方必须绕过旧飞行发起新探测，拿到 commitsAhead=2
+      const rNew = await runMergePrecheck(wt);
+      expect(rNew.entries[0]!.commitsAhead).toBe(2);
+      expect(calls).toBe(2);
+
+      // 放行旧飞行：其收尾不得误删新飞行，且自身因世代漂移最多重试 1 次拿到 commitsAhead=2
+      releaseFirst();
+      const rOld = await pOld;
+      expect(rOld.entries[0]!.commitsAhead).toBe(2);
+      expect(calls).toBe(3); // 旧飞行(1) + 写后新飞行(1) + 旧飞行有界重试(1)
+    } finally {
+      spy.mockRestore();
+    }
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('withWorktreeWrite 入场与 finally（含抛错）均推进世代且维持 activeWriters；写期间发起的 precheck 不复用旧飞行', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'x.txt', 'v1', 'task');
+
+    const startState = getWorktreeWriteState();
+    let midState: { epoch: number; activeWriters: number } | null = null;
+    await expect(
+      withWorktreeWrite(async () => {
+        midState = getWorktreeWriteState();
+        // 写期间发起 precheck：必须正常完成且不阻塞/不污染后续读。
+        const during = await runMergePrecheck(wt);
+        expect(during.entries[0]!.commitsAhead).toBe(1);
+        throw new Error('simulated write failure');
+      }),
+    ).rejects.toThrow('simulated write failure');
+
+    expect(midState!.epoch).toBe(startState.epoch + 1);
+    expect(midState!.activeWriters).toBe(startState.activeWriters + 1);
+    const endState = getWorktreeWriteState();
+    expect(endState.activeWriters).toBe(startState.activeWriters);
+    expect(endState.epoch).toBe(startState.epoch + 2);
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('WorktreeService.repoMutex 使用 KeyedMutex：执行中持锁、resolve/reject 排空后立即回收且规范化键', async () => {
+    const repo = await makeRepo();
+    const svc = worktreeService as unknown as {
+      mutexKey(k: string): string;
+      repoMutex<T>(k: string, fn: () => Promise<T>): Promise<T>;
+      repoLocks: { isLocked(k: string): boolean };
+    };
+    const key = svc.mutexKey(repo);
+    expect(svc.repoLocks.isLocked(key)).toBe(false);
+
+    let lockedDuring = false;
+    await svc.repoMutex(`${repo}/`, async () => {
+      lockedDuring = svc.repoLocks.isLocked(key);
+    });
+    expect(lockedDuring).toBe(true);
+    expect(svc.repoLocks.isLocked(key)).toBe(false);
+
+    await expect(
+      svc.repoMutex(repo, async () => {
+        expect(svc.repoLocks.isLocked(key)).toBe(true);
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(svc.repoLocks.isLocked(key)).toBe(false);
+  });
+
+  it('runQuickCommit 对非 ASCII 且含空格的共享依赖软链返回 noop（不误报脏也不提交失败）', async () => {
+    const repo = await makeRepo();
+    const pkgRel = '中文 目录';
+    mkdirSync(join(repo, pkgRel), { recursive: true });
+    writeFileSync(join(repo, pkgRel, 'package.json'), '{"name":"zh-pkg"}');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'add spaced non-ascii pkg']);
+    mkdirSync(join(repo, pkgRel, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, pkgRel, 'node_modules', 'dep.js'), 'module.exports = 1;');
+
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    expect(lstatSync(join(e.path, pkgRel, 'node_modules')).isSymbolicLink()).toBe(true);
+    const before = git(e.path, ['rev-parse', 'HEAD']);
+    expect(await worktreeService.quickCommit(wt, 'noop')).toEqual([
+      { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' },
+    ]);
+    expect(git(e.path, ['rev-parse', 'HEAD'])).toBe(before);
+    await worktreeService.cleanup(wt);
+  });
+
+  it('gitRawPathspec 强制 LC_ALL=C；旧 Git 回退按字符预算分片、超长单路径拒绝入 argv、禁分片命令超预算直接报错', async () => {
+    const seenEnvs: Array<Record<string, string>> = [];
+    const rawChunks: string[][] = [];
+    const mockRawWithInput = async (
+      _cwd: string,
+      _args: string[],
+      _input: string,
+      _timeoutMs?: number,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      seenEnvs.push(extraEnv);
+      return { code: 129, stdout: '', stderr: "error: unknown option `pathspec-from-file'" };
+    };
+    const mockRaw = async (
+      _cwd: string,
+      args: string[],
+      _timeoutMs?: number,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      seenEnvs.push(extraEnv);
+      const sep = args.indexOf('--');
+      rawChunks.push(sep >= 0 ? args.slice(sep + 1) : []);
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    // 1. 字符预算分片（大量长路径超出 12_000 字符总预算）
+    const manyLong = Array.from({ length: 40 }, (_, i) => `dir/${'x'.repeat(350)}-${i}.ts`);
+    const ok = await gitRawPathspec('/tmp', ['checkout', 'HEAD'], manyLong, 1000, true, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(ok.code).toBe(0);
+    expect(rawChunks.length).toBeGreaterThan(1);
+    for (const chunk of rawChunks) {
+      const totalChars = chunk.reduce((sum, p) => sum + p.length + 3, 'checkout HEAD --'.length + 3);
+      expect(totalChars).toBeLessThanOrEqual(12_000);
+    }
+    for (const env of seenEnvs) {
+      expect(env.LC_ALL).toBe('C');
+      expect(env.LANGUAGE).toBe('C');
+      expect(env.GIT_LITERAL_PATHSPECS).toBe('1');
+    }
+
+    // 2. 超长单路径：绝不落入 argv
+    rawChunks.length = 0;
+    const huge = ['ok.ts', 'z'.repeat(5_000)];
+    const tooLong = await gitRawPathspec('/tmp', ['checkout', 'HEAD'], huge, 1000, true, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(tooLong.code).toBe(-1);
+    expect(rawChunks).toHaveLength(0);
+
+    // 3. allowChunkFallback=false（stash push）超单分片预算时拒绝分片与溢出 argv
+    const noChunk = await gitRawPathspec('/tmp', ['stash', 'push', '-m', 'm'], manyLong, 1000, false, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(noChunk.code).toBe(-1);
+    expect(rawChunks).toHaveLength(0);
   });
 });

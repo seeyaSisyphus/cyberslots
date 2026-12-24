@@ -228,3 +228,60 @@ export function isPathWithinPhysical(child: string, root: string, options: Physi
   if (childKey === rootKey) return true;
   return rootKey.endsWith('/') ? childKey.startsWith(rootKey) : childKey.startsWith(`${rootKey}/`);
 }
+
+export interface ScopedDirRealpathCacheOptions {
+  /** 可注入的目录 realpath 实现（默认 `realpathSync.native`），供单测替换与计数。 */
+  realpath?: (dirPath: string) => string;
+}
+
+export interface ScopedDirRealpathCache {
+  /** 仅缓存祖先目录的物理路径；失败结果（null）只保存在本请求作用域实例内。 */
+  realpathDir(dirPath: string): string | null;
+  /** 仅解析最近存在祖先目录的物理路径，保留末段叶节点本身（不跟随末段符号链接）。 */
+  canonicalizeAncestorDir(absPath: string): string;
+}
+
+/** 创建请求作用域的祖先目录 realpath 缓存（仅 Windows 形态折叠大小写，POSIX/darwin 严格区分大小写）。 */
+export function createScopedDirRealpathCache(
+  options: ScopedDirRealpathCacheOptions = {},
+): ScopedDirRealpathCache {
+  const realpath = options.realpath ?? ((dirPath: string) => realpathSync.native(dirPath));
+  const cache = new Map<string, string | null>();
+
+  const realpathDir = (dirPath: string): string | null => {
+    const stripped = stripExtendedPathPrefix(dirPath);
+    const resolved = pathOps(stripped).resolve(stripped);
+    const key = pathKeyOf(resolved);
+    if (cache.has(key)) return cache.get(key) ?? null;
+    try {
+      const real = stripExtendedPathPrefix(realpath(resolved));
+      cache.set(key, real);
+      return real;
+    } catch {
+      cache.set(key, null);
+      return null;
+    }
+  };
+
+  const canonicalizeAncestorDir = (absPath: string): string => {
+    const stripped = stripExtendedPathPrefix(absPath);
+    const ops = pathOps(stripped);
+    const leaf = ops.basename(stripped);
+    const startDir = ops.dirname(stripped);
+    if (startDir === stripped) return stripped;
+    const tail: string[] = [];
+    let cur = startDir;
+    for (;;) {
+      const real = realpathDir(cur);
+      if (real !== null) {
+        return tail.length > 0 ? ops.join(real, ...tail.reverse(), leaf) : ops.join(real, leaf);
+      }
+      const parent = ops.dirname(cur);
+      if (parent === cur) return stripped;
+      tail.push(ops.basename(cur));
+      cur = parent;
+    }
+  };
+
+  return { realpathDir, canonicalizeAncestorDir };
+}

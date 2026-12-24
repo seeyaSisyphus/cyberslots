@@ -11,17 +11,15 @@
  * 顶替合流文案：任何编程回合都会 busy，与合流动作无关，实测会误导用户以为
  * AI 正在处理合流。 */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
 import { GitMerge } from 'lucide-react';
 
-import type { WorktreeMergePrecheck } from '@shared/ipc';
 import { deriveWorktreeMergeRail } from '@shared/worktreeMergeRail';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { rlog } from '../log/logger';
+import { BUSY_STATUSES, useWorktreeMergePrecheck } from '../hooks/useWorktreeMergePrecheck';
 import { RailHeaderRow } from './railRow';
 
-export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
+export { BUSY_STATUSES };
 
 /** 合流条呈现态；null = 不渲染（无待合流提交且无进行中合并 / 非隔离会话 / precheck 失败）。 */
 export interface WorktreeMergeBarState {
@@ -29,58 +27,23 @@ export interface WorktreeMergeBarState {
   totalAhead: number;
 }
 
-/** 合流条状态源：precheck 懒拉 + 回合收尾（busy → 其它）重拉。挂在 TopRails
- *  上使其可见性参与容器空壳守卫（其它行条同手法）。 */
+/** 合流条状态源：订阅共享 precheck 查询缓存（进入会话 + 回合收尾 + dirtyNonce 翻转）。
+ *  挂在 TopRails 上使其可见性参与容器空壳守卫（其它行条同手法）。 */
 export function useWorktreeMergeBarState(sessionId: string): WorktreeMergeBarState | null {
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   // 程序化快速提交（合流面板「立即提交」）无回合事件可挂 —— nonce 驱动重拉。
   const dirtyNonce = useChatStore((s) => s.worktreeDirtyNonce);
-  const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
-  // 在途请求归属的会话：切会话后迟到的响应直接丢弃。
-  const reqSession = useRef<string | null>(null);
-  const prevStatus = useRef(meta?.status);
-
-  const refresh = useCallback((sid: string): void => {
-    reqSession.current = sid;
-    window.cyberslots
-      .worktreeMergePrecheck(sid)
-      .then((r) => {
-        if (reqSession.current === sid) setData(r);
-      })
-      .catch((err) => {
-        if (reqSession.current === sid) setData(null);
-        rlog.error('chat', 'worktreeMergeBar precheck failed', { sessionId: sid }, err);
-      });
-  }, []);
-
   // 进入会话挂载时懒跑一次（轻量只读）；非隔离会话组件本不该挂载，兜底跳过。
   const isWorktree = !!(meta?.worktree && !meta.archived);
-  useEffect(() => {
-    if (!isWorktree) return;
-    setData(null);
-    refresh(sessionId);
-  }, [sessionId, isWorktree, refresh]);
+  const snapshot = useWorktreeMergePrecheck(sessionId, {
+    enabled: isWorktree,
+    status: meta?.status,
+    dirtyNonce,
+    worktree: meta?.worktree,
+  });
 
-  // 程序化快速提交后重拉（nonce 翻转；首次挂载由上面的 effect 覆盖，跳过初值）。
-  const prevNonce = useRef(dirtyNonce);
-  useEffect(() => {
-    const prev = prevNonce.current;
-    prevNonce.current = dirtyNonce;
-    if (!isWorktree || prev === dirtyNonce) return;
-    refresh(sessionId);
-  }, [dirtyNonce, sessionId, isWorktree, refresh]);
-
-  // 回合收尾（busy → 其它）重拉：AI 提交/解冲突完成后呈现最新 git 状态。
-  const status = meta?.status;
-  useEffect(() => {
-    const prev = prevStatus.current;
-    prevStatus.current = status;
-    if (!isWorktree) return;
-    if (prev && BUSY_STATUSES.has(prev) && !(status && BUSY_STATUSES.has(status))) refresh(sessionId);
-  }, [status, sessionId, isWorktree, refresh]);
-
-  if (!isWorktree) return null;
-  const rail = deriveWorktreeMergeRail(data?.entries);
+  if (!isWorktree || snapshot.hasError) return null;
+  const rail = deriveWorktreeMergeRail(snapshot.data?.entries);
   if (!rail) return null;
 
   return {

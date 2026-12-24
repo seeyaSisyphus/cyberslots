@@ -16,6 +16,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => userData },
 }));
 
+import { ChangeTracker } from './changeTracker';
 import { ShadowGit } from './shadowGit';
 import { shadowEventBus } from './shadowGitObserver';
 import type { ShadowGitAllEvent } from './shadowGitObserver';
@@ -873,5 +874,71 @@ describe('ShadowGit 空间治理：纯 --git-dir GC、空索引回收、大文�
     } finally {
       Reflect.set(git, 'freeDiskBytes', origFreeDiskBytes);
     }
+  });
+
+  it('clearSnapshotFailure 按规范化物理键清理全部别名并对称发出 onRecovered', () => {
+    const aliasDir = join(userData, 'alias-recovery');
+    mkdirSync(aliasDir, { recursive: true });
+    const alias = `${aliasDir}${process.platform === 'win32' ? '\\' : '/'}`;
+    const git = new ShadowGit();
+    const recovered: string[] = [];
+    git.onRecovered = (r) => recovered.push(r);
+
+    const recordAddFailure = Reflect.get(git, 'recordAddFailure') as (
+      r: string,
+      o: { scoped: boolean; lockBlocked: boolean; stderr: string },
+    ) => void;
+    const clearSnapshotFailure = Reflect.get(git, 'clearSnapshotFailure') as (r: string) => void;
+
+    recordAddFailure.call(git, aliasDir, { scoped: false, lockBlocked: true, stderr: 'locked' });
+    expect(git.refusalReason(aliasDir)?.reason).toBe('snapshot-failed');
+    expect(git.refusalReason(alias)?.reason).toBe('snapshot-failed');
+    expect(git.hadRecentDiffFailure(aliasDir)).toBe(true);
+
+    clearSnapshotFailure.call(git, alias);
+    expect(git.refusalReason(aliasDir)).toBeNull();
+    expect(git.refusalReason(alias)).toBeNull();
+    expect(git.hadRecentDiffFailure(aliasDir)).toBe(false);
+    expect(new Set(recovered)).toEqual(new Set([aliasDir, alias]));
+  });
+
+  it('ChangeTracker.gcShadow 透传 skipIfBusy（原子 tryRunIfIdle）与 signal（锁等待取消）至 ShadowGit.gc', async () => {
+    const gcRoot = join(userData, 'gc-control-forward');
+    mkdirSync(gcRoot, { recursive: true });
+    writeFileSync(join(gcRoot, 'file.txt'), 'hello\n');
+    const tracker = new ChangeTracker();
+    const shadow = (tracker as unknown as { shadow: ShadowGit }).shadow;
+    shadow.limits = { maxFiles: 100, maxBytes: 1024 ** 3, minFreeBytes: 0, maxRepoBytes: 0, maxFileBytes: 1024 ** 2, allowDriveRoot: true };
+    const snap = await shadow.snapshot(gcRoot);
+    expect(snap).toBeTruthy();
+
+    const repoKey = ShadowGit.repoNameFor(gcRoot);
+    const lockRepo = Reflect.get(shadow, 'lockRepo') as <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+    let releaseLock!: () => void;
+    let lockEntered!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      lockEntered = resolve;
+    });
+    const hold = lockRepo.call(shadow, repoKey, async () => {
+      lockEntered();
+      await new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+    });
+    await lockHeld;
+
+    // 1. skipIfBusy 持锁期间原子返回 { skippedBusy: true }，绝不等锁
+    const busyRes = await tracker.gcShadow(gcRoot, [], undefined, { skipIfBusy: true });
+    expect(busyRes).toEqual({ beforeBytes: 0, afterBytes: 0, skippedBusy: true });
+
+    // 2. signal 锁等待期间中止：立即拒绝，不阻塞至锁释放，也不运行 gc
+    const ac = new AbortController();
+    const waitGc = tracker.gcShadow(gcRoot, [], undefined, { signal: ac.signal });
+    ac.abort(new DOMException('gc-lock-wait-abort', 'AbortError'));
+    await expect(waitGc).rejects.toThrow(/gc-lock-wait-abort/);
+
+    releaseLock();
+    await hold;
+    expect(shadow.isRepoLocked(repoKey)).toBe(false);
   });
 });

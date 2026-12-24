@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppMetrics: vi.fn(() => []) } }));
 
-import { MainPerfMonitor, type EventLoopReading, type MainPerfSample } from './perfMonitor';
+import { MainPerfMonitor, noteMainActivity, resetMainActivity, type EventLoopReading, type MainPerfSample } from './perfMonitor';
 
 const sample = (overrides: Partial<MainPerfSample> = {}): MainPerfSample => ({
   heapUsedMb: 100,
@@ -29,6 +29,9 @@ const setup = (samples: MainPerfSample[], eventLoop: EventLoopReading = { p95Ms:
 };
 
 describe('MainPerfMonitor', () => {
+  beforeEach(() => {
+    resetMainActivity();
+  });
   it('writes one aggregate info window per five minutes, not one per sample', () => {
     const { monitor, logger } = setup([sample()]);
     for (let at = 0; at < 300_000; at += 30_000) monitor.sampleOnce(at);
@@ -120,5 +123,93 @@ describe('MainPerfMonitor', () => {
     expect(logger.warn).not.toHaveBeenCalled();
     monitor.stop();
     delete process.env.CS_PERF_LOG;
+  });
+
+  it('attaches bounded stall attribution summary only when maxLagMs >= 500 and resets counters afterward', () => {
+    const { monitor, logger } = setup([sample()], { p95Ms: 120, maxMs: 650, elu: 0.95 });
+    for (let i = 0; i < 6; i += 1) noteMainActivity('cdp:Network', 100 + i);
+    for (let i = 0; i < 3; i += 1) noteMainActivity('ipc:session:list', 200 + i);
+    noteMainActivity('cdp:Console', 300);
+    noteMainActivity('git', 400);
+    noteMainActivity('ipc:a', 410);
+    noteMainActivity('ipc:b', 420);
+
+    monitor.sampleOnce(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    const data = logger.warn.mock.calls[0]?.[2] as {
+      activity?: { total: number; other?: number; last: string; lastAt: number; top: Array<{ kind: string; count: number }> };
+    };
+    expect(data.activity).toEqual({
+      total: 13,
+      last: 'ipc:b',
+      lastAt: 420,
+      top: expect.arrayContaining([
+        { kind: 'cdp:Network', count: 6 },
+        { kind: 'ipc:session:list', count: 3 },
+      ]),
+    });
+    expect(data.activity?.top).toHaveLength(5);
+
+    // 下一采样窗口未记录新活动：不得沿用上一窗口归因
+    logger.warn.mockClear();
+    monitor.sampleOnce(30_000);
+    expect(logger.warn).toHaveBeenCalledWith('perf.main', 'event loop stall', {
+      maxLagMs: 650,
+      p95LagMs: 120,
+      elu: 0.95,
+    });
+  });
+
+  it('caps distinct activity keys at 32 and folds overflow into other, without attaching below 500ms', () => {
+    const mild = setup([sample()], { p95Ms: 90, maxMs: 499, elu: 0.9 });
+    noteMainActivity('git', 50);
+    mild.monitor.sampleOnce(0);
+    expect(mild.logger.warn).toHaveBeenCalledWith('perf.main', 'event loop stall', {
+      maxLagMs: 499,
+      p95LagMs: 90,
+      elu: 0.9,
+    });
+
+    // mild sample 已清空计数；验证 50 种不同键封顶 32，溢出归入 other: 18
+    const severe = setup([sample()], { p95Ms: 200, maxMs: 800, elu: 0.95 });
+    for (let i = 0; i < 50; i += 1) noteMainActivity(`ipc:ch-${i}`, 1000 + i);
+    severe.monitor.sampleOnce(0);
+    const data = severe.logger.warn.mock.calls[0]?.[2] as { activity?: { total: number; other?: number; last: string } };
+    expect(data.activity?.total).toBe(50);
+    expect(data.activity?.other).toBe(18);
+    expect(data.activity?.last).toBe('ipc:ch-49');
+  });
+
+  it('clears activity counters across an observation gap', () => {
+    const { monitor, logger } = setup([sample()], { p95Ms: 200, maxMs: 900, elu: 0.95 });
+    monitor.sampleOnce(0);
+    logger.warn.mockClear();
+    noteMainActivity('git', 100);
+    monitor.sampleOnce(130_000);
+    expect(logger.warn).not.toHaveBeenCalled();
+    // 紧随 gap 后的下一次正常采样也不得把 gap 前活动带进来
+    monitor.sampleOnce(160_000);
+    expect(logger.warn).toHaveBeenCalledWith('perf.main', 'event loop stall', {
+      maxLagMs: 900,
+      p95LagMs: 200,
+      elu: 0.95,
+    });
+  });
+
+  it('emits process bloat when processMemoryMb crosses threshold even with low processCount', () => {
+    const below = setup([sample({ processCount: 4, processMemoryMb: 2047 })]);
+    below.monitor.sampleOnce(0);
+    expect(below.onPressure).not.toHaveBeenCalled();
+    expect(below.logger.warn).not.toHaveBeenCalled();
+
+    const warn = setup([sample({ processCount: 4, processMemoryMb: 2048 })]);
+    warn.monitor.sampleOnce(0);
+    expect(warn.onPressure).toHaveBeenCalledWith(expect.objectContaining({ kind: 'process bloat' }));
+    expect(warn.logger.warn).toHaveBeenCalledWith('perf.main', 'process bloat', expect.objectContaining({ processCount: 4, processMemoryMb: 2048 }));
+
+    const critical = setup([sample({ processCount: 4, processMemoryMb: 4096 })]);
+    critical.monitor.sampleOnce(0);
+    expect(critical.onPressure).toHaveBeenCalledWith(expect.objectContaining({ kind: 'process bloat' }));
+    expect(critical.logger.warn).toHaveBeenCalledWith('perf.main', 'process bloat', expect.objectContaining({ processCount: 4, processMemoryMb: 4096 }));
   });
 });

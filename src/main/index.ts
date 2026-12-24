@@ -1631,6 +1631,7 @@ function startApp(): void {
     const deviceMonitor = getDeviceMonitor();
     const diagnosisTrigger = createDiagnosisTrigger();
     const memoryPressureRelief = createMemoryPressureRelief({
+      collectSample: () => collectMainPerfSample(),
       reclaimers: [
         { name: 'webBrowser', reclaim: (level) => webBrowser?.reclaimMemory(level === 'critical') },
         { name: 'browser', reclaim: (level) => browser?.reclaimMemory(level === 'critical') },
@@ -2096,7 +2097,7 @@ function startApp(): void {
     setTimeout(() => {
       if (isHarness) return;
       void sessions
-        ?.shadowMaintenance('startup')
+        ?.shadowMaintenance('startup', { skipIfBusy: true })
         .then((r) => {
           if (r.clean.removedRepos > 0 || r.clean.removedTmpPacks > 0 || r.gc) {
             log.info('app.startup', 'shadow-git maintenance done', { clean: r.clean, gc: r.gc ?? undefined });

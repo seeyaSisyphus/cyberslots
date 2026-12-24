@@ -10,16 +10,35 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const registerSafeLogFieldValuesMock = vi.hoisted(() => vi.fn());
+const noteMainActivityMock = vi.hoisted(() => vi.fn());
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn() } }));
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  registerSafeLogFieldValues: registerSafeLogFieldValuesMock,
+}));
+vi.mock('../system/perfMonitor', () => ({
+  noteMainActivity: noteMainActivityMock,
 }));
 
 import { ipcMain } from 'electron';
 
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
+import { IPC } from '@shared/ipc';
 import { log } from '../log/logger';
 import { handleIpc, IpcPerformanceTracker, summarizeIpcArgs } from './ipcHandle';
+
+describe('ipcHandle safe log field registration', () => {
+  it('registers all IPC channel values under channel/kind/last once at module load', () => {
+    const channels = Object.values(IPC);
+    const ipcActivities = channels.map((ch) => `ipc:${ch}`);
+    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledTimes(3);
+    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('channel', channels);
+    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('kind', ipcActivities);
+    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('last', ipcActivities);
+    expect(registerSafeLogFieldValuesMock.mock.calls[0]?.[1]).toContain('session:changes-list');
+  });
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -118,6 +137,7 @@ describe('handleIpc — 失败日志', () => {
     const err = new Error('nope');
     handleIpc('t:throwErr', () => Promise.reject(err), 'web');
     await expect(registered()({})).rejects.toBe(err);
+    expect(noteMainActivityMock).toHaveBeenCalledWith('ipc:t:throwErr');
     expect(log.error).toHaveBeenLastCalledWith('web', 'handler failed', expect.anything(), err);
   });
 

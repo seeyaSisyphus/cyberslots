@@ -1855,4 +1855,39 @@ describe('messageStore', () => {
     expect(existsSync(snap)).toBe(false);
     expect(states.has(sid)).toBe(false);
   });
+
+  it('autoSnapDeadlineAt: merging an earlier deadline re-arms timer and preserves deferredCompactPending', async () => {
+    const { store, dir } = mkStore();
+    const big = [textMsg('m1', 'x'.repeat(4 * 1024 * 1024 + 1024))];
+    writeFileSync(snapFile(dir, 's-deadline'), JSON.stringify(big), 'utf8');
+    store.get('s-deadline');
+    store.append('s-deadline', textMsg('m2', 'dirty-after-load'));
+
+    // Defer via non-awaitFresh snapshot during cooldown -> sets deferredCompactPending = true + autoSnapDeadlineAt.
+    await store.snapshot('s-deadline');
+    const states = Reflect.get(store, 'states') as Map<
+      string,
+      { autoSnapDeadlineAt?: number; deferredCompactPending: boolean; autoSnapTimer?: ReturnType<typeof setTimeout> }
+    >;
+    const st = states.get('s-deadline')!;
+    expect(st.deferredCompactPending).toBe(true);
+    expect(st.autoSnapDeadlineAt).toBeDefined();
+    const initialDeadline = st.autoSnapDeadlineAt!;
+    const initialTimer = st.autoSnapTimer;
+
+    // Later deadline is a no-op (keeps original timer & deadline & deferredCompactPending).
+    Reflect.get(store, 'armAutoSnapTimer').call(store, 's-deadline', st, initialDeadline + 5_000);
+    expect(st.autoSnapDeadlineAt).toBe(initialDeadline);
+    expect(st.autoSnapTimer).toBe(initialTimer);
+    expect(st.deferredCompactPending).toBe(true);
+
+    // Earlier deadline re-arms timer to the earlier timestamp AND preserves deferredCompactPending.
+    const earlierDeadline = initialDeadline - 5_000;
+    Reflect.get(store, 'armAutoSnapTimer').call(store, 's-deadline', st, earlierDeadline);
+    expect(st.autoSnapDeadlineAt).toBe(earlierDeadline);
+    expect(st.autoSnapTimer).not.toBe(initialTimer);
+    expect(st.deferredCompactPending).toBe(true);
+
+    await store.delete('s-deadline');
+  }, 60000);
 });

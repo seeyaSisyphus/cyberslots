@@ -40,6 +40,7 @@ import {
   beginProgress,
   busyForEngine,
   cancelledEngines,
+  CliUpdateWaitCancelledError,
   clearEngineCliTerminal,
   emitEngineCliUpdateOutcome,
   emitProgress,
@@ -53,6 +54,7 @@ import {
   recordObservedEngineVersion,
   rollingBack,
   running,
+  runWithGlobalCliUpdateLock,
   stableInfo,
   stopEngineFamily,
   type EngineCliUpdateDeps,
@@ -515,8 +517,9 @@ async function runEngineCliRollbackCore(
       return { ok: true, engine, action: 'rollback', from: current, to: after };
     };
 
-    if (npmPlan) {
-      try {
+    const runLockedRollback = async (): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> => {
+      // 锁顺序契约：globalCliUpdateSemaphore(1) -> withNpmPrefixLock(prefix)
+      if (npmPlan) {
         return await withNpmPrefixLock(
           npmPlan.prefix,
           {
@@ -525,22 +528,29 @@ async function runEngineCliRollbackCore(
           },
           runRollbackCriticalSection,
         );
-      } catch (lockErr) {
-        if (lockErr instanceof NpmPrefixWaitCancelledError || cancelledEngines.has(engine)) {
-          return {
-            ok: false,
-            engine,
-            action: 'rollback',
-            from: current,
-            to: target.version,
-            code: 'cancelled',
-            message: L('已取消回退', 'Rollback cancelled'),
-          };
-        }
-        throw lockErr;
       }
+      return await runRollbackCriticalSection();
+    };
+    try {
+      return await runWithGlobalCliUpdateLock(engine, runLockedRollback);
+    } catch (lockErr) {
+      if (
+        lockErr instanceof CliUpdateWaitCancelledError ||
+        lockErr instanceof NpmPrefixWaitCancelledError ||
+        cancelledEngines.has(engine)
+      ) {
+        return {
+          ok: false,
+          engine,
+          action: 'rollback',
+          from: current,
+          to: target.version,
+          code: 'cancelled',
+          message: L('已取消回退', 'Rollback cancelled'),
+        };
+      }
+      throw lockErr;
     }
-    return await runRollbackCriticalSection();
   } catch (err) {
     log.warn('engine.update', 'engine CLI rollback threw', { engine, to: targetVersion }, err);
     return {

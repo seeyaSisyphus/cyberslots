@@ -25,6 +25,7 @@ vi.mock('../config/engineConfigs', () => ({
 
 import { CronService } from './CronService';
 import { readEngineConfigs } from '../config/engineConfigs';
+import { engineProbeStore } from '../config/engineProbeStore';
 import { notifyWithSession } from '../notify';
 
 const readEngineConfigsMock = vi.mocked(readEngineConfigs);
@@ -36,6 +37,7 @@ beforeEach(() => {
   mkdirSync(join(state.dir, 'logs'), { recursive: true });
   dirs.push(state.dir);
   readEngineConfigsMock.mockClear();
+  engineProbeStore.resetForTest();
   notifyMock.mockClear();
 });
 

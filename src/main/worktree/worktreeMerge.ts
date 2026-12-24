@@ -22,9 +22,9 @@ import { hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
 
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { workspacePathKey } from '../workspace/workspacePaths';
+import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import {
-  chunkList,
   diffOpsParse,
   DIRTY_LIST_CAP,
   dirtyFilesFor,
@@ -58,6 +58,142 @@ const execFileAsync = promisify(execFile);
 
 /** 本机 git 版本（major, minor）一次性探测缓存（机器级；仅缓存成功结果，瞬时失败允许重试）。 */
 let gitVersionCache: readonly [number, number] | null = null;
+
+/** 进程内 worktree 写操作世代与在途写者计数（覆盖多仓循环与回滚全程，供预检单飞判定写前/写后边界）。 */
+let worktreeWriteEpoch = 0;
+let activeWorktreeWriters = 0;
+
+interface PrecheckFlight {
+  epoch: number;
+  promise: Promise<WorktreeMergePrecheck>;
+}
+
+/** 仅保存**在途**预检 Promise（绝不缓存已落定结果：外部/AI git 写入对本进程 epoch 不可见）。 */
+const precheckInFlight = new Map<string, PrecheckFlight>();
+
+/** 读取当前 worktree 写操作世代与活跃写者数。 */
+export function getWorktreeWriteState(): { epoch: number; activeWriters: number } {
+  return { epoch: worktreeWriteEpoch, activeWriters: activeWorktreeWriters };
+}
+
+/** 包裹任何会修改 worktree / 分支 / stash / ref 的写块：入场与 finally 均推进世代，多仓写全程维持 activeWriters > 0。 */
+export async function withWorktreeWrite<T>(fn: () => Promise<T>): Promise<T> {
+  worktreeWriteEpoch += 1;
+  activeWorktreeWriters += 1;
+  try {
+    return await fn();
+  } finally {
+    activeWorktreeWriters -= 1;
+    worktreeWriteEpoch += 1;
+  }
+}
+
+function normPrecheckPath(p: string): string {
+  try {
+    return workspacePathKey(canonicalWorkspaceRoot(p));
+  } catch {
+    return workspacePathKey(p);
+  }
+}
+
+function precheckSignature(wt: SessionWorktree): string {
+  return uniqueEntriesByPath(wt.entries)
+    .map((e) =>
+      JSON.stringify([
+        normPrecheckPath(e.sourceRepo),
+        normPrecheckPath(e.repoRoot),
+        normPrecheckPath(e.path),
+        e.branch,
+        e.baseBranch ?? '',
+        e.baseCommit ?? '',
+      ]),
+    )
+    .sort()
+    .join('\n');
+}
+
+function gitRawWithInput(
+  cwd: string,
+  args: string[],
+  input: string,
+  timeoutMs = 60000,
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      'git',
+      ['-C', cwd, ...args],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 256 * 1024 * 1024,
+        env: gitEnv(extraEnv),
+      },
+      (err, stdout, stderr) => {
+        const e = err as { code?: unknown; message?: unknown } | null;
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        const fallbackErr =
+          e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
+        resolve({
+          code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
+          stdout: outStr,
+          stderr: errStr || fallbackErr,
+        });
+      },
+    );
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(input);
+  });
+}
+
+const PATHSPEC_OPT_ERR_RE = /unknown option|unrecogni[sz]ed option|usage:/i;
+const PATHSPEC_ENV: Record<string, string> = { ...LIT, LC_ALL: 'C', LANGUAGE: 'C' };
+
+export async function gitRawPathspec(
+  cwd: string,
+  prefixArgs: string[],
+  paths: readonly string[],
+  timeoutMs = 60000,
+  allowChunkFallback = true,
+  exec?: {
+    rawWithInput?: typeof gitRawWithInput;
+    raw?: typeof gitRaw;
+  },
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  if (paths.length === 0) return { code: 0, stdout: '', stderr: '' };
+  const runWithInput = exec?.rawWithInput ?? gitRawWithInput;
+  const runRaw = exec?.raw ?? gitRaw;
+  const res = await runWithInput(
+    cwd,
+    [...prefixArgs, '--pathspec-from-file=-', '--pathspec-file-nul'],
+    `${paths.join('\0')}\0`,
+    timeoutMs,
+    PATHSPEC_ENV,
+  );
+  if (res.code === 0 || !PATHSPEC_OPT_ERR_RE.test(res.stderr)) return res;
+  let chunks: string[][];
+  try {
+    chunks = chunkPathspecs(paths, { prefixArgs: [...prefixArgs, '--'] });
+  } catch (err) {
+    if (err instanceof PathspecTooLongError) {
+      return { code: -1, stdout: '', stderr: err.message };
+    }
+    throw err;
+  }
+  if (!allowChunkFallback) {
+    if (chunks.length > 1) {
+      return { code: -1, stdout: '', stderr: 'pathspec budget exceeded for legacy git command' };
+    }
+    return runRaw(cwd, [...prefixArgs, '--', ...(chunks[0] ?? [])], timeoutMs, PATHSPEC_ENV);
+  }
+  let last = res;
+  for (const chunk of chunks) {
+    last = await runRaw(cwd, [...prefixArgs, '--', ...chunk], timeoutMs, PATHSPEC_ENV);
+    if (last.code !== 0) return last;
+  }
+  return last;
+}
 
 /** 按检出路径去重（同仓多目录共享同一 worktree，清理/预检/合流只跑一遍）。 */
 export function uniqueEntriesByPath(entries: WorktreeEntry[]): WorktreeEntry[] {
@@ -112,8 +248,8 @@ export async function resolveBaseBranch(e: WorktreeEntry): Promise<{ baseBranch:
 }
 
 /** 分支内容是否已全并入基线（合流后再删会话的场景：已合并的分支不保留）。 */
-export async function isMergedIntoBase(e: WorktreeEntry): Promise<boolean> {
-  const { baseBranch } = await resolveBaseBranch(e);
+export async function isMergedIntoBase(e: WorktreeEntry, knownBaseBranch?: string): Promise<boolean> {
+  const baseBranch = knownBaseBranch ?? (await resolveBaseBranch(e)).baseBranch;
   if (!baseBranch) return false;
   if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) return false;
   return gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch]);
@@ -188,89 +324,89 @@ async function classifyBaseOverlap(
   return { autoStash, hard, ops };
 }
 
-/** 合流预检（纯只读）：脏/提交计数/基分支状态/冲突预演/进行中合并恢复态。 */
-export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMergePrecheck> {
-  const entries: WorktreeMergePrecheckEntry[] = [];
-  for (const e of uniqueEntriesByPath(wt.entries)) {
-    const row: WorktreeMergePrecheckEntry = {
-      sourceRepo: e.sourceRepo,
-      branch: e.branch,
-      path: e.path,
-      baseBranch: '',
-      baseBranchFallback: false,
-      baseMissing: false,
-      branchSwitched: false,
-      checkoutMissing: false,
-      mergeInProgress: false,
-      unresolvedFiles: [],
-      dirtyFiles: [],
-      commitsAhead: 0,
-      baseMoved: false,
-      behind: 0,
-      conflictFiles: null,
-      baseCheckedOutAt: null,
-    };
-    const repoAlive = existsSync(e.repoRoot) && (await gitOk(e.repoRoot, ['rev-parse', '--git-dir']));
-    if (repoAlive) {
-      const { baseBranch, fallback } = await resolveBaseBranch(e);
-      row.baseBranch = baseBranch;
-      row.baseBranchFallback = fallback;
-      row.baseMissing = !baseBranch || !(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]));
-    } else {
-      row.baseMissing = true;
-    }
-    row.checkoutMissing = !existsSync(e.path);
-    if (!row.checkoutMissing) {
-      try {
-        const cur = await gitRead(e.path, ['branch', '--show-current']);
-        row.branchSwitched = cur !== e.branch;
-        row.dirtyFiles = (await dirtyFilesFor(e.path)).slice(0, DIRTY_LIST_CAP);
-        row.commitsAhead = await countCommitsAhead(e);
-        row.mergeInProgress = await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
-        if (row.mergeInProgress) {
-          const un = await gitRead(e.path, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
-          row.unresolvedFiles = un.split('\0').filter(Boolean);
-        }
-      } catch {
-        /* 只读探测失败按干净/零计（同删除预检口径），不卡死主流程 */
-      }
-    } else if (repoAlive) {
-      row.commitsAhead = await countBranchCommits(e.repoRoot, e).catch(() => 0);
-    }
-    if (repoAlive && !row.baseMissing && row.commitsAhead > 0) {
-      row.alreadyMerged = await isMergedIntoBase(e);
-      const baseTip = await git(e.repoRoot, ['rev-parse', `refs/heads/${row.baseBranch}`]).catch(() => '');
-      const mergeBase = baseTip ? await git(e.repoRoot, ['merge-base', row.baseBranch, e.branch]).catch(() => '') : '';
-      row.baseMoved = !!mergeBase && mergeBase !== baseTip && !row.alreadyMerged;
-      if (row.baseMoved) {
-        row.behind = Number(await gitRead(e.repoRoot, ['rev-list', '--count', `${e.branch}..${row.baseBranch}`]).catch(() => '0')) || 0;
-        if (!row.checkoutMissing && (await canMergeTree())) {
-          const r = await gitRaw(e.repoRoot, ['merge-tree', '--write-tree', '--name-only', '-z', row.baseBranch, e.branch], 60000);
-          const tokens = r.stdout.split('\0');
-          const names: string[] = [];
-          for (let i = 1; i < tokens.length; i++) {
-            const t = tokens[i]!;
-            if (t === '') break;
-            names.push(t);
-          }
-          row.conflictFiles = r.code === 0 ? [] : names;
-        }
-      } else if (mergeBase) {
-        row.conflictFiles = [];
-      }
-      row.baseCheckedOutAt = await baseCheckoutPath(e.repoRoot, row.baseBranch);
-      if (row.baseCheckedOutAt && !row.alreadyMerged) {
-        try {
-          const { autoStash, hard } = await classifyBaseOverlap(e.repoRoot, row.baseCheckedOutAt, row.baseBranch, e.branch);
-          if (hard.length > 0) row.baseDirtyFiles = hard.slice(0, DIRTY_LIST_CAP);
-          if (autoStash.length > 0) row.baseAutoStashFiles = autoStash.slice(0, DIRTY_LIST_CAP);
-        } catch {
-          /* 只读探测失败不阻断（finalize 执行时重新分类 + git 原生拒绝兜底） */
-        }
-      }
-    }
-    entries.push(row);
+async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrecheckEntry> {
+  const row: WorktreeMergePrecheckEntry = {
+    sourceRepo: e.sourceRepo,
+    branch: e.branch,
+    path: e.path,
+    baseBranch: '',
+    baseBranchFallback: false,
+    baseMissing: false,
+    branchSwitched: false,
+    checkoutMissing: false,
+    mergeInProgress: false,
+    unresolvedFiles: [],
+    dirtyFiles: [],
+    commitsAhead: 0,
+    baseMoved: false,
+    behind: 0,
+    conflictFiles: null,
+    baseCheckedOutAt: null,
+  };
+  const repoAlive = existsSync(e.repoRoot) && (await gitOk(e.repoRoot, ['rev-parse', '--git-dir']));
+  if (repoAlive) {
+    const { baseBranch, fallback } = await resolveBaseBranch(e);
+    row.baseBranch = baseBranch;
+    row.baseBranchFallback = fallback;
+    row.baseMissing = !baseBranch || !(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]));
+  } else {
+    row.baseMissing = true;
   }
+  row.checkoutMissing = !existsSync(e.path);
+  if (!row.checkoutMissing) {
+    try {
+      const cur = await gitRead(e.path, ['branch', '--show-current']);
+      row.branchSwitched = cur !== e.branch;
+      row.dirtyFiles = (await dirtyFilesFor(e.path)).slice(0, DIRTY_LIST_CAP);
+      row.commitsAhead = await countCommitsAhead(e);
+      row.mergeInProgress = await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+      if (row.mergeInProgress) {
+        const un = await gitRead(e.path, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
+        row.unresolvedFiles = un.split('\0').filter(Boolean);
+      }
+    } catch {
+      /* 只读探测失败按干净/零计（同删除预检口径），不卡死主流程 */
+    }
+  } else if (repoAlive) {
+    row.commitsAhead = await countBranchCommits(e.repoRoot, e).catch(() => 0);
+  }
+  if (repoAlive && !row.baseMissing && row.commitsAhead > 0) {
+    row.alreadyMerged = await isMergedIntoBase(e, row.baseBranch);
+    const baseTip = await git(e.repoRoot, ['rev-parse', `refs/heads/${row.baseBranch}`]).catch(() => '');
+    const mergeBase = baseTip ? await git(e.repoRoot, ['merge-base', row.baseBranch, e.branch]).catch(() => '') : '';
+    row.baseMoved = !!mergeBase && mergeBase !== baseTip && !row.alreadyMerged;
+    if (row.baseMoved) {
+      row.behind = Number(await gitRead(e.repoRoot, ['rev-list', '--count', `${e.branch}..${row.baseBranch}`]).catch(() => '0')) || 0;
+      if (!row.checkoutMissing && (await canMergeTree())) {
+        const r = await gitRaw(e.repoRoot, ['merge-tree', '--write-tree', '--name-only', '-z', row.baseBranch, e.branch], 60000);
+        const tokens = r.stdout.split('\0');
+        const names: string[] = [];
+        for (let i = 1; i < tokens.length; i++) {
+          const t = tokens[i]!;
+          if (t === '') break;
+          names.push(t);
+        }
+        row.conflictFiles = r.code === 0 ? [] : names;
+      }
+    } else if (mergeBase) {
+      row.conflictFiles = [];
+    }
+    row.baseCheckedOutAt = await baseCheckoutPath(e.repoRoot, row.baseBranch);
+    if (row.baseCheckedOutAt && !row.alreadyMerged) {
+      try {
+        const { autoStash, hard } = await classifyBaseOverlap(e.repoRoot, row.baseCheckedOutAt, row.baseBranch, e.branch);
+        if (hard.length > 0) row.baseDirtyFiles = hard.slice(0, DIRTY_LIST_CAP);
+        if (autoStash.length > 0) row.baseAutoStashFiles = autoStash.slice(0, DIRTY_LIST_CAP);
+      } catch {
+        /* 只读探测失败不阻断（finalize 执行时重新分类 + git 原生拒绝兜底） */
+      }
+    }
+  }
+  return row;
+}
+
+async function executeMergePrecheck(wt: SessionWorktree): Promise<WorktreeMergePrecheck> {
+  const entries = await Promise.all(uniqueEntriesByPath(wt.entries).map((e) => precheckSingleEntry(e)));
   return {
     entries,
     // 面板专用：已合入但仍有未提交改动的检出也要提供先提交/阻断入口；与行条 dirty 提示口径不同。
@@ -280,8 +416,46 @@ export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMer
   };
 }
 
+/** 合流预检（纯只读）：按规范化 entries 签名做在途单飞（仅在无写者且世代一致时合并；写世代漂移最多有界重试 1 次）。 */
+export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMergePrecheck> {
+  const key = precheckSignature(wt);
+  let retries = 0;
+  while (true) {
+    const { epoch: startEpoch, activeWriters } = getWorktreeWriteState();
+    const hit = precheckInFlight.get(key);
+    if (activeWriters === 0 && hit && hit.epoch === startEpoch) {
+      const result = await hit.promise;
+      const after = getWorktreeWriteState();
+      if (after.activeWriters === 0 && after.epoch !== startEpoch && retries < 1) {
+        retries += 1;
+        continue;
+      }
+      return result;
+    }
+
+    const canRegister = activeWriters === 0;
+    const flightPromise = executeMergePrecheck(wt);
+    if (canRegister) {
+      const cleanup = (): void => {
+        if (precheckInFlight.get(key)?.promise === flightPromise) precheckInFlight.delete(key);
+      };
+      precheckInFlight.set(key, { epoch: startEpoch, promise: flightPromise });
+      void flightPromise.then(cleanup, cleanup);
+    }
+
+    const result = await flightPromise;
+    const after = getWorktreeWriteState();
+    if (after.activeWriters === 0 && after.epoch !== startEpoch && retries < 1) {
+      retries += 1;
+      continue;
+    }
+    return result;
+  }
+}
+
 /** 合流第一步：worktree 内 merge 基分支（冲突态在此产生；源仓工作树零接触）。 */
-export async function runMergeApply(host: WorktreeManageHost, wt: SessionWorktree): Promise<WorktreeMergeApplyResult> {
+export function runMergeApply(host: WorktreeManageHost, wt: SessionWorktree): Promise<WorktreeMergeApplyResult> {
+  return withWorktreeWrite(async () => {
   const out: WorktreeMergeApplyEntry[] = [];
   for (const e of uniqueEntriesByPath(wt.entries)) {
     const row: WorktreeMergeApplyEntry = { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' };
@@ -306,12 +480,17 @@ export async function runMergeApply(host: WorktreeManageHost, wt: SessionWorktre
         out.push(row);
         continue;
       }
-      if ((await countCommitsAhead(e)) === 0 || (await isMergedIntoBase(e))) {
+      if ((await countCommitsAhead(e)) === 0) {
         row.status = 'noop';
         out.push(row);
         continue;
       }
       const { baseBranch } = await resolveBaseBranch(e);
+      if (await isMergedIntoBase(e, baseBranch)) {
+        row.status = 'noop';
+        out.push(row);
+        continue;
+      }
       if (!baseBranch || !(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) {
         row.status = 'error';
         row.error = L('基分支已不存在', 'Base branch no longer exists');
@@ -364,19 +543,22 @@ export async function runMergeApply(host: WorktreeManageHost, wt: SessionWorktre
   const readyToFinalize = out.length > 0 && out.every((r) => r.status === 'ready' || r.status === 'merged' || r.status === 'noop');
   log.info('worktree', 'merge apply', { branch: wt.branch, statuses: out.map((r) => r.status).join(','), conflicted });
   return { entries: out, conflicted, readyToFinalize };
+  });
 }
 
 /** 冲突态中止：逐检出 merge --abort（无 MERGE_HEAD 的跳过）。 */
-export async function runMergeAbort(wt: SessionWorktree): Promise<void> {
-  for (const e of uniqueEntriesByPath(wt.entries)) {
-    if (!existsSync(e.path)) continue;
-    if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
-      await git(e.path, ['merge', '--abort'], 30000).catch((err) => {
-        log.warn('worktree', 'merge abort failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
-      });
-      log.info('worktree', 'merge aborted', { branch: e.branch, path: e.path });
+export function runMergeAbort(wt: SessionWorktree): Promise<void> {
+  return withWorktreeWrite(async () => {
+    for (const e of uniqueEntriesByPath(wt.entries)) {
+      if (!existsSync(e.path)) continue;
+      if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
+        await git(e.path, ['merge', '--abort'], 30000).catch((err) => {
+          log.warn('worktree', 'merge abort failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
+        });
+        log.info('worktree', 'merge aborted', { branch: e.branch, path: e.path });
+      }
     }
-  }
+  });
 }
 
 /** 轻量待合流探测。 */
@@ -411,11 +593,12 @@ export async function runPendingSummary(wt: SessionWorktree): Promise<{ ahead: n
 }
 
 /** 程序化快速提交（面板/抽屉「立即提交」）。 */
-export async function runQuickCommit(
+export function runQuickCommit(
   host: WorktreeManageHost,
   wt: SessionWorktree,
   title: string,
 ): Promise<WorktreeQuickCommitEntry[]> {
+  return withWorktreeWrite(async () => {
   const out: WorktreeQuickCommitEntry[] = [];
   for (const e of uniqueEntriesByPath(wt.entries)) {
     await host.repoMutex(e.repoRoot, async () => {
@@ -427,7 +610,10 @@ export async function runQuickCommit(
       }
       try {
         const links = await listSharedDepLinks(e.path);
-        const dirty = filterDepLinks(await gitRead(e.path, ['status', '--porcelain'], 30000), links);
+        const dirty = filterDepLinks(
+          await gitReadExact(e.path, ['status', '--porcelain', '-z', '--no-renames'], 30000),
+          links,
+        );
         if (dirty.length === 0) return;
         // 已被 .gitignore 忽略的软链/junction（如 Windows 下 junction 命中 `node_modules/`）
         // 若再带 `:(exclude,literal)` 传给 `git add -A -- .`，git 会报「ignored by .gitignore」非零退出；
@@ -458,14 +644,15 @@ export async function runQuickCommit(
     });
   }
   return out;
+  });
 }
 
 /** 合流收尾单条目（原子 ff 基分支）。 */
-export async function runMergeFinalizeEntry(
+export function runMergeFinalizeEntry(
   host: WorktreeManageHost,
   e: WorktreeEntry,
 ): Promise<{ tip: string; autoStashed?: string[] }> {
-  return host.repoMutex(e.repoRoot, async () => {
+  return withWorktreeWrite(() => host.repoMutex(e.repoRoot, async () => {
     if (!existsSync(e.path)) throw new WorktreeError('MERGE_NOT_READY', 'checkout missing');
     const cur = await gitRead(e.path, ['branch', '--show-current']);
     if (cur !== e.branch) throw new WorktreeError('MERGE_NOT_READY', 'branch switched');
@@ -533,7 +720,7 @@ export async function runMergeFinalizeEntry(
     }
     log.info('worktree', 'base fast-forwarded', { branch: e.branch, base: baseBranch, tip: head.slice(0, 8), autoStashed: autoStashed?.length ?? 0 });
     return { tip: head, ...(autoStashed?.length ? { autoStashed } : {}) };
-  });
+  }));
 }
 
 async function ffWithAutoStash(
@@ -547,7 +734,7 @@ async function ffWithAutoStash(
 ): Promise<string[]> {
   const marker = `${AUTO_STASH_MARKER}${baseTip.slice(0, 8)}→${head.slice(0, 8)}`;
   const stashBefore = await git(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
-  const push = await gitRaw(at, ['stash', 'push', '-m', marker, '--', ...files], 60000, LIT);
+  const push = await gitRawPathspec(at, ['stash', 'push', '-m', marker], files, 60000, false);
   if (push.code !== 0) {
     throw new WorktreeError(
       'MERGE_FAILED',
@@ -605,9 +792,7 @@ async function rollbackBaseFf(
 ): Promise<void> {
   const back = await gitRaw(repoRoot, ['update-ref', `refs/heads/${baseBranch}`, baseTip, head]);
   if (back.code !== 0) {
-    for (const chunk of chunkList(files, 50)) {
-      await gitRaw(at, ['checkout', 'HEAD', '--', ...chunk], 60000, LIT).catch(() => undefined);
-    }
+    await gitRawPathspec(at, ['checkout', 'HEAD'], files, 60000).catch(() => undefined);
     log.error('worktree', 'rollback refused: base moved externally; merge kept, stash preserved', { base: baseBranch, stash: stashHash.slice(0, 12) });
     throw new WorktreeError(
       'MERGE_FAILED',
@@ -635,14 +820,10 @@ async function rollbackBaseFf(
 async function restoreTouchedToTip(at: string, tip: string, ops: Map<string, string>): Promise<string | null> {
   const restore = [...ops].filter(([, op]) => op !== 'A').map(([p]) => p);
   const remove = [...ops].filter(([, op]) => op === 'A').map(([p]) => p);
-  for (const chunk of chunkList(restore, 50)) {
-    const r = await gitRaw(at, ['checkout', tip, '--', ...chunk], 60000, LIT);
-    if (r.code !== 0) return gitErrTail(r);
-  }
-  for (const chunk of chunkList(remove, 50)) {
-    const r = await gitRaw(at, ['rm', '-f', '-q', '--ignore-unmatch', '--', ...chunk], 60000, LIT);
-    if (r.code !== 0) return gitErrTail(r);
-  }
+  const restoreRes = await gitRawPathspec(at, ['checkout', tip], restore, 60000);
+  if (restoreRes.code !== 0) return gitErrTail(restoreRes) || `git exited with code ${restoreRes.code}`;
+  const removeRes = await gitRawPathspec(at, ['rm', '-f', '-q', '--ignore-unmatch'], remove, 60000);
+  if (removeRes.code !== 0) return gitErrTail(removeRes) || `git exited with code ${removeRes.code}`;
   return null;
 }
 
@@ -705,28 +886,30 @@ export async function runStashResidues(
 }
 
 /** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）。 */
-export async function runMergeCleanupEntry(
+export function runMergeCleanupEntry(
   host: WorktreeManageHost,
   e: WorktreeEntry,
   expectedTip: string,
 ): Promise<'removed' | 'kept'> {
-  if (existsSync(e.path)) {
-    const dirty = await dirtyFilesFor(e.path).catch(() => [] as string[]);
-    if (dirty.length > 0) {
-      log.warn('worktree', 'merge cleanup kept dirty checkout', { branch: e.branch, path: e.path });
-      return 'kept';
+  return withWorktreeWrite(async () => {
+    if (existsSync(e.path)) {
+      const dirty = await dirtyFilesFor(e.path).catch(() => [] as string[]);
+      if (dirty.length > 0) {
+        log.warn('worktree', 'merge cleanup kept dirty checkout', { branch: e.branch, path: e.path });
+        return 'kept';
+      }
     }
-  }
-  await host.removeCheckout(e.repoRoot, e.path);
-  if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return 'removed';
-  const { baseBranch } = await resolveBaseBranch(e);
-  const tip = baseBranch ? await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '') : '';
-  const contained = tip !== '' && tip === expectedTip;
-  const noProduce = await countBranchCommits(e.repoRoot, e).then((n) => n === 0, () => false);
-  if (contained || noProduce) {
-    await git(e.repoRoot, ['branch', '-D', e.branch]).catch(() => undefined);
-    await git(e.repoRoot, ['config', '--unset', `branch.${e.branch}.base`]).catch(() => undefined);
-    log.info('worktree', 'task branch deleted after merge', { branch: e.branch, base: baseBranch, contained, noProduce });
-  }
-  return 'removed';
+    await host.removeCheckout(e.repoRoot, e.path);
+    if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return 'removed';
+    const { baseBranch } = await resolveBaseBranch(e);
+    const tip = baseBranch ? await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '') : '';
+    const contained = tip !== '' && tip === expectedTip;
+    const noProduce = await countBranchCommits(e.repoRoot, e).then((n) => n === 0, () => false);
+    if (contained || noProduce) {
+      await git(e.repoRoot, ['branch', '-D', e.branch]).catch(() => undefined);
+      await git(e.repoRoot, ['config', '--unset', `branch.${e.branch}.base`]).catch(() => undefined);
+      log.info('worktree', 'task branch deleted after merge', { branch: e.branch, base: baseBranch, contained, noProduce });
+    }
+    return 'removed';
+  });
 }
