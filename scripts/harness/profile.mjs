@@ -483,10 +483,13 @@ export async function upProfile(paths, { fresh = false, live = false, withRemote
         });
       }
       await execFileAsync(process.execPath, [join(ROOT, 'scripts', 'ensure-electron.mjs'), '--quiet'], { cwd: ROOT, env });
+      // 必须全平台 detached：Scenario 在 Vitest test worker 内调用 restartProfile() 时，
+      // 新 supervisor 若跟随 worker 进程组/生命周期，worker 回收会连带杀死 Harness，
+      // 后续场景全部 attach 失败（Windows 上 detached:false 已实测复现）。
       supervisor = spawn(process.execPath, [join(ROOT, 'scripts', 'dev.mjs'), '--frozen'], {
         cwd: ROOT,
         env,
-        detached: process.platform !== 'win32',
+        detached: true,
         shell: false,
         windowsHide: true,
         stdio: 'ignore',
