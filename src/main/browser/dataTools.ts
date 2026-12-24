@@ -128,6 +128,7 @@ export function countNetworkBodyFailures(
 
 /** console/network 错误条目（带可选时间戳与元数据）。 */
 export interface ErrorEntryInput {
+  seq?: number;
   text: string;
   ts?: number;
   method?: string;

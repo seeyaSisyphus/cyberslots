@@ -58,7 +58,7 @@ export interface ComputerToolDef {
 const HANDLE_PROP: Record<string, unknown> = {
   handle: {
     type: 'number',
-    description: 'Window handle from list_windows (required for background coordinate actions).',
+    description: 'Window handle (bg coords).',
   },
 };
 

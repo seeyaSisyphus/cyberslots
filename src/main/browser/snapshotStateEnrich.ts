@@ -11,7 +11,7 @@ import type { CDPSession } from "playwright-core";
 
 import type { PageRef } from "./pageRef";
 import type { SnapNode, UidFingerprint } from "./snapshot";
-import { parseUidKey } from "./snapshotWire";
+import { parseUidKey, type DomInfoEntry } from "./snapshotWire";
 
 const INTERACTIVE_FP_ROLES = new Set([
   "button",
@@ -211,8 +211,9 @@ const LIVE_FORM_STATE_FN = `function(){
   }
   if (el.closest && el.closest('.el-select, .ant-select')) {
     const wrap = el.closest('.el-select, .ant-select');
-    const sel = wrap && wrap.querySelector('.el-select__selected-item:not(.is-transparent), .ant-select-selection-item, input');
-    const txt = sel ? ('value' in sel && sel.value ? String(sel.value) : String(sel.textContent || '').trim()) : '';
+    const sel = wrap && wrap.querySelector('.el-select__selected-item:not(.is-transparent), .ant-select-selection-item, input:not([type="password"])');
+    const isPwdSel = sel && sel.tagName && sel.tagName.toUpperCase() === 'INPUT' && (sel.getAttribute && (sel.getAttribute('type') || '').toLowerCase() === 'password');
+    const txt = sel && !isPwdSel ? ('value' in sel && sel.value ? String(sel.value) : String(sel.textContent || '').trim()) : '';
     return { kind: 'cs-live-form', selectedText: txt };
   }
   if (el.isContentEditable) {
@@ -227,8 +228,10 @@ export async function enrichLiveFormStates(
   roots: readonly SnapNode[],
   includeEmptyValues: boolean,
   budgetMs = DEFAULT_LIVE_STATE_BUDGET_MS,
+  domInfoOverride?: ReadonlyMap<number, DomInfoEntry>,
 ): Promise<void> {
   if (budgetMs <= 0) return;
+  const domInfo = domInfoOverride ?? ref.domInfo;
   const deadline = Date.now() + budgetMs;
   const candidates: Array<{ node: SnapNode; backendNodeId: number }> = [];
   const walk = (nodes: readonly SnapNode[]): void => {
@@ -236,7 +239,7 @@ export async function enrichLiveFormStates(
       if (candidates.length >= MAX_LIVE_STATE_PROBES) return;
       if (n.key && FORM_STATE_ROLES.has(n.role) && !n.sensitive) {
         const parsed = parseUidKey(n.key);
-        const info = ref.domInfo?.get(parsed.backendNodeId);
+        const info = domInfo?.get(parsed.backendNodeId);
         const isPwd = info?.password === true || info?.inputType === "password";
         if (
           !isPwd &&

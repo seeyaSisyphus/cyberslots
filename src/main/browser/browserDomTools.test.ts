@@ -204,6 +204,17 @@ describe("Snapshot v2 & includeSnapshot='diff'", () => {
     expect(snap1).toContain('[box=10,20,100,40]');
     expect(ref.lastSnapshotBoxes?.size).toBeGreaterThan(0);
 
+    // boxes: true 不是默认全量形态，紧随的 includeSnapshot:"diff" 不得将其作为 diff 基线
+    const fullAfterBoxes = await maybeAppendBrowserSnapshot(
+      (r, p, a) => buildBrowserSnapshot(host, r, p, a),
+      ref,
+      page,
+      "ok",
+      { includeSnapshot: "diff" },
+    );
+    expect(fullAfterBoxes).not.toContain("[diff]");
+
+    // 建立默认全量快照基线后，再次变更并请求 diff 应正常输出增量
     btnLabel = "Saved!";
     const appended = await maybeAppendBrowserSnapshot(
       (r, p, a) => buildBrowserSnapshot(host, r, p, a),

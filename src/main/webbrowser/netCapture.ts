@@ -133,6 +133,11 @@ export interface NetCaptureTab {
   netAgentStreamBytes?: number;
   /** 已清空/淘汰的 requestId 墓碑（防迟到 responseReceived/ExtraInfo 复活已清条目，定界 4096）。 */
   netTombstones?: Set<string>;
+  networkClearVersion?: number;
+  networkLastPartialClearCutoff?: number;
+  netSeq?: number;
+  netEvictedSeq?: number;
+  netAbortedIds?: Set<string>;
   netNavPending: boolean;
   debugDocumentSeq?: number;
   debugPendingDocumentSeq?: number;
@@ -253,6 +258,12 @@ export function purgeNetEntryMeta(tab: NetCaptureTab, id: string): void {
   tab.netMime.delete(id);
   tab.netExtra.delete(id);
   clearFinishedOf(tab, id);
+  if (tab.netAbortedIds?.size) {
+    const prefix = `${id}\u0000`;
+    for (const k of [...tab.netAbortedIds]) {
+      if (k === id || k.startsWith(prefix)) tab.netAbortedIds.delete(k);
+    }
+  }
   tab.netHop.delete(id);
   tab.netRequestDocuments?.delete(id);
   tab.netTimings?.delete(id);
@@ -281,6 +292,9 @@ export function markNetTombstone(tab: NetCaptureTab, id: string): void {
 export function trimNetLog(tab: NetCaptureTab): void {
   const budget = tab.owner === 'agent' ? AGENT_NET_BODY_BUDGET : NET_BODY_BUDGET;
   const r = trimNetBuffer(tab.netLog, tab.netBodyBytes, NET_LOG_CAP, budget);
+  if (r.evicted.length > 0) {
+    tab.netEvictedSeq = (tab.netEvictedSeq ?? 0) + r.evicted.length;
+  }
   for (const id of r.evicted) {
     purgeNetEntryMeta(tab, id);
     markNetTombstone(tab, id);
@@ -300,9 +314,12 @@ export function clearNetBuffers(tab: NetCaptureTab): void {
   for (const id of tab.netMime.keys()) markNetTombstone(tab, id);
   tab.netLog = [];
   tab.netBodyBytes = 0;
+  tab.networkClearVersion = (tab.networkClearVersion ?? 0) + 1;
+  tab.networkLastPartialClearCutoff = undefined;
   tab.netMime.clear();
   tab.netExtra.clear();
   tab.netFinished.clear();
+  tab.netAbortedIds?.clear();
   tab.netHop.clear();
   tab.netRequestDocuments?.clear();
   tab.netTimings?.clear();
@@ -488,6 +505,7 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
   // ExtraInfo 可能早于本次事件到达：建条目时把暂存的请求头并进来（Cookie/Sec-Fetch-* 在那边）。
   replayPendingReq(tab, entry, hopOf(tab, p.requestId));
   (tab.netRequestDocuments ??= new Map()).set(p.requestId, navigationId);
+  tab.netSeq = (tab.netSeq ?? 0) + 1;
   tab.netLog.push(entry);
   trimNetLog(tab);
   push({ ...entry });
@@ -636,6 +654,7 @@ export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown
     } as DocumentScoped<WebNetworkEntry>;
     // 请求事件漏采时，早到的请求侧 ExtraInfo 仍要显示（Cookie/Sec-Fetch-* 只在那边）。
     replayPendingReq(tab, e, hop);
+    tab.netSeq = (tab.netSeq ?? 0) + 1;
     tab.netLog.push(e);
     trimNetLog(tab);
   }
@@ -798,8 +817,12 @@ export function onNetFailed(tab: NetCaptureTab, params: Record<string, unknown>,
   if (!e || !p.requestId) return;
   // 结束标记先落（与 onNetFinished 同一判据，同样按 (id, hop) 记账）；
   // ERR_ABORTED 是主动取消/导航覆盖，不是错误。
-  markFinished(tab, p.requestId, hopOf(tab, p.requestId));
-  if (p.errorText === 'net::ERR_ABORTED') return;
+  const hop = hopOf(tab, p.requestId);
+  markFinished(tab, p.requestId, hop);
+  if (p.errorText === 'net::ERR_ABORTED') {
+    (tab.netAbortedIds ??= new Set()).add(finishedKey(p.requestId, hop));
+    return;
+  }
   // 失败正文可能夹带完整 URL（含 query token）与行内凭据（Authorization/Bearer/token=…）：
   // 与取体出口（netBodyFetch 的 cdp-error）同一套真源 —— 先剥 URL query/hash，再掩码密钥。
   e.error = detachDisplayText(maskSensitiveInlineText(redactTextUrls(p.errorText ?? 'failed', 'error')));
@@ -807,6 +830,7 @@ export function onNetFailed(tab: NetCaptureTab, params: Record<string, unknown>,
 }
 
 function pushNetEntry(tab: NetCaptureTab, entry: WebNetworkEntry, push: NetEntryPush): void {
+  tab.netSeq = (tab.netSeq ?? 0) + 1;
   tab.netLog.push(entry);
   trimNetLog(tab);
   push({ ...entry });
@@ -1314,6 +1338,7 @@ export function reclaimWebGroupsMemory(
       if (severe && tab.consoleLog && tab.consoleLog.length > SEVERE_CONSOLE_KEEP) {
         const dropCount = tab.consoleLog.length - SEVERE_CONSOLE_KEEP;
         tab.consoleLog.splice(0, dropCount);
+        // 与 pwDebugCollector.reclaimMemory 口径一致：consoleEvictedSeq 仅跟踪 consoleErrorEntries 淘汰。
         trimmedConsoleEntries += dropCount;
         touchedTabs.add(tab);
       }

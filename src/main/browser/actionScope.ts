@@ -95,6 +95,8 @@ export interface ActionScopeDeps {
     dialog: Dialog,
     page: Page,
   ) => "handled" | "held" | void | Promise<"handled" | "held" | void>;
+  /** 对话框被暂存时同步回调（立即武装写屏障 dialogHeld 位，消除 15ms abort 竞态窗）。 */
+  onDialogHeld?: () => void;
 }
 
 export interface ActionScopeOutcome {
@@ -131,6 +133,10 @@ export interface ActionScope {
   afterAction(opts?: { skipWait?: boolean }): Promise<ActionScopeOutcome>;
   /** 外部打断：记录来源并断开 signal（幂等；首次来源为准，dispose 不覆盖）。 */
   abort(source: ActionAbortSource): void;
+  /** 注册 dialogOpen 同步通知（供 SessionGate 即时武装写屏障 dialogHeld 位，消除 15ms 竞态）。 */
+  setDialogHeldListener?(cb: (() => void) | undefined): void;
+  /** 注册 dispatched 同步通知（供 SessionGate 即时武装写屏障 isDispatched 位，消除 catch 漏转 OUTCOME_UNKNOWN）。 */
+  setDispatchedListener?(cb: (() => void) | undefined): void;
   /** 移除监听、abort、清定时器、await dialog dismiss；幂等。 */
   dispose(): Promise<void>;
 }
@@ -194,6 +200,8 @@ export function createActionScope(
   const navWaiters = new Set<() => void>();
   const dialogHoldWaiters = new Set<() => void>();
   let dialogHeldTimer: ReturnType<typeof setTimeout> | undefined;
+  let dialogHeldListener: (() => void) | undefined;
+  let dispatchedListener: (() => void) | undefined;
   const dialogTasks: Array<Promise<void>> = [];
   const popupListeners = new Map<
     Page,
@@ -226,6 +234,8 @@ export function createActionScope(
               (ret as Promise<"handled" | "held" | void>).then((v) => {
                 if (v === "held") {
                   outcome.dialogOpen = true;
+                  deps.onDialogHeld?.();
+                  dialogHeldListener?.();
                   wakeDialogHeld();
                 }
               }),
@@ -236,6 +246,8 @@ export function createActionScope(
         }
         if (ret === "held") {
           outcome.dialogOpen = true;
+          deps.onDialogHeld?.();
+          dialogHeldListener?.();
           dialogHeldTimer = setTimeout(wakeDialogHeld, 15);
           return;
         }
@@ -441,6 +453,7 @@ export function createActionScope(
           throw abortError();
         }
         outcome.dispatched = true;
+        dispatchedListener?.();
         let actionPromise: ReturnType<typeof action>;
         try {
           actionPromise = Promise.resolve(action());
@@ -459,6 +472,12 @@ export function createActionScope(
       // abort 不得把来源改写成 turnEnded（回执文案要指向真正触发者）。
       if (outcome.abortSource === undefined) outcome.abortSource = source;
       ctl.abort();
+    },
+    setDialogHeldListener: (cb) => {
+      dialogHeldListener = cb;
+    },
+    setDispatchedListener: (cb) => {
+      dispatchedListener = cb;
     },
     afterAction,
     dispose: () => {

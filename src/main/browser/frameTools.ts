@@ -29,9 +29,17 @@ import {
 } from "./browserDomTools";
 import { BUDGET } from "./budget";
 import {
+  dispatchTargetClick,
+  type MouseButton,
+} from "./inputClickOptions";
+import {
+  ASCII_WS_CLASS_SRC,
   appendEvalSourceUrl,
   buildUserEvalExpression,
   invokePageFn,
+  isTransientWaitError,
+  normalizeAsciiWhitespace,
+  pollUntil,
   serializePageFnArgs,
   stripTrailingTriviaAndSemis,
   wrapUnserializableReturnJs,
@@ -214,14 +222,11 @@ export async function probeFrameForSelector(
 export function clickInFrames(
   page: Page,
   selector: string,
-  opts: { dblClick?: boolean; force?: boolean; timeout?: number },
+  opts: { button?: MouseButton; dblClick?: boolean; force?: boolean; timeout?: number },
 ): Promise<void> {
   const parts = splitFrameSelector(selector);
   if (parts.length === 1 && pageFrames(page).length <= 1) {
-    const leafSelector = parts[0]!;
-    return opts.dblClick
-      ? page.dblclick(leafSelector, { force: opts.force, timeout: opts.timeout })
-      : page.click(leafSelector, { force: opts.force, timeout: opts.timeout });
+    return dispatchTargetClick(page, parts[0]!, opts);
   }
   return clickInFramesMulti(page, selector, opts);
 }
@@ -229,15 +234,10 @@ export function clickInFrames(
 async function clickInFramesMulti(
   page: Page,
   selector: string,
-  opts: { dblClick?: boolean; force?: boolean; timeout?: number },
+  opts: { button?: MouseButton; dblClick?: boolean; force?: boolean; timeout?: number },
 ): Promise<void> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
-  const target = frame ?? page;
-  if (opts.dblClick) {
-    await target.dblclick(leafSelector, { force: opts.force, timeout: opts.timeout });
-  } else {
-    await target.click(leafSelector, { force: opts.force, timeout: opts.timeout });
-  }
+  await dispatchTargetClick(frame ?? page, leafSelector, opts);
 }
 
 export function hoverInFrames(
@@ -484,7 +484,15 @@ export async function resolveSelectorTargetInFrames(
     }
   }
   if (absX === undefined || absY === undefined) {
-    const fOffset = (await computeFrameViewportOffset(page, frame)) ?? { x: 0, y: 0 };
+    const fOffset = await computeFrameViewportOffset(page, frame);
+    if (!fOffset) {
+      return {
+        error: L(
+          "CROSS_ORIGIN_FRAME_COORDINATES_UNAVAILABLE: 无法解析子 iframe 视口偏移，已按 fail-closed 拦截点击",
+          "CROSS_ORIGIN_FRAME_COORDINATES_UNAVAILABLE: failed to resolve child iframe viewport offset; click blocked fail-closed",
+        ),
+      };
+    }
     absX = fOffset.x + local.localX;
     absY = fOffset.y + local.localY;
   }
@@ -715,6 +723,202 @@ export async function waitForSelectorInFrames(
     }
   }
   return { ok: true };
+}
+
+type FrameTextProbe =
+  | { kind: "hit"; present: boolean | null }
+  | { kind: "transient"; err: unknown }
+  | { kind: "fatal"; err: unknown };
+
+const TEXT_PRESENT_PROBE_FN = `(needle) => {
+  const norm = (s) => String(s || "").replace(new RegExp(${JSON.stringify(ASCII_WS_CLASS_SRC)}, "g"), " ").replace(new RegExp("^" + ${JSON.stringify(ASCII_WS_CLASS_SRC)} + "|" + ${JSON.stringify(ASCII_WS_CLASS_SRC)} + "$", "g"), "");
+  const root = document.body || document.documentElement;
+  if (!root) return null;
+  const raw = typeof root.innerText === "string" ? root.innerText : String(root.textContent || "");
+  return norm(raw).includes(needle);
+}`;
+
+function isDetachedTextFrameErr(frame: Frame | Page, err: unknown): boolean {
+  if ("isDetached" in frame && typeof frame.isDetached === "function" && frame.isDetached()) return true;
+  if ("isClosed" in frame && typeof frame.isClosed === "function" && frame.isClosed()) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /frame was detached|target closed|page closed|has been closed/i.test(msg);
+}
+
+function isPageClosedForWait(page: Page): boolean {
+  return typeof page.isClosed === "function" && page.isClosed();
+}
+
+/**
+ * 多帧文本等待（`wait_for({ text })`）：
+ * - 单帧且无 `frame.evaluate`（兼容既有 FakePage）直接探测 `page`；
+ * - 多帧用 `WeakMap<Frame, Promise>` 保证每个 frame 最多 1 条在途探测（防慢/挂死 OOPIF 堆积）；
+ * - 出现模式（visible/attached/stable）：任一帧命中即刻返回 `true`，不被慢帧拖死；
+ * - 消失模式（hidden/detached）：所有存活帧都必须明确返回 `present: false`，瞬态导航错不得误判消失，非瞬态错 fail-closed。
+ */
+export async function waitForTextInFrames(
+  page: Page,
+  text: string,
+  state: WaitState,
+  timeoutMs: number,
+): Promise<boolean> {
+  const needle = normalizeAsciiWhitespace(text);
+  if (!needle) {
+    throw new Error(L("wait_for 的 text 不能为空", "wait_for text must not be empty"));
+  }
+  const expectAbsent = state === "hidden" || state === "detached";
+  const inFlight = new WeakMap<object, Promise<FrameTextProbe>>();
+  const settled = new WeakMap<object, FrameTextProbe>();
+
+  const getOrStartProbe = (target: Page | Frame): Promise<FrameTextProbe> => {
+    const existing = inFlight.get(target);
+    if (existing) return existing;
+    const p = Promise.resolve()
+      .then(() => invokePageFn<boolean | null>(target, TEXT_PRESENT_PROBE_FN, needle))
+      .then(
+        (hit): FrameTextProbe => ({ kind: "hit", present: hit === null ? null : Boolean(hit) }),
+        (err): FrameTextProbe =>
+          isTransientWaitError(err) ? { kind: "transient", err } : { kind: "fatal", err },
+      )
+      .then((res) => {
+        if (!expectAbsent) settled.set(target, res);
+        return res;
+      })
+      .finally(() => {
+        if (inFlight.get(target) === p) inFlight.delete(target);
+      });
+    inFlight.set(target, p);
+    return p;
+  };
+
+  const liveTargets = (): Array<Page | Frame> => {
+    const frames = pageFrames(page);
+    if (frames.length <= 1) return [page];
+    const main = page.mainFrame();
+    const targets: Array<Page | Frame> = [];
+    for (const f of frames) {
+      if (typeof f.isDetached === "function" && f.isDetached()) continue;
+      if (typeof f.evaluate === "function") {
+        targets.push(f);
+      } else if (f === main && typeof page.evaluate === "function") {
+        targets.push(page);
+      }
+    }
+    return targets.length ? targets : [page];
+  };
+
+  return pollUntil(
+    async (remainingMs) => {
+      const targets = liveTargets();
+      if (targets.length === 1 && targets[0] === page) {
+        const res = await getOrStartProbe(page);
+        if (res.kind === "transient") throw res.err;
+        if (res.kind === "fatal") throw res.err;
+        if (res.present === null) return false;
+        return expectAbsent ? !res.present : res.present;
+      }
+
+      if (expectAbsent) {
+        const roundTargets = targets;
+        const pending = roundTargets.map((t) =>
+          getOrStartProbe(t).then((res) => ({ t, res })),
+        );
+        // 快速失败：一旦任一存活帧返回 present=true 或非分离 fatal 错误，立即返回/抛出，不等挂死帧
+        const all = await new Promise<Array<{ t: Page | Frame; res: FrameTextProbe }>>((resolve, reject) => {
+          const collected: Array<{ t: Page | Frame; res: FrameTextProbe }> = [];
+          let finished = false;
+          for (const pr of pending) {
+            void pr.then((item) => {
+              if (finished) return;
+              if (item.res.kind === "hit" && item.res.present === true) {
+                finished = true;
+                resolve([item]);
+                return;
+              }
+              if (item.res.kind === "fatal" && !isDetachedTextFrameErr(item.t, item.res.err)) {
+                finished = true;
+                reject(item.res.err);
+                return;
+              }
+              collected.push(item);
+              if (collected.length === pending.length) {
+                finished = true;
+                resolve(collected);
+              }
+            });
+          }
+        });
+        let transientErr: unknown;
+        for (const { t, res } of all) {
+          if (res.kind === "hit" && res.present === true) return false;
+          if (res.kind === "hit" && res.present === null) return false;
+          if (res.kind === "transient") {
+            if (!isDetachedTextFrameErr(t, res.err)) transientErr = res.err;
+            continue;
+          }
+          if (res.kind === "fatal") {
+            if (isDetachedTextFrameErr(t, res.err)) continue;
+            throw res.err;
+          }
+        }
+        if (transientErr !== undefined) throw transientErr;
+        // 核对轮询期间是否新挂载了尚未确认消失的子帧
+        const afterTargets = liveTargets();
+        if (afterTargets.some((t) => !roundTargets.includes(t))) return false;
+        return true;
+      }
+
+      // present 模式：启动缺失探测并竞速等待首个命中或短片结束，不被挂死 OOPIF 阻断主帧重测
+      const pending = new Map<Page | Frame, Promise<{ t: Page | Frame; res: FrameTextProbe } | null>>();
+      for (const t of targets) {
+        pending.set(
+          t,
+          getOrStartProbe(t).then((res) => ({ t, res })),
+        );
+      }
+      let transientErr: unknown;
+      let fatalErr: unknown;
+      let fatalCount = 0;
+      let activeCount = targets.length;
+      const sliceMs = Number.isFinite(remainingMs) ? Math.min(50, Math.max(10, remainingMs)) : 50;
+      let sliceTimer: ReturnType<typeof setTimeout> | undefined;
+      const sliceStop = new Promise<null>((resolve) => {
+        sliceTimer = setTimeout(() => resolve(null), sliceMs);
+      });
+      try {
+        while (pending.size > 0) {
+          const winner = await Promise.race([...pending.values(), sliceStop]);
+          if (winner === null) break;
+          const { t, res } = winner;
+          pending.delete(t);
+          if (!inFlight.has(t)) settled.delete(t);
+          if (res.kind === "hit" && res.present === true) return true;
+          if (res.kind === "transient") {
+            if (!isDetachedTextFrameErr(t, res.err)) transientErr = res.err;
+            else activeCount--;
+          } else if (res.kind === "fatal") {
+            if (isDetachedTextFrameErr(t, res.err)) activeCount--;
+            else {
+              fatalErr = res.err;
+              fatalCount++;
+            }
+          }
+        }
+      } finally {
+        if (sliceTimer) clearTimeout(sliceTimer);
+      }
+      for (const t of targets) {
+        const res = settled.get(t);
+        if (!res) continue;
+        if (res.kind === "hit" && res.present === true) return true;
+        if (!inFlight.has(t)) settled.delete(t);
+      }
+      if (fatalCount > 0 && fatalCount >= Math.max(1, activeCount)) throw fatalErr;
+      if (transientErr !== undefined) throw transientErr;
+      return false;
+    },
+    { timeout: timeoutMs, isStopped: () => isPageClosedForWait(page) },
+  );
 }
 
 function cleanScriptSource(script: string): string {

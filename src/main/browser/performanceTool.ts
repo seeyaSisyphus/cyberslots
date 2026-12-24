@@ -31,6 +31,7 @@ import type {
   PerfNavigationPhaseTiming,
   PerfResourceTimingInput,
 } from "./perfInsights";
+import { sliceCustomTrackReport } from "./performanceCustomTrack";
 import {
   MAX_TRACE_EVENTS,
   PERF_IO_CLOSE_TIMEOUT_MS,
@@ -122,6 +123,19 @@ export const PERFORMANCE_STOP_TRACE_TOOL_DEF: BrowserToolDef = {
   },
 };
 
+export const PERF_ANALYZE_SECTIONS = [
+  "all",
+  "cwv",
+  "lcp-breakdown",
+  "long-tasks",
+  "layout-shifts",
+  "breakdown",
+  "network",
+  "critical-chain",
+  "insights",
+  "custom-track",
+] as const;
+
 export const PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF: BrowserToolDef = {
   name: "performance_analyze_insight",
   tier: "read",
@@ -132,9 +146,12 @@ export const PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF: BrowserToolDef = {
     properties: {
       section: {
         type: "string",
-        enum: ["all", "cwv", "lcp-breakdown", "long-tasks", "layout-shifts", "breakdown", "network", "critical-chain", "insights"],
+        enum: [...PERF_ANALYZE_SECTIONS],
       },
       limit: { type: "integer", minimum: 1, maximum: 50 },
+      offset: { type: "integer", minimum: 0 },
+      trackName: { type: "string" },
+      trackGroup: { type: "string" },
     },
   },
 };
@@ -344,11 +361,10 @@ export function validatePerfStopArgs(args: Record<string, unknown>): string | un
 }
 
 export function validatePerfAnalyzeArgs(args: Record<string, unknown>): string | undefined {
-  const sections = ["all", "cwv", "lcp-breakdown", "long-tasks", "layout-shifts", "breakdown", "network", "critical-chain", "insights"];
-  if (args.section !== undefined && !sections.includes(String(args.section))) {
+  if (args.section !== undefined && !(PERF_ANALYZE_SECTIONS as readonly string[]).includes(String(args.section))) {
     return L(
-      `performance_analyze_insight 的 section 仅支持 ${sections.join("/")}`,
-      `performance_analyze_insight section only supports ${sections.join("/")}`,
+      `performance_analyze_insight 的 section 仅支持 ${PERF_ANALYZE_SECTIONS.join("/")}`,
+      `performance_analyze_insight section only supports ${PERF_ANALYZE_SECTIONS.join("/")}`,
     );
   }
   if (
@@ -359,6 +375,23 @@ export function validatePerfAnalyzeArgs(args: Record<string, unknown>): string |
       "performance_analyze_insight 的 limit 需为 1-50 的整数",
       "performance_analyze_insight limit must be an integer between 1 and 50",
     );
+  }
+  if (
+    args.offset !== undefined &&
+    (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)
+  ) {
+    return L(
+      "performance_analyze_insight 的 offset 需为非负整数",
+      "performance_analyze_insight offset must be a non-negative integer",
+    );
+  }
+  for (const key of ["trackName", "trackGroup"] as const) {
+    if (args[key] !== undefined && (typeof args[key] !== "string" || !args[key].trim() || args[key].length > 200)) {
+      return L(
+        `performance_analyze_insight 的 ${key} 需为 1-200 字符的非空字符串`,
+        `performance_analyze_insight ${key} must be a non-empty string of at most 200 characters`,
+      );
+    }
   }
   return undefined;
 }
@@ -914,6 +947,21 @@ export function runPerformanceAnalyzeInsight(
       break;
     case "insights":
       outText = JSON.stringify({ traceId: report.traceId, insights: report.insights.slice(0, limit) }, null, 2);
+      break;
+    case "custom-track":
+      outText = JSON.stringify(
+        {
+          traceId: report.traceId,
+          ...sliceCustomTrackReport(report.customTrack, {
+            trackName: typeof args.trackName === "string" ? args.trackName : undefined,
+            trackGroup: typeof args.trackGroup === "string" ? args.trackGroup : undefined,
+            offset: typeof args.offset === "number" ? args.offset : undefined,
+            limit,
+          }),
+        },
+        null,
+        2,
+      );
       break;
     default:
       outText = JSON.stringify(

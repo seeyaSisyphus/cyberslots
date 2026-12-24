@@ -212,6 +212,10 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   agentTabQuota(sessionId: string) {
     return this.webBrowser?.agentTabQuota(sessionId);
   }
+  /** 同步读取内置标签页的归一化证据投影（供 `actionEvidence` 基线与动作后差分）。 */
+  agentEvidenceProjection(sessionId: string, epoch: number, tabId: string) {
+    return this.webBrowser?.agentEvidenceProjection?.(sessionId, epoch, tabId);
+  }
   /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
    *  WebBrowserService.agentViewReady）。 */
   agentViewReady(sessionId: string): boolean {

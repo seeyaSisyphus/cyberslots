@@ -11,6 +11,7 @@ import type { PageLedger } from "./pageIdentity";
 import type { EmulationState } from "./emulateTool";
 import type { PageRef } from "./pageRef";
 import type { SessionGate } from "./sessionGate";
+import { invalidateSnapshotJournal } from "./snapshotJournal";
 
 /** BrowserService 的页面运行时宿主面（只读状态 + 面板推送）。 */
 export interface PageRuntimeHost {
@@ -76,6 +77,7 @@ function staleError(): Error {
 
 /** 清理会话桶中与快照/UID/DOM 绑定的缓存（切页、重置、清桶共用单一真源）。 */
 export function clearSnapshotCaches(ref: PageRef): void {
+  invalidateSnapshotJournal(ref);
   ref.uidRegistry.clear();
   ref.snapPage = undefined;
   ref.lastSnapshotText = undefined;
@@ -85,6 +87,21 @@ export function clearSnapshotCaches(ref: PageRef): void {
   ref.domInfo = undefined;
   ref.domInfoLoaders = undefined;
   ref.sensitiveUids.clear();
+}
+
+/** 仅丢弃 `lastSnapshotFullText`（内存压力回收专用），不递增 `snapshotCaptureSeq`、不破坏 uid/meta。 */
+export function dropSnapshotFullTextOnly(ref: PageRef): boolean {
+  if (ref.lastSnapshotFullText === undefined) return false;
+  if (ref.lastSnapshotText && ref.lastSnapshotFullText.length > ref.lastSnapshotText.length) {
+    ref.lastSnapshotFullTruncated = true;
+  }
+  ref.lastSnapshotFullText = undefined;
+  return true;
+}
+
+/** 仅清框选坐标（视口变化后旧 boxes 失效，不影响快照正文与 UID 注册表）。 */
+export function clearSnapshotBoxes(ref: PageRef): void {
+  ref.lastSnapshotBoxes = undefined;
 }
 
 /** 清理页面级快照 / UID / DOM / 截图缓存（主文档导航、reload 或换页时共用）。 */

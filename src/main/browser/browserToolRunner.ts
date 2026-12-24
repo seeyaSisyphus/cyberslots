@@ -10,6 +10,7 @@ import { httpsOriginOf } from "../util/certificateTrust";
 import { L, mainLang } from "../i18n";
 import { withTimeout } from "../util/async";
 import { inspectOriginChangedText } from "./approvalText";
+import { buildOutcomeUnknownIfAny } from "./actionReceipt";
 import {
   actionConfirmationText,
   actionOutcomeSuffix,
@@ -34,8 +35,14 @@ import {
   fillInFrames,
   resolveTargetFrameForEval,
   waitForSelectorInFrames,
+  waitForTextInFrames,
   withNavEnhancements,
 } from "./frameTools";
+import {
+  clickButtonBadge,
+  formatClickActionVerb,
+  normalizeClickOptions,
+} from "./inputClickOptions";
 import { runClickAtTool } from "./hitTestProbe";
 import { runHoverAction } from "./hoverAction";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
@@ -59,9 +66,9 @@ import {
 import { withNavCoverageMigration } from "./coverageMigration";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import type { PageLedger } from "./pageIdentity";
-import { appendEnvironmentToErrorResult, probePageEnvironment } from "./pageEnvironment";
+import { markSkipErrorEnvProbe, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
-import { clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
+import { clearSnapshotBoxes, clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { PageExecutionGuard } from "./pageTools";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
 import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
@@ -92,7 +99,6 @@ import {
   classifyStructuredEvalError,
   stringifyEvalResult,
   unwrapUnserializableEvalResult,
-  waitForPagePredicate,
 } from "./pageEval";
 import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 
@@ -450,7 +456,7 @@ async function runBrowserToolBodyDispatch(
     signal?.aborted === true ||
     (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
   if (stale()) return staleSessionResult();
-  h.sessionGate.assertWriteAllowed(sessionId);
+  h.sessionGate.assertWriteAllowed(sessionId, def.name);
 
   const guard = h.pageGuard(sessionId, sessionEpoch, signal, execution);
   if (def.name === "list_pages") return h.runListPages(sessionId, args);
@@ -567,7 +573,7 @@ async function runBrowserToolBodyDispatch(
         covPage &&
         originKeyOfUrl(covPage.url()) !== execution.expectedInspectOrigin)
     ) {
-      return textResult(approvalPageChangedText(def.name), true);
+      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
     }
     if (covPage && execution.expectedInspectOrigin === undefined) {
       execution.expectedInspectOrigin = originKeyOfUrl(covPage.url());
@@ -598,7 +604,7 @@ async function runBrowserToolBodyDispatch(
       expectedPage.isClosed() ||
       h.pages.get(sessionId)?.page !== expectedPage)
   )
-    return textResult(approvalPageChangedText(def.name), true);
+    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
   if (execution.expectedBuiltinTarget) {
     const meta = ref.builtinPageMeta.get(page);
     const liveIdentity = meta
@@ -612,7 +618,7 @@ async function runBrowserToolBodyDispatch(
         }
       : undefined;
     if (!sameBuiltinTargetIdentity(liveIdentity, execution.expectedBuiltinTarget)) {
-      return textResult(approvalPageChangedText(def.name), true);
+      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
     }
   }
   if (
@@ -620,7 +626,7 @@ async function runBrowserToolBodyDispatch(
     execution.expectedInspectOrigin !== undefined &&
     originKeyOfUrl(page.url()) !== execution.expectedInspectOrigin
   ) {
-    return textResult(approvalPageChangedText(def.name), true);
+    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
   }
   if (def.tier === "inspect" && execution.expectedInspectOrigin === undefined) {
     execution.expectedInspectOrigin = originKeyOfUrl(page.url());
@@ -850,27 +856,30 @@ async function runBrowserToolBodyDispatch(
     case "click": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = String(args.selector ?? "");
-      const dblClick = args.dblClick === true;
-      const force = args.force === true;
+      const clickOpts = normalizeClickOptions(args);
       if (uid === undefined && !selector)
         return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () =>
-              h.clickByUid(ref, page, uid, { dblClick, force }),
+              h.clickByUid(ref, page, uid, { button: clickOpts.button, dblClick: clickOpts.dblClick, force: clickOpts.force }),
             )
           : undefined;
       if (uid === undefined) {
-        const clickForce = force || h.isBackgroundAgentPage(sessionId, ref, page);
+        const clickForce = clickOpts.force || h.isBackgroundAgentPage(sessionId, ref, page);
         await h.scoped(sessionId, ref, scope, execution, () =>
-          clickInFrames(page, selector, { dblClick, timeout: 10_000, force: clickForce }),
+          clickInFrames(page, selector, { button: clickOpts.button, dblClick: clickOpts.dblClick, timeout: 10_000, force: clickForce }),
         );
       }
-      if (uidErr && !scope.outcome.dialogOpen) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
-      const verb = dblClick ? L("已双击", "Double-clicked") : L("已点击", "Clicked");
+      if (uidErr && !scope.outcome.dialogOpen) {
+        return textResult(uidErr.startsWith("{") ? uidErr : `${uidErr}${outcomeSuffix(scope)}`, true);
+      }
+      const verb = formatClickActionVerb(clickOpts);
+      const badge = clickButtonBadge(clickOpts);
       const base =
         (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) +
+        badge +
         outcomeSuffix(scope) +
         targetTagOf(scope.activePage);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
@@ -893,7 +902,9 @@ async function runBrowserToolBodyDispatch(
           : await h.scoped(sessionId, ref, scope, execution, () =>
               fillInFrames(page, selector, value, (p, s, v, o) => h.fillBySelector(p, s, v, o), fillOpts),
             );
-      if (uidErr) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
+      if (uidErr) {
+        return textResult(uidErr.startsWith("{") ? uidErr : `${uidErr}${outcomeSuffix(scope)}`, true);
+      }
       const target = uid !== undefined ? `uid=${uid}` : selector;
       const base = L(
         `已输入 ${target}（${value.length} 字符）`,
@@ -979,6 +990,8 @@ async function runBrowserToolBodyDispatch(
           : "") +
         outcomeSuffix(scope) +
         targetTagOf(scope.activePage);
+      const unknownBatch = buildOutcomeUnknownIfAny(failures, base, "fill_form", h.ledger.idOf(scope.activePage));
+      if (unknownBatch) return unknownBatch;
       return textResult(
         await h.maybeAppendSnapshot(ref, scope.activePage, base, args),
         failures.length > 0 || unattempted > 0 || filled === 0,
@@ -1115,6 +1128,7 @@ async function runBrowserToolBodyDispatch(
       try {
         await h.setPageViewport(sessionId, ref, page, nextVp);
         setPinnedPageViewport(ref, page, nextVp);
+        clearSnapshotBoxes(ref);
       } catch (err) {
         setPinnedPageViewport(ref, page, prevVp);
         return textResult(
@@ -1280,14 +1294,7 @@ async function runBrowserToolBodyDispatch(
         }
         const text = String(args.text ?? "");
         const expectAbsent = state === "hidden" || state === "detached";
-        await waitForPagePredicate(
-          page,
-          expectAbsent
-            ? "(t) => !document.body || !document.body.innerText.includes(t)"
-            : "(t) => Boolean(document.body && document.body.innerText.includes(t))",
-          [text],
-          { timeout: timeoutMs },
-        );
+        await waitForTextInFrames(page, text, state, timeoutMs);
         return textResult(
           (expectAbsent
             ? L(`已等到页面文本消失（${text.length} 字符）`, `Text disappeared from page (${text.length} chars)`)
@@ -1801,8 +1808,7 @@ export async function runBrowserToolBody(
   execution: ExecutionContext = { write: true },
   expectedPage?: Page,
 ): Promise<PageToolResult> {
-  const actionPage = h.pages.get(sessionId)?.page ?? expectedPage;
-  const result = await runBrowserToolBodyDispatch(
+  return runBrowserToolBodyDispatch(
     h,
     sessionId,
     def,
@@ -1814,13 +1820,4 @@ export async function runBrowserToolBody(
     execution,
     expectedPage,
   );
-  const staleAfter =
-    signal?.aborted === true ||
-    (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
-  const currentPage = h.pages.get(sessionId)?.page;
-  const targetChanged = Boolean(actionPage && currentPage && currentPage !== actionPage);
-  return appendEnvironmentToErrorResult(result, actionPage, {
-    skip: staleAfter || targetChanged,
-    pageId: actionPage ? h.ledger.idOf(actionPage) : undefined,
-  });
 }

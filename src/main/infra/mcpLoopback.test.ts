@@ -746,4 +746,41 @@ describe('注册面（脚本物化 / ACP / claude / codex）', () => {
     releaseSlow();
     expect(settledEvents).toEqual([false]);
   });
+
+  it('scope=browser 且 forwardMeta=true 时，HTTP（无 callId）/ inProcessHostServer / gatewayServer 均透传 AbortSignal', async () => {
+    const seenSignals: Array<boolean> = [];
+    const loop = makeLoop({
+      scope: 'browser',
+      forwardMeta: true,
+      serverName: 'cyberslots-browser',
+      manifestJson: () => JSON.stringify([{ name: 'click', description: 'Click', inputSchema: { type: 'object' } }]),
+      onCall: async (_sid, _name, _args, meta) => {
+        seenSignals.push(Boolean(meta?.signal));
+        return { content: [{ type: 'text', text: 'ok' }] };
+      },
+    });
+    await loop.ensure();
+    const token = tokenOf(loop);
+    try {
+      // HTTP without callId
+      const httpRes = await call(loop.port, {
+        token,
+        client: 'mcp-stdio pid=9',
+        body: JSON.stringify({ sessionId: 's1', name: 'click', args: { uid: 1 } }),
+      });
+      expect(httpRes.status).toBe(200);
+
+      // inProcessHostServer
+      const inProc = loop.inProcessHostServer('s1');
+      await inProc.callTool('click', { uid: 1 }, { signal: new AbortController().signal });
+
+      // gatewayServer without callId
+      const gw = loop.gatewayServer('s1', 5000);
+      await gw.execute('s1', 'click', { uid: 1 }, { signal: new AbortController().signal });
+
+      expect(seenSignals).toEqual([true, true, true]);
+    } finally {
+      await loop.close();
+    }
+  });
 });

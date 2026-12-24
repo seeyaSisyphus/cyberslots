@@ -11,6 +11,7 @@ import {
   MOCK_METHODS,
   MOCK_ROUTE_LIMITS,
 } from "./mockRouteSpec";
+import { formatClickSummaryPrefix } from "./inputClickOptions";
 import { NAV_WAIT_UNTIL_PROP, STATIC_HTML_PROP } from "./navArgs";
 import { L, mainLang } from "../i18n";
 
@@ -162,6 +163,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
         selector: { type: "string" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
         dblClick: { type: "boolean" },
         force: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
@@ -381,6 +383,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         offsetY: { type: "number" },
         space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
         expectSelector: { type: "string" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
         dblClick: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -880,7 +883,7 @@ export function summarizeCoreToolArgs(
           )
         : L("抽取页面正文", "Extract page content");
     case "click":
-      return L(`点击 ${target}`, `Click ${target}`);
+      return `${formatClickSummaryPrefix("click", args)} ${target}`;
     case "fill": {
       const len = typeof args.value === "string" ? args.value.length : 0;
       return L(`输入 ${target}（${len} 字符）`, `Fill ${target} (${len} chars)`);
@@ -934,13 +937,12 @@ export function summarizeCoreToolArgs(
       const st = typeof args.state === "string" ? args.state : "visible";
       return L(`等待 ${waitTarget} (${st})`, `Wait for ${waitTarget} (${st})`);
     }
-    case "click_at":
-      return typeof args.selector === "string" && args.selector
-        ? L(`元素坐标点击 ${args.selector}`, `Click at element ${args.selector}`)
-        : L(
-            `坐标点击 (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`,
-            `Click at (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`,
-          );
+    case "click_at": {
+      const sel = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
+      return sel
+        ? `${formatClickSummaryPrefix("click_at", args, sel)} ${sel}`
+        : `${formatClickSummaryPrefix("click_at", args)} (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`;
+    }
     case "hover":
       return L(`悬停 ${target}`, `Hover ${target}`);
     case "press_key": {

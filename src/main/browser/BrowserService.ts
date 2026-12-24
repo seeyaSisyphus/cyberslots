@@ -10,7 +10,6 @@ import { join } from "node:path";
 
 import { app, nativeImage, type WebContents } from "electron";
 import {
-  chromium,
   type Browser,
   type BrowserContext,
   type CDPSession,
@@ -96,6 +95,7 @@ import {
 } from "./actionScope";
 import { ActionScopeRegistry } from "./actionScopeRegistry";
 import { clearAgentTabClosed, markAgentTabClosed } from "./builtinTargetPlan";
+import { ActionEvidenceTracker } from "./actionEvidence";
 import { BrowserActionHistory } from "./actionHistory";
 import { SessionGate, type ExecutionContext } from "./sessionGate";
 import { settleDomQuiet } from "./domQuiet";
@@ -124,8 +124,12 @@ import {
 } from "./navProbe";
 import { newPageLedger, PageTargetCache, type PageRecord } from "./pageIdentity";
 import type { AttachCdpRequest, AttachCdpResult, BuiltinPageMeta, CdpAppRef, PageRef } from "./pageRef";
+import { cancelEverydayPendingAttach, connectOverCdpForHost } from "./connection/devtoolsAuth";
 import {
   dropPageCdp as dropRuntimePageCdp,
+  clearSnapshotBoxes,
+  clearSnapshotCaches,
+  dropSnapshotFullTextOnly,
   getPageCdp as getRuntimePageCdp,
   refreshPageInfo as refreshRuntimePageInfo,
   refreshPageInfoAsync as refreshRuntimePageInfoAsync,
@@ -306,7 +310,8 @@ export class BrowserService {
     dir: join(app.getPath("userData"), "browser-mcp"),
     scope: "browser",
     manifestJson: () => this.manifestJson(),
-    onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
+    onCall: (sessionId, name, args, meta) => this.execute(sessionId, name, args, meta?.signal),
+    forwardMeta: true,
     serverName: MCP_SERVER.name,
     serverScript: () => MCP_SERVER.script,
     // mock_route 单步响应体最高支持 1MiB（含 base64/batch 封装）：loopback 放宽至 4MiB 以对齐 schema 承诺。
@@ -314,6 +319,7 @@ export class BrowserService {
   });
   /** 后台（managed / everyday / app）模式 Playwright 调试事件采集器。 */
   private readonly pwDebug = new PwDebugCollector();
+  private readonly actionEvidence = new ActionEvidenceTracker();
   /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
   private readonly grants = new GrantMemory();
   /** 审批挂起通道（发送/挂起/超时/应答/回收收尾的唯一持有者）。 */
@@ -855,6 +861,7 @@ export class BrowserService {
     this.connEpoch++;
     this.ensurePromise = undefined;
     this.ensurePromiseEpoch = -1;
+    cancelEverydayPendingAttach(this.host);
     this.sessionGate.abortAll();
     this.actionScopes.abort();
     await this.stopCasts([...this.screencasts.keys()]);
@@ -1003,9 +1010,7 @@ export class BrowserService {
     this.connectedPort = 0;
     this.targetCache.clear();
     await this.closeQuietly(old, "reconnect");
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, {
-      timeout: 10_000,
-    });
+    const browser = await connectOverCdpForHost(host, port, 10_000);
     try {
       this.assertCurrent(epoch, host, life);
     } catch (err) {
@@ -1069,6 +1074,7 @@ export class BrowserService {
     for (const p of ref.appPages) pages.add(p);
     for (const p of ref.isolatedContextOfPage?.keys() ?? []) pages.add(p);
     for (const p of pages) {
+      this.actionEvidence.onPageClosing(p, this.pwDebug);
       this.pwDebug.detach(p);
       const rec = this.ledger.recordOf(p);
       if (!rec) continue;
@@ -1136,16 +1142,8 @@ export class BrowserService {
     ref.builtinTabViewports?.clear();
     ref.tabInitScripts?.clear();
     ref.keepAliveTabs?.clear();
-    ref.uidRegistry.clear();
-    ref.snapPage = undefined;
-    ref.lastSnapshotText = undefined;
-    ref.lastSnapshotFullText = undefined;
-    ref.lastSnapshotFullTruncated = undefined;
-    ref.lastSnapshotBoxes = undefined;
+    clearSnapshotCaches(ref);
     ref.userTabExplicit = undefined;
-    ref.domInfo = undefined;
-    ref.domInfoLoaders = undefined;
-    ref.sensitiveUids.clear();
     if (!preserveCoverageLost) {
       ref.pendingCoverageMigration = undefined;
       ref.lastCoverageLost = undefined;
@@ -1264,7 +1262,7 @@ export class BrowserService {
   ): Page | undefined {
     if (ref.page) this.resetRef(ref); // 已关未发事件：先清旧桶（含 stale 标记）
     for (const p of this.context().pages()) {
-      if (p.isClosed() || this.sessionGate.isPageBlocked(p)) continue;
+      if (p.isClosed() || this.sessionGate.isPageBlocked(p, undefined, sessionId)) continue;
       const rec = this.ledger.recordOf(p);
       if (rec?.owner && rec.owner !== sessionId) continue;
       if (this.host.mode === "everyday" && !isBlankPage(p)) continue;
@@ -1293,7 +1291,7 @@ export class BrowserService {
     intent?: BuiltinSessionIntent,
   ): Promise<Page> {
     if (ref.page && !ref.page.isClosed()) {
-      if (this.sessionGate.isPageBlocked(ref.page))
+      if (this.sessionGate.isPageBlocked(ref.page, undefined, sessionId))
         throw new Error(
           L(
             "页面上一动作仍在收口，请待其真实终态后重试",
@@ -1518,6 +1516,7 @@ export class BrowserService {
   /** emulate 的视口重置入口：先清截图缓存（与 setPageViewport 同口径），builtin 先清 CDP 覆写再
    *  交宿主解除 pinned 并恢复默认/组预设视口（返回 true 表示已由内置宿主接管，调用方勿再补发 CDP 清除）。 */
   private async clearViewportOverride(sessionId: string, ref: PageRef, page: Page): Promise<boolean> {
+    clearSnapshotBoxes(ref);
     ref.shotScale = undefined;
     ref.shotClipMap = undefined;
     ref.lastScreenshotProvenanceRecord = undefined;
@@ -1581,6 +1580,9 @@ export class BrowserService {
    *  调用回落受管标签页）。焦点桶变动时推送面板。 */
   private onPageGone(sessionId: string, ref: PageRef, page: Page): void {
     this.targetCache.deletePage(page);
+    this.actionEvidence.onPageClosing(page, this.pwDebug, {
+      markClosed: !isBuiltinHost(this.host),
+    });
     this.pwDebug.detach(page);
     const isoMeta = ref.isolatedContextOfPage?.get(page);
     if (isoMeta) {
@@ -1608,13 +1610,14 @@ export class BrowserService {
       const closedMeta = ref.builtinPageMeta.get(page);
       const inAppPages = ref.appPages.delete(page);
       ref.builtinPageMeta.delete(page);
-      if (!inAppPages && !wasActive) return;
       const stillLiveTab =
         closedMeta && isBuiltinHost(this.host)
           ? this.host
               .agentListTabs(sessionId)
               .some((t) => t.epoch === closedMeta.epoch && t.tabId === closedMeta.tabId)
           : false;
+      this.actionEvidence.markPageClosedIfGone(page, stillLiveTab);
+      if (!inAppPages && !wasActive) return;
       if (!stillLiveTab && closedMeta) {
         const key = `${closedMeta.epoch}:${closedMeta.tabId}`;
         ref.builtinTabViewports?.delete(key);
@@ -1964,8 +1967,9 @@ export class BrowserService {
     sessionId: string,
     name: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<ToolResult> {
-    return executeBrowserToolImpl(this.executeHost(), sessionId, name, args);
+    return executeBrowserToolImpl(this.executeHost(), sessionId, name, args, signal);
   }
 
   /**
@@ -1991,13 +1995,18 @@ export class BrowserService {
       async () => {
         const ref = this.refFor(sessionId);
         if (ref.page && this.ledger.idOf(ref.page) === pageId) return undefined;
-        const selected = await this.runSelectPage(
-          sessionId,
-          { pageId },
-          this.pageGuard(sessionId, this.sessionGate.epochOf(sessionId), signal, execution),
-          { preserveOwnedPage: true },
-        );
-        return selected.isError ? selected : undefined;
+        const guard = this.pageGuard(sessionId, this.sessionGate.epochOf(sessionId), signal, execution);
+        try {
+          const selected = await this.runSelectPage(
+            sessionId,
+            { pageId },
+            guard,
+            { preserveOwnedPage: true },
+          );
+          return selected.isError ? selected : undefined;
+        } finally {
+          guard.finish?.();
+        }
       },
       signal,
       execution,
@@ -2399,7 +2408,7 @@ export class BrowserService {
         this.discardLatePage(sessionId, page, life !== this.lifecycle),
       track: (page) => {
         if (execution?.actionScope) this.sessionGate.trackPage(sessionId, page);
-        else finishers.push(this.sessionGate.trackPageBarrier(sessionId, page));
+        else finishers.push(this.sessionGate.trackPageBarrier(sessionId, page, execution));
       },
       finish: () => {
         for (const finish of finishers.splice(0)) finish();
@@ -2517,7 +2526,7 @@ export class BrowserService {
     // 否则迟到绑定会把页面挂到已释放会话上（迟到 newPage 的主要漏口）。
     if (this.pages.get(sessionId) !== ref)
       throw new Error(L("会话页面桶已回收，拒绝绑定", "Session page bucket recycled; binding rejected"));
-    if (this.sessionGate.isPageBlocked(page))
+    if (this.sessionGate.isPageBlocked(page, undefined, sessionId))
       throw new Error(L("页面上一动作仍在收口，暂不可认领", "Previous action on this page is still settling; cannot claim yet"));
     // 先同步认领/复核归属，再写 ref/watch：任何 await 之后其他会话可能已认领
     // 同一 Page（TOCTOU）。ledger 已归他人时绝不把 ref.page 指过去。
@@ -2561,16 +2570,8 @@ export class BrowserService {
     ref.shotScale = undefined;
     ref.shotClipMap = undefined;
     ref.lastScreenshotProvenanceRecord = undefined;
-    ref.uidRegistry.clear();
-    ref.snapPage = undefined;
-    ref.lastSnapshotText = undefined;
-    ref.lastSnapshotFullText = undefined;
-    ref.lastSnapshotFullTruncated = undefined;
-    ref.lastSnapshotBoxes = undefined;
+    clearSnapshotCaches(ref);
     ref.userTabExplicit = undefined;
-    ref.domInfo = undefined;
-    ref.domInfoLoaders = undefined;
-    ref.sensitiveUids.clear();
     syncEmulationViewportForPage(ref, page);
     void this.castRegistry.retarget(sessionId, page, ref.origin);
     return rec;
@@ -2684,7 +2685,8 @@ export class BrowserService {
     void scope.actionSettled.then(() => {
       if (execution.actionScope === scope) execution.actionSettled = true;
     });
-    if (execution.write) this.sessionGate.trackWrite(sessionId, scope);
+    if (execution.write) this.sessionGate.trackWrite(sessionId, scope, execution);
+    const evHandle = this.actionEvidence.begin(sessionId, scope.activePage, ref, this.host, this.pwDebug);
     try {
       return await runTrackedAction(scope, action, this.failedScopes);
     } finally {
@@ -2692,6 +2694,7 @@ export class BrowserService {
       try {
         await scope.afterAction({ skipWait: opts?.skipWait?.() === true });
       } finally {
+        execution.evidenceDiff = this.actionEvidence.finish(evHandle, this.host, this.pwDebug);
         // 只在作用页仍是活动页时刷新（new_page 等动作会把 ref.page 换成新页）。
         refreshActivePage(ref.page, scope, (page) =>
           this.refreshPageInfoAsync(ref, page, sessionId),
@@ -2732,6 +2735,7 @@ export class BrowserService {
       if (rec.owner !== undefined && rec.owner !== sessionId) return;
       if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
       this.ensurePageLifecycleWatch(sessionId, ref, popup);
+      this.pwDebug.ensureAttached(popup);
     }
     this.sessionGate.trackPage(sessionId, popup);
     void syncSessionMockRoutesToPage(ref, popup);
@@ -3123,11 +3127,7 @@ export class BrowserService {
     let clearedSnapshots = 0;
     let clearedScreenshots = 0;
     for (const [sid, ref] of this.pages.entries()) {
-      if ((severe || sid !== this.focusSessionId) && ref.lastSnapshotFullText !== undefined) {
-        if (ref.lastSnapshotText && ref.lastSnapshotFullText.length > ref.lastSnapshotText.length) {
-          ref.lastSnapshotFullTruncated = true;
-        }
-        ref.lastSnapshotFullText = undefined;
+      if ((severe || sid !== this.focusSessionId) && dropSnapshotFullTextOnly(ref)) {
         clearedSnapshots += 1;
       }
       if (severe && sid !== this.focusSessionId && (ref.screenshot !== undefined || ref.screenshotUrl !== undefined)) {

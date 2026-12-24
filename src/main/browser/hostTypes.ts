@@ -8,6 +8,7 @@ import type { BrowserUseMode } from '@shared/types';
 import { withTimeout } from '../util/async';
 import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
 import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from '../webbrowser/downloadAgent';
+import type { WebEvidenceProjection } from '../util/evidenceProjection';
 
 import type { BuiltinTraceOutput, ContentTracingDriver } from './builtinTracing';
 
@@ -109,6 +110,8 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   agentCaptureDiagnostics?(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
   /** 读取当前会话标签页配额及最近一次新建失败原因（tab-limit / view-unavailable / init-failed）。 */
   agentTabQuota?(sessionId: string): BuiltinAgentTabQuota | undefined;
+  /** 同步读取指定 `(epoch, tabId)` 的归一化证据投影（供 actionEvidence 基线/后置比对，D8）。 */
+  agentEvidenceProjection?(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined;
   /** 当前调用方 agent 页签的下载只读投影与完整性校验；非 builtin 或无可查记录时不提供。 */
   agentDownloadSnapshot?(sessionId: string): Promise<AgentDownloadSnapshotItem[]>;
   agentDownloadVerify?(sessionId: string, id: string): Promise<AgentDownloadVerifyResult>;

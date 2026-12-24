@@ -17,7 +17,7 @@ const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "network
 export const NAV_WAIT_UNTIL_PROP = {
   type: "string",
   enum: ["commit", "domcontentloaded", "load", "networkidle"],
-  description: "Wait stage (default domcontentloaded); networkidle can time out on polling/heartbeat pages.",
+  description: "Load stage (default domcontentloaded).",
 } as const;
 
 export const STATIC_HTML_PROP = {

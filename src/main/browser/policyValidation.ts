@@ -21,7 +21,9 @@ import { validateDownloadsArgs } from "./downloadTool";
 import { validateCssStylesArgs } from "./cssStylesTool";
 import { validateGetIssuesArgs, validateMemorySnapshotArgs } from "./diagnosticsTool";
 import { validateEmulateArgs } from "./emulateTool";
+import { validateClickButtonArg } from "./inputClickOptions";
 import { validateDragArgs, validateHandleDialogArgs, validateUploadFileArgs } from "./inputTools";
+import { normalizeAsciiWhitespace } from "./pageEval";
 import { validateMockClearArgs, validateMockEnabledArgs, validateMockListArgs, validateMockRouteArgs } from "./mockRouteSpec";
 import { validateHistoryNavArgs, validateNavigatePageArgs, validateNewPageArgs, validateReloadArgs } from "./navArgs";
 import { validatePerfAnalyzeArgs, validatePerfStartArgs, validatePerfStopArgs } from "./performanceTool";
@@ -119,7 +121,7 @@ export function validateArgs(
         return L(`${def.name} 需要 uid 或 selector 参数`, `${def.name} requires uid or selector`);
       }
       if (def.name === "fill") return optionalBooleanArg("fill", "trusted", args.trusted);
-      return undefined;
+      return validateClickButtonArg("click", args);
     }
     case "fill_form": {
       const fields = Array.isArray(args.fields) ? args.fields : [];
@@ -161,18 +163,26 @@ export function validateArgs(
       );
     }
     case "wait_for": {
-      const hasText = typeof args.text === "string" && args.text.length > 0;
+      const hasText = typeof args.text === "string" && normalizeAsciiWhitespace(args.text).length > 0;
       const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
+        typeof args.selector === "string" && args.selector.trim().length > 0;
       if (!hasText && !hasSelector)
         return L("wait_for 需要 text 或 selector 参数", "wait_for requires text or selector");
-      return optionalEnumArg("wait_for", "state", args.state, [
+      const stateErr = optionalEnumArg("wait_for", "state", args.state, [
         "attached",
         "visible",
         "hidden",
         "detached",
         "stable",
       ]);
+      if (stateErr) return stateErr;
+      if (hasText && !hasSelector && args.state === "stable") {
+        return L(
+          "wait_for 的 state=\"stable\" 仅支持 selector 模式，text 模式请使用 visible 或 hidden",
+          "wait_for state=\"stable\" is only supported with selector; use visible or hidden with text",
+        );
+      }
+      return undefined;
     }
     case "snapshot": {
       return firstValidationError(
@@ -205,6 +215,7 @@ export function validateArgs(
         optionalFiniteNumberArg("click_at", "offsetX", args.offsetX),
         optionalFiniteNumberArg("click_at", "offsetY", args.offsetY),
         optionalNonEmptyStringArg("click_at", "expectSelector", args.expectSelector),
+        validateClickButtonArg("click_at", args),
       );
       if (numErr) return numErr;
       if (!hasSelector && !hasCoord) {

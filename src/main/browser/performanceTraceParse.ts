@@ -15,6 +15,11 @@ import { withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
 import { L } from "../i18n";
 import {
+  parseCustomTracks,
+  resolveMainThreadForTrace,
+  type CustomTrackSummary,
+} from "./performanceCustomTrack";
+import {
   buildPerfInsights,
   computeCriticalChain,
   computeLcpBreakdown,
@@ -41,6 +46,9 @@ export interface TraceEventRaw {
   dur?: number;
   pid?: number;
   tid?: number;
+  scope?: string;
+  id?: string | number;
+  id2?: { local?: string | number; global?: string | number };
   args?: Record<string, unknown>;
 }
 
@@ -105,6 +113,7 @@ export interface PerfTraceReport {
     }>;
   };
   insights: PerfInsightFinding[];
+  customTrack?: CustomTrackSummary;
 }
 
 export interface BuiltinTracingHooks {
@@ -189,32 +198,8 @@ export function analyzeTraceEvents(
   let maxTs = 0;
   let fcpFromTrace: number | undefined;
   let lcpFromTrace: number | undefined;
-  let navStartTs: number | undefined;
-  let navStartFrame: string | undefined;
-  let navStartThreadKey: string | undefined;
-  let tracingPageFrameId: string | undefined;
   let clsTotal = 0;
   let tbtMs = 0;
-
-  const crRendererMainKeys = new Set<string>();
-  const crRendererMainByPid = new Map<number, string>();
-  for (const ev of events) {
-    if (
-      ev.ph === "M" &&
-      ev.name === "thread_name" &&
-      ev.args?.name === "CrRendererMain" &&
-      typeof ev.pid === "number" &&
-      typeof ev.tid === "number"
-    ) {
-      const key = `${ev.pid}:${ev.tid}`;
-      crRendererMainKeys.add(key);
-      if (!crRendererMainByPid.has(ev.pid)) crRendererMainByPid.set(ev.pid, key);
-    }
-    if (ev.name === "TracingStartedInPage" && !tracingPageFrameId) {
-      const p = (ev.args?.data as { page?: unknown } | undefined)?.page;
-      if (typeof p === "string" && p) tracingPageFrameId = p;
-    }
-  }
 
   for (const ev of events) {
     if (typeof ev.ts === "number" && ev.ts > 0) {
@@ -222,40 +207,14 @@ export function analyzeTraceEvents(
       const end = ev.ts + (typeof ev.dur === "number" ? ev.dur : 0);
       if (end > maxTs) maxTs = end;
     }
-    if (ev.name === "navigationStart" && typeof ev.ts === "number" && ev.ts > 0) {
-      const frame = eventFrameId(ev);
-      if (tracingPageFrameId && frame && frame !== tracingPageFrameId) continue;
-      if (
-        crRendererMainKeys.size > 0 &&
-        typeof ev.pid === "number" &&
-        typeof ev.tid === "number" &&
-        !crRendererMainKeys.has(`${ev.pid}:${ev.tid}`)
-      ) {
-        continue;
-      }
-      if (navStartTs === undefined || ev.ts >= navStartTs) {
-        navStartTs = ev.ts;
-        navStartFrame = frame;
-        if (typeof ev.pid === "number" && typeof ev.tid === "number") {
-          navStartThreadKey = `${ev.pid}:${ev.tid}`;
-        }
-      }
-    }
   }
 
+  const resolvedMain = resolveMainThreadForTrace(events, pageUrl);
+  const navStartTs = resolvedMain.navStartTs;
+  const navStartFrame = resolvedMain.navStartFrame;
   const hasNavWindow = navStartTs !== undefined;
-  const mainFrameId = navStartFrame ?? tracingPageFrameId;
-  let mainThreadKey: string | undefined;
-  if (crRendererMainKeys.size > 0) {
-    if (navStartThreadKey && crRendererMainKeys.has(navStartThreadKey)) {
-      mainThreadKey = navStartThreadKey;
-    } else if (navStartThreadKey) {
-      const pid = Number(navStartThreadKey.split(":")[0]);
-      mainThreadKey = crRendererMainByPid.get(pid) ?? crRendererMainKeys.values().next().value;
-    } else {
-      mainThreadKey = crRendererMainKeys.values().next().value;
-    }
-  }
+  const mainFrameId = resolvedMain.mainFrameId ?? navStartFrame;
+  const mainThreadKey = resolvedMain.mainThreadKey;
 
   const isMainThreadEvent = (ev: TraceEventRaw): boolean => {
     if (!mainThreadKey) return true;
@@ -478,6 +437,20 @@ export function analyzeTraceEvents(
   const lcpFinal = navStartTs !== undefined ? (lcpFromTrace ?? live.lcpMs) : (live.lcpMs ?? lcpFromTrace);
   const lcpBreakdown = computeLcpBreakdown(live, lcpFinal, live.ttfbMs);
   const criticalChain = computeCriticalChain(live, traceHintEntries, fcpFinal, { hasNavWindow });
+  const customTrack = parseCustomTracks(events, {
+    originTs,
+    mainPid: resolvedMain.mainPid,
+    ambiguousMainThread: resolvedMain.ambiguous,
+  });
+  const ambiguousWarning = resolvedMain.ambiguous
+    ? L(
+        "检测到多个候选主线程且无法唯一消歧；自定义性能轨道已标记 ambiguous-main-thread",
+        "Multiple candidate main threads could not be disambiguated; custom track marked ambiguous-main-thread",
+      )
+    : undefined;
+  const warning = extra?.warning && ambiguousWarning
+    ? `${extra.warning}; ${ambiguousWarning}`
+    : (extra?.warning ?? ambiguousWarning);
 
   const baseReport: Omit<PerfTraceReport, "insights"> = {
     traceId: `trace-${Date.now()}-${randomBytes(2).toString("hex")}`,
@@ -485,8 +458,9 @@ export function analyzeTraceEvents(
     capturedAt: Date.now(),
     durationMs,
     eventCount: events.length,
+    customTrack,
     ...(extra?.truncated ? { truncated: true } : {}),
-    ...(extra?.warning ? { warning: extra.warning } : {}),
+    ...(warning ? { warning } : {}),
     cwv: {
       ...(live.ttfbMs !== undefined ? { ttfbMs: live.ttfbMs } : {}),
       ...(fcpFinal !== undefined ? { fcpMs: fcpFinal } : {}),

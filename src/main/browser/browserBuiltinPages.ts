@@ -32,6 +32,7 @@ import { recordCoverageLost, resumePendingCoverageIfSameOrigin } from "./coverag
 import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
 import type { BuiltinPageMeta, PageRef } from "./pageRef";
+import { clearSnapshotBoxes, clearSnapshotCaches } from "./pageRuntime";
 import { originKeyOfUrl } from "./snapshotWire";
 import {
   getPinnedPageViewport,
@@ -403,6 +404,7 @@ export async function setPageViewportImpl(
   ref.screenshot = undefined;
   ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
+  clearSnapshotBoxes(ref);
   let applied = false;
   if (isBuiltinHost(h.host) && ref.builtinPageMeta.get(page)) {
     applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page, {
@@ -677,18 +679,10 @@ export function clearBuiltinActionBindingImpl(
   ref.shotScale = undefined;
   ref.shotClipMap = undefined;
   ref.lastScreenshotProvenanceRecord = undefined;
-  ref.uidRegistry.clear();
-  ref.snapPage = undefined;
-  ref.lastSnapshotText = undefined;
-  ref.lastSnapshotFullText = undefined;
-  ref.lastSnapshotFullTruncated = undefined;
-  ref.lastSnapshotBoxes = undefined;
+  clearSnapshotCaches(ref);
   if (!opts?.preserveUserTabExplicit) {
     ref.userTabExplicit = undefined;
   }
-  ref.domInfo = undefined;
-  ref.domInfoLoaders = undefined;
-  ref.sensitiveUids.clear();
   if (ref.emulation?.viewport) delete ref.emulation.viewport;
   ref.pageUrl = undefined;
   ref.pageTitle = undefined;

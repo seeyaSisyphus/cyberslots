@@ -11,7 +11,14 @@ import { withTimeout } from "../util/async";
 import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { computeSnapshotDiff, isIncludeSnapshotRequested } from "./actionDeltaHeader";
+import { buildOutcomeUnknownPayload, isUnverifiedDispatchError } from "./actionReceipt";
 import { BUDGET } from "./budget";
+import {
+  dispatchMouseClick,
+  isPlainLeftSingleClick,
+  normalizeClickOptions,
+  type MouseButton,
+} from "./inputClickOptions";
 import {
   executeSpecialFillOutcome,
   ownerPageOf,
@@ -20,7 +27,14 @@ import {
 } from "./fillTrusted";
 import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
-import { clearSnapshotCaches } from "./pageRuntime";
+import {
+  canUseSnapshotAsDiffBaseline,
+  captureSnapshotSeq,
+  cloneUidRegistryForStage,
+  commitSnapshotIfCurrent,
+  getSnapshotMeta,
+  isDefaultFullSnapshotShape,
+} from "./snapshotJournal";
 import {
   ATTR_WHITELIST,
   findSubtreeByUid,
@@ -84,12 +98,46 @@ function quadToRect(quad: number[]): { x: number; y: number; width: number; heig
   return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
 }
 
+function collectFrameOrigins(tree: FrameTreeWire, out = new Map<string, string>()): Map<string, string> {
+  const origin = (tree.frame as { securityOrigin?: unknown }).securityOrigin;
+  if (typeof origin === "string" && origin) {
+    out.set(tree.frame.id, origin);
+  }
+  for (const child of tree.childFrames ?? []) collectFrameOrigins(child, out);
+  return out;
+}
+
+function isConcreteOrigin(origin: string | undefined): origin is string {
+  return Boolean(origin && origin !== "null" && origin !== "://");
+}
+
+function highestSameOriginAncestor(
+  frameParents: Map<string, string>,
+  frameOrigins: Map<string, string>,
+  frameId: string,
+  rootFrameId: string,
+): string | undefined {
+  const origin = frameOrigins.get(frameId);
+  if (!isConcreteOrigin(origin)) return undefined;
+  let top = frameId;
+  let cur = frameParents.get(frameId);
+  let guard = 0;
+  while (cur && guard++ < 8) {
+    if (frameOrigins.get(cur) !== origin) break;
+    top = cur;
+    if (cur === rootFrameId) break;
+    cur = frameParents.get(cur);
+  }
+  return top !== frameId ? top : undefined;
+}
+
 async function resolveFrameChainOffset(
   cdp: CDPSession,
   frameParents: Map<string, string>,
   frameId: string | undefined,
   rootFrameId: string,
   cache = new Map<string, { ox: number; oy: number; complete: boolean }>(),
+  frameOrigins?: Map<string, string>,
 ): Promise<{ ox: number; oy: number; complete: boolean }> {
   if (frameId === rootFrameId) return { ox: 0, oy: 0, complete: true };
   if (!frameId || !frameParents.has(frameId)) return { ox: 0, oy: 0, complete: false };
@@ -127,7 +175,17 @@ async function resolveFrameChainOffset(
       complete = false;
       break;
     }
-    cur = frameParents.get(cur);
+    const parentId = frameParents.get(cur);
+    // 同源父链下 DOM.getBoxModel 返回的是最近 local-root 坐标（兼容 F_main -> F_oopif(B) -> F_inner(B) -> F_leaf(C)），
+    // 直接跳到该同源链最顶祖先避免重复叠加中间帧偏移。
+    if (parentId && parentId !== rootFrameId && frameOrigins) {
+      const localRoot = highestSameOriginAncestor(frameParents, frameOrigins, parentId, rootFrameId);
+      if (localRoot) {
+        cur = localRoot;
+        continue;
+      }
+    }
+    cur = parentId;
   }
   if (cur !== rootFrameId) complete = false;
   const out = { ox, oy, complete };
@@ -179,10 +237,8 @@ export async function buildBrowserSnapshot(
   page: Page,
   args: Record<string, unknown>,
 ): Promise<string> {
-  if (ref.snapPage !== page) {
-    clearSnapshotCaches(ref);
-  }
-  ref.snapPage = page;
+  const sameSnapPage = ref.snapPage === page;
+  const expectedSeq = captureSnapshotSeq(ref);
   const cdp = await host.getPageCdp(ref, page);
   const [axRes, frameRes] = (await withTimeout(
     Promise.all([
@@ -198,23 +254,26 @@ export async function buildBrowserSnapshot(
 
   const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
   const frameParents = collectFrameParents(frameRes.frameTree);
+  const frameOrigins = collectFrameOrigins(frameRes.frameTree);
   const mainFrameId = frameRes.frameTree.frame.id;
   const mainLoaderId = frameRes.frameTree.frame.loaderId;
   const signature = loaderSignature(loaderByFrame);
+  const prevDomInfo = sameSnapPage ? ref.domInfo : undefined;
+  const prevLoaders = sameSnapPage ? ref.domInfoLoaders : undefined;
   const cacheHit =
-    ref.domInfo !== undefined &&
-    ref.domInfoLoaders === signature &&
+    prevDomInfo !== undefined &&
+    prevLoaders === signature &&
     !axRes.nodes.some(
       (n) =>
         n.backendDOMNodeId !== undefined &&
-        !ref.domInfo!.has(n.backendDOMNodeId),
+        !prevDomInfo.has(n.backendDOMNodeId),
     );
   let domInfo: Map<number, DomInfoEntry>;
   if (cacheHit) {
-    domInfo = ref.domInfo!;
+    domInfo = prevDomInfo;
   } else if (loaderByFrame.size <= 1) {
     domInfo = new Map<number, DomInfoEntry>(
-      ref.domInfoLoaders === signature && ref.domInfo ? ref.domInfo : undefined,
+      prevLoaders === signature && prevDomInfo ? prevDomInfo : undefined,
     );
     const probeIds: number[] = [];
     for (const n of axRes.nodes) {
@@ -247,10 +306,12 @@ export async function buildBrowserSnapshot(
                 (res as { node?: { nodeName?: string; attributes?: string[] } })?.node,
               ),
             }))
-            .catch(() => ({ backendNodeId, traits: { password: false } })),
+            // 瞬态失败绝不写入 password:false 永久缓存，留待下次快照重探
+            .catch(() => undefined),
         ),
       );
       for (const r of results) {
+        if (!r) continue;
         domInfo.set(r.backendNodeId, {
           loaderId: mainLoaderId,
           frameId: mainFrameId,
@@ -258,8 +319,6 @@ export async function buildBrowserSnapshot(
         });
       }
     }
-    ref.domInfo = domInfo;
-    ref.domInfoLoaders = signature;
   } else {
     const docRes = (await withTimeout(
       cdp.send("DOM.getDocument", {
@@ -280,8 +339,6 @@ export async function buildBrowserSnapshot(
       domInfo,
       mainFrameId,
     );
-    ref.domInfo = domInfo;
-    ref.domInfoLoaders = signature;
   }
 
   const markers = await host.resolvePageMarkers?.(ref, page).catch(() => undefined);
@@ -293,8 +350,10 @@ export async function buildBrowserSnapshot(
     .filter((n) => !isChild.has(n.nodeId))
     .flatMap((n) => axToSnapNodes(n, byId, domInfo, mainFrameId, markers));
 
+  // 全流程使用克隆的 staged UidRegistry，避免 await 失败或 targetUid 过期污染共享 ref
+  const stagedUidRegistry = cloneUidRegistryForStage(ref.uidRegistry, sameSnapPage);
   const targetUid = typeof args.target === "number" ? args.target : undefined;
-  if (targetUid !== undefined && !findSubtreeByUid(roots, ref.uidRegistry, targetUid)) {
+  if (targetUid !== undefined && !findSubtreeByUid(roots, stagedUidRegistry, targetUid)) {
     throw new SnapshotTargetStaleError(
       targetUid,
       `page_info: target uid=${targetUid} is stale (page changed); take a fresh snapshot.`,
@@ -302,37 +361,35 @@ export async function buildBrowserSnapshot(
   }
 
   const seen = new Set<string>();
-  ref.sensitiveUids.clear();
   const nodesByUid = new Map<number, SnapNode>();
   const assignAll = (nodes: SnapNode[]): void => {
     for (const n of nodes) {
       if (n.key) {
         seen.add(n.key);
-        const uid = ref.uidRegistry.getOrAssign(n.key);
+        const uid = stagedUidRegistry.getOrAssign(n.key);
         nodesByUid.set(uid, n);
         const bid = parseUidKey(n.key).backendNodeId;
         const entryInfo = domInfo.get(bid);
-        ref.uidRegistry.setFingerprint(uid, {
+        stagedUidRegistry.setFingerprint(uid, {
           role: n.role,
           ...(entryInfo?.tagName ? { tagName: entryInfo.tagName } : {}),
           ...(n.name ? { name: n.name } : {}),
           ...(entryInfo?.inputType ? { inputType: entryInfo.inputType } : {}),
         });
-        if (n.sensitive) ref.sensitiveUids.add(uid);
       }
       assignAll(n.children);
     }
   };
   assignAll(roots);
-  ref.uidRegistry.prune(seen);
+  stagedUidRegistry.prune(seen);
 
   let targetSubtreeUids: Set<number> | undefined;
   if (targetUid !== undefined) {
-    const sub = findSubtreeByUid(roots, ref.uidRegistry, targetUid);
+    const sub = findSubtreeByUid(roots, stagedUidRegistry, targetUid);
     if (sub) {
       targetSubtreeUids = new Set<number>();
       const collectSubtree = (node: SnapNode): void => {
-        if (node.key) targetSubtreeUids!.add(ref.uidRegistry.getOrAssign(node.key));
+        if (node.key) targetSubtreeUids!.add(stagedUidRegistry.getOrAssign(node.key));
         for (const child of node.children) collectSubtree(child);
       };
       collectSubtree(sub);
@@ -340,6 +397,9 @@ export async function buildBrowserSnapshot(
   }
 
   const showBoxes = args.boxes === true;
+  let stagedBoxes:
+    | Map<number, { x: number; y: number; width: number; height: number; role?: string; name?: string }>
+    | undefined;
   if (showBoxes) {
     const vp = (await page
       .evaluate("({ w: window.innerWidth || 0, h: window.innerHeight || 0 })")
@@ -370,7 +430,7 @@ export async function buildBrowserSnapshot(
             if (!rect) return;
             const fOff =
               parsed.frameId && parsed.frameId !== mainFrameId
-                ? await resolveFrameChainOffset(cdp, frameParents, parsed.frameId, mainFrameId, offsetCache)
+                ? await resolveFrameChainOffset(cdp, frameParents, parsed.frameId, mainFrameId, offsetCache, frameOrigins)
                 : { ox: 0, oy: 0 };
             const x = rect.x + fOff.ox;
             const y = rect.y + fOff.oy;
@@ -398,14 +458,25 @@ export async function buildBrowserSnapshot(
         }),
       );
     }
-    ref.lastSnapshotBoxes = boxMap;
-  } else {
-    ref.lastSnapshotBoxes = undefined;
+    stagedBoxes = boxMap;
   }
 
   if (args.includeValues === true) {
-    await enrichLiveFormStates(cdp, ref, roots, true);
+    // 必须显式传入本轮局部 domInfo，防止原子提交前直读旧 ref.domInfo 漏判密码框
+    await enrichLiveFormStates(cdp, ref, roots, true, undefined, domInfo);
   }
+  // 在 enrichLiveFormStates 完成之后再收集敏感 UID，完整纳入运行期探测发现的密码框
+  const stagedSensitiveUids = new Set<number>();
+  const collectSensitive = (nodes: SnapNode[]): void => {
+    for (const n of nodes) {
+      if (n.key && n.sensitive) {
+        stagedSensitiveUids.add(stagedUidRegistry.getOrAssign(n.key));
+      }
+      collectSensitive(n.children);
+    }
+  };
+  collectSensitive(roots);
+
   const offset =
     typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset >= 0
       ? Math.floor(args.offset)
@@ -417,7 +488,7 @@ export async function buildBrowserSnapshot(
           Math.min(BUDGET.snapshotMaxCharsCeiling, Math.floor(args.maxChars)),
         )
       : BUDGET.snapshotMaxChars;
-  const rendered = renderSnapshot(roots, ref.uidRegistry, {
+  const rendered = renderSnapshot(roots, stagedUidRegistry, {
     depth: typeof args.depth === "number" ? args.depth : undefined,
     targetUid: typeof args.target === "number" ? args.target : undefined,
     interestingOnly: args.interestingOnly !== false,
@@ -451,14 +522,35 @@ export async function buildBrowserSnapshot(
       ? `\n# next: snapshot({ offset: ${rendered.nextOffset} })`
       : "";
   const text = `${baseHeader}${pageMeta}\n${rendered.text}${bottomNextLine}`;
-  lastSnapshotOffsetByRef.set(ref, offset);
-  ref.lastSnapshotText = text;
-  ref.lastSnapshotFullText = rendered.fullText ? `${baseHeader}\n${rendered.fullText}` : text;
-  ref.lastSnapshotFullTruncated = rendered.fullTruncated === true;
+  const fullText = rendered.fullText ? `${baseHeader}\n${rendered.fullText}` : text;
+  const fullTruncated = rendered.fullTruncated === true;
+  const committed = commitSnapshotIfCurrent(ref, {
+    expectedSeq,
+    page,
+    mainLoaderId: mainLoaderId ?? "",
+    domInfo,
+    domInfoLoaders: signature,
+    uidRegistry: stagedUidRegistry,
+    sensitiveUids: stagedSensitiveUids,
+    boxes: stagedBoxes,
+    text,
+    fullText,
+    fullTruncated,
+    offset,
+    maxChars,
+    isDefaultFullShape: isDefaultFullSnapshotShape(args, offset, maxChars),
+  });
+  if (!committed) {
+    throw new SnapshotTargetStaleError(
+      targetUid ?? 0,
+      L(
+        "快照采集期间页面已更新，旧快照结果已丢弃，请重试 snapshot",
+        "Page updated during snapshot collection; stale snapshot discarded, retry snapshot",
+      ),
+    );
+  }
   return text;
 }
-
-const lastSnapshotOffsetByRef = new WeakMap<PageRef, number>();
 
 /**
  * snapshot 降级链：CDP 采集失败或超时时依次回退到最近一次成功快照或轻量页面探针。
@@ -871,7 +963,9 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
       ox += fr.left + (fs ? (parseFloat(fs.borderLeftWidth) || 0) + (parseFloat(fs.paddingLeft) || 0) : 0);
       oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
     }
-  } catch {}
+  } catch {
+    needsCdp = true;
+  }
   return needsCdp ? { ox, oy, needsCdp, sameOriginHops } : { ox, oy, needsCdp };
 }`;
 
@@ -892,11 +986,19 @@ async function addCrossOriginFrameOffsetIfNeeded(
     const ft = (await cdp.send("Page.getFrameTree")) as { frameTree?: FrameTreeWire };
     if (!ft?.frameTree) return { x, y, resolved: false };
     const frameParents = collectFrameParents(ft.frameTree);
+    const frameOrigins = collectFrameOrigins(ft.frameTree);
     let startFrameId: string | undefined = frameId;
     for (let i = 0; i < sameOriginHops && startFrameId; i++) {
       startFrameId = frameParents.get(startFrameId);
     }
-    const off = await resolveFrameChainOffset(cdp, frameParents, startFrameId, ft.frameTree.frame.id);
+    const off = await resolveFrameChainOffset(
+      cdp,
+      frameParents,
+      startFrameId,
+      ft.frameTree.frame.id,
+      undefined,
+      frameOrigins,
+    );
     return { x: x + off.ox, y: y + off.oy, resolved: off.complete };
   } catch {
     return { x, y, resolved: false };
@@ -953,6 +1055,7 @@ export async function rectBrowserByUid(
     const v = res.result?.value;
     if (v && typeof v.x === "number" && typeof v.y === "number") {
       const adj = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, v.x, v.y, v.needsCdp, v.sameOriginHops);
+      if (!adj.resolved) return undefined;
       return { x: adj.x, y: adj.y, width: v.width ?? 0, height: v.height ?? 0 };
     }
     return undefined;
@@ -969,6 +1072,7 @@ export async function rectBrowserByUid(
 export interface ClickUidOptions {
   dblClick?: boolean;
   force?: boolean;
+  button?: MouseButton;
 }
 
 /** 通过 uid 点击元素（命中测试 + 真实鼠标事件 / force 回退 / <option> 选中）；失效或被遮挡时返回引导文案。 */
@@ -979,8 +1083,9 @@ export async function clickBrowserUid(
   uid: number,
   opts?: ClickUidOptions,
 ): Promise<string | undefined> {
-  const force = opts?.force === true;
-  const dblClick = opts?.dblClick === true;
+  const clickOpts = normalizeClickOptions(opts);
+  const force = clickOpts.force;
+  const allowDomShortcut = isPlainLeftSingleClick(clickOpts);
   const cdp = await host.getPageCdp(ref, page);
   let objectId: string | undefined;
   let probe:
@@ -999,12 +1104,13 @@ export async function clickBrowserUid(
     objectId = await resolveUidObjectId(ref, cdp, uid);
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
-      arguments: [{ value: force }],
-      functionDeclaration: `function(forceClick){
+      arguments: [{ value: force }, { value: allowDomShortcut }],
+      functionDeclaration: `function(forceClick, allowDomShortcut){
         const el = this;
         if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
         const tag = el.tagName ? el.tagName.toLowerCase() : '';
         if (tag === 'option') {
+          if (!allowDomShortcut) return { ok: false, reason: 'non-left-or-multi-option' };
           const sel = el.closest ? el.closest('select') : null;
           el.selected = true;
           if (sel) {
@@ -1024,6 +1130,7 @@ export async function clickBrowserUid(
         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
         if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
           if (forceClick && typeof el.click === 'function') {
+            if (!allowDomShortcut) return { ok: false, reason: 'non-left-or-multi-dom-click' };
             el.click();
             return { ok: true, mode: 'dom-click' };
           }
@@ -1074,14 +1181,26 @@ export async function clickBrowserUid(
       returnByValue: true,
     })) as { result?: { value?: typeof probe }; exceptionDetails?: unknown } | undefined;
     if (res?.exceptionDetails) {
-      return L(
-        `uid=${uid} 元素点击探测异常（节点可能已失效），请重新调用 snapshot 获取最新 uid`,
-        `Click probe failed for uid=${uid} (element may be stale); call snapshot again for updated uids`,
-      );
+      return buildOutcomeUnknownPayload({
+        action: "click",
+        reason: L(
+          `uid=${uid} 元素点击脚本执行异常（结果未知 / OUTCOME_UNKNOWN），请先重新核对页面状态后再试`,
+          `Click script threw an exception for uid=${uid} (OUTCOME_UNKNOWN); reobserve page state before retrying`,
+        ),
+      });
     }
     probe = res?.result?.value;
   } catch (err) {
     if (err instanceof SnapshotTargetStaleError) return err.message;
+    if (isUnverifiedDispatchError(err)) {
+      return buildOutcomeUnknownPayload({
+        action: "click",
+        reason: L(
+          `uid=${uid} 点击期间上下文变化或超时（结果未知 / OUTCOME_UNKNOWN），请先重新核对页面状态后再试`,
+          `Click on uid=${uid} lost context or timed out (OUTCOME_UNKNOWN); reobserve page state before retrying`,
+        ),
+      });
+    }
     return L(
       `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
@@ -1124,6 +1243,18 @@ export async function clickBrowserUid(
         `Element uid=${uid} remained outside the clickable viewport after scrolling (${probe.reason}); pass force: true to click anyway`,
       );
     }
+    if (probe.reason === "non-left-or-multi-option") {
+      return L(
+        `uid=${uid} 为 <option> 元素，不支持右键/中键或双击快捷选中（未修改选中态）`,
+        `Element uid=${uid} is an <option>; right/middle/double click shortcut is unsupported (selection unchanged)`,
+      );
+    }
+    if (probe.reason === "non-left-or-multi-dom-click") {
+      return L(
+        `uid=${uid} 当前尺寸为 0，force DOM click 兜底不支持右键/中键或双击（未触发点击）`,
+        `Element uid=${uid} has zero size; force DOM click fallback does not support right/middle/double click (click not dispatched)`,
+      );
+    }
     return L(
       `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
@@ -1149,9 +1280,14 @@ export async function clickBrowserUid(
       probe.needsCdp,
       probe.sameOriginHops,
     );
+    if (!pt.resolved) {
+      return L(
+        `uid=${uid} 跨源 iframe 坐标链无法完整解析，已按 fail-closed 拦截点击；请改用 frame 选择器或重新 snapshot`,
+        `Cross-origin iframe coordinate chain for uid=${uid} could not be fully resolved; click blocked fail-closed`,
+      );
+    }
     if (typeof page.mouse?.move === "function") await page.mouse.move(pt.x, pt.y);
-    if (dblClick) await page.mouse.dblclick(pt.x, pt.y);
-    else await page.mouse.click(pt.x, pt.y);
+    await dispatchMouseClick(page.mouse, pt.x, pt.y, clickOpts);
   }
   return undefined;
 }
@@ -1327,6 +1463,15 @@ export async function fillBrowserUid(
     );
   } catch (err) {
     if (err instanceof SnapshotTargetStaleError) return err.message;
+    if (isUnverifiedDispatchError(err)) {
+      return buildOutcomeUnknownPayload({
+        action: "fill",
+        reason: L(
+          `uid=${uid} 填值期间上下文变化或超时（结果未知 / OUTCOME_UNKNOWN），请先重新核对页面状态后再试`,
+          `Fill on uid=${uid} lost context or timed out (OUTCOME_UNKNOWN); reobserve page state before retrying`,
+        ),
+      });
+    }
     return L(
       `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
@@ -1338,10 +1483,13 @@ export async function fillBrowserUid(
     }
   }
   if (scriptException) {
-    return L(
-      `uid=${uid} 填值失败：页面脚本异常（节点可能已失效，请重新调用 snapshot）`,
-      `Failed to fill uid=${uid}: page exception (element may be stale; re-run snapshot)`,
-    );
+    return buildOutcomeUnknownPayload({
+      action: "fill",
+      reason: L(
+        `uid=${uid} 填值脚本执行异常（结果未知 / OUTCOME_UNKNOWN），请先重新核对页面状态后再试`,
+        `Fill script threw an exception for uid=${uid} (OUTCOME_UNKNOWN); reobserve page state before retrying`,
+      ),
+    });
   }
   if (fillOut && fillOut.ok === false && typeof fillOut.x === "number" && typeof fillOut.y === "number") {
     try {
@@ -1609,6 +1757,15 @@ export async function fillBrowserSelector(
     }
     return undefined;
   } catch (err) {
+    if (isUnverifiedDispatchError(err)) {
+      return buildOutcomeUnknownPayload({
+        action: "fill",
+        reason: L(
+          `${selector}: 填值期间上下文变化或超时（结果未知 / OUTCOME_UNKNOWN），请先重新核对页面状态后再试`,
+          `${selector}: Fill lost context or timed out (OUTCOME_UNKNOWN); reobserve page state before retrying`,
+        ),
+      });
+    }
     return `${selector}: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
@@ -1625,13 +1782,25 @@ export async function maybeAppendBrowserSnapshot(
   if (ref.pendingDialog?.page === page) {
     return `${base}\n\n${L("（页面正等待对话框处理，跳过快照）", "(Page is awaiting dialog handling; snapshot skipped)")}`;
   }
-  const prev =
-    ref.snapPage === page && (lastSnapshotOffsetByRef.get(ref) ?? 0) === 0
-      ? ref.lastSnapshotText
-      : undefined;
+  const prevMeta = getSnapshotMeta(ref);
+  const seqBefore = captureSnapshotSeq(ref);
+  const prevLoaderId = canUseSnapshotAsDiffBaseline(prevMeta, ref, page)
+    ? prevMeta!.mainLoaderId
+    : "";
+  const prev = prevLoaderId ? ref.lastSnapshotText : undefined;
   try {
     const next = await buildSnap(ref, page, {});
     if (args.includeSnapshot === "diff") {
+      const nextMeta = getSnapshotMeta(ref);
+      const committedThisCall =
+        nextMeta !== undefined &&
+        nextMeta.captureSeq === seqBefore + 1 &&
+        nextMeta.captureSeq === captureSnapshotSeq(ref);
+      const sameDoc =
+        committedThisCall &&
+        prev !== undefined &&
+        Boolean(prevLoaderId && nextMeta?.mainLoaderId && prevLoaderId === nextMeta.mainLoaderId);
+      if (!sameDoc) return `${base}\n\n${next}`;
       return `${base}\n\n${computeSnapshotDiff(prev, next, { maxChars: BUDGET.snapshotMaxChars })}`;
     }
     return `${base}\n\n${next}`;

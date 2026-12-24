@@ -23,6 +23,11 @@ import {
   onNetWebSocketFrame, onNetWebSocketFrameError, onNetWebSocketHandshakeRequest,
   onNetWebSocketHandshakeResponse, purgeNetEntryMeta, trimGlobalGroupsNetBodies, type NetBodyOutcome, type NetEntryPush,
 } from './netCapture';
+import {
+  buildBuiltinEvidenceProjection,
+  recordPartialClearCutoff,
+  type WebEvidenceProjection,
+} from './webEvidenceProjection';
 import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import { isPopupReady } from './popupWindowSecurity';
@@ -1005,11 +1010,14 @@ export class WebAgentBridgeHost {
     if (!g || !tab) return false;
     const cutoff = typeof upToTs === 'number' && Number.isFinite(upToTs) ? upToTs : undefined;
     if (target === 'console' || target === 'all') {
+      tab.consoleClearVersion = (tab.consoleClearVersion ?? 0) + 1;
       if (cutoff !== undefined) {
+        tab.consoleLastPartialClearCutoff = recordPartialClearCutoff(tab.consoleLastPartialClearCutoff, cutoff);
         tab.consoleLog = tab.consoleLog.filter((e) => e.ts > cutoff);
         tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((e) => e.ts > cutoff);
         tab.consoleErrors = tab.consoleErrorEntries.slice(-20).map((e) => e.text);
       } else {
+        tab.consoleLastPartialClearCutoff = undefined;
         tab.consoleErrors = [];
         tab.consoleErrorEntries = [];
         tab.consoleLog = [];
@@ -1019,6 +1027,8 @@ export class WebAgentBridgeHost {
     }
     if (target === 'network' || target === 'all') {
       if (cutoff !== undefined) {
+        tab.networkClearVersion = (tab.networkClearVersion ?? 0) + 1;
+        tab.networkLastPartialClearCutoff = recordPartialClearCutoff(tab.networkLastPartialClearCutoff, cutoff);
         tab.netErrorEntries = (tab.netErrorEntries ?? []).filter((e) => e.ts > cutoff);
         tab.netErrors = tab.netErrorEntries.slice(-20).map((e) => e.text);
         const kept = tab.netLog.filter((e) => e.ts > cutoff);
@@ -1251,11 +1261,24 @@ export class WebAgentBridgeHost {
     });
   }
 
+  /** 同步构造指定 `(epoch, tabId)` 的归一化证据投影（epoch 失配或 tab 消失返回 undefined）。 */
+  agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined {
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
+    const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
+    return tab ? buildBuiltinEvidenceProjection(tab) : undefined;
+  }
+
   debugClear(sessionId: string): WebWriteAck {
     const g = this.env.groups.get(sessionId);
     if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.env.activeTab(g);
+    tab.consoleClearVersion = (tab.consoleClearVersion ?? 0) + 1;
+    tab.consoleLastPartialClearCutoff = undefined;
     tab.consoleLog = [];
+    tab.consoleErrors = [];
+    tab.consoleErrorEntries = [];
+    tab.netErrors = [];
+    tab.netErrorEntries = [];
     tab.recentConsoleFingerprints?.clear();
     clearNetBuffers(tab);
     tab.debugPending = { console: [], network: [] };

@@ -108,6 +108,8 @@ export interface McpLoopbackCfg {
   serverScript: string | (() => string);
   /** /call 请求体上限（两域当前同为 MCP_CALL_BODY_MAX；字段留作按域覆盖的单一旋钮）。 */
   maxBodyBytes: number;
+  /** 显式向 onCall 透传第 4 参 `meta`（含单调用 `AbortSignal`）；默认 false 以兼容既有三参调用方与测试。 */
+  forwardMeta?: boolean;
 }
 
 export class McpLoopback {
@@ -245,7 +247,7 @@ export class McpLoopback {
           ...(signal ? { signal } : {}),
           onDeliverySettled: (cb) => latch.onDeliverySettled(cb),
         };
-        const passMeta = this.cfg.scope === 'xagent.call';
+        const passMeta = this.cfg.scope === 'xagent.call' || this.cfg.forwardMeta === true;
         const callPromise = passMeta
           ? this.cfg.onCall(sessionId, name, normArgs, meta)
           : this.cfg.onCall(sessionId, name, normArgs);
@@ -279,7 +281,7 @@ export class McpLoopback {
       listTools: () => this.parsedManifest(),
       execute: (sessionId, name, args, meta) => {
         const normArgs = normalizeMcpArgs(args);
-        const passMeta = Boolean(meta.callId) || this.cfg.scope === 'xagent.call';
+        const passMeta = Boolean(meta.callId) || this.cfg.scope === 'xagent.call' || this.cfg.forwardMeta === true;
         return passMeta
           ? this.cfg.onCall(sessionId, name, normArgs, meta)
           : this.cfg.onCall(sessionId, name, normArgs);
@@ -497,7 +499,7 @@ export class McpLoopback {
         onDeliverySettled: (cb) => latch.onDeliverySettled(cb),
       };
       try {
-        const passMeta = Boolean(callId) || this.cfg.scope === 'xagent.call';
+        const passMeta = Boolean(callId) || this.cfg.scope === 'xagent.call' || this.cfg.forwardMeta === true;
         const result = passMeta
           ? await this.cfg.onCall(effectiveSessionId, payload.name, normArgs, meta)
           : await this.cfg.onCall(effectiveSessionId, payload.name, normArgs);

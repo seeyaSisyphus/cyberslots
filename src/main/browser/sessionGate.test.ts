@@ -141,4 +141,74 @@ describe('SessionGate ExecutionContext 与清理', () => {
     );
     finishBarrier();
   });
+
+  it('dialogHeld 与单调用/会话 abort 竞态不死锁 handle_dialog，abortAll 覆盖仅剩 barrier 的会话', () => {
+    const gate = new SessionGate();
+    const page = {} as never;
+    const phase = gate.beginPhase('s-dlg', true);
+    const fakeScope = {
+      outcome: { dialogOpen: true, abortSource: undefined },
+    } as never;
+    phase.actionScope = fakeScope;
+    const barrier = gate.beginBarrier('s-dlg', page);
+    phase.barrier = barrier;
+
+    // Single-call abort during 15ms dialogHeld window must arm dialogHeld without aborting barrier
+    gate.markCallAborted(phase);
+    expect(barrier.isDialogHeld).toBe(true);
+    expect(barrier.isAborted).toBe(false);
+
+    // Session abort also respects dialogHeld
+    gate.abort('s-dlg');
+    expect(barrier.isAborted).toBe(false);
+    expect(() => gate.assertWriteAllowed('s-dlg', 'handle_dialog')).not.toThrow();
+
+    // Once cleared, abortAll still bumps epoch & aborts unsettled non-dialog barrier even after clearSession
+    const b2 = gate.beginBarrier('s-orphan', page);
+    gate.clearSession('s-orphan');
+    const epochBefore = gate.epochOf('s-orphan');
+    gate.abortAll();
+    expect(gate.epochOf('s-orphan')).toBe(epochBefore + 1);
+    expect(b2.isAborted).toBe(true);
+    expect(() => gate.assertWriteAllowed('s-orphan', 'click')).toThrow();
+    expect(() => gate.assertWriteAllowed('s-orphan', 'list_pages')).not.toThrow();
+    expect(() => gate.assertWriteAllowed('s-orphan', 'handle_dialog')).not.toThrow();
+    b2.settle();
+    barrier.settle();
+  });
+
+  it('isPageBlocked 支持 selfSessionId 仅放行同会话未 abort 的 managed 屏障', async () => {
+    const gate = new SessionGate();
+    const page = {} as never;
+    await gate.withManagedBarrier('s-self', page, async (b) => {
+      // Same session non-aborted managed barrier is allowed for self
+      expect(gate.isPageBlocked(page, undefined, 's-self')).toBe(false);
+      // Other session is blocked
+      expect(gate.isPageBlocked(page, undefined, 's-other')).toBe(true);
+      // Raw strict check without selfSessionId is blocked
+      expect(gate.isPageBlocked(page)).toBe(true);
+      // Once aborted, even selfSessionId is blocked
+      b.abort();
+      expect(gate.isPageBlocked(page, undefined, 's-self')).toBe(true);
+    });
+    expect(gate.isPageBlocked(page)).toBe(false);
+  });
+
+  it('trackWrite 经 setDispatchedListener 将 ActionScope dispatched 同步到 WriteBarrier', async () => {
+    const { createActionScope } = await import('./actionScope');
+    const gate = new SessionGate();
+    const page = { on: () => undefined, off: () => undefined, mainFrame: () => ({}) } as never;
+    const scope = createActionScope(
+      page,
+      { navGraceMs: 0, navLoadCapMs: 50, settleCapMs: 50, totalCapMs: 200, dialogCapMs: 50 },
+      { waitNavigated: async () => undefined, settle: async () => undefined, claimPopup: () => undefined },
+    );
+    const phase = gate.beginPhase('s-disp', true);
+    const barrier = gate.trackWrite('s-disp', scope, phase);
+    expect(barrier.isDispatched).toBe(false);
+    await scope.run(async () => {
+      expect(barrier.isDispatched).toBe(true);
+    });
+    await scope.dispose();
+  });
 });

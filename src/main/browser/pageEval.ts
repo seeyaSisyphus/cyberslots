@@ -48,16 +48,95 @@ export function invokePageFn<T = unknown>(
   return target.evaluate<T>(`(${fnSource}\n)(${serialized})`);
 }
 
-const WAIT_POLL_FAST_MS = 50;
-const WAIT_POLL_SLOW_MS = 100;
-const WAIT_POLL_FAST_WINDOW_MS = 500;
+export const WAIT_POLL_FAST_MS = 50;
+export const WAIT_POLL_SLOW_MS = 100;
+export const WAIT_POLL_FAST_WINDOW_MS = 500;
 const TRANSIENT_WAIT_ERR_RE =
   /execution context was destroyed|cannot find context with specified id|frame was detached|most likely because of a navigation/i;
+
+export function isTransientWaitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return TRANSIENT_WAIT_ERR_RE.test(msg);
+}
+
+export const ASCII_WS_CLASS_SRC = "[ \\t\\r\\n\\f\\v]+";
+const ASCII_WS_RUN_RE = new RegExp(ASCII_WS_CLASS_SRC, "g");
+const ASCII_WS_EDGE_RE = new RegExp(`^${ASCII_WS_CLASS_SRC}|${ASCII_WS_CLASS_SRC}$`, "g");
+
+/** 仅折叠 ASCII 空白（保留 NBSP `\u00a0` 等非 ASCII 字符语义，避免 `.trim()` / `\s` 误伤）。 */
+export function normalizeAsciiWhitespace(text: string): string {
+  return text.replace(ASCII_WS_RUN_RE, " ").replace(ASCII_WS_EDGE_RE, "");
+}
 
 class PredicateWaitTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "PredicateWaitTimeoutError";
+  }
+}
+
+export interface PollUntilOptions {
+  timeout?: number;
+  isStopped?: () => boolean;
+}
+
+/**
+ * 通用轮询等待原语（`waitForPagePredicate` 与 `waitForTextInFrames` 共享）：
+ * - `timeout === 0` 表示不限时（仍受 `isStopped` 约束）；
+ * - `undefined`、负数或非有限数值默认回落 30_000ms；
+ * - 瞬态导航错误（`isTransientWaitError`）记录最近一次错误并在超时文案中透出一次。
+ */
+export async function pollUntil(
+  probe: (remainingMs: number) => Promise<boolean>,
+  opts?: PollUntilOptions,
+): Promise<boolean> {
+  const noTimeout = opts?.timeout === 0;
+  const timeoutMs = noTimeout
+    ? 0
+    : typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+      ? opts.timeout
+      : 30_000;
+  const startedAt = Date.now();
+  const deadline = noTimeout ? Infinity : startedAt + timeoutMs;
+  let lastTransientErr: unknown;
+  const timeoutError = (): Error => {
+    const suffix = lastTransientErr
+      ? ` (last error: ${String(lastTransientErr instanceof Error ? lastTransientErr.message : lastTransientErr)})`
+      : "";
+    return new Error(`Timeout ${timeoutMs}ms exceeded waiting for condition${suffix}`);
+  };
+  while (true) {
+    if (opts?.isStopped?.()) {
+      throw new Error("Target page or frame was closed while waiting for condition");
+    }
+    const remaining = noTimeout ? Infinity : deadline - Date.now();
+    if (!noTimeout && remaining <= 0) {
+      throw timeoutError();
+    }
+    try {
+      const ok = noTimeout
+        ? await probe(Infinity)
+        : await withDeadline(
+            probe(remaining),
+            remaining,
+            () => new PredicateWaitTimeoutError(timeoutError().message),
+          );
+      if (ok) return true;
+    } catch (err) {
+      if (err instanceof PredicateWaitTimeoutError) throw err;
+      if (opts?.isStopped?.()) throw err;
+      if (isTransientWaitError(err)) {
+        lastTransientErr = err;
+      } else {
+        throw err;
+      }
+    }
+    const leftAfterPoll = noTimeout ? WAIT_POLL_SLOW_MS : deadline - Date.now();
+    if (!noTimeout && leftAfterPoll <= 0) {
+      throw timeoutError();
+    }
+    const pollMs = Date.now() - startedAt < WAIT_POLL_FAST_WINDOW_MS ? WAIT_POLL_FAST_MS : WAIT_POLL_SLOW_MS;
+    await sleep(noTimeout ? pollMs : Math.min(pollMs, leftAfterPoll));
   }
 }
 
@@ -81,55 +160,10 @@ export async function waitForPagePredicate(
 ): Promise<boolean> {
   const serialized = serializePageFnArgs(args);
   const expr = `(() => { const __r = (${fnSource}\n)(${serialized}); return __r && typeof __r.then === "function" ? __r.then(Boolean) : Boolean(__r); })()`;
-  const noTimeout = opts?.timeout === 0;
-  const timeoutMs = noTimeout
-    ? 0
-    : typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
-      ? opts.timeout
-      : 30_000;
-  const startedAt = Date.now();
-  const deadline = noTimeout ? Infinity : startedAt + timeoutMs;
-  let lastTransientErr: unknown;
-  const timeoutError = (): Error => {
-    const suffix = lastTransientErr
-      ? ` (last error: ${String(lastTransientErr instanceof Error ? lastTransientErr.message : lastTransientErr)})`
-      : "";
-    return new Error(`Timeout ${timeoutMs}ms exceeded waiting for condition${suffix}`);
-  };
-  while (true) {
-    if (page.isClosed?.() || page.isDetached?.()) {
-      throw new Error("Target page or frame was closed while waiting for condition");
-    }
-    const remaining = noTimeout ? Infinity : deadline - Date.now();
-    if (!noTimeout && remaining <= 0) {
-      throw timeoutError();
-    }
-    try {
-      const ok = noTimeout
-        ? await page.evaluate<boolean>(expr)
-        : await withDeadline(
-            page.evaluate<boolean>(expr),
-            remaining,
-            () => new PredicateWaitTimeoutError(timeoutError().message),
-          );
-      if (ok) return true;
-    } catch (err) {
-      if (err instanceof PredicateWaitTimeoutError) throw err;
-      if (page.isClosed?.() || page.isDetached?.()) throw err;
-      const msg = err instanceof Error ? err.message : String(err ?? "");
-      if (TRANSIENT_WAIT_ERR_RE.test(msg)) {
-        lastTransientErr = err;
-      } else {
-        throw err;
-      }
-    }
-    const leftAfterPoll = noTimeout ? WAIT_POLL_SLOW_MS : deadline - Date.now();
-    if (!noTimeout && leftAfterPoll <= 0) {
-      throw timeoutError();
-    }
-    const pollMs = Date.now() - startedAt < WAIT_POLL_FAST_WINDOW_MS ? WAIT_POLL_FAST_MS : WAIT_POLL_SLOW_MS;
-    await sleep(noTimeout ? pollMs : Math.min(pollMs, leftAfterPoll));
-  }
+  return pollUntil(() => page.evaluate<boolean>(expr), {
+    timeout: opts?.timeout,
+    isStopped: () => Boolean(page.isClosed?.() || page.isDetached?.()),
+  });
 }
 
 /** 跳过从 `idx` 开始的空白与注释（含单行 `//` 与块注释 `/*...*\/`）。 */

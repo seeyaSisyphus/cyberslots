@@ -20,6 +20,13 @@ import { cutDetachedText, cutTail, cutText, detachDisplayText } from "@shared/te
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
 
 import type { NetBodyFailure } from "../webbrowser/netBodyFetch";
+import {
+  hashEvidenceUrl,
+  makeConsoleErrorFingerprint,
+  makeEvidenceErrorTag,
+  recordPartialClearCutoff,
+  type WebEvidenceProjection,
+} from "../util/evidenceProjection";
 import { withDeadline } from "../util/async";
 import type { DocumentScoped } from "../util/documentEvidence";
 import { redactAndCutDetached, redactTextUrls, redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
@@ -133,11 +140,19 @@ interface PageDebugBucket {
   pendingDocumentRequest?: Request;
   consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
   consoleSeq: number;
+  consoleErrorSeq: number;
+  consoleClearVersion?: number;
+  consoleLastPartialClearCutoff?: number;
+  consoleEvictedSeq?: number;
   consoleErrors: string[];
   consoleErrorEntries: ErrorEntryInput[];
   netLog: Array<DocumentScoped<WebNetworkEntry>>;
   liveNet: Set<WebNetworkEntry>;
   netSeq: number;
+  networkClearVersion?: number;
+  networkLastPartialClearCutoff?: number;
+  netEvictedSeq?: number;
+  netAbortedIds?: Set<string>;
   netErrors: string[];
   netErrorEntries: ErrorEntryInput[];
   reqEntries: WeakMap<Request, DocumentScoped<WebNetworkEntry>>;
@@ -312,9 +327,12 @@ function appendPwWsLine(
   }
 }
 
-function pushBounded<T>(arr: T[], item: T, cap: number): void {
+function pushBounded<T>(arr: T[], item: T, cap: number): number {
   arr.push(item);
-  if (arr.length > cap) arr.splice(0, arr.length - cap);
+  if (arr.length <= cap) return 0;
+  const overflow = arr.length - cap;
+  arr.splice(0, overflow);
+  return overflow;
 }
 
 function mapConsoleLevel(rawType: string): WebConsoleEntry["level"] {
@@ -377,6 +395,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       documentSeq: 1,
       consoleLog: [],
       consoleSeq: 0,
+      consoleErrorSeq: 0,
       consoleErrors: [],
       consoleErrorEntries: [],
       netLog: [],
@@ -435,9 +454,10 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         if (level === "error") {
           const errText = cutDetachedText(text, ERROR_TEXT_MAX_CHARS);
           pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-          pushBounded(
+          const evicted = pushBounded(
             bucket.consoleErrorEntries,
             {
+              seq: ++bucket.consoleErrorSeq,
               text: errText,
               ts,
               navigationId: eventDocumentSeq(bucket),
@@ -445,6 +465,9 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             },
             CONSOLE_ERROR_ENTRY_CAP,
           );
+          if (evicted > 0) {
+            bucket.consoleEvictedSeq = (bucket.consoleEvictedSeq ?? 0) + evicted;
+          }
         }
       } catch {
         /* 回调异常绝不阻断页面事件流 */
@@ -464,11 +487,14 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           CONSOLE_LOG_CAP,
         );
         pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-        pushBounded(
+        const evicted = pushBounded(
           bucket.consoleErrorEntries,
-          { text: errText, ts, navigationId: eventDocumentSeq(bucket), source: "pageerror" },
+          { seq: ++bucket.consoleErrorSeq, text: errText, ts, navigationId: eventDocumentSeq(bucket), source: "pageerror" },
           CONSOLE_ERROR_ENTRY_CAP,
         );
+        if (evicted > 0) {
+          bucket.consoleEvictedSeq = (bucket.consoleEvictedSeq ?? 0) + evicted;
+        }
       } catch {
         /* noop */
       }
@@ -566,6 +592,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           bucket.pendingDocumentSeq = undefined;
         }
         const reason = req.failure()?.errorText || "request failed";
+        const isAborted = reason === "net::ERR_ABORTED";
         const now = Date.now();
         let entry = bucket.reqEntries.get(req);
         if (entry && !bucket.liveNet.has(entry)) return;
@@ -585,6 +612,11 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           this.pushNetEntry(bucket, entry);
         } else {
           entry.error = reason;
+        }
+        if (isAborted) {
+          (bucket.netAbortedIds ??= new Set()).add(entry.id);
+          // 与 builtin webSessionPartition.ts 对齐：net::ERR_ABORTED 不写入 netErrors / netErrorEntries。
+          return;
         }
         const cleanUrl = stripUrlSensitive(entry.url);
         const text = cutDetachedText(`${entry.method} FAILED (${reason}) ${cleanUrl}`, ERROR_TEXT_MAX_CHARS);
@@ -709,9 +741,11 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     while (bucket.netLog.length > NET_LOG_CAP) {
       const evicted = bucket.netLog.shift();
       if (evicted) {
+        bucket.netEvictedSeq = (bucket.netEvictedSeq ?? 0) + 1;
         bucket.liveNet.delete(evicted);
         bucket.responses.delete(evicted.id);
         bucket.finishedNet.delete(evicted.id);
+        bucket.netAbortedIds?.delete(evicted.id);
         bucket.netTimings.delete(evicted.id);
         deleteWsStream(bucket, evicted.id);
         bucket.wsClosed.delete(evicted.id);
@@ -950,18 +984,23 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     }
     const cutoff = typeof upToTs === "number" && Number.isFinite(upToTs) ? upToTs : undefined;
     if (target === "console" || target === "all") {
+      b.consoleClearVersion = (b.consoleClearVersion ?? 0) + 1;
       if (cutoff !== undefined) {
+        b.consoleLastPartialClearCutoff = recordPartialClearCutoff(b.consoleLastPartialClearCutoff, cutoff);
         b.consoleLog = b.consoleLog.filter((e) => e.ts > cutoff);
         b.consoleErrorEntries = b.consoleErrorEntries.filter((e) => (e.ts ?? 0) > cutoff);
         b.consoleErrors = b.consoleErrorEntries.slice(-CONSOLE_ERROR_SUMMARY_CAP).map((e) => e.text);
       } else {
+        b.consoleLastPartialClearCutoff = undefined;
         b.consoleLog = [];
         b.consoleErrors = [];
         b.consoleErrorEntries = [];
       }
     }
     if (target === "network" || target === "all") {
+      b.networkClearVersion = (b.networkClearVersion ?? 0) + 1;
       if (cutoff !== undefined) {
+        b.networkLastPartialClearCutoff = recordPartialClearCutoff(b.networkLastPartialClearCutoff, cutoff);
         const kept: WebNetworkEntry[] = [];
         for (const e of b.netLog) {
           if (e.ts > cutoff) kept.push(e);
@@ -969,6 +1008,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             b.liveNet.delete(e);
             b.responses.delete(e.id);
             b.finishedNet.delete(e.id);
+            b.netAbortedIds?.delete(e.id);
             b.netTimings.delete(e.id);
             deleteWsStream(b, e.id);
             b.wsClosed.delete(e.id);
@@ -978,12 +1018,14 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         b.netErrorEntries = b.netErrorEntries.filter((e) => (e.ts ?? 0) > cutoff);
         b.netErrors = b.netErrorEntries.slice(-NET_ERROR_SUMMARY_CAP).map((e) => e.text);
       } else {
+        b.networkLastPartialClearCutoff = undefined;
         b.netLog = [];
         b.liveNet.clear();
         b.netErrors = [];
         b.netErrorEntries = [];
         b.responses.clear();
         b.finishedNet.clear();
+        b.netAbortedIds?.clear();
         b.netTimings.clear();
         b.wsStreams.clear();
         b.wsBodyBytes = 0;
@@ -991,6 +1033,55 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       }
     }
     return true;
+  }
+
+  /** 同步构造当前页的归一化证据投影（供 `actionEvidence` 基线与 `onPageClosing` 终态快照）。 */
+  evidenceProjection(page: Page): WebEvidenceProjection | undefined {
+    const b = this.buckets.get(page);
+    if (!b || b.detached) return undefined;
+    return {
+      source: "managed",
+      capturedAt: Date.now(),
+      captureReady: true,
+      captureEpoch: 0,
+      documentSeq: b.documentSeq,
+      consoleClearVersion: b.consoleClearVersion ?? 0,
+      consoleLastPartialClearCutoff: b.consoleLastPartialClearCutoff,
+      consoleEvictedSeq: b.consoleEvictedSeq ?? 0,
+      networkClearVersion: b.networkClearVersion ?? 0,
+      networkLastPartialClearCutoff: b.networkLastPartialClearCutoff,
+      netSeq: b.netSeq,
+      netEvictedSeq: b.netEvictedSeq ?? 0,
+      consoleErrors: b.consoleErrorEntries.map((e, idx) => ({
+        seq: e.seq ?? idx + 1,
+        ts: e.ts ?? 0,
+        navigationId: e.navigationId ?? 0,
+        fingerprint: makeConsoleErrorFingerprint(e.source, e.text),
+        ...(e.source ? { source: cutDetachedText(e.source, 40) } : {}),
+      })),
+      network: b.netLog.map((e) => {
+        const aborted = Boolean(b.netAbortedIds?.has(e.id));
+        const finished = b.finishedNet.has(e.id);
+        const errTag = makeEvidenceErrorTag(e.error);
+        const hasHttpError = typeof e.status === "number" && e.status >= 400;
+        const isError = !aborted && (Boolean(errTag) || hasHttpError);
+        const terminal = finished || aborted || Boolean(errTag);
+        return {
+          id: e.id,
+          hop: 0,
+          ts: e.ts ?? 0,
+          navigationId: e.navigationId ?? 0,
+          method: e.method,
+          urlHash: hashEvidenceUrl(e.url),
+          ...(typeof e.status === "number" ? { status: e.status } : {}),
+          terminal,
+          aborted,
+          isError,
+          ...(errTag ? { errorTag: errTag } : {}),
+          redactedUrl: cutDetachedText(redactUrlForTool(e.url), 160),
+        };
+      }),
+    };
   }
 
   reclaimMemory(severe = false): { pagesTouched: number; reclaimedWsBytes: number; droppedResponses: number } {

@@ -17,6 +17,12 @@ import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { ActionScope } from "./actionScope";
 import { resolveSelectorTargetInFrames } from "./frameTools";
+import {
+  clickButtonBadge,
+  dispatchMouseClick,
+  formatClickActionVerb,
+  normalizeClickOptions,
+} from "./inputClickOptions";
 import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
 import type { ExecutionContext } from "./sessionGate";
@@ -268,8 +274,8 @@ export async function runClickAtTool(
   args: Record<string, unknown>,
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
-  const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
-  const dblClick = args.dblClick === true;
+  const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
+  const clickOpts = normalizeClickOptions(args);
   const expectSelector =
     typeof args.expectSelector === "string" && args.expectSelector.trim()
       ? args.expectSelector.trim()
@@ -278,7 +284,7 @@ export async function runClickAtTool(
   const pageId = h.pageIdOf(page);
   const scope = h.beginScope(ref, page, isIncludeSnapshotRequested(args.includeSnapshot));
   const clickPoint = (x: number, y: number): Promise<void> =>
-    dblClick ? page.mouse.dblclick(x, y) : page.mouse.click(x, y);
+    dispatchMouseClick(page.mouse, x, y, clickOpts);
   let hitResult: HitTestResult | undefined;
   let targetX = 0;
   let targetY = 0;
@@ -364,14 +370,16 @@ export async function runClickAtTool(
     return textResult(err.startsWith("{") ? err : err + h.outcomeSuffix(scope), true);
   }
   const hitEcho = formatClickHitEcho(hitResult, targetX, targetY, sourceSpace);
+  const verb = formatClickActionVerb(clickOpts);
+  const badge = clickButtonBadge(clickOpts);
   const prefix = selector
     ? L(
-        `${dblClick ? "已双击" : "已点击"}元素 ${truncate(selector, 80, mainLang())} 锚点`,
-        `${dblClick ? "Double-clicked" : "Clicked"} element ${truncate(selector, 80, mainLang())} anchor`,
+        `${verb}元素 ${truncate(selector, 80, mainLang())} 锚点${badge}`,
+        `${verb} element ${truncate(selector, 80, mainLang())} anchor${badge}`,
       )
     : L(
-        `${dblClick ? "已双击" : "已点击"}坐标 (${args.x},${args.y})`,
-        `${dblClick ? "Double-clicked" : "Clicked"} coordinates (${args.x},${args.y})`,
+        `${verb}坐标 (${args.x},${args.y})${badge}`,
+        `${verb} coordinates (${args.x},${args.y})${badge}`,
       );
   const base = prefix + hitEcho + h.outcomeSuffix(scope) + h.targetTagOf(scope.activePage);
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));

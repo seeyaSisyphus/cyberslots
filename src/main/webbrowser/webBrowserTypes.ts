@@ -82,11 +82,20 @@ export interface WebTab {
   /** 内存态 console error 环形缓冲（最多 20 条） */
   consoleErrors: string[];
   /** 带时间戳的 console error 缓冲（最多 100 条，供 agent since / source 过滤） */
-  consoleErrorEntries?: Array<{ text: string; ts: number; navigationId?: number; source?: string }>;
+  consoleErrorEntries?: Array<{ seq?: number; text: string; ts: number; navigationId?: number; source?: string }>;
+  consoleErrorSeq?: number;
+  consoleClearVersion?: number;
+  consoleLastPartialClearCutoff?: number;
+  consoleEvictedSeq?: number;
   /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
   netErrors: string[];
   /** 带时间戳/方法/URL 的网络错误缓冲（最多 100 条，供 agent 过滤） */
   netErrorEntries?: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string; navigationId?: number; initiatorType?: string; initiatorUrl?: string }>;
+  networkClearVersion?: number;
+  networkLastPartialClearCutoff?: number;
+  netSeq?: number;
+  netEvictedSeq?: number;
+  netAbortedIds?: Set<string>;
   /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
   consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
   /** console 条目 id 自增器 */

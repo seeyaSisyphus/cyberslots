@@ -10,7 +10,7 @@ import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import { L } from "../i18n";
 import { formatPageTargetTag } from "./actionTargetEcho";
 import type { PageRef } from "./pageRef";
-import { getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
+import { clearSnapshotBoxes, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { BrowserToolDef } from "./policy";
 import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -662,6 +662,7 @@ export async function runEmulateTool(
         .catch(() => false);
       if (ok) {
         state.isLandscape = effectiveLandscape;
+        clearSnapshotBoxes(ref);
         applied.push(`isLandscape=${effectiveLandscape}`);
       }
     }

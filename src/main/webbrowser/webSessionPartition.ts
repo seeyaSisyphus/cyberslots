@@ -504,6 +504,8 @@ export function handleDidNavigate(
     dropPreviousDocumentNetBodies(tab, current);
   }
   if (tab.debugPreserve || tab.owner === 'agent') return;
+  tab.consoleClearVersion = (tab.consoleClearVersion ?? 0) + 1;
+  tab.consoleLastPartialClearCutoff = undefined;
   tab.consoleLog = tab.consoleLog.filter((entry) => entry.navigationId === current);
   tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((entry) => entry.navigationId === current);
   tab.consoleErrors = currentDocumentErrorTexts(tab.consoleErrorEntries, [], current).slice(-20);
@@ -705,12 +707,16 @@ export function handleConsoleMessage(params: {
   if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
   const tsList = (params.tab.consoleErrorEntries ??= []);
   tsList.push({
+    seq: (params.tab.consoleErrorSeq = (params.tab.consoleErrorSeq ?? 0) + 1),
     text: errText,
     ts: entry.ts,
     navigationId: entry.navigationId,
     ...(entry.source ? { source: entry.source } : {}),
   });
-  if (tsList.length > 100) tsList.shift();
+  if (tsList.length > 100) {
+    tsList.shift();
+    params.tab.consoleEvictedSeq = (params.tab.consoleEvictedSeq ?? 0) + 1;
+  }
   params.pushState(params.g);
 }
 

@@ -322,7 +322,7 @@ export class FakePage {
   /** keyboard.press 调用记录。 */
   readonly pressCalls: string[] = [];
   /** click(selector, options) 调用记录（Builtin 的 force 断言用）。 */
-  readonly clickCalls: Array<{ selector?: string; options?: { force?: boolean; timeout?: number; clickCount?: number } }> = [];
+  readonly clickCalls: Array<{ selector?: string; options?: { button?: 'left' | 'right' | 'middle'; force?: boolean; timeout?: number; clickCount?: number } }> = [];
   /** dblclick(selector, options) 调用记录。 */
   readonly dblclickCalls: Array<{ selector?: string; options?: { force?: boolean; timeout?: number } }> = [];
   /** setInputFiles 调用记录（S5 上传准入用例用）。 */
@@ -624,7 +624,7 @@ export class FakePage {
     return await this.evaluateImpl(pageFunction, arg);
   }
 
-  async click(selector?: string, options?: { force?: boolean; timeout?: number; clickCount?: number }): Promise<void> {
+  async click(selector?: string, options?: { button?: 'left' | 'right' | 'middle'; force?: boolean; timeout?: number; clickCount?: number }): Promise<void> {
     this.clickCalls.push({ selector, options });
   }
 

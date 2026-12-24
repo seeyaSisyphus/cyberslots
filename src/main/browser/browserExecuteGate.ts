@@ -16,6 +16,12 @@ import type { SettingsStore } from "../config/settings";
 import { L } from "../i18n";
 import { log } from "../log/logger";
 import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
+import { appendEvidenceDeltaToResult } from "./actionEvidence";
+import {
+  buildOutcomeUnknownResult,
+  isOutcomeUnknownResult,
+  resolveActionReceiptDecision,
+} from "./actionReceipt";
 import { approvalPageChangedText } from "./browserToolRunner";
 import {
   formatBuiltinNewPageError,
@@ -44,8 +50,14 @@ import {
   type InspectContextSnapshot,
 } from "./probePage";
 import { originKeyOfUrl } from "./snapshotWire";
-import { appendEnvironmentToErrorResult } from "./pageEnvironment";
-import type { ExecutionContext, SessionGate } from "./sessionGate";
+import { appendEnvironmentToErrorResult, markSkipErrorEnvProbe } from "./pageEnvironment";
+import {
+  isNonScopeWriteTool,
+  isWriteBarrierBlockedError,
+  isWriteLikeBrowserTool,
+  type ExecutionContext,
+  type SessionGate,
+} from "./sessionGate";
 import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import { inferRecordingFormat } from "./screencastTool";
 import { admitSavePath, saveDeniedText } from "./screenshotTool";
@@ -221,6 +233,7 @@ export async function executeBrowserToolImpl(
   sessionId: string,
   name: string,
   args: Record<string, unknown>,
+  externalSignal?: AbortSignal,
 ): Promise<PageToolResult> {
   const def = toolDef(name);
   if (!def) return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
@@ -238,11 +251,17 @@ export async function executeBrowserToolImpl(
   let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
   let stagedUploadDir: string | undefined;
   const cleanupPendingStagedUpload = (): void => {
-    if (stagedUploadDir) {
-      cleanupStagedUpload(sessionId, stagedUploadDir);
+    if (!stagedUploadDir) return;
+    if (execution.barrier && !execution.barrier.isSettled) {
+      const deferredDir = stagedUploadDir;
       stagedUploadDir = undefined;
       uploadRealPath = undefined;
+      execution.barrier.onSettled(() => cleanupStagedUpload(sessionId, deferredDir));
+      return;
     }
+    cleanupStagedUpload(sessionId, stagedUploadDir);
+    stagedUploadDir = undefined;
+    uploadRealPath = undefined;
   };
   let scriptOverride: Record<string, unknown> | undefined;
   if (def.name === "upload_file" && args.clear !== true) {
@@ -340,16 +359,26 @@ export async function executeBrowserToolImpl(
   const startedAt = Date.now();
   const summary = summarizeArgs(name, args);
   const sessionEpoch = h.sessionGate.epochOf(sessionId);
+  const sessionAbortCtl = new AbortController();
   const abortCtl = new AbortController();
-  h.sessionGate.trackAbort(sessionId, abortCtl);
+  const onSessionAbort = (): void => abortCtl.abort();
+  const onCallAbort = (): void => {
+    h.sessionGate.markCallAborted(execution);
+    abortCtl.abort();
+  };
+  sessionAbortCtl.signal.addEventListener("abort", onSessionAbort, { once: true });
+  externalSignal?.addEventListener("abort", onCallAbort, { once: true });
+  h.sessionGate.trackAbort(sessionId, sessionAbortCtl);
   const execution = h.sessionGate.beginPhase(
     sessionId,
-    def.tier === "write" ||
-      def.tier === "navigate" ||
-      def.name === "select_page" ||
-      def.name === "show_page" ||
-      (def.name === "code_coverage" && args.reload === true),
+    isWriteLikeBrowserTool(def, args),
   );
+  if (externalSignal?.aborted) abortCtl.abort();
+  const isSessionStale = (): boolean =>
+    sessionAbortCtl.signal.aborted || h.sessionGate.epochOf(sessionId) !== sessionEpoch;
+  const isCallAborted = (): boolean => externalSignal?.aborted === true;
+  const callCancelledText = (): string =>
+    L("调用已取消，请先核对页面状态后再试", "Call was cancelled; re-check page state before retrying");
   let ok = false;
   let error: string | undefined;
   let actingGeneration: number | undefined;
@@ -537,8 +566,8 @@ export async function executeBrowserToolImpl(
     const retryPageCurrent = async (page: Page): Promise<boolean> => {
       const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
       if (
-        abortCtl.signal.aborted ||
-        h.sessionGate.epochOf(sessionId) !== sessionEpoch ||
+        isSessionStale() ||
+        isCallAborted() ||
         page.isClosed() ||
         expectedUrl === undefined ||
         page.url() !== expectedUrl
@@ -557,18 +586,15 @@ export async function executeBrowserToolImpl(
     };
 
     while (true) {
-      h.sessionGate.assertWriteAllowed(sessionId);
+      h.sessionGate.assertWriteAllowed(sessionId, def.name);
       try {
         const result = await h.sessionGate.withLock(
           sessionId,
           async () => {
-            if (
-              abortCtl.signal.aborted ||
-              h.sessionGate.epochOf(sessionId) !== sessionEpoch
-            )
-              return staleSessionResult();
+            if (isSessionStale()) return staleSessionResult();
+            if (isCallAborted()) return textResult(callCancelledText(), true);
             if (retryTarget && !(await retryPageCurrent(retryTarget.page)))
-              return textResult(approvalPageChangedText(def.name), true);
+              return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
             if (def.tier === "inspect" && inspectSnap) {
               const liveSnap = h.inspectContextSnapshot
                 ? await h.inspectContextSnapshot(sessionId, def.name, args)
@@ -591,7 +617,7 @@ export async function executeBrowserToolImpl(
                   builtinMismatch ||
                   originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
                 ) {
-                  return textResult(approvalPageChangedText(def.name), true);
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
                 }
               } else if (inspectSnap.hadPage && liveSnap) {
                 const targetMismatch = inspectSnap.builtinTarget
@@ -602,14 +628,14 @@ export async function executeBrowserToolImpl(
                       liveSnap.builtinTargetId &&
                       liveSnap.builtinTargetId !== inspectSnap.builtinTargetId);
                 if (targetMismatch) {
-                  return textResult(approvalPageChangedText(def.name), true);
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
                 }
               } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
                 if (
                   /^https?:/.test(liveSnap.origin) ||
                   (inspectSnap.expectCreateAgent && liveSnap.builtinTarget?.owner === "user")
                 ) {
-                  return textResult(approvalPageChangedText(def.name), true);
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
                 }
                 execution.expectedInspectOrigin = liveSnap.origin;
                 if (liveSnap.builtinTarget) {
@@ -633,7 +659,7 @@ export async function executeBrowserToolImpl(
                     currentWhitelist,
                   )
                 ) {
-                  return textResult(approvalPageChangedText(def.name), true);
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
                 }
                 if (execution.networkOriginFilter) {
                   execution.networkOriginFilter = {
@@ -643,7 +669,7 @@ export async function executeBrowserToolImpl(
                 }
               }
             }
-            h.sessionGate.assertWriteAllowed(sessionId);
+            h.sessionGate.assertWriteAllowed(sessionId, def.name);
             if (sessionId) h.setFocusSessionId(sessionId);
             if (pendingInlineUpload && !uploadRealPath) {
               const staged = stageInlineUpload(
@@ -677,35 +703,77 @@ export async function executeBrowserToolImpl(
                   : { script: loaded.text };
             }
             const runArgs = scriptOverride ? { ...args, ...scriptOverride } : args;
-            return h.run(
-              sessionId,
-              def,
-              runArgs,
-              uploadRealPath,
-              sensitiveApproved,
-              sessionEpoch,
-              abortCtl.signal,
-              execution,
-              retryTarget?.page ?? inspectSnap?.page,
-            );
+            const invokeRun = (): Promise<PageToolResult> =>
+              h.run(
+                sessionId,
+                def,
+                runArgs,
+                uploadRealPath,
+                sensitiveApproved,
+                sessionEpoch,
+                abortCtl.signal,
+                execution,
+                retryTarget?.page ?? inspectSnap?.page,
+              );
+            const sessionRef = h.pages.get(sessionId);
+            const targetPage =
+              def.name === "handle_dialog"
+                ? (sessionRef?.pendingDialog?.page ?? sessionRef?.page)
+                : def.name === "code_coverage" && args.action === "stop"
+                  ? (sessionRef?.coverage?.page ?? sessionRef?.page)
+                  : (retryTarget?.page ?? inspectSnap?.page ?? sessionRef?.page);
+            if (targetPage && isNonScopeWriteTool(def, args)) {
+              return h.sessionGate.withManagedBarrier(sessionId, targetPage, (barrier) => {
+                execution.barrier = barrier;
+                barrier.markDispatched();
+                return invokeRun();
+              });
+            }
+            return invokeRun();
           },
           abortCtl.signal,
           execution,
         );
         const actionOutcome = execution.outcome;
-        if (!result.isError && actionOutcome?.pageClosed) {
+        const resultPage = h.pages.get(sessionId)?.page ?? retryTarget?.page ?? inspectSnap?.page;
+        const receiptDecision = resolveActionReceiptDecision({
+          result,
+          pageClosed: Boolean(actionOutcome?.pageClosed),
+          dialogOpen: Boolean(actionOutcome?.dialogOpen),
+          abortSource: actionOutcome?.abortSource,
+          writeDispatched: Boolean(actionOutcome?.dispatched || execution.barrier?.isDispatched),
+          settled: execution.actionSettled !== false && (!execution.barrier || execution.barrier.isSettled),
+          succeeded: !result.isError,
+          timedOut: Boolean(actionOutcome?.timedOut),
+          builtinHost: isBuiltinHost(h.host),
+          pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+          action: def.name,
+        });
+        if (receiptDecision.kind === "outcome-unknown") {
           cleanupPendingStagedUpload();
-          error = L("动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试", "Action outcome unknown: page closed or crashed; re-check page state and retry");
-          return textResult(error, true);
+          error = receiptDecision.error;
+          return receiptDecision.result;
         }
-        ok = !result.isError;
+        ok = receiptDecision.ok;
         if (!ok) {
           cleanupPendingStagedUpload();
           error =
             result.content[0]?.type === "text"
               ? result.content[0].text
               : L("执行失败", "Execution failed");
+          return appendEnvironmentToErrorResult(result, resultPage, {
+            skip:
+              isSessionStale() ||
+              isCallAborted() ||
+              isOutcomeUnknownResult(result) ||
+              Boolean(actionOutcome?.pageClosed) ||
+              Boolean(actionOutcome?.dialogOpen) ||
+              Boolean(actionOutcome?.abortSource),
+            pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+          });
         } else {
+          // 成功路径：DOM.setFileInputFiles 仅登记路径，页面通常在后续 submit 才真正读盘；
+          // 统一交 trackStagedUpload 保留至会话清理/clear，绝不在 actionSettled 瞬间早删。
           if (stagedUploadDir) {
             if (h.trackStagedUpload) {
               h.trackStagedUpload(sessionId, stagedUploadDir);
@@ -719,7 +787,13 @@ export async function executeBrowserToolImpl(
             else cleanupSessionUploads(sessionId);
           }
         }
-        return result;
+        return receiptDecision.result.isError
+          ? receiptDecision.result
+          : appendEvidenceDeltaToResult(
+              receiptDecision.result,
+              execution.evidenceDiff,
+              execution.write,
+            );
       } catch (err) {
         cleanupPendingStagedUpload();
         if (
@@ -729,11 +803,12 @@ export async function executeBrowserToolImpl(
         )
           throw err;
         sensitiveRetried = true;
-        if (
-          abortCtl.signal.aborted ||
-          h.sessionGate.epochOf(sessionId) !== sessionEpoch
-        ) {
+        if (isSessionStale()) {
           error = staleSessionText();
+          return textResult(error, true);
+        }
+        if (isCallAborted()) {
+          error = callCancelledText();
           return textResult(error, true);
         }
         if (!(await retryPageCurrent(err.page))) {
@@ -757,10 +832,10 @@ export async function executeBrowserToolImpl(
           return denied.result;
         }
         if (!(await retryPageCurrent(err.page))) {
-          error =
-            abortCtl.signal.aborted ||
-            h.sessionGate.epochOf(sessionId) !== sessionEpoch
-              ? staleSessionText()
+          error = isSessionStale()
+            ? staleSessionText()
+            : isCallAborted()
+              ? callCancelledText()
               : L("敏感审批后页面已变化，未执行写入；请重新核对后再试", "Page changed after sensitive approval; write skipped. Please re-verify and retry");
           return textResult(error, true);
         }
@@ -789,29 +864,49 @@ export async function executeBrowserToolImpl(
     error = receipt.error;
     if (receipt.ok) ok = true;
     const failedScope = err && typeof err === "object" ? h.failedScopes.get(err as object) : undefined;
+    const errPage = failedScope?.activePage ?? h.pages.get(sessionId)?.page;
+    const errPageId = errPage ? h.ledger.idOf(errPage) : undefined;
+    const dispatchedUnsettled =
+      Boolean(
+        execution.barrier &&
+        !execution.barrier.isSettled &&
+        (execution.barrier.isDispatched ||
+          execution.actionScope?.outcome.dispatched ||
+          failedScope?.outcome.dispatched),
+      );
+    const abortedCatch = isSessionStale() || isCallAborted() || Boolean(failedScope?.outcome.abortSource);
     const skipEnvProbe =
-      abortCtl.signal.aborted ||
-      h.sessionGate.epochOf(sessionId) !== sessionEpoch ||
+      isWriteBarrierBlockedError(err) ||
+      isSessionStale() ||
+      isCallAborted() ||
       Boolean(failedScope?.outcome.pageClosed) ||
       Boolean(failedScope?.outcome.dialogOpen) ||
       Boolean(failedScope?.outcome.abortSource);
+    const result = failedScope?.outcome.pageClosed || (dispatchedUnsettled && abortedCatch)
+      ? buildOutcomeUnknownResult({
+          reason: receipt.text,
+          action: def.name,
+          pageId: errPageId,
+        })
+      : textResult(receipt.text, receipt.isError);
     return appendEnvironmentToErrorResult(
-      textResult(receipt.text, receipt.isError),
-      failedScope?.activePage ?? h.pages.get(sessionId)?.page,
-      { skip: skipEnvProbe },
+      result,
+      errPage,
+      { skip: skipEnvProbe, pageId: errPageId },
     );
   } finally {
     cleanupPendingStagedUpload();
+    sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);
+    externalSignal?.removeEventListener("abort", onCallAbort);
     h.sessionGate.finishPhase(execution);
-    h.sessionGate.untrackAbort(sessionId, abortCtl);
+    h.sessionGate.untrackAbort(sessionId, sessionAbortCtl);
 
     if (inFlightToken !== undefined)
       h.endInFlightAction?.(sessionId, inFlightToken);
     if (actingGeneration !== undefined)
       h.endActing(sessionId, actingGeneration);
-    const turnStale =
-      abortCtl.signal.aborted ||
-      h.sessionGate.epochOf(sessionId) !== sessionEpoch;
+    // turnStale 仅认会话级过期/回合结束，绝不被单调用取消污染
+    const turnStale = isSessionStale();
     h.recordAction(
       def,
       summary,
