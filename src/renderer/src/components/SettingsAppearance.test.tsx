@@ -2,6 +2,7 @@
 /**
  * 外观设置页（SettingsAppearance）与设置页分类拆页回归测试：
  * - 验证「外观」页包含对话区宽度卡 + 5 项迁入的视觉/布局设置，且「通用」页不再重复挂载；
+ * - 验证「详细过程（CLI 风格）」与「输入框功能区设置」只挂在「外观」页（「通用」页不再出现）；
  * - 拖拽滑块实时写 `:root` CSS 变量与 `data-chat-wide`，松手才 commit；
  * - 4 个预设刻度直达并落盘，双击滑块复位默认 768px；
  * - 窄窗口（mainArea < target + 48）显示当前窗口生效上限提示与轨道上限刻度，但不覆盖用户偏好。
@@ -100,6 +101,8 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(generalText).not.toContain('对话区宽度');
     expect(generalText).not.toContain('界面缩放');
     expect(generalText).not.toContain('右侧面板默认宽度');
+    expect(generalText).not.toContain('详细过程');
+    expect(generalText).not.toContain('输入框功能区设置');
 
     await act(async () => {
       navButton('外观').click();
@@ -114,6 +117,10 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(appearanceText).toContain('右侧面板默认宽度');
     expect(appearanceText).toContain('文件树收起宽度');
     expect(appearanceText).toContain('代码折叠行数');
+    expect(appearanceText).toContain('详细过程（CLI 风格）');
+    expect(appearanceText).toContain('输入框功能区设置');
+    expect(appearanceText).toContain('输入框显示 Provider 名');
+    expect(appearanceText).toContain('显示自定义站点地址（Host）');
     const rows = Array.from(container.querySelectorAll('[data-settings-row]')).map(
       (el) => el.textContent ?? '',
     );

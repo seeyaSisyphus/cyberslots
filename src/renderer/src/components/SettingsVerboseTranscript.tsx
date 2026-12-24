@@ -1,5 +1,5 @@
 /**
- * SettingsVerboseTranscript — 设置「通用」页的「详细过程（CLI 风格）」卡。
+ * SettingsVerboseTranscript — 设置「外观」页的「详细过程（CLI 风格）」卡。
  *
  * 结构（按执行规格）：标题 → 一行常驻说明 → 「全部引擎」总开关 → 逐引擎一行。
  * 「全部引擎」不单独存字段，它只是 UI 动作（把所有引擎一起写 true/false）；

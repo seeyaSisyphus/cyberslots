@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
- * SettingsView × 通用内联「输入框功能区设置」集成契约：
+ * SettingsView × 外观内联「输入框功能区设置」集成契约：
  * 1. 左侧不再单独存在「输入框」一级分类；
- * 2. 「通用」页内置「输入框功能区设置」，不再展示按引擎选择框；
+ * 2. 「外观」页内置「输入框功能区设置」（原「通用」页移入），「通用」页不再重复出现，不再展示按引擎选择框；
  * 3. 在真实 SettingsView → SettingsComposer → chatStore.saveSettings 链路上，
  *    改动一行会让内层 window.cyberslots.settingsSet 收到按设备 composerLayout 稀疏 patch。
  */
@@ -57,6 +57,20 @@ function clickAriaButton(container: HTMLElement, ariaLabel: string): void {
   act(() => button.click());
 }
 
+/** 切到指定一级分类（设置页内容区随分类重渲染）。 */
+function openCategory(container: HTMLElement, label: string): void {
+  const button = Array.from(container.querySelectorAll<HTMLButtonElement>('aside button')).find((b) =>
+    (b.textContent ?? '').includes(label),
+  );
+  if (!button) throw new Error(`nav button not found: ${label}`);
+  act(() => button.click());
+}
+
+/** 内容区正文（不含左侧导航）。 */
+function paneText(container: HTMLElement): string {
+  return container.querySelector('.mx-auto')?.textContent ?? '';
+}
+
 let settingsSet: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -93,12 +107,18 @@ afterEach(() => {
   useChatStore.setState({ shellView: null, settings: null });
 });
 
-describe('SettingsView · 输入框功能区设置在通用内', () => {
-  it('左侧不再独立出现「输入框」分类，通用页内直接呈现「输入框功能区设置」', () => {
+describe('SettingsView · 输入框功能区设置在外观内', () => {
+  it('左侧不再独立出现「输入框」分类，通用页不再出现，外观页内直接呈现「输入框功能区设置」', () => {
     const { container } = mount();
 
     expect(navButtons(container)).not.toContain('输入框');
-    expect(container.textContent).toContain('输入框功能区设置');
+    expect(paneText(container)).not.toContain('输入框功能区设置');
+    expect(paneText(container)).not.toContain('详细过程');
+
+    openCategory(container, '外观');
+
+    expect(paneText(container)).toContain('输入框功能区设置');
+    expect(paneText(container)).toContain('详细过程');
     expect(container.querySelector('button[aria-label="引擎"]')).toBeNull();
     expect(container.textContent).toContain('电脑端');
     expect(container.textContent).toContain('手机端');
@@ -106,6 +126,7 @@ describe('SettingsView · 输入框功能区设置在通用内', () => {
 
   it('改动一行后最内层 settingsSet 收到按设备的 composerLayout patch', async () => {
     const { container } = mount();
+    openCategory(container, '外观');
     settingsSet.mockClear();
 
     await act(async () => {

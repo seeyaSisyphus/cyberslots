@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * VerboseTranscriptCard — 设置「通用」页「详细过程（CLI 风格）」卡的交互契约：
+ * VerboseTranscriptCard — 设置「外观」页「详细过程（CLI 风格）」卡的交互契约：
  * ① 「全部引擎」是 UI 动作（把所有引擎一起写 true/false），显示态由各引擎值推导；
  * ② 逐引擎行整行可点，写入整表 patch（不碰其它字段）；
  * ③ 总开关下方「已开启 N/M」与各引擎实际值同源。

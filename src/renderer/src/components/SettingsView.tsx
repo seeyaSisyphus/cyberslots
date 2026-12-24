@@ -36,8 +36,6 @@ import { XAgentSection } from './SettingsXAgent';
 import { SessionLinkSection } from './SettingsSessionLink';
 import { SettingsPromptsSection } from './SettingsPrompts';
 import { AppearancePane } from './SettingsAppearance';
-import { SettingsComposer } from './SettingsComposer';
-import { VerboseTranscriptCard } from './SettingsVerboseTranscript';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
@@ -109,7 +107,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'language', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu',
     'sendKey', 'engineTurnTimeout',
     'errorRetry', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
-    'verboseTranscriptTitle', 'verboseTranscriptAllEngines', 'verboseTranscriptMasterCount', 'verboseTranscriptHint',
     'langZh', 'langEn',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'errorRetryAttempts', 'errorRetryMaxDelay',
@@ -120,6 +117,16 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'settingsOpenAtLoginHint', 'settingsOpenAtLoginQueryFailed', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
     'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
+    'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
+  ],
+  appearance: [
+    'chatContentWidth', 'chatContentWidthHint', 'chatContentWidthReset',
+    'chatContentWidthPresetDefault', 'chatContentWidthPresetMedium', 'chatContentWidthPresetWide', 'chatContentWidthPresetMax',
+    'theme', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
+    'settingsZoom', 'settingsZoomHint', 'settingsZoomReset',
+    'settingsPanelWidth', 'settingsPanelWidthHint', 'settingsTreeMiniWidth', 'settingsTreeMiniWidthHint',
+    'settingsWidthReset', 'codeCollapseThreshold', 'codeCollapseThresholdHint',
+    'verboseTranscriptTitle', 'verboseTranscriptAllEngines', 'verboseTranscriptMasterCount', 'verboseTranscriptHint',
     'composerFeatureSettingsTitle', 'composerFeatureSettingsHint', 'composerSettingsDevice',
     'composerSettingsDeviceHintUnified', 'composerSettingsDesktop', 'composerSettingsMobile',
     'composerSettingsResetDevice', 'composerSettingsReorderHint', 'composerSettingsPreview',
@@ -130,15 +137,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'composerSettingsShowModelProvider', 'composerSettingsShowModelProviderHint', 'composerSettingsShowModelProviderModeMulti', 'composerSettingsShowModelProviderModeAlways', 'composerSettingsShowModelProviderModeNever', 'composerSettingsShowProviderHost', 'composerSettingsShowProviderHostHint', 'composerSettingsPreviewProviderHidden',
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
     'composerSettingsActionPhotos', 'composerSettingsActionExpand', 'composerSettingsActionSessionLink',
-    'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
-  ],
-  appearance: [
-    'chatContentWidth', 'chatContentWidthHint', 'chatContentWidthReset',
-    'chatContentWidthPresetDefault', 'chatContentWidthPresetMedium', 'chatContentWidthPresetWide', 'chatContentWidthPresetMax',
-    'theme', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
-    'settingsZoom', 'settingsZoomHint', 'settingsZoomReset',
-    'settingsPanelWidth', 'settingsPanelWidthHint', 'settingsTreeMiniWidth', 'settingsTreeMiniWidthHint',
-    'settingsWidthReset', 'codeCollapseThreshold', 'codeCollapseThresholdHint',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPlanModeHint', 'defaultPermMode', 'defaultPermModeHint',
@@ -1014,12 +1012,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </SettingRow>
       </SettingGroup>
-
-      <VerboseTranscriptCard settings={settings} commit={commit} />
-
-      <Section title={t('composerFeatureSettingsTitle')} hint={t('composerFeatureSettingsHint')}>
-        <SettingsComposer settings={settings} commit={commit} />
-      </Section>
     </div>
   );
 }

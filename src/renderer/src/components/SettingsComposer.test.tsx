@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * SettingsComposer WYSIWYG 契约（通用 → 输入框功能区设置）：
+ * SettingsComposer WYSIWYG 契约（外观 → 输入框功能区设置）：
  * 1. 上方常驻展开「+ 菜单」（可排序动作项），下方紧贴模拟输入框；
  * 2. 电脑端支持区内上下/左右排序及 + 菜单 ↔ 输入框底栏跨区拖放与快捷移位；
  * 3. `expand` 标签统一为「放大输入框」（自动 / 仅加号）；移除语音配置与跨端复制；
