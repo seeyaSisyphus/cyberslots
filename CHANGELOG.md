@@ -3,6 +3,27 @@
 All notable changes to CyberSlots are documented in this file.
 Full commit logs and downloadable installers are published on [GitHub Releases](https://github.com/seeyaSisyphus/cyberslots/releases).
 
+## [1.3.3] - 2026-12-24
+
+### New in this release
+
+- **Built-in desktop CLI fallback for OpenCode & DSH** — detect and use bundled sidecar CLIs when only the desktop app is installed (OpenCode on macOS, Windows, Linux; DeepSeek Harness on Windows) without launching GUI windows or misreporting the engine as missing; mark bundled CLIs as desktop-managed and release the DSH desktop runtime after 4 seconds idle so it does not block the desktop app's updater.
+- **Faster session startup & Antigravity warm standby pool** — serialize engine launch gating and apply per-engine idle suspension policies when opening new or historical chats; add a 1:1 Antigravity warm standby pool (isolated by account slot, credential fingerprint, and CLI version), fresh-cache fast path for Oh My Pi model pre-validation, and skip redundant switches on read-only restores.
+- **Performance & concurrency improvements** — reduce main-thread stalls, slow IPC calls, snapshot write amplification, and duplicate worktree prechecks across Linux and Windows via globally serialized CLI upgrades, single-flight worktree prechecks (with non-ASCII path support), startup snapshot sweeps that skip busy repos, bounded stream buffering, usage session indexing, and shared renderer queries.
+- **Unified Appearance settings on desktop & mobile** — move **Verbose transcript (CLI style)** and **Composer toolbar settings** (including provider prefix and custom host options) from **General** into **Appearance** on desktop with updated search terms; add the **Appearance** category on mobile (`General -> Appearance -> Permissions`) holding theme, composer toolbar settings, and verbose transcript (placed last on both platforms).
+- **Direct Chrome 144+ CDP attach for Everyday Browser** — attach directly via Chrome's active loopback DevTools WebSocket path (skipping `/json/version`, which can return 404 in Chrome 144+/147+ attach mode) with lightweight TCP liveness checks and clean pending-attach cancellation so healthy browsers are not relaunched.
+- **Built-in browser MCP action evidence, write barrier & custom perf tracks** — record immutable before/after baselines (including pre-close state) with structured `OUTCOME_UNKNOWN` receipts when dispatched writes do not settle or the page closes, keep `handle_dialog` unblocked during open dialogs, add per-call cancellation on the write barrier, harden snapshot isolation and cross-origin frame waiting, unify click button/double-click options, and parse `console.timeStamp` / `performance.measure` custom tracks in `performance_analyze_insight`.
+
+### Bug fixes
+
+- **Oh My Pi 1 MiB single-frame limit on long forks & Sidechats** — enforce a UTF-8 byte budget (64 KiB envelope reserve) on handover seeds and clamp legacy oversized seeds so CJK text and JSON escaping no longer fail the first turn; trim busy or interrupted forks back to the last closed turn on a copy without rewriting source transcripts or leaving orphan `.jsonl` files.
+- **Docked built-in browser hiding & view routing** — clear docked browser bounds reliably when hiding or switching views and hide immediately on `dom-ready`, backed by unified shell view routing and centralized docked-view bounds/freeze handling.
+- **Sidechat promotion inherits default permission mode** — use **General -> Default permission mode** (normalized to engine capabilities so modes such as `yolo` carry over where supported while Pi stays `default`) instead of hardcoding `default`.
+- **Mobile single-effort thinking depth visibility** — display single-level models (such as Pi or Oh My Pi models offering only `high`) in the mobile bottom bar and picker drawer with a single-depth note instead of hiding them, render range tick rows only for multi-level models, and include the suffix in bottom-bar truncation math.
+- **Composer preview brand & mobile send button overflow** — replace the `Trae` sample provider label with `Claude` on desktop and mobile composer previews, and let the shortcut icon pill shrink with a right-edge fade so the model label and send button remain inside the card on narrow screens.
+- **Mobile undo sheet long filename overflow** — wrap skipped file rows and truncate long filenames so they do not overlap reason text on narrow screens.
+- **Resume target lookup passes session `cwd`** — forward the session working directory through host-bridged missing-session resume checks for Pi and Oh My Pi.
+
 ## [1.3.2] - 2026-12-24
 
 ### New in this release
@@ -132,6 +153,7 @@ Full commit logs and downloadable installers are published on [GitHub Releases](
 - **Stale context after compaction** — context usage from before a compaction is now cleared on both desktop and mobile.
 - **Oh My Pi progress frames** — oversized tool-progress frames no longer stall the stream; envelope diagnostics and wire capture are bounded.
 
+[1.3.3]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.2.1...v1.3.0
