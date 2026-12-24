@@ -16,6 +16,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   spawn: vi.fn<(...args: [string, string[], { env: Record<string, string> }]) => FakeChild>(),
   fetchWithTimeout: vi.fn(),
+  /** CLI 解析结果（用例可变；默认裸 opencode）。 */
+  cliSpec: { command: 'opencode', args: ['serve'] } as { command: string; args: string[]; shell?: boolean; installType?: string },
   /** CLI 版本（用例可变；默认 2.0.20 = 软门直接 decided，既有用例零干扰）。 */
   version: '2.0.20' as string | undefined,
   /** 主进程日志面（断言敏感串不落盘；host 无 compatAudit，日志即审计面）。 */
@@ -48,7 +50,7 @@ vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 // v2 起 host 还消费 `rejectNonV2` 与 `probeOpencodeVersion`（版本门）——**夹具必须补全**，
 // 否则漏接线在测试里永远不报错（「stub 不覆盖新字段」那类假绿）。
 vi.mock('./resolveOpencode', () => ({
-  resolveOpencodeCli: () => ({ command: 'opencode', args: ['serve'] }),
+  resolveOpencodeCli: () => state.cliSpec,
   probeOpencodeVersion: () => state.version,
   rejectNonV2: () => undefined,
   resolveOpencodeConfigPath: () => ({ configPath: '', configExists: false }),
@@ -1631,6 +1633,33 @@ describe('OpencodeServerHost OAuth 兼容（定价 / 项目目录路由 / 集成
       host.stop();
     }
     expect(retiredGens).toEqual([0, 1]);
+  });
+
+  it('桌面端内置 CLI（bundled）启动报 error 时提示等待桌面端更新，不误导运行 npm i -g', async () => {
+    const prevSpec = state.cliSpec;
+    const bundledCli = '/Applications/OpenCode.app/Contents/Resources/opencode-cli';
+    state.cliSpec = { command: bundledCli, args: ['serve'], shell: false, installType: 'bundled' };
+    state.spawn.mockImplementationOnce(() => {
+      const child = new EventEmitter() as FakeChild;
+      child.pid = 9999;
+      child.exitCode = null;
+      child.killed = false;
+      child.kill = vi.fn();
+      child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+      child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+      queueMicrotask(() => child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })));
+      return child;
+    });
+    const host = new OpencodeServerHost();
+    try {
+      await expect(host.ensure()).rejects.toSatisfy((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return msg.includes(bundledCli) && !msg.includes('npm i -g @opencode/cli');
+      });
+    } finally {
+      state.cliSpec = prevSpec;
+      host.stop();
+    }
   });
 });
 

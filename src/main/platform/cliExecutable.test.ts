@@ -6,14 +6,17 @@ import { join, win32 } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  findCommandOnPath,
   hasCustomShimEnvironment,
   isRegularFile,
   prepareCliSpawnSpec,
+  readCliFileBounded,
   resolveCliEntry,
   resolveCommandOnPath,
   resolveExplicitCliTarget,
   stripSurroundingQuotes,
   unwrapPackageShim,
+  withNoAsarForPath,
   type CliResolveFileSystem,
   type CliResolveOptions,
   type ResolvedCliEntry,
@@ -127,6 +130,58 @@ describe('resolveCommandOnPath', () => {
     mkdirSync(join(root, 'agent'));
     expect(isRegularFile(join(root, 'agent'))).toBe(false);
     expect(resolveCommandOnPath('agent', { env: { PATH: root }, platform: process.platform })).toBeUndefined();
+  });
+
+  it('findCommandOnPath 可跳过前序候选并继续向后扫描 PATH', () => {
+    const files = {
+      'C:\\gui\\agent.exe': {},
+      'C:\\npm\\agent.cmd': { text: 'cmd' },
+    };
+    const seen: string[] = [];
+    const hit = findCommandOnPath(
+      'agent',
+      windowsOptions(files, 'C:\\gui;C:\\npm', '.EXE;.CMD'),
+      (candidate) => {
+        seen.push(candidate);
+        return !/^C:\\gui\\/i.test(candidate);
+      },
+    );
+    expect(seen).toEqual(['C:\\gui\\agent.exe', 'C:\\npm\\agent.cmd']);
+    expect(hit).toBe('C:\\npm\\agent.cmd');
+  });
+
+  it('findCommandOnPath POSIX 分支：先验 X_OK 再调 accept，requireExecutable:false 仍调 accept', () => {
+    const fileSystem = virtualFileSystem(
+      {
+        '/nonexec/agent': { executable: false },
+        '/skip/agent': { executable: true },
+        '/ok/agent': { executable: true },
+      },
+      'linux',
+    );
+    const seen: string[] = [];
+    const hit = findCommandOnPath(
+      'agent',
+      { env: { PATH: '/nonexec:/skip:/ok' }, platform: 'linux', fileSystem },
+      (candidate) => {
+        seen.push(candidate);
+        return candidate !== '/skip/agent';
+      },
+    );
+    expect(seen).toEqual(['/skip/agent', '/ok/agent']);
+    expect(hit).toBe('/ok/agent');
+
+    const seenAll: string[] = [];
+    const hitNonExec = findCommandOnPath(
+      'agent',
+      { env: { PATH: '/nonexec:/ok' }, platform: 'linux', fileSystem, requireExecutable: false },
+      (candidate) => {
+        seenAll.push(candidate);
+        return candidate === '/nonexec/agent';
+      },
+    );
+    expect(seenAll).toEqual(['/nonexec/agent']);
+    expect(hitNonExec).toBe('/nonexec/agent');
   });
 });
 
@@ -689,5 +744,77 @@ describe('当前 OS 真实 spawn 参数保真', () => {
     expect(seen).toEqual(args);
     expect(seen[1]).toBe(prompt);
     expect(seen.slice(-2)).toEqual(['--resume', session]);
+  });
+});
+
+describe('readCliFileBounded 与 withNoAsarForPath', () => {
+  it('拒绝非法 maxBytes、0 字节、超限文件与 fileSize 抛错；默认 fs 有界读取', () => {
+    const root = tempDir();
+    const valid = join(root, 'valid.cmd');
+    const empty = join(root, 'empty.cmd');
+    const large = join(root, 'large.cmd');
+    writeFileSync(valid, 'hello', 'utf8');
+    writeFileSync(empty, '', 'utf8');
+    writeFileSync(large, 'x'.repeat(64), 'utf8');
+
+    expect(readCliFileBounded(valid, 0)).toBeUndefined();
+    expect(readCliFileBounded(valid, -1)).toBeUndefined();
+    expect(readCliFileBounded(valid, Number.NaN)).toBeUndefined();
+    expect(readCliFileBounded(valid, Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(readCliFileBounded(empty, 32)).toBeUndefined();
+    expect(readCliFileBounded(large, 32)).toBeUndefined();
+    expect(readCliFileBounded(valid, 5)?.toString('utf8')).toBe('hello');
+    expect(readCliFileBounded(valid, 32)?.toString('utf8')).toBe('hello');
+    if (process.platform !== 'win32') {
+      expect(readCliFileBounded(root, 32)).toBeUndefined();
+    }
+
+    const noFileSizeFs: CliResolveFileSystem = {
+      isFile: () => true,
+      accessExecutable: () => undefined,
+      readFile: () => Buffer.from('ok'),
+      realpath: (p) => p,
+    };
+    expect(readCliFileBounded('C:\\x\\dsh.cmd', 2, noFileSizeFs)?.toString('utf8')).toBe('ok');
+    expect(readCliFileBounded('C:\\x\\dsh.cmd', 1, noFileSizeFs)).toBeUndefined();
+
+    const throwingFs: CliResolveFileSystem = {
+      isFile: () => true,
+      fileSize: () => {
+        throw new Error('stat failed');
+      },
+      accessExecutable: () => undefined,
+      readFile: () => Buffer.from('should-not-read'),
+      realpath: (p) => p,
+    };
+    expect(readCliFileBounded('C:\\x\\dsh.cmd', 32, throwingFs)).toBeUndefined();
+  });
+
+  it('withNoAsarForPath 仅对 .asar 结尾临时置 noAsar=true 并在抛错后复原', () => {
+    const ep = process as unknown as { noAsar?: boolean };
+    const hadOwn = Object.prototype.hasOwnProperty.call(ep, 'noAsar');
+    const prev = ep.noAsar;
+    ep.noAsar = false;
+    try {
+      expect(withNoAsarForPath('C:\\app\\plain.cmd', () => ep.noAsar)).toBe(false);
+      expect(withNoAsarForPath('C:\\app\\app.asar\\cli.js', () => ep.noAsar)).toBe(false);
+      expect(withNoAsarForPath('C:\\app\\app.asar', () => ep.noAsar)).toBe(true);
+      expect(withNoAsarForPath('C:\\app\\APP.ASAR', () => ep.noAsar)).toBe(true);
+      expect(ep.noAsar).toBe(false);
+      ep.noAsar = undefined;
+      expect(withNoAsarForPath('C:\\app\\app.asar', () => ep.noAsar)).toBe(true);
+      expect(ep.noAsar).toBeUndefined();
+      ep.noAsar = false;
+      expect(() =>
+        withNoAsarForPath('C:\\app\\app.asar', () => {
+          expect(ep.noAsar).toBe(true);
+          throw new Error('boom');
+        }),
+      ).toThrow('boom');
+      expect(ep.noAsar).toBe(false);
+    } finally {
+      if (hadOwn) ep.noAsar = prev;
+      else delete ep.noAsar;
+    }
   });
 });

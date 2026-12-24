@@ -1,4 +1,4 @@
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
@@ -7,6 +7,7 @@ import { expandWindowsEnvRefs, pathEntriesFor } from './processEnv';
 
 export interface CliResolveFileSystem {
   isFile(path: string): boolean;
+  fileSize?(path: string): number | undefined;
   accessExecutable(path: string): void;
   readFile(path: string): Buffer;
   realpath(path: string): string;
@@ -40,19 +41,43 @@ export interface ResolveCliEntryOptions extends CliResolveOptions {
   unwrappedShimPolicy?: 'reject' | 'shell';
 }
 
-function nodeIsFile(filePath: string): boolean {
+type ElectronProcess = NodeJS.Process & { noAsar?: boolean };
+
+/**
+ * Electron 主进程对 `node:fs` 注入了 ASAR 拦截，物理 `.asar` 归档会被 `statSync`
+ * 报成 `{ isFile: false, isDirectory: true, size: 0 }`。仅对以 `.asar` 结尾的路径临时
+ * 置 `process.noAsar = true` 并在 `try/finally` 中复原（对齐 `dataDir.ts`），
+ * 归档内部子路径（如 `app.asar/.../cli.js`）不受影响。
+ */
+export function withNoAsarForPath<T>(filePath: string, fn: () => T): T {
+  if (!/\.asar$/i.test(filePath)) return fn();
+  const ep = process as ElectronProcess;
+  const prevNoAsar = ep.noAsar;
+  ep.noAsar = true;
   try {
-    return statSync(filePath).isFile();
+    return fn();
+  } finally {
+    ep.noAsar = prevNoAsar;
+  }
+}
+
+function nodeStatSize(filePath: string): number | undefined {
+  try {
+    return withNoAsarForPath(filePath, () => {
+      const st = statSync(filePath);
+      return st.isFile() ? st.size : undefined;
+    });
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 const nodeFileSystem: CliResolveFileSystem = {
-  isFile: nodeIsFile,
+  isFile: (filePath) => nodeStatSize(filePath) !== undefined,
+  fileSize: nodeStatSize,
   accessExecutable: (filePath) => accessSync(filePath, constants.X_OK),
   readFile: (filePath) => readFileSync(filePath),
-  realpath: (filePath) => realpathSync(filePath),
+  realpath: (filePath) => withNoAsarForPath(filePath, () => realpathSync(filePath)),
 };
 
 export function stripSurroundingQuotes(value: string): string {
@@ -80,6 +105,82 @@ export function isShimScript(filePath: string): boolean {
 
 export function isRegularFile(filePath: string, fileSystem: CliResolveFileSystem = nodeFileSystem): boolean {
   return fileSystem.isFile(filePath);
+}
+
+/** 判定文件存在且在 POSIX 下具备可执行位（win32 仅检查常规文件）。 */
+export function isExecutableFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+  fileSystem: CliResolveFileSystem = nodeFileSystem,
+): boolean {
+  if (!fileSystem.isFile(filePath)) return false;
+  if (platform === 'win32') return true;
+  try {
+    fileSystem.accessExecutable(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCliRealpath(filePath: string, fileSystem: CliResolveFileSystem = nodeFileSystem): string {
+  try {
+    return fileSystem.realpath(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+/**
+ * 读取非空常规文件且严格限制在 `maxBytes` 以内（拒绝 0 字节、超限、`maxBytes <= 0`/`NaN` 及任意 IO 异常）。
+ * 默认 `nodeFileSystem` 走 `openSync` + `fstatSync` + 有界 `readSync(maxBytes + 1)`，避免 stat 与 read 间的 TOCTOU 膨胀。
+ */
+export function readCliFileBounded(
+  filePath: string,
+  maxBytes: number,
+  fileSystem: CliResolveFileSystem = nodeFileSystem,
+): Buffer | undefined {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return undefined;
+  if (fileSystem === nodeFileSystem) {
+    let fd: number | undefined;
+    try {
+      const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+      fd = withNoAsarForPath(filePath, () => openSync(filePath, flags));
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size === 0 || st.size > maxBytes) return undefined;
+      const limit = maxBytes + 1;
+      const buf = Buffer.allocUnsafe(limit);
+      let offset = 0;
+      while (offset < limit) {
+        const read = readSync(fd, buf, offset, limit - offset, null);
+        if (read === 0) break;
+        offset += read;
+      }
+      if (offset === 0 || offset > maxBytes) return undefined;
+      return buf.subarray(0, offset);
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore close error */
+        }
+      }
+    }
+  }
+  try {
+    if (fileSystem.fileSize) {
+      const size = fileSystem.fileSize(filePath);
+      if (size === undefined || size === 0 || size > maxBytes) return undefined;
+    }
+    const buf = fileSystem.readFile(filePath);
+    if (buf.byteLength === 0 || buf.byteLength > maxBytes) return undefined;
+    return buf;
+  } catch {
+    return undefined;
+  }
 }
 
 export type ExplicitCliTarget =
@@ -121,7 +222,7 @@ export function resolveExplicitCliTarget(
   return { kind: 'missing', path: explicit, bare: false };
 }
 
-function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
+export function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
   const exact = env[key];
   if (exact !== undefined) return exact;
   const lower = key.toLowerCase();
@@ -142,7 +243,11 @@ function windowsExtensions(command: string, env: NodeJS.ProcessEnv): string[] {
   return extensions;
 }
 
-export function resolveCommandOnPath(command: string, opts: CliResolveOptions = {}): string | undefined {
+export function findCommandOnPath(
+  command: string,
+  opts: CliResolveOptions = {},
+  accept: (candidate: string) => boolean = () => true,
+): string | undefined {
   if (!isBareCommand(command)) return undefined;
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
@@ -152,7 +257,7 @@ export function resolveCommandOnPath(command: string, opts: CliResolveOptions = 
     for (const entry of entries) {
       for (const extension of windowsExtensions(command, env)) {
         const candidate = win32.join(entry, `${command}${extension}`);
-        if (fileSystem.isFile(candidate)) return candidate;
+        if (fileSystem.isFile(candidate) && accept(candidate)) return candidate;
       }
     }
     return undefined;
@@ -160,15 +265,21 @@ export function resolveCommandOnPath(command: string, opts: CliResolveOptions = 
   for (const entry of entries) {
     const candidate = posix.join(entry, command);
     if (!fileSystem.isFile(candidate)) continue;
-    if (opts.requireExecutable === false) return candidate;
-    try {
-      fileSystem.accessExecutable(candidate);
-      return candidate;
-    } catch {
-      // A non-executable namesake does not participate in POSIX PATH lookup.
+    if (opts.requireExecutable !== false) {
+      try {
+        fileSystem.accessExecutable(candidate);
+      } catch {
+        // A non-executable namesake does not participate in POSIX PATH lookup.
+        continue;
+      }
     }
+    if (accept(candidate)) return candidate;
   }
   return undefined;
+}
+
+export function resolveCommandOnPath(command: string, opts: CliResolveOptions = {}): string | undefined {
+  return findCommandOnPath(command, opts);
 }
 
 const SHIM_READ_LIMIT = 64 * 1024;
@@ -524,6 +635,8 @@ function unwrapPackageShimFromTargets(
     const target = resolveAnchoredPath(raw, shimPath, platform);
     if (!target) continue;
     if (!inBinDir && !/[\\/]node_modules[\\/]/i.test(target)) continue;
+    // Electron 对 .asar 子路径的 isFile/statSync 会永久打开并缓存归档句柄，且普通 Node 无法直接执行归档内 JS。
+    if (/\.asar[\\/]/i.test(target)) continue;
     if (fileSystem.isFile(target)) return target;
   }
   return undefined;

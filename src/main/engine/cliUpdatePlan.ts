@@ -255,6 +255,22 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
 
   const installType = installTypeOf(resolved);
 
+  if (installType === 'bundled') {
+    return {
+      info: {
+        ...base,
+        state: 'unmanaged',
+        // 避免展示「原生安装」与契约 437（原生形态须委托厂商更新器）冲突；说明文案标明归桌面客户端托管。
+        channel: 'unknown',
+        anchorEntry: /[\\/]/.test(resolved.command) ? resolved.command : undefined,
+        reason: L(
+          '由桌面客户端内置管理，本程序不代为升级；请通过桌面客户端更新或安装独立 CLI',
+          'Bundled with the desktop client and managed by it; not upgraded by this app. Update via the desktop client or install the standalone CLI.',
+        ),
+      },
+    };
+  }
+
   if (installType === 'native') {
     if (isNodeDriven(resolved)) {
       return {

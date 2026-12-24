@@ -12,16 +12,17 @@
  * 「探测成功」（装了但探测抖动/超时也要如实显示为已安装）。
  */
 
-import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve, win32 } from 'node:path';
+import { delimiter, dirname, join, posix, resolve, win32 } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { CliResolveFileSystem } from '../../platform/cliExecutable';
+import type { CliResolveFileSystem, CliResolveOptions } from '../../platform/cliExecutable';
 import { clearSystemNodeCache } from '../systemNode';
 import { isOpencodeV2, opencodeMajor } from './opencodeProtocol';
 import {
+  opencodeInstalled,
   opencodeSpawnEnv,
   parseOpencodeVersion,
   readOpencodeSnapshot,
@@ -322,5 +323,504 @@ describe('resolveOpencodeConfigPath', () => {
       configPath: join(homeDir, '.config', 'opencode', 'opencode.json'),
       configExists: false,
     });
+  });
+});
+
+describe('resolveOpencodeCli — OpenCode 桌面端内置 sidecar CLI 兜底', () => {
+  function virtualFsFor(
+    platform: NodeJS.Platform,
+    files: Record<string, { text?: string; realpath?: string; executable?: boolean }>,
+  ): CliResolveFileSystem {
+    const keyOf = (p: string): string =>
+      platform === 'win32' ? win32.normalize(p).toLowerCase() : posix.normalize(p);
+    const entries = new Map(Object.entries(files).map(([k, v]) => [keyOf(k), { path: k, ...v }]));
+    const lookup = (p: string) => entries.get(keyOf(p));
+    return {
+      isFile: (p) => lookup(p) !== undefined,
+      accessExecutable: (p) => {
+        if (lookup(p)?.executable === false) throw new Error(`EACCES: ${p}`);
+      },
+      readFile: (p) => Buffer.from(lookup(p)?.text ?? ''),
+      realpath: (p) => lookup(p)?.realpath ?? lookup(p)?.path ?? p,
+    };
+  }
+
+  function optsFor(
+    platform: NodeJS.Platform,
+    env: NodeJS.ProcessEnv,
+    files: Record<string, { text?: string; realpath?: string; executable?: boolean }>,
+  ): CliResolveOptions {
+    return { platform, env, fileSystem: virtualFsFor(platform, files) };
+  }
+
+  const localAppData = 'D:\\Test User\\AppData\\Local';
+  const programs = win32.join(localAppData, 'Programs');
+  const winGui = win32.join(programs, 'OpenCode', 'OpenCode.exe');
+  const winBundled = win32.join(programs, 'OpenCode', 'resources', 'opencode-cli.exe');
+  const macAppCli = '/Applications/OpenCode.app/Contents/Resources/opencode-cli';
+
+  it.each([
+    'ai.opencode.desktop\\opencode-cli.exe',
+    'ai.opencode.desktop\\resources\\opencode-cli.exe',
+    '@opencodedesktop\\resources\\opencode-cli.exe',
+    'OpenCode\\resources\\opencode-cli.exe',
+  ])('Windows 识别桌面端内置布局：%s → bundled', (relative) => {
+    const cli = win32.join(programs, relative);
+    const spec = resolveOpencodeCli(['serve'], undefined, optsFor('win32', { LocalAppData: localAppData }, { [cli]: {} }));
+    expect(spec).toMatchObject({ command: cli, args: ['serve'], shell: false, installType: 'bundled' });
+  });
+
+  it('Windows 跳过大小写不敏感 GUI 入口、部分安装不回落裸 opencode、且不遮蔽后序 npm shim', () => {
+    const env = { USERPROFILE: 'D:\\Test User', Path: win32.dirname(winGui), PATHEXT: '.EXE;.CMD' };
+
+    // 部分安装（更新途中 resources\opencode-cli.exe 暂缺）：不得回退裸 `opencode` 拉起 GUI。
+    const partial = resolveOpencodeCli(['serve'], undefined, optsFor('win32', env, { [winGui]: {} }));
+    expect(partial.shell).toBe(false);
+    expect(partial.command.toLowerCase()).toBe(winBundled.toLowerCase());
+    expect(partial.installType).toBe('bundled');
+
+    // 完整桌面安装：跳过 GUI 主程序，兜底使用内置 opencode-cli.exe。
+    const desktopOnly = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor('win32', env, { [winGui]: {}, [winBundled]: {} }),
+    );
+    expect(desktopOnly.shell).toBe(false);
+    expect(desktopOnly.command.toLowerCase()).toBe(winBundled.toLowerCase());
+    expect(desktopOnly.installType).toBe('bundled');
+
+    // PATH 后序存在独立 npm shim：独立 CLI 优先于桌面内置 CLI。
+    const shim = 'D:\\npm\\opencode.cmd';
+    const shimTarget = 'D:\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe';
+    const withShim = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { ...env, Path: `${env.Path};D:\\npm` },
+        {
+          [winGui]: {},
+          [winBundled]: {},
+          [shim]: { text: '"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe" %*\r\n' },
+          [shimTarget]: {},
+        },
+      ),
+    );
+    expect(withShim).toMatchObject({ command: shimTarget, shell: false, installType: 'npm' });
+
+    // 非默认安装目录：通过伴生 resources\opencode-cli.exe 识别 GUI 与兜底 CLI。
+    const customGui = 'D:\\Apps\\OpenCode\\OpenCode.exe';
+    const customCli = 'D:\\Apps\\OpenCode\\resources\\opencode-cli.exe';
+    const customSpec = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor('win32', { Path: 'D:\\Apps\\OpenCode', PATHEXT: '.EXE' }, { [customGui]: {}, [customCli]: {} }),
+    );
+    expect(customSpec.shell).toBe(false);
+    expect(customSpec.command.toLowerCase()).toBe(customCli.toLowerCase());
+    expect(customSpec.installType).toBe('bundled');
+
+    // 相对 LOCALAPPDATA 必须拒绝，不拼接相对路径。
+    const relativeSpec = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { LocalAppData: 'relative' },
+        { 'relative\\Programs\\OpenCode\\resources\\opencode-cli.exe': {} },
+      ),
+    );
+    expect(relativeSpec).toMatchObject({ command: 'opencode', shell: true, installType: 'path' });
+
+    // 机器级 Program Files / Program Files (x86) 更新窗口期：同样视为 GUI，不拉起桌面窗口。
+    const pfGui = 'C:\\Program Files\\OpenCode\\OpenCode.exe';
+    const pfCli = 'C:\\Program Files\\OpenCode\\resources\\opencode-cli.exe';
+    const pfPartial = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { Path: 'C:\\Program Files\\OpenCode', ProgramFiles: 'C:\\Program Files', PATHEXT: '.EXE' },
+        { [pfGui]: {} },
+      ),
+    );
+    expect(pfPartial.shell).toBe(false);
+    expect(pfPartial.command.toLowerCase()).toBe(pfCli.toLowerCase());
+    expect(pfPartial.installType).toBe('bundled');
+
+    const pfFull = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor('win32', { ProgramFiles: 'C:\\Program Files' }, { [pfCli]: {} }),
+    );
+    expect(pfFull).toMatchObject({ command: pfCli, shell: false, installType: 'bundled' });
+
+    const pf86Cli = 'C:\\Program Files (x86)\\ai.opencode.desktop\\resources\\opencode-cli.exe';
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('win32', { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' }, { [pf86Cli]: {} }),
+      ),
+    ).toMatchObject({ command: pf86Cli, shell: false, installType: 'bundled' });
+
+    // 后序 .ps1 shim 同样优先于桌面内置 CLI。
+    const psShim = 'D:\\ps\\opencode.ps1';
+    const psTarget = 'D:\\ps\\node_modules\\@opencode\\cli\\bin\\opencode.exe';
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'win32',
+          { ...env, Path: `${env.Path};D:\\ps` },
+          {
+            [winGui]: {},
+            [winBundled]: {},
+            [psShim]: { text: '& "$PSScriptRoot\\node_modules\\@opencode\\cli\\bin\\opencode.exe" $args\n' },
+            [psTarget]: {},
+          },
+        ),
+      ),
+    ).toMatchObject({ command: psTarget, shell: false, installType: 'npm' });
+
+    // UNC GUI + 伴生目录识别。
+    const uncGui = '\\\\server\\share\\OpenCode\\OpenCode.exe';
+    const uncCli = '\\\\server\\share\\OpenCode\\resources\\opencode-cli.exe';
+    const uncSpec = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor('win32', { Path: '\\\\server\\share\\OpenCode', PATHEXT: '.EXE' }, { [uncGui]: {}, [uncCli]: {} }),
+    );
+    expect(uncSpec.shell).toBe(false);
+    expect(uncSpec.command.toLowerCase()).toBe(uncCli.toLowerCase());
+    expect(uncSpec.installType).toBe('bundled');
+
+    // 多个自定义伴生目录：前一个部分安装缺 sidecar，仍应继续命中后一个完整自定义桌面安装。
+    const partialCustomGui = 'D:\\Broken\\OpenCode.exe';
+    const partialCustomCli = 'D:\\Broken\\resources\\opencode-cli.exe';
+    const okCustomGui = 'E:\\Working\\OpenCode.exe';
+    const okCustomCli = 'E:\\Working\\resources\\opencode-cli.exe';
+    const multiSpec = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { Path: 'D:\\Broken;E:\\Working', PATHEXT: '.EXE' },
+        { [partialCustomGui]: {}, [partialCustomCli]: {}, [okCustomGui]: {}, [okCustomCli]: {} },
+      ),
+    );
+    expect(multiSpec.command.toLowerCase()).toBe(partialCustomCli.toLowerCase());
+    // 若首个为已知目录（部分安装）而第二个为完整自定义目录，必须选中第二个。
+    const knownPartialThenCustom = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { Path: `${win32.dirname(winGui)};E:\\Working`, PATHEXT: '.EXE' },
+        { [winGui]: {}, [okCustomGui]: {}, [okCustomCli]: {} },
+      ),
+    );
+    expect(knownPartialThenCustom.command.toLowerCase()).toBe(okCustomCli.toLowerCase());
+    expect(knownPartialThenCustom.installType).toBe('bundled');
+
+    // 命中过 GUI 后，跳过相对 PATH 条目，避免误从 cwd 启动同名文件。
+    const relAfterGui = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor(
+        'win32',
+        { Path: `${win32.dirname(winGui)};.\\bin`, PATHEXT: '.EXE' },
+        { [winGui]: {}, '.\\bin\\opencode.exe': {} },
+      ),
+    );
+    expect(relAfterGui.command.toLowerCase()).toBe(winBundled.toLowerCase());
+    expect(relAfterGui.installType).toBe('bundled');
+
+    // 原生落点拒绝相对/含控制字符环境变量，且非法 USERPROFILE 不遮蔽有效 HOME。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'win32',
+          { USERPROFILE: 'relative', LOCALAPPDATA: 'rel-local' },
+          {
+            'relative\\.opencode\\bin\\opencode.exe': {},
+            'rel-local\\opencode\\bin\\opencode.exe': {},
+          },
+        ),
+      ),
+    ).toMatchObject({ command: 'opencode', shell: true, installType: 'path' });
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'win32',
+          { USERPROFILE: 'D:\\bad\x00home', HOME: 'D:\\ValidHome' },
+          { 'D:\\ValidHome\\.opencode\\bin\\opencode.exe': {} },
+        ),
+      ),
+    ).toMatchObject({ command: 'D:\\ValidHome\\.opencode\\bin\\opencode.exe', shell: false, installType: 'native' });
+  });
+
+  it('macOS 独立 CLI 优先于桌面版；sidecar/GUI 软链不遮蔽后序独立 CLI，显式 sidecar 标记 bundled', () => {
+    const env = { HOME: '/home/example', PATH: '/opt/cli' };
+    const standalone = '/opt/cli/opencode';
+    const userAppCli = '/home/example/Applications/OpenCode.app/Contents/Resources/opencode-cli';
+    const macGui = '/Applications/OpenCode.app/Contents/MacOS/OpenCode';
+    const userMacGui = '/home/example/Applications/OpenCode.app/Contents/MacOS/OpenCode';
+
+    expect(
+      resolveOpencodeCli(['serve'], undefined, optsFor('darwin', env, { [macAppCli]: {}, [standalone]: {} })),
+    ).toMatchObject({ command: standalone, shell: false, installType: 'native' });
+
+    expect(resolveOpencodeCli(['serve'], undefined, optsFor('darwin', env, { [macAppCli]: {} }))).toMatchObject({
+      command: macAppCli,
+      shell: false,
+      installType: 'bundled',
+    });
+
+    expect(resolveOpencodeCli(['serve'], undefined, optsFor('darwin', env, { [userAppCli]: {} }))).toMatchObject({
+      command: userAppCli,
+      shell: false,
+      installType: 'bundled',
+    });
+
+    // GUI 本体和裸 opencode-cli 不参与 PATH 自动发现。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('darwin', env, { [macGui]: {}, '/opt/cli/opencode-cli': {} }),
+      ),
+    ).toMatchObject({ command: 'opencode', shell: true, installType: 'path' });
+
+    // macOS 桌面版「Install CLI」软链：无后序独立 CLI 时兜底使用且 installType=bundled；
+    // PATH 或 ~/.local/bin 后序存在独立 CLI 时必须优先独立 CLI。
+    const symlinked = resolveOpencodeCli(
+      ['serve'],
+      undefined,
+      optsFor('darwin', env, {
+        [standalone]: { realpath: macAppCli },
+        [macAppCli]: {},
+      }),
+    );
+    expect(symlinked).toMatchObject({ command: standalone, shell: false, installType: 'bundled' });
+
+    const laterStandalone = '/opt/standalone/opencode';
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'darwin',
+          { HOME: '/home/example', PATH: '/opt/cli:/opt/standalone' },
+          { [standalone]: { realpath: macAppCli }, [macAppCli]: {}, [laterStandalone]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: laterStandalone, shell: false, installType: 'native' });
+
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'darwin',
+          { HOME: '/home/example', PATH: '/opt/standalone' },
+          {
+            '/home/example/.local/bin/opencode': { realpath: macAppCli },
+            [macAppCli]: {},
+            [laterStandalone]: {},
+          },
+        ),
+      ),
+    ).toMatchObject({ command: laterStandalone, shell: false, installType: 'native' });
+
+    // macOS ~/.local/bin/opencode 与 PATH 软链指向 GUI 本体：不得作为 native 启动，
+    // 伴生 sidecar 存在则兜底 sidecar，缺失则回落 missing-bundled。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'darwin',
+          { HOME: '/home/example', PATH: '' },
+          { '/home/example/.local/bin/opencode': { realpath: macGui }, [macGui]: {}, [macAppCli]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: macAppCli, shell: false, installType: 'bundled' });
+
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'darwin',
+          { HOME: '/home/example', PATH: '/opt/cli' },
+          { [standalone]: { realpath: userMacGui }, [userMacGui]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: userAppCli, shell: false, installType: 'bundled' });
+
+    // 显式指向 sidecar 或其软链同样标 bundled，禁止跑 opencode-cli upgrade。
+    expect(
+      resolveOpencodeCli(['serve'], macAppCli, optsFor('darwin', env, { [macAppCli]: {} })),
+    ).toMatchObject({ command: macAppCli, shell: false, installType: 'bundled' });
+  });
+
+  it('Linux 区分桌面启动器、软链目标与可执行位，支持 /usr/share 与 /opt/OpenCode 兜底', () => {
+    const shareCli = '/usr/share/opencode/opencode-cli';
+    const optGui = '/opt/OpenCode/opencode';
+    const optCli = '/opt/OpenCode/resources/opencode-cli';
+
+    // 有可执行伴生 sidecar 时跳过 /usr/bin/opencode，优先后序独立 CLI，否则兜底 /usr/share/opencode/opencode-cli。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('linux', { PATH: '/usr/bin' }, { '/usr/bin/opencode': {}, [shareCli]: {} }),
+      ),
+    ).toMatchObject({ command: shareCli, shell: false, installType: 'bundled' });
+
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'linux',
+          { PATH: '/usr/bin:/usr/local/bin' },
+          { '/usr/bin/opencode': {}, '/usr/local/bin/opencode': {}, [shareCli]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: '/usr/local/bin/opencode', shell: false, installType: 'native' });
+
+    // POSIX sidecar 无可执行位：不误判 /usr/bin/opencode 为 GUI，也不选中不可执行的 bundle。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('linux', { PATH: '/usr/bin' }, { '/usr/bin/opencode': {}, [shareCli]: { executable: false } }),
+      ),
+    ).toMatchObject({ command: '/usr/bin/opencode', shell: false, installType: 'native' });
+
+    // 先展开 realpath：/usr/bin/opencode 软链到独立 CLI 时不得被误杀。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'linux',
+          { PATH: '/usr/bin' },
+          { '/usr/bin/opencode': { realpath: '/opt/standalone/opencode' }, '/opt/standalone/opencode': {}, [shareCli]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: '/usr/bin/opencode', shell: false, installType: 'native' });
+
+    // /usr/bin/opencode 软链到 /opt/OpenCode/opencode 时应匹配最终目标对应的 /opt/OpenCode/resources sidecar。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'linux',
+          { PATH: '/usr/bin' },
+          { '/usr/bin/opencode': { realpath: optGui }, [optGui]: {}, [shareCli]: {}, [optCli]: {} },
+        ),
+      ),
+    ).toMatchObject({ command: optCli, shell: false, installType: 'bundled' });
+
+    // 无伴生 sidecar 的 /usr/bin/opencode 视为独立 CLI，保持原生行为。
+    expect(
+      resolveOpencodeCli(['serve'], undefined, optsFor('linux', { PATH: '/usr/bin' }, { '/usr/bin/opencode': {} })),
+    ).toMatchObject({ command: '/usr/bin/opencode', shell: false, installType: 'native' });
+
+    // /opt/OpenCode 布局同样避开 GUI 并兜底内置 CLI。
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('linux', { PATH: '/opt/OpenCode' }, { [optGui]: {}, [optCli]: {} }),
+      ),
+    ).toMatchObject({ command: optCli, shell: false, installType: 'bundled' });
+
+    // 原生目录软链指向桌面版 sidecar → 无独立 CLI 时兜底 bundled；有后序独立 CLI 时独立 CLI 优先。
+    const envWithHome = { HOME: '/home/example', PATH: '' };
+    const nativeLink = '/home/example/.local/bin/opencode';
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor('linux', envWithHome, { [nativeLink]: { realpath: shareCli }, [shareCli]: {} }),
+      ),
+    ).toMatchObject({ command: nativeLink, shell: false, installType: 'bundled' });
+    expect(
+      resolveOpencodeCli(
+        ['serve'],
+        undefined,
+        optsFor(
+          'linux',
+          { HOME: '/home/example', PATH: '/usr/local/bin' },
+          { [nativeLink]: { realpath: shareCli }, [shareCli]: {}, '/usr/local/bin/opencode': {} },
+        ),
+      ),
+    ).toMatchObject({ command: '/usr/local/bin/opencode', shell: false, installType: 'native' });
+  });
+
+  it.skipIf(process.platform === 'win32')('真实文件系统：sidecar 软链快照一致、不可执行判未安装、切换独立 CLI 刷新版本缓存', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cs-oc-bundled-'));
+    const origHome = process.env.HOME;
+    const origUserProfile = process.env.USERPROFILE;
+    const origPath = process.env.PATH;
+    const origPathWin = process.env.Path;
+    try {
+      process.env.HOME = tmp;
+      process.env.USERPROFILE = tmp;
+      process.env.PATH = '';
+      process.env.Path = '';
+      const sidecar = join(tmp, 'OpenCode', 'opencode-cli');
+      mkdirSync(dirname(sidecar), { recursive: true });
+      writeFileSync(sidecar, '#!/bin/sh\necho "opencode v2.1.0"\n');
+      chmodSync(sidecar, 0o755);
+      const link = join(tmp, '.local', 'bin', 'opencode');
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(sidecar, link);
+
+      expect(resolveOpencodeCli([])).toMatchObject({ command: link, shell: false, installType: 'bundled' });
+      expect(opencodeInstalled()).toBe(true);
+      const bundledSnap = readOpencodeSnapshot();
+      expect(bundledSnap).toMatchObject({ installed: true, cliPath: link, version: '2.1.0' });
+
+      // 桌面 sidecar 仍在且未变时安装独立 CLI：cacheKey 必须让版本探测立即切到新来源。
+      const standalone = join(tmp, '.opencode', 'bin', 'opencode');
+      mkdirSync(dirname(standalone), { recursive: true });
+      writeFileSync(standalone, '#!/bin/sh\necho "opencode v2.2.0"\n');
+      chmodSync(standalone, 0o755);
+      const standaloneSnap = readOpencodeSnapshot();
+      expect(standaloneSnap).toMatchObject({ installed: true, cliPath: standalone, version: '2.2.0' });
+
+      // 卸载独立 CLI 回落桌面 sidecar：版本必须切回 2.1.0。
+      rmSync(standalone);
+      const backToBundled = readOpencodeSnapshot();
+      expect(backToBundled).toMatchObject({ installed: true, cliPath: link, version: '2.1.0' });
+
+      // sidecar 失去可执行位 → 判 missing-bundled，installed=false 且 cliPath=undefined。
+      chmodSync(sidecar, 0o644);
+      expect(opencodeInstalled()).toBe(false);
+      const brokenSnap = readOpencodeSnapshot();
+      expect(brokenSnap.installed).toBe(false);
+      expect(brokenSnap.cliPath).toBeUndefined();
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = origUserProfile;
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      if (origPathWin === undefined) delete process.env.Path;
+      else process.env.Path = origPathWin;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

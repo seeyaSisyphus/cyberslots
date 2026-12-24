@@ -24,6 +24,7 @@ describe('cliInstallType — 安装形态单一真源', () => {
     expect(normalizeInstallType('npm-bun')).toBe('npm');
     expect(normalizeInstallType('path-shell')).toBe('path');
     expect(normalizeInstallType('npm-external')).toBe('npm-external');
+    expect(normalizeInstallType('bundled')).toBe('bundled');
     expect(normalizeInstallType('unknown-value')).toBeUndefined();
     expect(normalizeInstallType(undefined)).toBeUndefined();
   });

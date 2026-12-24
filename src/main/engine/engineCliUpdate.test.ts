@@ -244,8 +244,9 @@ const settings = makeTestAppSettings({ dshCliPath: '', dshSourceDir: '' });
 
 beforeEach(() => {
   npmRoots.value = [NODE_MODULES];
-  // dsh 的解析形态按用例设置；这里复位到 PATH 缺省，避免上一个用例的 npm/源码树形态串台。
+  // dsh / opencode 的解析形态按用例设置；这里复位到 PATH 缺省，避免跨用例串台。
   resolveStub.dsh = { command: 'dsh', args: [], shell: true, installType: 'path' };
+  resolveStub.opencode = { command: 'opencode', args: [], shell: true, installType: 'path' };
   resetLatestCache();
   resetNpmGlobalPrefixCache();
   resetNpmRegistryCache();
@@ -880,6 +881,55 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(path.info.state).toBe('delegated');
     expect(path.info.channel).toBe('path');
     expect(path.plan?.method).toBe('self');
+  });
+
+  it('opencode 桌面版内置 sidecar（bundled）→ unmanaged/unknown，无历史回滚目标，不查 registry 也不跑升级命令', async () => {
+    const bundledCli = '/Applications/OpenCode.app/Contents/Resources/opencode-cli';
+    const historyDir = mkdtempSync(join(tmpdir(), 'cs-oc-bundled-hist-'));
+    try {
+      writeFileSync(
+        join(historyDir, 'engine-cli-history.json'),
+        JSON.stringify({
+          version: 1,
+          engines: {
+            opencode: { previousVersion: '2.5.0', upgradedTo: '2.6.6', rolledBackFrom: '2.7.0' },
+          },
+        }),
+      );
+      resolveStub.opencode = { command: bundledCli, args: [], shell: false, installType: 'bundled' };
+      const res = await computeEngineCliPlan({
+        engine: 'opencode',
+        settings,
+        currentVersion: '2.6.6',
+        force: true,
+        historyDir,
+      });
+      expect(res.info.state).toBe('unmanaged');
+      expect(res.info.channel).toBe('unknown');
+      expect(res.info.anchorEntry).toBe(bundledCli);
+      expect(res.info.updateMethod).toBeUndefined();
+      expect(res.info.rollbackTargets).toBeUndefined();
+      expect(res.info.reason).toContain('桌面客户端');
+      expect(res.plan).toBeUndefined();
+      expect(res.exec).toBeUndefined();
+      expectNoLatestLookup();
+      expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+
+      const stopEngine = vi.fn(async () => undefined);
+      const outcome = await runEngineCliUpdate('opencode', settings, {
+        gate: { busySessions: () => 0, stopEngine },
+        readCurrent: async () => '2.6.6',
+        markerDir: historyDir,
+      });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.code).toBe('not-upgradable');
+      expect(outcome.message).toContain('桌面客户端');
+      expect(stopEngine).not.toHaveBeenCalled();
+      expectNoLatestLookup();
+      expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    } finally {
+      rmSync(historyDir, { recursive: true, force: true });
+    }
   });
 
   it('dsh 源码树形态：不代管用户 git 检出（unmanaged，不打 registry）', async () => {

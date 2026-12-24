@@ -505,6 +505,17 @@ export class OpencodeServerHost {
       });
       child.once('error', (err) => {
         clearTimeout(timer);
+        if (spec.installType === 'bundled') {
+          reject(
+            new Error(
+              L(
+                `无法启动 OpenCode 桌面端内置 CLI（${spec.command}）: ${err.message}（若桌面端正在更新，请等待更新完成后重试，或另行安装独立 CLI）`,
+                `Failed to launch OpenCode Desktop's bundled CLI (${spec.command}): ${err.message} (if the desktop app is updating, wait for it to finish and retry, or install the standalone CLI)`,
+              ),
+            ),
+          );
+          return;
+        }
         reject(new Error(L(`无法启动 opencode CLI: ${err.message}（未安装？运行 npm i -g @opencode/cli）`, `Failed to launch the opencode CLI: ${err.message} (not installed? run npm i -g @opencode/cli)`)));
       });
     }).catch((err) => {
