@@ -84,11 +84,8 @@ beforeEach(() => {
   useChatStore.setState({
     sessions: [SAMPLE_ARCHIVED],
     activeSessionId: 'sess-active',
-    dashboardOpen: false,
-    archivedOpen: false,
-    usageOpen: false,
-    settingsOpen: false,
-    cronOpen: false,
+    homeView: 'new-session',
+    shellView: null,
     engineSwitchOver: null,
     engineSwitchPlanning: null,
     navigationEpoch: 0,
@@ -115,7 +112,7 @@ describe('ArchivedView 统一层叠与壳层导航互斥', () => {
   it('归档弹窗进入 window LayerRoot(60)，并发开启 column EngineSwitchOverDialog 时归档在上且 Esc 先关归档', async () => {
     useChatStore.setState({
       engineSwitchOver: { sessionId: 'sess-active', engine: 'codex', plan: OVER_PLAN },
-      archivedOpen: true,
+      shellView: { kind: 'archived' },
     });
 
     await mount(
@@ -148,12 +145,12 @@ describe('ArchivedView 统一层叠与壳层导航互斥', () => {
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(useChatStore.getState().archivedOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
     expect(useChatStore.getState().engineSwitchOver).not.toBeNull();
   });
 
   it('归档内「清空全部」二次确认框在 window root 内高于归档主体，按 Esc 只关确认框、保留归档弹窗', async () => {
-    useChatStore.setState({ archivedOpen: true });
+    useChatStore.setState({ shellView: { kind: 'archived' } });
 
     await mount(
       <>
@@ -182,7 +179,7 @@ describe('ArchivedView 统一层叠与壳层导航互斥', () => {
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(useChatStore.getState().archivedOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('archived');
     const confirmAfterEsc = windowRoot.querySelector<HTMLElement>(
       '[data-layer-source="view.archived.confirmClearAll"]',
     );
@@ -195,13 +192,12 @@ describe('ArchivedView 统一层叠与壳层导航互斥', () => {
   it('openShellView 统一互斥并清理 engineSwitchOver；在途预检回包遇到新 navigationEpoch 不复活决策框', async () => {
     useChatStore.setState({
       engineSwitchOver: { sessionId: 'sess-active', engine: 'codex', plan: OVER_PLAN },
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
     });
 
     const beforeEpoch = useChatStore.getState().navigationEpoch;
     useChatStore.getState().openShellView('archived');
-    expect(useChatStore.getState().archivedOpen).toBe(true);
-    expect(useChatStore.getState().settingsOpen).toBe(false);
+    expect(useChatStore.getState().shellView?.kind).toBe('archived');
     expect(useChatStore.getState().engineSwitchOver).toBeNull();
     expect(useChatStore.getState().navigationEpoch).toBeGreaterThan(beforeEpoch);
 
@@ -216,13 +212,13 @@ describe('ArchivedView 统一层叠与壳层导航互斥', () => {
       sessionEngineSwitchPlan: vi.fn(() => planPromise),
     };
     try {
-      useChatStore.setState({ archivedOpen: false });
+      useChatStore.setState({ shellView: null });
       const pendingSwitch = useChatStore.getState().beginEngineSwitch('sess-active', 'codex');
       useChatStore.getState().openShellView('archived');
       resolvePlan(OVER_PLAN);
       await pendingSwitch;
       expect(useChatStore.getState().engineSwitchOver).toBeNull();
-      expect(useChatStore.getState().archivedOpen).toBe(true);
+      expect(useChatStore.getState().shellView?.kind).toBe('archived');
     } finally {
       const bridge = (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots;
       if (origPlan !== undefined) bridge.sessionEngineSwitchPlan = origPlan;

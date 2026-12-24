@@ -94,8 +94,7 @@ beforeEach(async () => {
     } as never,
     engineAvailability: { pi: true } as never,
     piModels: [],
-    cronOpen: true,
-    cronEditTask: TASK,
+    shellView: { kind: 'cron', scope: { mode: 'edit', task: TASK } },
   });
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -110,7 +109,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   document.body.innerHTML = '';
-  useChatStore.setState({ cronOpen: false, cronEditTask: null, piModels: [] });
+  useChatStore.setState({ shellView: null, piModels: [] });
 });
 
 describe('ScheduledView · Pi 冷目录到达', () => {
@@ -174,7 +173,7 @@ describe('ScheduledView · Pi 冷目录到达', () => {
     // 通过编辑未设 modelId/effort 的新/空白任务触发回显
     act(() => root.unmount());
     useChatStore.setState({
-      cronEditTask: { ...TASK, modelId: undefined, effort: undefined },
+      shellView: { kind: 'cron', scope: { mode: 'edit', task: { ...TASK, modelId: undefined, effort: undefined } } },
     });
     root = createRoot(container);
     await act(async () => {

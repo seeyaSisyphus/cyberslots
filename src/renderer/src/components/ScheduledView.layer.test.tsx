@@ -54,12 +54,9 @@ beforeEach(() => {
   stubBridge();
   useAirspaceStore.getState().clear();
   useChatStore.setState({
-    cronOpen: false,
+    shellView: null,
     cronTasks: [],
     cronRuns: [],
-    cronListSessionId: null,
-    cronAttachSessionId: null,
-    cronEditTask: null,
     sessions: [],
   });
 });
@@ -72,7 +69,7 @@ afterEach(async () => {
 
 describe('ScheduledView.layer', () => {
   it('预览在 column root、自动任务在 window root，window 根高于 column 根', async () => {
-    useChatStore.setState({ cronOpen: true });
+    useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
     const onPreviewClose = vi.fn();
     await mount(
       <>
@@ -120,7 +117,7 @@ describe('ScheduledView.layer', () => {
   });
 
   it('双开时一次 Esc 只关自动任务，预览保留；第二次才关预览', async () => {
-    useChatStore.setState({ cronOpen: true });
+    useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
     const onPreviewClose = vi.fn();
     await mount(
       <>
@@ -141,7 +138,7 @@ describe('ScheduledView.layer', () => {
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
-    expect(useChatStore.getState().cronOpen).toBe(false);
+    expect(useChatStore.getState().shellView).toBeNull();
     expect(onPreviewClose).not.toHaveBeenCalled();
 
     await act(async () => {

@@ -171,7 +171,7 @@ describe('navigateToBrowserSession', () => {
   beforeEach(() => {
     useChatStore.setState({
       activeSessionId: 'home',
-      dashboardOpen: true,
+      homeView: 'dashboard',
       rightPanels: {},
       sidechats: {},
       ui: {},
@@ -223,8 +223,8 @@ describe('navigateToBrowserSession', () => {
     expect(useChatStore.getState().rightPanels.home).toEqual({ activeTab: 'side:side-1', open: true });
     expect(useRaceStore.getState().activeRaceId).toBeNull();
 
-    // 重新复位为有活动赛马 & dashboardOpen=true 的现场，验证 fail-closed 零副作用
-    useChatStore.setState({ dashboardOpen: true, activeSessionId: 'home', rightPanels: { home: { activeTab: 'files', open: false } } });
+    // 重新复位为有活动赛马 & homeView='dashboard' 的现场，验证 fail-closed 零副作用
+    useChatStore.setState({ homeView: 'dashboard', activeSessionId: 'home', rightPanels: { home: { activeTab: 'files', open: false } } });
     useRaceStore.setState({ activeRaceId: 'old-race' });
     vi.mocked(useChatStore.getState().closeNavigationOverlays).mockClear();
     vi.mocked(useChatStore.getState().selectSession).mockClear();
@@ -236,7 +236,7 @@ describe('navigateToBrowserSession', () => {
     await expect(navigateToBrowserSession('racer-missing-parent')).resolves.toEqual({ opened: false, mode: 'race' });
 
     expect(useChatStore.getState().activeSessionId).toBe('home');
-    expect(useChatStore.getState().dashboardOpen).toBe(true);
+    expect(useChatStore.getState().homeView).toBe('dashboard');
     expect(useRaceStore.getState().activeRaceId).toBe('old-race');
     expect(useChatStore.getState().rightPanels.home).toEqual({ activeTab: 'files', open: false });
     expect(useChatStore.getState().closeNavigationOverlays).not.toHaveBeenCalled();
@@ -275,7 +275,7 @@ describe('navigateToBrowserSession', () => {
     // 解档失败（异常或 resolve 后仍处于 archived=true）：返回 opened:false 且不切到归档会话
     useChatStore.setState((s) => ({
       activeSessionId: 'home',
-      dashboardOpen: true,
+      homeView: 'dashboard',
       sessions: s.sessions.map((m) => (m.id === 'normal-arch' ? { ...m, archived: true } : m)),
       archiveSession: vi.fn(async () => {
         throw new Error('unarchive failed');
@@ -284,7 +284,7 @@ describe('navigateToBrowserSession', () => {
     vi.mocked(useChatStore.getState().selectSession).mockClear();
     await expect(navigateToBrowserSession('normal-arch')).resolves.toEqual({ opened: false, mode: 'chat' });
     expect(useChatStore.getState().activeSessionId).toBe('home');
-    expect(useChatStore.getState().dashboardOpen).toBe(true);
+    expect(useChatStore.getState().homeView).toBe('dashboard');
     expect(useChatStore.getState().selectSession).not.toHaveBeenCalled();
 
     // 静默未解档（resolve 但仍 archived:true）也必须 fail-closed
@@ -295,11 +295,11 @@ describe('navigateToBrowserSession', () => {
 
   it('未进列表的隐藏会话 fail-closed、sidechats 去重，且已归档 sidechat/race 父会话等待解档并 fail-closed', async () => {
     // 1. 按主进程 sessionList 契约，xagent 等内部派生会话不出现在渲染器 sessions，跳转需零副作用 fail-closed
-    useChatStore.setState({ dashboardOpen: true, activeSessionId: 'home' });
+    useChatStore.setState({ homeView: 'dashboard', activeSessionId: 'home' });
     vi.mocked(useChatStore.getState().selectSession).mockClear();
     await expect(navigateToBrowserSession('unlisted-xagent-id')).resolves.toEqual({ opened: false, mode: 'chat' });
     expect(useChatStore.getState().selectSession).not.toHaveBeenCalled();
-    expect(useChatStore.getState().dashboardOpen).toBe(true);
+    expect(useChatStore.getState().homeView).toBe('dashboard');
 
     // 2. sidechats[parent] 已存在时不得重复插入
     useChatStore.setState({ sidechats: { home: ['side-1'] } });
@@ -310,7 +310,7 @@ describe('navigateToBrowserSession', () => {
     const slowSideParent = deferred<void>();
     useChatStore.setState({
       activeSessionId: 'home',
-      dashboardOpen: true,
+      homeView: 'dashboard',
       archiveSession: vi.fn(async (sid: string, archived: boolean) => {
         await slowSideParent.promise;
         useChatStore.setState((s) => ({

@@ -50,10 +50,7 @@ beforeEach(() => {
   answerPermission = vi.fn(async () => undefined);
   useChatStore.setState({
     activeSessionId: 'session-shortcut-layer',
-    settingsOpen: false,
-    usageOpen: false,
-    cronOpen: false,
-    archivedOpen: false,
+    shellView: null,
     sidebarSearchOpen: false,
     snoozedDecisions: {},
     ui: { 'session-shortcut-layer': { messages: [permission] } },

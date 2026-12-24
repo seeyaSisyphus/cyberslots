@@ -36,6 +36,7 @@ import {
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { useRaceStore } from './raceStore';
+import { makeShellView } from './shellRoute';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
 import { captureInteractionRequestTime } from './interactionStateStore';
@@ -458,14 +459,14 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       if (get().engineSwitch || get().engineSwitchPlanning) return;
       const origin = {
         activeSessionId: get().activeSessionId,
-        dashboardOpen: get().dashboardOpen,
+        homeView: get().homeView,
         missionZoomSessionId: get().missionZoomSessionId,
         navigationEpoch: get().navigationEpoch,
         activeRaceId: useRaceStore.getState().activeRaceId,
       };
       const isForkStale = (): boolean =>
         get().activeSessionId !== origin.activeSessionId ||
-        get().dashboardOpen !== origin.dashboardOpen ||
+        get().homeView !== origin.homeView ||
         get().missionZoomSessionId !== origin.missionZoomSessionId ||
         get().navigationEpoch !== origin.navigationEpoch ||
         useRaceStore.getState().activeRaceId !== origin.activeRaceId;
@@ -541,13 +542,13 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
     async beginEngineSwitch(id, engine, opts) {
       if (get().engineSwitch || get().engineSwitchPlanning) return;
       const originActiveSessionId = get().activeSessionId;
-      const originDashboardOpen = get().dashboardOpen;
+      const originHomeView = get().homeView;
       const originMissionZoomSessionId = get().missionZoomSessionId;
       const originNavigationEpoch = get().navigationEpoch;
       const originRaceId = useRaceStore.getState().activeRaceId;
       const isStaleNavigation = (): boolean =>
         get().activeSessionId !== originActiveSessionId ||
-        get().dashboardOpen !== originDashboardOpen ||
+        get().homeView !== originHomeView ||
         get().missionZoomSessionId !== originMissionZoomSessionId ||
         get().navigationEpoch !== originNavigationEpoch ||
         useRaceStore.getState().activeRaceId !== originRaceId;
@@ -589,9 +590,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         return;
       }
       get().closeNavigationOverlays();
-      if (view === 'usage') set({ usageOpen: true });
-      else if (view === 'archived') set({ archivedOpen: true });
-      else set({ cronOpen: true });
+      set({ shellView: makeShellView(view) });
     },
 
     /** 关闭「历史超出目标窗口」决策框（取消）：不 fork、不建会话，原会话不变。 */
@@ -893,14 +892,14 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       }
       const origin = {
         activeSessionId: get().activeSessionId,
-        dashboardOpen: get().dashboardOpen,
+        homeView: get().homeView,
         missionZoomSessionId: get().missionZoomSessionId,
         navigationEpoch: get().navigationEpoch,
         activeRaceId: useRaceStore.getState().activeRaceId,
       };
       const isPromoteNavStale = (): boolean =>
         get().activeSessionId !== origin.activeSessionId ||
-        get().dashboardOpen !== origin.dashboardOpen ||
+        get().homeView !== origin.homeView ||
         get().missionZoomSessionId !== origin.missionZoomSessionId ||
         get().navigationEpoch !== origin.navigationEpoch ||
         useRaceStore.getState().activeRaceId !== origin.activeRaceId;
@@ -937,9 +936,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             ...(derived.filePreviewViews ? { filePreviewViews: { ...s.filePreviewViews, [created.id]: derived.filePreviewViews } } : {}),
           }));
           if (!isPromoteNavStale()) {
-            // 契约 159：导航前先收起设置/归档/搜索等覆盖层并显式关闭总控台（防 sessionSetActive(null)）。
+            // 契约 159：导航前先收起设置/归档/搜索等覆盖层。
             get().closeNavigationOverlays();
-            set({ dashboardOpen: false });
             // 直接选中新会话（严禁先选宿主，防 syncVisibleSidechatRead 误清 sidechat 未读，契约 788）。
             get().selectSession(created.id);
             get().requestSidebarReveal(created.id);

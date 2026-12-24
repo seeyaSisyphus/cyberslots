@@ -159,18 +159,14 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
     useChatStore.setState({
       activeSessionId: 's1',
-      dashboardOpen: false,
+      homeView: 'new-session',
       sessions: [makeSession('s1', '主会话'), makeSession('s2', '测试会话')],
       settings: makeSettings(),
       browser: { status: 'off', actions: [], acting: false },
       computer: { status: 'off', locked: false, actions: [], acting: false },
       rightPanels: {},
       sidechats: {},
-      settingsOpen: false,
-      settingsFocusEngine: null,
-      settingsFocusCategory: null,
-      usageOpen: false,
-      archivedOpen: false,
+      shellView: null,
       changesRefreshTick: {},
       webViews: {},
       webAnnotations: {},
@@ -191,18 +187,14 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     document.body.innerHTML = '';
     useChatStore.setState({
       activeSessionId: null,
-      dashboardOpen: false,
+      homeView: 'new-session',
       sessions: [],
       settings: null,
       browser: { status: 'off', actions: [], acting: false },
       computer: { status: 'off', locked: false, actions: [], acting: false },
       rightPanels: {},
       sidechats: {},
-      settingsOpen: false,
-      settingsFocusEngine: null,
-      settingsFocusCategory: null,
-      usageOpen: false,
-      archivedOpen: false,
+      shellView: null,
       webViews: {},
       webAnnotations: {},
       webRecordings: {},
@@ -296,7 +288,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
   it('浏览器活动中心：入口保持纯图标简洁；多会话/多页签/折叠展开；reveal 区分 dock/popup/stale；二段确认停止与 toast', async () => {
     useChatStore.setState({
       activeSessionId: 's1',
-      dashboardOpen: true,
+      homeView: 'dashboard',
       sessions: [
         makeSession('s1', '当前对话'),
         makeSession('s2', '测试会话'),
@@ -375,7 +367,6 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     await flushMicrotasks();
     expect(browserRevealSpy).toHaveBeenCalledWith('s2', 'p-s2-b');
     expect(useChatStore.getState().activeSessionId).toBe('s2');
-    expect(useChatStore.getState().dashboardOpen).toBe(false);
     expect(useRaceStore.getState().activeRaceId).toBeNull();
     expect(useChatStore.getState().rightPanels.s2).toEqual({ activeTab: 'web', open: true });
 
@@ -650,7 +641,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
   it('点击控制卡「设置」即使 SettingsView 已停留在通用页也能直达 tool-browser 子页', async () => {
     useChatStore.setState({
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       browser: { status: 'error', error: 'CDP failed', actions: [] },
     });
     const { host } = mountEl(
@@ -670,8 +661,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     act(() => settingsBtn.click());
     await flushMicrotasks();
 
-    expect(useChatStore.getState().settingsOpen).toBe(true);
-    expect(useChatStore.getState().settingsFocusCategory).toBeNull();
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'settings', focusEngine: null, focusCategory: null });
     expect(host.textContent).toContain('Browser use');
   });
 
@@ -1038,8 +1028,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       computer: { status: 'starting', locked: false, actions: [] },
     });
     triggerControlMenuAction('browser', t as never);
-    expect(useChatStore.getState().settingsOpen).toBe(true);
-    expect(useChatStore.getState().settingsFocusCategory).toBe('tool-browser');
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'settings', focusEngine: null, focusCategory: 'tool-browser' });
 
     triggerControlMenuAction('computer', t as never);
     expect(useToastStore.getState().active?.message).toBe('computerStatusStarting');
@@ -1077,7 +1066,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
     useChatStore.setState({
       activeSessionId: 's1',
-      dashboardOpen: false,
+      homeView: 'new-session',
       sessions: [makeSession('s1', '主会话'), makeSession('s2', '测试会话')],
       browser: {
         status: 'running',

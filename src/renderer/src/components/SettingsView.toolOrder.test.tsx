@@ -50,8 +50,7 @@ beforeEach(() => {
 
   useChatStore.setState({
     settings: baseSettings(),
-    settingsOpen: true,
-    settingsFocusEngine: null,
+    shellView: { kind: 'settings' },
     engineAvailability: null,
     compatAudit: null,
     refreshEngineConfigs: (() => Promise.resolve()) as never,
@@ -81,7 +80,7 @@ afterEach(() => {
   });
   container.remove();
   useChatStore.setState({
-    settingsOpen: false,
+    shellView: null,
     settings: null,
   });
   vi.restoreAllMocks();

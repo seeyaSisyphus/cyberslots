@@ -3,6 +3,7 @@ import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 import { useBoardInboxCount } from './hooks/useBoardInboxCount';
 import { useChatStore } from './store/chatStore';
+import { selectWindowOverlayOpen } from './store/shellRoute';
 import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
@@ -201,7 +202,7 @@ export default function App(): JSX.Element {
   useAirspaceAudit();
   const init = useChatStore((s) => s.init);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const dashboardOpen = useChatStore((s) => s.dashboardOpen);
+  const homeView = useChatStore((s) => s.homeView);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
   const themeMode = useChatStore((s) => s.settings?.themeMode);
   const settingsLoaded = useChatStore((s) => s.settings !== null);
@@ -216,11 +217,7 @@ export default function App(): JSX.Element {
   const resizeDrag = useRef<{ startX: number; startWidth: number } | null>(null);
   const [resizing, setResizing] = useState(false);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
-  const settingsOpen = useChatStore((s) => s.settingsOpen);
-  const usageOpen = useChatStore((s) => s.usageOpen);
-  const cronOpen = useChatStore((s) => s.cronOpen);
-  const archivedOpen = useChatStore((s) => s.archivedOpen);
-  const windowOverlayOpen = settingsOpen || usageOpen || cronOpen || archivedOpen || searchOpen;
+  const windowOverlayOpen = useChatStore(selectWindowOverlayOpen);
   const windowLayerOpen = useWindowLayerOpen();
   const overlayHostActive = useOverlayHostStore((s) => s.activeCount > 0);
   // 任一全窗视图/模态或列内覆盖层打开时抑制侧栏 peek 与 3px 拖拽把手，
@@ -466,14 +463,7 @@ export default function App(): JSX.Element {
     }
     cancelPeekLeave();
     const s = useChatStore.getState();
-    if (
-      s.settingsOpen ||
-      s.usageOpen ||
-      s.cronOpen ||
-      s.archivedOpen ||
-      s.sidebarSearchOpen ||
-      useOverlayHostStore.getState().activeCount > 0
-    ) {
+    if (selectWindowOverlayOpen(s) || useOverlayHostStore.getState().activeCount > 0) {
       return;
     }
     setPeek(true);
@@ -739,7 +729,7 @@ export default function App(): JSX.Element {
               <RaceView raceId={activeRaceId} />
             ) : activeSessionId ? (
               <ChatView key={activeSessionId} sessionId={activeSessionId} />
-            ) : dashboardOpen ? (
+            ) : homeView === 'dashboard' ? (
               <MissionControl />
             ) : (
               <NewSessionView />

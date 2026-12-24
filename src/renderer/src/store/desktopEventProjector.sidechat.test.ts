@@ -57,7 +57,7 @@ function createProjectorHarness(opts: {
   let state = {
     sessions: [parent, branch],
     activeSessionId: opts.activeSessionId,
-    dashboardOpen: false,
+    homeView: 'new-session',
     rightPanels: opts.rightPanels ?? {},
     sidechats: opts.sidechats ?? { p1: ['b1'] },
     ui: { p1: emptyUi(), b1: emptyUi() },

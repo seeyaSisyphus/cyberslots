@@ -17,8 +17,7 @@ describe('EngineCompatBanner', () => {
     useChatStore.setState({
       compatAudit: null,
       cliVersions: null,
-      settingsOpen: false,
-      settingsFocusEngine: null,
+      shellView: null,
     });
   });
 
@@ -52,8 +51,7 @@ describe('EngineCompatBanner', () => {
     act(() => {
       buttons[0]!.click();
     });
-    expect(useChatStore.getState().settingsOpen).toBe(true);
-    expect(useChatStore.getState().settingsFocusEngine).toBe('pi');
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'settings', focusEngine: 'pi', focusCategory: null });
 
     act(() => {
       buttons[1]!.click();

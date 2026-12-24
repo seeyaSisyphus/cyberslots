@@ -126,7 +126,7 @@ describe('总控台打开对话 → 侧栏定位', () => {
     useChatStore.setState({
       sessions,
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: {},
       collapsedProjects: {},

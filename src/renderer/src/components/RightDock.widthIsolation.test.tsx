@@ -644,7 +644,7 @@ describe('RightDock：右侧面板宽度按对话隔离与持久化', () => {
     useChatStore.setState({
       sessions: [makeSession('sA', 'A'), makeSession('sB', 'B')],
       activeSessionId: 'sA',
-      dashboardOpen: false,
+      homeView: 'new-session',
       rightPanels: {
         sA: { open: true, activeTab: 'files' },
         sB: { open: true, activeTab: 'files' },

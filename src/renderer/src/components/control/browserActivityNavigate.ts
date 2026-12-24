@@ -56,7 +56,6 @@ export async function navigateToBrowserSession(targetId: string): Promise<Naviga
     }
     const store = useChatStore.getState();
     store.closeNavigationOverlays();
-    if (store.dashboardOpen) useChatStore.setState({ dashboardOpen: false });
     store.selectSession(parentMeta.id, { restoreRace: false });
     store.requestSidebarReveal(parentMeta.id);
     useRaceStore.getState().openRace(initialMeta.raceId);
@@ -81,7 +80,6 @@ export async function navigateToBrowserSession(targetId: string): Promise<Naviga
     }
     const store = useChatStore.getState();
     store.closeNavigationOverlays();
-    if (store.dashboardOpen) useChatStore.setState({ dashboardOpen: false });
     if (useRaceStore.getState().activeRaceId) useRaceStore.getState().closeRace();
     store.selectSession(parentMeta.id, { restoreRace: false });
     store.requestSidebarReveal(parentMeta.id);
@@ -114,7 +112,6 @@ export async function navigateToBrowserSession(targetId: string): Promise<Naviga
 
   const store = useChatStore.getState();
   store.closeNavigationOverlays();
-  if (store.dashboardOpen) useChatStore.setState({ dashboardOpen: false });
   if (useRaceStore.getState().activeRaceId) useRaceStore.getState().closeRace();
   store.selectSession(targetId, { restoreRace: false });
   store.requestSidebarReveal(targetId);

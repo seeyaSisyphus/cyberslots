@@ -166,12 +166,9 @@ beforeEach(() => {
   useOverlayHostStore.setState({ el: null, activeCount: 0 });
   stubBridge();
   useChatStore.setState({
-    cronOpen: true,
+    shellView: { kind: 'cron', scope: { mode: 'all' } },
     cronTasks: [TASK],
     cronRuns: [RUN],
-    cronListSessionId: null,
-    cronAttachSessionId: null,
-    cronEditTask: null,
     sessions: [session('s1', '目标一'), session('s2', '目标二')],
   });
 });
@@ -204,7 +201,7 @@ describe('ScheduledView.nested', () => {
     await pressEscape();
     await settleLeave();
     expect(document.body.querySelector('[data-layer-source="folder.browser"]')).toBeNull();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     expect(useAirspaceStore.getState().reasons.size).toBe(1);
 
     // SessionPicker（W z-50）：切到绑定对话模式后打开
@@ -219,7 +216,7 @@ describe('ScheduledView.nested', () => {
     await pressEscape();
     await settleLeave();
     expect(document.body.querySelector('[data-layer-source="cron.sessionPicker"]')).toBeNull();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     expect(useAirspaceStore.getState().reasons.size).toBe(1);
 
     // Lightbox（ColumnOverlay 在 W 父层里提升为 W）
@@ -236,7 +233,7 @@ describe('ScheduledView.nested', () => {
     await pressEscape();
     await settleLeave();
     expect(document.body.querySelector('[data-layer-source="column.overlay"]')).toBeNull();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     expect(useAirspaceStore.getState().reasons.size).toBe(1);
 
     // RunDetail（W z-50 view）
@@ -251,7 +248,7 @@ describe('ScheduledView.nested', () => {
     await pressEscape();
     await settleLeave();
     expect(document.body.querySelector('[data-layer-source="cron.runDetail"]')).toBeNull();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     expect(useAirspaceStore.getState().reasons.size).toBe(1);
   });
 
@@ -269,7 +266,7 @@ describe('ScheduledView.nested', () => {
     await settleLeave();
     expect(document.body.textContent).not.toContain('名称 (A 到 Z)');
     expect(document.body.querySelector('[data-layer-source="folder.browser"]')).toBeTruthy();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     // FolderBrowser 的 reason 仍在。
     expect(useAirspaceStore.getState().reasons.size).toBe(2);
   });
@@ -285,7 +282,7 @@ describe('ScheduledView.nested', () => {
     await pressEscape();
     expect(document.body.querySelector('[data-airspace-safe="scheduled-view-overlay"]')).toBeNull();
     expect(surface('view.scheduled')).toBeTruthy();
-    expect(useChatStore.getState().cronOpen).toBe(true);
+    expect(useChatStore.getState().shellView?.kind).toBe('cron');
     // 编辑表单仍在（保存按钮存在）。
     expect(buttonByText(translate('save'))).toBeTruthy();
   });

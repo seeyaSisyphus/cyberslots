@@ -29,7 +29,7 @@ import { DEFAULT_DEVICE_MONITOR_CONFIG, DEVICE_THRESHOLD_MIN_PERCENT, DEVICE_THR
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { useLayerEscape } from '../layers/useLayerEscape';
 import { ESCAPE_PRIORITY, Z_CLASS } from '../layers/zIndex';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
@@ -244,7 +244,8 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
 
 export default function SettingsView(): JSX.Element | null {
   const t = useT();
-  const open = useChatStore((s) => s.settingsOpen);
+  const shellView = useChatStore((s) => s.shellView);
+  const open = shellView?.kind === 'settings';
   const settings = useChatStore((s) => s.settings);
   // `settings` 首帧可能为 null（IPC 未回）→ 内容区整棵不渲染（见下方 early return），
   // 回贴 effect 那一次会落空。故用一个**稳定布尔**做依赖，等它就绪后补跑一次回贴；
@@ -277,12 +278,12 @@ export default function SettingsView(): JSX.Element | null {
   // 重开时抑制搜索 effect 抢滚动：搜索词保留后 DOM 节点身份全变，原逻辑会
   // scrollIntoView 到首个命中，既与回贴打架又肉眼可见地滑一下。
   const suppressSearchScrollRef = useRef(false);
-  const { mounted, stage } = useOverlayTransition(open);
+  const { mounted, stage } = useLayerTransition(open);
   // airspace：整页设置视图会盖住 dock「网页」原生 view；view 类 reason 不渲染提示。
   useAirspaceLayer(mounted && !!settings, 'view', 'view.settings');
 
-  const storeFocusEngine = useChatStore((s) => s.settingsFocusEngine);
-  const storeFocusCategory = useChatStore((s) => s.settingsFocusCategory);
+  const storeFocusEngine = shellView?.kind === 'settings' ? shellView.focusEngine ?? null : null;
+  const storeFocusCategory = shellView?.kind === 'settings' ? shellView.focusCategory ?? null : null;
   const scrollRestore = useScrollPositionRestore({
     enabled: Boolean(open && settingsReady && mounted),
     restoreKey: `settings:${category}`,
@@ -308,7 +309,8 @@ export default function SettingsView(): JSX.Element | null {
     prevOpenRef.current = open;
     if (open) {
       const state = useChatStore.getState();
-      const focus = storeFocusEngine ?? state.settingsFocusEngine;
+      const sv = state.shellView?.kind === 'settings' ? state.shellView : null;
+      const focus = storeFocusEngine ?? sv?.focusEngine ?? null;
       if (focus && isEngine(focus)) {
         // 直达该引擎子页：清搜索、从头看（该页旧记忆位置作废，否则落在半截）。
         // setCategory / clearSettingsFocusEngine 触发重渲染 → 下一拍按新分类量胶囊与回贴。
@@ -322,7 +324,7 @@ export default function SettingsView(): JSX.Element | null {
         }
         return;
       }
-      const focusCat = storeFocusCategory ?? state.settingsFocusCategory;
+      const focusCat = storeFocusCategory ?? sv?.focusCategory ?? null;
       if (
         focusCat &&
         (focusCat === 'engines' ||
@@ -360,7 +362,7 @@ export default function SettingsView(): JSX.Element | null {
     });
   }, [open, category, engineOrder, settingsQuery, sidebarWidth, storeFocusEngine, storeFocusCategory]);
 
-  useLayerEscape(open, () => useChatStore.setState({ settingsOpen: false }), {
+  useLayerEscape(open, () => useChatStore.getState().closeShellView('settings'), {
     scope: 'window',
     priority: ESCAPE_PRIORITY.shellView,
   });
@@ -418,7 +420,7 @@ export default function SettingsView(): JSX.Element | null {
   }, [open, category, settingsQuery, settings]);
   if (!mounted || !settings) return null;
 
-  const close = (): void => useChatStore.setState({ settingsOpen: false });
+  const close = (): void => useChatStore.getState().closeShellView('settings');
   // 全页实时保存：单一数据源（store settings）+ 按字段 patch 写回，
   // 无草稿快照（旧快照整体回写会冲掉其他面板的即时改动）。
   const commit = (patch: SettingsWritePatch): void => void saveSettings(patch);

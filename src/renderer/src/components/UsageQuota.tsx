@@ -37,6 +37,7 @@ import {
 import { ENGINE_LABELS, type OmpQuota, type OmpQuotaWindow, type ProviderQuotaInfo, type QuotaProviderId, type UsageStatsResult } from '@shared/types';
 import { countdown, fmtCost, fmtInt, fmtShort, timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
+import { selectIsShellViewOpen } from '../store/shellRoute';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
 import { useT, type MsgKey } from '../i18n';
@@ -794,17 +795,14 @@ export function UsageQuickButton(): JSX.Element {
   }, [open, today]);
 
   const navEpoch = useChatStore((s) => s.navigationEpoch);
-  const settingsOpen = useChatStore((s) => s.settingsOpen);
-  const usageOpen = useChatStore((s) => s.usageOpen);
-  const archivedOpen = useChatStore((s) => s.archivedOpen);
-  const cronOpen = useChatStore((s) => s.cronOpen);
+  const shellViewOpen = useChatStore(selectIsShellViewOpen);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
   const raceSetupOpen = useRaceStore((s) => s.setupOpen);
   const raceTuneOpen = useRaceStore((s) => s.tuneOpen);
   useEffect(() => {
     window.clearTimeout(timer.current);
     setOpen(false);
-  }, [navEpoch, settingsOpen, usageOpen, archivedOpen, cronOpen, activeRaceId, raceSetupOpen, raceTuneOpen]);
+  }, [navEpoch, shellViewOpen, activeRaceId, raceSetupOpen, raceTuneOpen]);
 
   const show = (): void => {
     window.clearTimeout(timer.current);
@@ -817,10 +815,7 @@ export function UsageQuickButton(): JSX.Element {
       const rs = useRaceStore.getState();
       if (
         cs.navigationEpoch !== originEpoch ||
-        cs.settingsOpen ||
-        cs.usageOpen ||
-        cs.archivedOpen ||
-        cs.cronOpen ||
+        selectIsShellViewOpen(cs) ||
         rs.activeRaceId !== originRaceId ||
         rs.setupOpen ||
         rs.tuneOpen ||

@@ -103,7 +103,7 @@ function baseSettings(userPricing: PricingSourceEntry[] = []): never {
 function openPricing(): void {
   act(() => root.render(<SettingsView />));
   act(() => {
-    useChatStore.setState({ settingsOpen: true });
+    useChatStore.setState({ shellView: { kind: 'settings' } });
   });
   const nav = Array.from(container.querySelectorAll('aside button')).find((b) =>
     (b.textContent ?? '').includes('费率'),
@@ -160,8 +160,7 @@ beforeEach(() => {
   root = createRoot(container);
   useChatStore.setState({
     settings: baseSettings(),
-    settingsOpen: false,
-    settingsFocusEngine: null,
+    shellView: null,
     engineAvailability: null,
     compatAudit: null,
     // 保存路径直连 store action（真实入口同路径）；打桩以捕获落盘 patch。

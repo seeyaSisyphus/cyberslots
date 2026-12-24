@@ -47,6 +47,7 @@ import OnboardingTipBanner, { useDismissibleFlag } from './onboarding/Onboarding
 import BookmarkBar from './bookmarks/BookmarkBar';
 import { useWebBookmarks } from './bookmarks/useWebBookmarks';
 import { useChatStore } from '../store/chatStore';
+import { selectWindowOverlayOpen } from '../store/shellRoute';
 import {
   allocateWebWriteGen,
   bumpWebTabPasteEpoch,
@@ -458,9 +459,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   /** 复核层是否真的可见：渲染门与 airspace 隐藏必须同源 —— 否则 unsynced 那一拍
    *  只剩「页面被藏起来、弹层还没渲染」的空白面板。 */
   const reviewVisible = !popped && reviewOpen && recSynced && recSteps.length > 0;
-  const windowOverlayOpen = useChatStore((s) =>
-    Boolean(s.settingsOpen || s.usageOpen || s.cronOpen || s.archivedOpen || s.sidebarSearchOpen),
-  );
+  const windowOverlayOpen = useChatStore(selectWindowOverlayOpen);
   const tabLimit = useChatStore((s) => s.settings?.browser.tabLimit) ?? view?.tabLimit ?? WEB_TAB_LIMIT_DEFAULT;
   // 抽屉关闭时也把 preserve-log 偏好同步给主进程（主帧导航按它决定是否清缓冲）。
   // 弹出态下由独立窗口接管调试观察租约与 preserve-log 偏好，主窗不得覆写（antigravity P2-4）。

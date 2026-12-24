@@ -170,7 +170,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
         composerLayout: {},
       } as never,
       activeSessionId: null,
-      dashboardOpen: true,
+      homeView: 'dashboard',
       missionZoomSessionId: null,
       sessions: [mockMeta(SID), mockMeta(OTHER_SID, { engine: 'kimi', modelId: 'k1' })],
       ui: {

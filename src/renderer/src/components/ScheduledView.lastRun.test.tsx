@@ -67,12 +67,9 @@ beforeEach(() => {
   tasks = [];
   stubBridge();
   useChatStore.setState({
-    cronOpen: true,
+    shellView: { kind: 'cron', scope: { mode: 'all' } },
     cronTasks: [],
     cronRuns: [],
-    cronEditTask: null,
-    cronAttachSessionId: null,
-    cronListSessionId: null,
     sessions: [],
   });
 });

@@ -16,6 +16,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { matchWebReloadShortcut } from '@shared/webBrowser';
 import { isMacPlatform } from './web/shortcutFormat';
 import { useChatStore } from './store/chatStore';
+import { selectIsDashboardActive, selectWindowOverlayOpen } from './store/shellRoute';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
@@ -198,12 +199,8 @@ export const anyBlockingOverlayOpen = (): boolean => {
   const c = useChatStore.getState();
   const r = useRaceStore.getState();
   return (
-    c.settingsOpen ||
-    c.usageOpen ||
-    c.cronOpen ||
-    c.archivedOpen ||
+    selectWindowOverlayOpen(c) ||
     c.onboardingOpen ||
-    c.sidebarSearchOpen ||
     !!c.missionZoomSessionId ||
     !!useWebSendGateStore.getState().pending ||
     r.setupOpen ||
@@ -230,12 +227,8 @@ export const anyNonZoomOverlayOpen = (): boolean => {
   const c = useChatStore.getState();
   const r = useRaceStore.getState();
   return (
-    c.settingsOpen ||
-    c.usageOpen ||
-    c.cronOpen ||
-    c.archivedOpen ||
+    selectWindowOverlayOpen(c) ||
     c.onboardingOpen ||
-    c.sidebarSearchOpen ||
     !!useWebSendGateStore.getState().pending ||
     r.setupOpen ||
     r.tuneOpen
@@ -245,7 +238,7 @@ export const anyNonZoomOverlayOpen = (): boolean => {
 const resolveShortcutSessionId = (): string | null => {
   const s = useChatStore.getState();
   if (s.activeSessionId) return s.activeSessionId;
-  if (s.dashboardOpen && s.missionZoomSessionId && !anyNonZoomOverlayOpen()) {
+  if (selectIsDashboardActive(s) && s.missionZoomSessionId && !anyNonZoomOverlayOpen()) {
     return s.missionZoomSessionId;
   }
   return null;

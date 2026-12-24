@@ -33,6 +33,7 @@ import {
   type SessionMeta,
   type TurnRetryViewState,
 } from '@shared/types';
+import { selectIsDashboardActive, selectWindowOverlayOpen } from './shellRoute';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 
 import { rlog } from '../log/logger';
@@ -115,14 +116,9 @@ function resolveActiveSessionViewMode(
   }
   if (s.activeSessionId === sessionId) return 'chat';
   if (
-    s.dashboardOpen &&
-    !s.activeSessionId &&
+    selectIsDashboardActive(s) &&
     s.missionZoomSessionId === sessionId &&
-    !s.settingsOpen &&
-    !s.usageOpen &&
-    !s.cronOpen &&
-    !s.archivedOpen &&
-    !s.sidebarSearchOpen
+    !selectWindowOverlayOpen(s)
   ) {
     return 'zoom';
   }

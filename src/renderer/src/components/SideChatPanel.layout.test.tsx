@@ -453,7 +453,6 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
       expect(useChatStore.getState().rightPanels['promoted-1']?.open).toBe(false);
       expect(useChatStore.getState().sidechats[MAIN_ID]).toEqual([SIDE_ID]);
       expect(useChatStore.getState().sessions.find((s) => s.id === SIDE_ID)?.unread).toBe(true);
-      expect(useChatStore.getState().dashboardOpen).toBe(false);
       expect(selectSession).toHaveBeenCalledWith('promoted-1');
       expect(requestSidebarReveal).toHaveBeenCalledWith('promoted-1');
     } finally {
@@ -481,7 +480,7 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     window.cyberslots = { ...prevBridge, sessionPromoteSidechat } as never;
     const promoted = makeSession('promoted-r6', { parentId: MAIN_ID, sidechat: undefined, status: 'closed' });
     useChatStore.setState({
-      dashboardOpen: false,
+      homeView: 'new-session',
       sessions: [
         makeSession(MAIN_ID, { status: 'idle' }),
         makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0 }),
@@ -516,7 +515,7 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
       const p2 = useChatStore.getState().promoteSidechat(SIDE_ID);
       const secondOpId = sessionPromoteSidechat.mock.calls[1]![1];
       expect(secondOpId).not.toBe(firstOpId);
-      useChatStore.setState({ dashboardOpen: true });
+      useChatStore.setState({ homeView: 'dashboard' });
       resolveInflight(promoted);
       const created = await p2;
       expect(created?.id).toBe('promoted-r6');
@@ -524,11 +523,11 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
       expect(closeNavigationOverlays).not.toHaveBeenCalled();
       expect(selectSession).not.toHaveBeenCalled();
       expect(requestSidebarReveal).not.toHaveBeenCalled();
-      expect(useChatStore.getState().dashboardOpen).toBe(true);
+      expect(useChatStore.getState().homeView).toBe('dashboard');
     } finally {
       window.cyberslots = prevBridge;
       useChatStore.setState({
-        dashboardOpen: false,
+        homeView: 'new-session',
         closeNavigationOverlays: prevCloseOverlays,
         selectSession: prevSelect,
         requestSidebarReveal: prevReveal,

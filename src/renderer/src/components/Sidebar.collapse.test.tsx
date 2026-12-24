@@ -71,7 +71,7 @@ describe('侧栏分组折叠态摘要与承接底色', () => {
         baseSession({ id: 's-3', workspaceId: 'ws-1', chatMode: 'work' }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: {},
       wsCollapsed: false,
@@ -229,8 +229,8 @@ describe('顶栏状态显性化（契约 314 高度与节奏不动）', () => {
     useChatStore.setState({
       sessions: [],
       activeSessionId: null,
-      dashboardOpen: false,
-      archivedOpen: false,
+      homeView: 'new-session',
+      shellView: null,
       // hideEmptyGroups=false：清除临时筛选时不得误清长期视图偏好。
       filter: { ...DEFAULT_FILTER, hideEmptyGroups: false, unreadOnly: true },
       settings: { ...useChatStore.getState().settings!, language: 'zh', workspaces: [] },
@@ -273,7 +273,7 @@ describe('顶栏状态显性化（契约 314 高度与节奏不动）', () => {
   });
 
   it('总控台视图处于打开态时，总控台入口图标保持中性、不高亮', async () => {
-    useChatStore.setState({ dashboardOpen: true, activeSessionId: null });
+    useChatStore.setState({ homeView: 'dashboard', activeSessionId: null });
     await mount();
     const dashboardBtn = [...container.querySelectorAll('button')].find((b) =>
       b.querySelector('svg.lucide-layout-dashboard'),
@@ -302,7 +302,7 @@ describe('一级「全部折叠 / 全部展开」判据与 store 动作同源（
         baseSession({ id: 'b1', workspaceId: 'ws-b', chatMode: 'work' }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: { 'ws-a': true },
       wsCollapsed: false,
@@ -366,7 +366,7 @@ describe('一级 Pinned / Chats 折叠直连 store（导航可见性同源）', 
         baseSession({ id: 'chat-1', title: '普通会话' }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: {},
       wsCollapsed: false,
@@ -445,7 +445,7 @@ describe('一级组头 EnginePick 菜单打开期高亮锁定', () => {
     useChatStore.setState({
       sessions: [baseSession({ id: 'p1', cwd: 'D:\\proj\\demo', chatMode: 'work' })],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: {},
       collapsedProjects: {},
@@ -519,7 +519,7 @@ describe('全组按钮判据与 store 动作目标集合完全同源（隐藏组
     useChatStore.setState({
       sessions: [baseSession({ id: 'a1', workspaceId: 'ws-a', chatMode: 'work' })],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER, // hideEmptyGroups = true
       collapsedWorkspaces: { 'ws-b': true },
       wsCollapsed: false,
@@ -559,7 +559,7 @@ describe('全组按钮判据与 store 动作目标集合完全同源（隐藏组
         baseSession({ id: 'old', cwd: 'D:\\old\\archived', chatMode: 'work', archived: true }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: { ...DEFAULT_FILTER, hideEmptyGroups: false }, // 让归档空组常驻可见
       collapsedWorkspaces: {},
       wsCollapsed: false,
@@ -619,7 +619,7 @@ describe('目标集合与项目分组成员口径同源（race/sidechat/pinned �
         baseSession({ id: 'pin', cwd: 'D:\\hidden\\zz-pin-project', chatMode: 'work', pinned: true }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: { ...DEFAULT_FILTER, hideEmptyGroups: false },
       collapsedWorkspaces: {},
       wsCollapsed: false,
@@ -688,7 +688,7 @@ describe('折叠摘要未读口径与展开更多未读透出（契约 202）', 
         baseSession({ id: 'aw1', workspaceId: 'ws-1', chatMode: 'work', status: 'awaiting', unread: true }),
       ],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: DEFAULT_FILTER,
       collapsedWorkspaces: { 'ws-1': true },
       wsCollapsed: false,
@@ -721,7 +721,7 @@ describe('折叠摘要未读口径与展开更多未读透出（契约 202）', 
         }),
       ),
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       filter: { ...DEFAULT_FILTER, sort: 'updated' },
       collapsedWorkspaces: {},
       wsCollapsed: false,

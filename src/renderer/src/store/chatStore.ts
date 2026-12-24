@@ -219,21 +219,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   engineSwitchOver: null,
   antigravityAccountSwitching: {},
   settings: null,
-  settingsOpen: false,
-  settingsFocusEngine: null,
-  settingsFocusCategory: null,
+  shellView: null,
+  homeView: 'dashboard',
   onboardingOpen: false,
-  cronOpen: false,
-  cronAttachSessionId: null,
-  cronListSessionId: null,
-  cronEditTask: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
   worktreeMergeActionError: {},
-  archivedOpen: false,
-  usageOpen: false,
   navigationEpoch: 0,
-  dashboardOpen: true,
   missionZoomSessionId: null,
   lastActivity: {},
   cronTasks: [],
@@ -561,7 +553,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
     // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
     get().closeNavigationOverlays();
-    set({ dashboardOpen: false });
     // 赛马角色会话在侧栏隐藏，点击通知应定位到所属赛马页而不是隐藏对话。
     if (meta.raceId) {
       const race = useRaceStore.getState().races[meta.raceId];
@@ -829,13 +820,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
     get().setSearchPanelOpen(false, 'navigate');
     set((s) => ({
-      settingsOpen: false,
-      usageOpen: false,
-      archivedOpen: false,
-      cronOpen: false,
-      cronAttachSessionId: null,
-      cronListSessionId: null,
-      cronEditTask: null,
+      shellView: null,
       worktreeMergeSessionId: null,
       engineSwitchOver: null,
       missionZoomSessionId: null,
@@ -846,20 +831,43 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     raceStore.closeTune();
   },
   openSettings(opts) {
-    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），
-    // 表现为「快捷键没反应」。先清掉其它覆盖层再开设置。
+    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），先清场再开。
     get().closeNavigationOverlays();
     set({
-      settingsOpen: true,
-      settingsFocusEngine: opts?.engine ?? null,
-      settingsFocusCategory: opts?.category ?? null,
+      shellView: {
+        kind: 'settings',
+        focusEngine: opts?.engine ?? null,
+        focusCategory: opts?.category ?? null,
+      },
     });
   },
+  closeShellView(expectedKind) {
+    set((s) => {
+      if (!s.shellView) return s;
+      if (expectedKind && s.shellView.kind !== expectedKind) return s;
+      return { shellView: null };
+    });
+  },
+  clearCronScope() {
+    set((s) =>
+      s.shellView?.kind === 'cron' && s.shellView.scope.mode !== 'all'
+        ? { shellView: { kind: 'cron', scope: { mode: 'all' } } }
+        : s,
+    );
+  },
   clearSettingsFocusEngine() {
-    set({ settingsFocusEngine: null });
+    set((s) =>
+      s.shellView?.kind === 'settings' && s.shellView.focusEngine != null
+        ? { shellView: { ...s.shellView, focusEngine: null } }
+        : s,
+    );
   },
   clearSettingsFocusCategory() {
-    set({ settingsFocusCategory: null });
+    set((s) =>
+      s.shellView?.kind === 'settings' && s.shellView.focusCategory != null
+        ? { shellView: { ...s.shellView, focusCategory: null } }
+        : s,
+    );
   },
   openNewSession(options) {
     const raceStore = useRaceStore.getState();
@@ -873,7 +881,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (options?.project !== undefined) get().setExternalProjectTarget(options.project);
     set((s) => ({
       activeSessionId: null,
-      dashboardOpen: false,
+      homeView: 'new-session',
       ...resolveDockFocusSidebarPatch(s, {
         activeSessionId: null,
         dockFocusBySession: s.dockFocusBySession,
@@ -1754,8 +1762,8 @@ useChatStore.subscribe((s, prev) => {
   if (s.settings?.language !== prev.settings?.language) {
     setI18nLang(s.settings?.language);
   }
-  const nextActive = s.dashboardOpen ? null : s.activeSessionId;
-  const prevActive = prev.dashboardOpen ? null : prev.activeSessionId;
+  const nextActive = s.activeSessionId;
+  const prevActive = prev.activeSessionId;
   if (nextActive !== prevActive && typeof window !== 'undefined') {
     const fn = window.cyberslots?.sessionSetActive;
     if (fn) void Promise.resolve(fn(nextActive)).catch(() => undefined);

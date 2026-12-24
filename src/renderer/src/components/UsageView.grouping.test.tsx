@@ -94,7 +94,7 @@ beforeEach(() => {
     providerQuota: vi.fn().mockResolvedValue([]),
     ompQuota: vi.fn().mockResolvedValue({ ok: true, accounts: [] }),
   } as unknown as typeof window.cyberslots;
-  useChatStore.setState({ usageOpen: true, settings: settings(true) });
+  useChatStore.setState({ shellView: { kind: 'usage' }, settings: settings(true) });
 });
 
 afterEach(() => {

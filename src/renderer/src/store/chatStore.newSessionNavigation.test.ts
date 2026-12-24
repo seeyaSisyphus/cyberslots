@@ -43,14 +43,8 @@ beforeEach(() => {
   useChatStore.setState({
     sessions: [],
     activeSessionId: 's-active',
-    dashboardOpen: true,
-    settingsOpen: true,
-    usageOpen: true,
-    archivedOpen: true,
-    cronOpen: true,
-    cronAttachSessionId: 's-cron',
-    cronListSessionId: 's-cron',
-    cronEditTask: null,
+    homeView: 'dashboard',
+    shellView: { kind: 'cron', scope: { mode: 'attach', sessionId: 's-cron' } },
     sidebarSearchOpen: true,
     worktreeMergeSessionId: 's-wt',
     engineSwitchOver: {
@@ -74,15 +68,8 @@ beforeEach(() => {
 /** 覆盖层清理的完整断言集（导航出口都应收敛到同一集合）。 */
 const expectOverlaysCleared = (): void => {
   const s = useChatStore.getState();
-  expect(s.settingsOpen).toBe(false);
-  expect(s.usageOpen).toBe(false);
-  expect(s.archivedOpen).toBe(false);
-  expect(s.cronOpen).toBe(false);
+  expect(s.shellView).toBeNull();
   expect(s.sidebarSearchOpen).toBe(false);
-  // 定时任务面板的会话作用域子状态与面板自身 close 同口径全清。
-  expect(s.cronAttachSessionId).toBeNull();
-  expect(s.cronListSessionId).toBeNull();
-  expect(s.cronEditTask).toBeNull();
   // 会话作用域的合流面板：停在落地页/看板（activeSessionId 已 null）时导航
   // 不触发它的「切会话即收」边沿检测，必须由导航出口显式收起。
   expect(s.worktreeMergeSessionId).toBeNull();
@@ -100,7 +87,7 @@ describe('openExternalFolder：右键「通过 CyberSlots 打开」落回新建�
     expectOverlaysCleared();
     // 落地页本体：退出当前会话与看板，预选项目（尾分隔符不污染展示名）。
     expect(s.activeSessionId).toBeNull();
-    expect(s.dashboardOpen).toBe(false);
+    expect(s.homeView).toBe('new-session');
     expect(s.externalProjectTarget).toEqual({ cwd: 'D:\\repo\\external-app\\', name: 'external-app' });
   });
 
@@ -125,7 +112,7 @@ describe('openNewSession：托盘/Ctrl+N/侧栏共用的落地页导航出口', 
     const s = useChatStore.getState();
     expectOverlaysCleared();
     expect(s.activeSessionId).toBeNull();
-    expect(s.dashboardOpen).toBe(false);
+    expect(s.homeView).toBe('new-session');
     expect(s.externalProjectTarget).toBeNull();
   });
 
@@ -161,15 +148,12 @@ describe('openSettings：Ctrl+, 不被其它覆盖层盖住', () => {
     useChatStore.getState().openSettings();
 
     const s = useChatStore.getState();
-    expect(s.settingsOpen).toBe(true);
-    expect(s.cronOpen).toBe(false);
-    expect(s.archivedOpen).toBe(false);
-    expect(s.usageOpen).toBe(false);
+    expect(s.shellView).toEqual({ kind: 'settings', focusEngine: null, focusCategory: null });
     expect(s.sidebarSearchOpen).toBe(false);
     expect(s.worktreeMergeSessionId).toBeNull();
     // 设置是主视图之上的覆盖层，不改变底下的会话/看板选择。
     expect(s.activeSessionId).toBe('s-active');
-    expect(s.dashboardOpen).toBe(true);
+    expect(s.homeView).toBe('dashboard');
     expect(s.engineSwitchOver).toBeNull();
   });
 });

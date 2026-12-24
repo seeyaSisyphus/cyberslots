@@ -240,10 +240,7 @@ describe('快捷键 F2 · 选中会话原位重命名信号', () => {
       useChatStore.setState({
         sessions: [meta('a')],
         activeSessionId: 'a',
-        settingsOpen: false,
-        usageOpen: false,
-        cronOpen: false,
-        archivedOpen: false,
+        shellView: null,
         sidebarSearchOpen: false,
       });
       useSidebarLayoutStore.setState({ sidebarRenameRequest: null });
@@ -262,10 +259,7 @@ describe('快捷键 F2 · 选中会话原位重命名信号', () => {
         sessions: prev.sessions,
         activeSessionId: prev.activeSessionId,
         settings: prev.settings,
-        settingsOpen: prev.settingsOpen,
-        usageOpen: prev.usageOpen,
-        cronOpen: prev.cronOpen,
-        archivedOpen: prev.archivedOpen,
+        shellView: prev.shellView,
         sidebarSearchOpen: prev.sidebarSearchOpen,
       });
     }
@@ -452,10 +446,7 @@ describe('快捷键数字审批应答 · planWorktreeIsolate 在途锁定', () =
       },
       activeSessionId: sid,
       snoozedDecisions: {},
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
     });
 
@@ -548,10 +539,7 @@ describe('快捷键数字审批应答 · planWorktreeIsolate 在途锁定', () =
       cancel: cancelSpy as never,
       cancelling: {},
       sending: {},
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
     });
     const input = document.createElement('textarea');
@@ -586,10 +574,7 @@ describe('快捷键 Ctrl/Cmd+; · 打开提示词选择器', () => {
     useChatStore.setState({
       sessions: [meta('s-prompt-shortcut')],
       activeSessionId: 's-prompt-shortcut',
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       onboardingOpen: false,
       sidebarSearchOpen: false,
       missionZoomSessionId: null,
@@ -659,11 +644,11 @@ describe('快捷键 Ctrl/Cmd+; · 打开提示词选择器', () => {
       dispatch(ctx.codeMirror);
       expect(ctx.openPrompts).toHaveBeenCalledTimes(1);
 
-      useChatStore.setState({ settingsOpen: true });
+      useChatStore.setState({ shellView: { kind: 'settings' } });
       dispatch(ctx.input);
       expect(ctx.openPrompts).toHaveBeenCalledTimes(1);
 
-      useChatStore.setState({ settingsOpen: false });
+      useChatStore.setState({ shellView: null });
       ctx.openPrompts.mockReturnValue(false);
       const lockedEvent = new KeyboardEvent('keydown', {
         key: ';', ctrlKey: true, bubbles: true, cancelable: true,
@@ -707,10 +692,7 @@ describe('快捷键 Ctrl/Cmd+O · 详细过程（CLI 风格）临时切换', () 
     useChatStore.setState({
       sessions: [meta(TOGGLE_SID)],
       activeSessionId: TOGGLE_SID,
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
       toggleFoldProfile: toggleSpy as never,
     });
@@ -735,10 +717,7 @@ describe('快捷键 Ctrl/Cmd+O · 详细过程（CLI 风格）临时切换', () 
     useChatStore.setState({
       sessions: [meta(TOGGLE_SID)],
       activeSessionId: TOGGLE_SID,
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
       toggleFoldProfile: toggleSpy as never,
     });
@@ -758,7 +737,7 @@ describe('快捷键 Ctrl/Cmd+O · 详细过程（CLI 风格）临时切换', () 
       expect(toggleSpy).not.toHaveBeenCalled();
 
       // store 级覆盖层（设置页等弹窗）打开时让位。
-      useChatStore.setState({ settingsOpen: true });
+      useChatStore.setState({ shellView: { kind: 'settings' } });
       const overlayEv = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
       window.dispatchEvent(overlayEv);
       expect(overlayEv.defaultPrevented).toBe(false);
@@ -811,12 +790,9 @@ describe('快捷键与 legacy 菜单 / Popover 隔离（K2）', () => {
     useChatStore.setState({
       sessions: [meta('s-zoom-k2', { status: 'running' })],
       activeSessionId: null,
-      dashboardOpen: true,
+      homeView: 'dashboard',
       missionZoomSessionId: 's-zoom-k2',
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
       cancelling: {},
       sending: {},
@@ -916,7 +892,7 @@ describe('快捷键与 legacy 菜单 / Popover 隔离（K2）', () => {
       useChatStore.setState({
         sessions: [meta('s-chat-k2', { status: 'running' })],
         activeSessionId: 's-chat-k2',
-        dashboardOpen: false,
+        homeView: 'new-session',
         missionZoomSessionId: null,
         cancel: cancelActiveSpy,
       });
@@ -993,10 +969,7 @@ describe('快捷键 F5 / Ctrl+R / Cmd+R · 内置浏览器刷新', () => {
       activeSessionId: sid,
       rightPanels: { [sid]: { open: true, activeTab: 'web' } },
       webViews: { [sid]: { popped: false } as never },
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
     });
 
@@ -1058,10 +1031,7 @@ describe('快捷键 F5 / Ctrl+R / Cmd+R · 内置浏览器刷新', () => {
       activeSessionId: sid,
       rightPanels: { [sid]: { open: true, activeTab: 'web' } },
       webViews: { [sid]: { popped: false } as never },
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
     });
 
@@ -1103,7 +1073,7 @@ describe('快捷键 F5 / Ctrl+R / Cmd+R · 内置浏览器刷新', () => {
       // 覆盖层打开时让位
       useChatStore.setState({
         rightPanels: { [sid]: { open: true, activeTab: 'web' } },
-        settingsOpen: true,
+        shellView: { kind: 'settings' },
       });
       const overlayF5 = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true });
       window.dispatchEvent(overlayF5);

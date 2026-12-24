@@ -31,6 +31,7 @@ import {
   type SessionUsageSummary,
 } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
+import { selectIsShellViewOpen } from '../store/shellRoute';
 import { MENU_SWAP_MS, useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
@@ -245,7 +246,7 @@ const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { session
     fetchCost();
     if (hovering.current) return;
     const st = useChatStore.getState();
-    if (st.usageOpen || st.settingsOpen || st.archivedOpen || st.cronOpen) return;
+    if (selectIsShellViewOpen(st)) return;
     if (!document.hasFocus()) return;
     // 记录上一回合累计值与旧费用：浮层里的数字从旧值滚到新值（而非挂载即终值）。
     pinnedRef.current = false;

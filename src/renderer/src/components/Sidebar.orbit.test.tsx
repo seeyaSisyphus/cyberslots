@@ -48,7 +48,7 @@ describe('Sidebar 桌面端折叠态左侧图标天体星轨 (PlanetOrbit)', () 
       sending: {},
       dispatching: {},
       ui: {},
-      archivedOpen: false,
+      shellView: null,
       settings: {
         ...useChatStore.getState().settings!,
         language: 'zh',

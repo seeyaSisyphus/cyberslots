@@ -105,7 +105,7 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
     };
     useChatStore.setState({
       sessions: [baseSession({ id: 's-proj', cwd: PROJECT_CWD, chatMode: 'work', title: '项目会话' })],
-      archivedOpen: false,
+      shellView: null,
       createSession,
       settings: {
         ...(useChatStore.getState().settings as AppSettings),

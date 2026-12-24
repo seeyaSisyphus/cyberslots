@@ -43,7 +43,7 @@ beforeEach(() => {
 
   useChatStore.setState({
     settings: baseSettings(),
-    settingsOpen: true,
+    shellView: { kind: 'settings' },
   });
 
   window.cyberslots = new Proxy(
@@ -67,7 +67,7 @@ afterEach(() => {
   });
   container.remove();
   useChatStore.setState({
-    settingsOpen: false,
+    shellView: null,
     settings: null,
   });
 });

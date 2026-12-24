@@ -60,7 +60,7 @@ describe('会话行右键菜单 / F2 原位重命名 / 标题路径降噪', () =
     useChatStore.setState({
       sessions: [session()],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       settings: { ...useChatStore.getState().settings!, language: 'zh', workspaces: [] },
     });
     return () => {
@@ -318,7 +318,7 @@ describe('右键菜单锚定 / 防遮挡 / Esc / 目标行高亮', () => {
     useChatStore.setState({
       sessions: [session()],
       activeSessionId: null,
-      archivedOpen: false,
+      shellView: null,
       settings: { ...useChatStore.getState().settings!, language: 'zh', workspaces: [] },
     });
     return () => {
