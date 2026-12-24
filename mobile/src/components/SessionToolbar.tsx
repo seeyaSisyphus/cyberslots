@@ -564,7 +564,10 @@ export function ModelEffortPicker({
   });
 
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
-  const hasEffort = effortAvailable.length >= 2;
+  /** 有档位面就显示（与桌面 ModelPicker 同口径）：单档模型（如 pi / omp 仅 high）
+   *  底栏胶囊带档位后缀、抽屉内显示档位名 + 「该模型只有一个思考深度」，不得整块消失；
+   *  零档（模型无思考面）才不渲染。窄宽仍由宽度求解器 `hideEffort` 退避。 */
+  const hasEffort = effortAvailable.length >= 1;
   const showEffortInBar = hasEffort && !hideEffort;
   const currentEffort = runtime.thinking?.current ?? '';
   const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
@@ -880,27 +883,30 @@ export function ModelEffortPicker({
                       onPreviewChange={setPreviewIdx}
                     />
                   </div>
-                  <div className="flex justify-between px-0.5 text-[10.5px] text-ink-faint">
-                    {allLabels ? (
-                      effortAvailable.map((e, i) => (
-                        <span
-                          key={`${e}-${i}`}
-                          className={e === previewEffortValue ? 'font-semibold text-ink' : ''}
-                        >
-                          {effortLabel(e)}
-                        </span>
-                      ))
-                    ) : (
-                      <>
-                        <span className={effortAvailable[0] === previewEffortValue ? 'font-semibold text-ink' : ''}>
-                          {effortLabel(effortAvailable[0]!)}
-                        </span>
-                        <span className={effortAvailable[effortAvailable.length - 1] === previewEffortValue ? 'font-semibold text-ink' : ''}>
-                          {effortLabel(effortAvailable[effortAvailable.length - 1]!)}
-                        </span>
-                      </>
-                    )}
-                  </div>
+                  {/* 首末档刻度只在多档时出现：单档会把同一个档位名印两遍（桌面同口径 `options.length > 1`）。 */}
+                  {effortAvailable.length > 1 && (
+                    <div className="flex justify-between px-0.5 text-[10.5px] text-ink-faint">
+                      {allLabels ? (
+                        effortAvailable.map((e, i) => (
+                          <span
+                            key={`${e}-${i}`}
+                            className={e === previewEffortValue ? 'font-semibold text-ink' : ''}
+                          >
+                            {effortLabel(e)}
+                          </span>
+                        ))
+                      ) : (
+                        <>
+                          <span className={effortAvailable[0] === previewEffortValue ? 'font-semibold text-ink' : ''}>
+                            {effortLabel(effortAvailable[0]!)}
+                          </span>
+                          <span className={effortAvailable[effortAvailable.length - 1] === previewEffortValue ? 'font-semibold text-ink' : ''}>
+                            {effortLabel(effortAvailable[effortAvailable.length - 1]!)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -149,7 +149,8 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
 
   const effortAvailable = runtime?.thinking?.available.filter(Boolean) ?? [];
   const currentEffort = runtime?.thinking?.current ?? '';
-  const hasEffort = effortAvailable.length >= 2;
+  /** 单档也带后缀（与桌面底栏同口径）：值域非空即视为有思考深度面。 */
+  const hasEffort = effortAvailable.length >= 1;
   const effortFollowDefault = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortName = hasEffort
     ? effortFollowDefault

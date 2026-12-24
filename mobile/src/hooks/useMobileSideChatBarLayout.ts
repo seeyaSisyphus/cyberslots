@@ -77,8 +77,9 @@ export function useMobileSideChatBarLayout(input: {
   });
   const effortAvailable = input.runtime?.thinking?.available.filter(Boolean) ?? [];
   const currentEffort = input.runtime?.thinking?.current ?? '';
+  /** 单档也带后缀（与桌面底栏同口径）：值域非空即视为有思考深度面。 */
   const effortName =
-    effortAvailable.length >= 2
+    effortAvailable.length >= 1
       ? !currentEffort || !effortAvailable.includes(currentEffort)
         ? t('engineDefaultFollow')
         : effortLabel(currentEffort)
