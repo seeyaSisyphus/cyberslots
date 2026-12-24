@@ -300,6 +300,7 @@ export class WebBrowserService {
     this.win = win;
     win.webContents?.on?.('dom-ready', () => {
       this.rendererNeedsSync = true;
+      this.hideAll();
     });
     const syncMainWinVisibility = (): void => {
       for (const g of this.groups.values()) {
@@ -1316,15 +1317,6 @@ export class WebBrowserService {
     }
     if (g.popped) return; // 弹出中：view 挂在 popup 窗口，dock 布局同步不适用
     bumpFreezeSeq(g);
-    // 单可见不变量：给某会话设界 → 其余全部归零
-    for (const other of this.groups.values()) {
-      if (other.sessionId !== sessionId && other.visible) {
-        const otherTab = this.activeTab(other);
-        otherTab.view?.setBounds(OFF);
-        other.visible = false;
-        this.bridge.reapplyTabAgentViewport(other, otherTab);
-      }
-    }
     const tab = this.activeTab(g);
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       g.dockRect = null;
@@ -1334,6 +1326,18 @@ export class WebBrowserService {
       g.visible = false;
       this.bridge.reapplyTabAgentViewport(g, tab);
       return;
+    }
+    // 单可见不变量：仅在真正展示某会话时才归零其余会话，避免旧会话迟到的 null 误关新会话；
+    // 同时清 dockRect/dockCssRect（保留 lastKnownDockCssRect），防止后台切 tab / 重建 view 时按旧矩形重弹。
+    for (const other of this.groups.values()) {
+      if (other.sessionId !== sessionId && (other.visible || other.dockRect || other.dockCssRect)) {
+        const otherTab = this.activeTab(other);
+        other.dockRect = null;
+        other.dockCssRect = null;
+        otherTab.view?.setBounds(OFF);
+        other.visible = false;
+        this.bridge.reapplyTabAgentViewport(other, otherTab);
+      }
     }
     // 渲染层给的是 CSS px（getBoundingClientRect），setBounds 要 DIP：在此单点换算
     // （纯函数 cssPxToDip，与弹出窗 chrome 让位同口径）。
@@ -1360,8 +1364,12 @@ export class WebBrowserService {
 
   hideAll(): void {
     for (const g of this.groups.values()) {
+      if (g.popped) continue;
       bumpFreezeSeq(g);
-      if (g.visible) {
+      const hadDock = g.dockRect !== null || g.dockCssRect !== null;
+      g.dockRect = null;
+      g.dockCssRect = null;
+      if (g.visible || hadDock) {
         const tab = this.activeTab(g);
         tab.view?.setBounds(OFF);
         g.visible = false;
