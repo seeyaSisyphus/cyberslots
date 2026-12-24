@@ -1077,6 +1077,7 @@ describe('DSH MCP 桥接 overlay 降级链、health 握手与 onHostRetired', ()
       failBeforeReady = false;
       vi.stubGlobal('fetch', async () => new Response('boom', { status: 500 }));
       let cookieSettled = false;
+      const beforeSpawn = spawnedChildren.length;
       const cookieErrP = host.ensure().then(
         () => {
           cookieSettled = true;
@@ -1087,8 +1088,14 @@ describe('DSH MCP 桥接 overlay 降级链、health 握手与 onHostRetired', ()
           return err;
         },
       );
-      // pickFreePort() 为真实异步 I/O：分步推进假时钟直到 exchangeCookie 的 3×300ms 退避耗尽
-      for (let i = 0; i < 100 && !cookieSettled; i++) {
+      // 先等待真实异步 I/O（写 patch + findFreePort）真正 spawn，避免在 Windows 负载下固定迭代次数耗尽；
+      const spawnDeadline = Date.now() + 10_000;
+      while (spawnedChildren.length === beforeSpawn && !cookieSettled && Date.now() < spawnDeadline) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      expect(spawnedChildren.length).toBeGreaterThan(beforeSpawn);
+      // 再分步推进假时钟，覆盖 exchangeCookie 的 3×300ms 退避重试。
+      for (let i = 0; i < 20 && !cookieSettled; i++) {
         await new Promise<void>((r) => setImmediate(r));
         await vi.advanceTimersByTimeAsync(350);
       }
