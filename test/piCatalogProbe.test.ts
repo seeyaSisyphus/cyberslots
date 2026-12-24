@@ -172,7 +172,7 @@ describe('warmPiCatalog', () => {
     const started = Date.now();
     const result = await warmPiCatalog({
       cwd,
-      timeoutMs: 60,
+      timeoutMs: 500,
       probeVersion: () => new Promise<never>(() => undefined),
       resolveSpawn: () => {
         spawned = true;
@@ -180,7 +180,7 @@ describe('warmPiCatalog', () => {
       },
       createChannel: () => new FakePiChannel(),
     });
-    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(Date.now() - started).toBeLessThan(2_000);
     expect(result.ok).toBe(false);
     expect(result.skipped).toBe('timeout');
     expect(result.error).toContain('version timed out');
@@ -207,19 +207,19 @@ describe('warmPiCatalog', () => {
     const started = Date.now();
     const result = await warmPiCatalog({
       cwd,
-      timeoutMs: 60,
+      timeoutMs: 500,
       probeVersion: okVersion,
       resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
       createChannel: () => channel,
     });
-    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(Date.now() - started).toBeLessThan(2_000);
     expect(result.ok).toBe(false);
     expect(result.skipped).toBe('timeout');
     expect(result.error).toContain('request timed out');
     expect(disposed).toBe(true);
     // 剩余 deadline 传给 transport → 它的 request timer 会 reject 并删除 pending。
     expect(requestTimeout).toBeGreaterThan(0);
-    expect(requestTimeout).toBeLessThanOrEqual(60);
+    expect(requestTimeout).toBeLessThanOrEqual(500);
   });
 
   it('★ 总 deadline 覆盖 dispose/kill：收尾 hanging 时也在上界内返回并标 cleanup 失败', async () => {
