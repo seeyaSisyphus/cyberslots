@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { antigravityAccountPoolSupported, formatAntigravityAccountLabel } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
+import { normalizePermissionMode } from '@shared/permissionModes';
 import type { EngineId, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { hasHistorySeedBody, hasSubstantiveSidechatMessages } from '@shared/sidechat';
 import { AppCodedError } from '../../app/appResult';
@@ -383,7 +384,7 @@ export async function runPromoteSidechat(
       effort: branchEffort,
       agentPreset: finalSrc.meta.agentPreset,
       subagentOverrides: finalSrc.meta.subagentOverrides,
-      permissionMode: 'default',
+      permissionMode: normalizePermissionMode(finalSrc.meta.engine, host.settings.get().defaultPermissionMode),
       planMode: false,
       engineSessionId: undefined,
       forkPendingFromId: undefined,

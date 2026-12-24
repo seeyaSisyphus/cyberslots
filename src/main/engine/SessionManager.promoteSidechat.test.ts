@@ -11,7 +11,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { EngineId, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
+import type { EngineId, PermissionMode, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { SessionSwitchCoordinator, type SwitchHost } from './session/sessionSwitchCoordinator';
 import type { SidechatPromoteCoordinatorState, SidechatPromoteDeps } from './session/sidechatPromote';
 import { MessageStore } from './messageStore';
@@ -57,6 +57,7 @@ function makeMeta(id: string, engine: EngineId, patch: Partial<SessionMeta> = {}
 
 function makeHarness(opts: {
   engine?: EngineId;
+  defaultPermissionMode?: PermissionMode;
   hostPatch?: Partial<SessionMeta>;
   sidechatPatch?: Partial<SessionMeta>;
   messages?: UnifiedMessage[];
@@ -131,6 +132,9 @@ function makeHarness(opts: {
     messageMap.delete(id);
   });
   const settingsStore = new SettingsStore(tmpDir);
+  if (opts.defaultPermissionMode) {
+    settingsStore.set({ defaultPermissionMode: opts.defaultPermissionMode });
+  }
   const saveMessages = vi.fn(async (id: string, msgs: UnifiedMessage[]) => {
     if (opts.saveError) throw opts.saveError;
     messageMap.set(id, msgs);
@@ -265,6 +269,22 @@ describe('SessionSwitchCoordinator.promoteSidechat', () => {
     expect(created.branchSeedTokens).toBeGreaterThan(0);
     expect(h.persistMetasOrThrow).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['yolo', 'auto'] as const)(
+    '转正继承通用设置 defaultPermissionMode=%s 并按引擎能力归一化（Pi 回落 default，不跟父会话）',
+    async (defaultPermissionMode) => {
+      for (const engine of ALL_ENGINES) {
+        const h = makeHarness({
+          engine,
+          defaultPermissionMode,
+          hostPatch: { permissionMode: 'default' },
+          sidechatPatch: { permissionMode: 'default' },
+        });
+        const created = await h.coord.promoteSidechat('sc-1', `op-perm-${defaultPermissionMode}-${engine}`);
+        expect(created.permissionMode).toBe(engine === 'pi' ? 'default' : defaultPermissionMode);
+      }
+    },
+  );
 
   it('非 sidechat 与缺失/非法宿主前置拒绝；已归档宿主允许且目标不继承归档态', async () => {
     const nonSide = makeHarness({ sidechatPatch: { sidechat: undefined } });
