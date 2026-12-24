@@ -189,6 +189,48 @@ describe('UndoSheet 移动端回退确认抽屉', () => {
     host.remove();
   });
 
+  it('超长 skipped 文件名具备裁剪与换行防溢出保护', async () => {
+    useI18nStore.getState().setLocale('zh');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const longName = 'scope-session-8d8e2967-cb12-4de6-b3c8-83842dd8ffbb.json';
+    const raw = `/repo/.dev/${longName}`;
+    await act(async () => {
+      root.render(
+        <UndoSheet
+          open={true}
+          preview={{ files: [], unattributed: 0, skipped: { [raw]: 'git-invisible' } }}
+          onConfirm={vi.fn().mockResolvedValue(undefined)}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const baseSpan = Array.from(document.body.querySelectorAll('span')).find(
+      (s) => s.textContent === longName,
+    );
+    expect(baseSpan).toBeTruthy();
+    expect(baseSpan?.className).toContain('max-w-full');
+    expect(baseSpan?.className).toContain('truncate');
+
+    const pathWrap = baseSpan?.parentElement;
+    expect(pathWrap?.className).toContain('overflow-hidden');
+    expect(pathWrap?.className).toContain('max-w-full');
+
+    const row = pathWrap?.parentElement;
+    expect(row?.className).toContain('flex-wrap');
+
+    const reasonSpan = row?.lastElementChild;
+    expect(reasonSpan?.textContent).toBe('影子 Git 不可见');
+    expect(reasonSpan?.className).toContain('max-w-full');
+    expect(reasonSpan?.className).toContain('break-words');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('畸形 preview（{}，旧桌面 null→{} 改写残骸）按无快照渲染、不崩溃', async () => {
     useI18nStore.getState().setLocale('zh');
     const host = document.createElement('div');

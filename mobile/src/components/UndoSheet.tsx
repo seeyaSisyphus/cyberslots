@@ -204,13 +204,13 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
                   </div>
                   <div className="space-y-0.5 rounded-2xl bg-[var(--bg-panel)] p-2">
                     {skippedEntries.map(([path, reason]) => (
-                      <div key={path} className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12px]">
-                        {/* 目录尾段弱化前置：同名基名文件可区分（触屏无 hover 兜底）。 */}
-                        <span className="flex min-w-0 flex-1 items-baseline font-mono">
+                      <div key={path} className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-xl px-2.5 py-1.5 text-[12px]">
+                        {/* 目录尾段弱化前置：同名基名文件可区分（触屏无 hover 兜底）；超长时整行折行并截断基名，防越界压住原因文案。 */}
+                        <span className="flex min-w-0 max-w-full items-baseline overflow-hidden font-mono">
                           {dirTail(path) !== '' && <span className="min-w-0 truncate text-[var(--ink-faint)]">{dirTail(path)}</span>}
-                          <span className="shrink-0 text-[var(--ink-soft)]">{baseName(path)}</span>
+                          <span className="max-w-full shrink-0 truncate text-[var(--ink-soft)]">{baseName(path)}</span>
                         </span>
-                        <span className="shrink-0 text-[11px] text-[var(--ink-faint)]">{t(SKIP_REASON_KEY[reason])}</span>
+                        <span className="max-w-full break-words text-[11px] text-[var(--ink-faint)]">{t(SKIP_REASON_KEY[reason])}</span>
                       </div>
                     ))}
                   </div>
