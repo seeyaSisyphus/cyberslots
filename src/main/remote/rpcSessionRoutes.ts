@@ -77,6 +77,7 @@ export interface RpcSessionRouteHost {
   sessionReadHost: () => sessionReadHandlers.RpcSessionReadHost;
   sessionControlHost: () => sessionControlHandlers.RpcSessionControlHost;
   engineList: (force: boolean) => Promise<EngineInfo[]>;
+  engineAvailable?: (engine: import('@shared/types').EngineId, force: boolean) => Promise<boolean>;
   pushRuntime: (sessionId: string) => void;
   sessionSetArchived: (params: Record<string, unknown>) => Record<string, never>;
   sessionDelete: (params: Record<string, unknown>) => Promise<Record<string, never>>;
@@ -284,8 +285,24 @@ function safeEngineConfigsRevision(): number {
     : 0;
 }
 
+export interface RemoteHydrateDiag {
+  readonly snapMs: number;
+  readonly hydratorMs: number;
+}
+
+const SOURCES_REQUIRING_CONFIG_SNAP = new Set<EngineModelCatalogSource>([
+  'codex-config',
+  'kimi-catalog',
+  'pi-probe',
+]);
+
 /** 引擎目录 → runtime 兜底表（RemoteService.buildRuntimeView 消费）：思考档位与模型展示名。 */
-export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMeta): Promise<void> {
+export async function remoteHydrateEngineCatalog(
+  deps: RpcDeps,
+  meta: SessionMeta,
+): Promise<RemoteHydrateDiag> {
+  let snapMs = 0;
+  let hydratorMs = 0;
   try {
     const manifest = ENGINE_MANIFESTS[meta.engine];
     const source = manifest.modelCatalogSource;
@@ -298,13 +315,26 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     const hydrateGen = nextHydrateGeneration(deps.service, hydrateKey);
     const configGenAtStart = safeEngineConfigsGeneration();
 
-    const snap = await engineCatalogFacade.loadEngineConfigsSnap(false, deps.settings);
-    const configRevAfterSnap = safeEngineConfigsRevision();
+    let snap: import('@shared/types').EngineConfigsSnapshot | undefined;
+    let configRevAfterSnap = safeEngineConfigsRevision();
+    if (SOURCES_REQUIRING_CONFIG_SNAP.has(source)) {
+      const tSnap = Date.now();
+      if (typeof engineCatalogFacade.loadSingleEngineConfigSnap === 'function') {
+        const res = await engineCatalogFacade.loadSingleEngineConfigSnap(meta.engine, false, deps.settings);
+        if (res.invalidated) return { snapMs: Date.now() - tSnap, hydratorMs };
+        snap = res.snap;
+        configRevAfterSnap = res.revision;
+      } else {
+        snap = await engineCatalogFacade.loadEngineConfigsSnap(false, deps.settings);
+        configRevAfterSnap = safeEngineConfigsRevision();
+      }
+      snapMs = Date.now() - tSnap;
+    }
     if (
       currentHydrateGeneration(deps.service, hydrateKey) !== hydrateGen ||
       safeEngineConfigsGeneration() !== configGenAtStart
     ) {
-      return;
+      return { snapMs, hydratorMs };
     }
 
     type HydratedCatalog = {
@@ -355,18 +385,19 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     };
     const hydrators: Record<EngineModelCatalogSource, () => Promise<HydratedCatalog>> = {
       'codex-config': async () => {
-        const scope = codexProviderScopeForSession(snap.codex, meta.codexProviderId);
+        const codexSnap = snap!.codex;
+        const scope = codexProviderScopeForSession(codexSnap, meta.codexProviderId);
         const plan = resolveCodexProviderLaunchPlan({
-          codexCfg: snap.codex,
+          codexCfg: codexSnap,
           sessionProviderId: scope.providerId === scope.activeProvider ? undefined : meta.codexProviderId,
         });
         let models = plan.catalogModels;
         let providerDefaultEffort = plan.profileEffort
-          ?? (scope.providerId === scope.activeProvider ? snap.codex.reasoningEffort : undefined);
+          ?? (scope.providerId === scope.activeProvider ? codexSnap.reasoningEffort : undefined);
         if (!plan.hasCatalogModels) {
           const discovered = await discoverCodexProviderCatalog(scope.providerId, {
-            home: snap.codex.home,
-            version: snap.codex.version,
+            home: codexSnap.home,
+            version: codexSnap.version,
           }).catch(() => undefined);
           if (discovered?.models.length) models = [...discovered.models];
           if (discovered?.defaultEffort) providerDefaultEffort = discovered.defaultEffort;
@@ -377,6 +408,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         return { efforts, defaultEffort, ...(models.length ? { catalog: models } : {}) };
       },
       'kimi-catalog': async () => {
+        const kimiSnap = snap!.kimi;
         const hasSnapshot = typeof deps.sessions.kimiCatalogSnapshot === 'function';
         const snapshot = hasSnapshot
           ? await deps.sessions.kimiCatalogSnapshot(false, false).catch(() => undefined)
@@ -388,7 +420,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         const kimiRevision = snapshot?.revision ?? safeKimiCatalogRevision(deps);
         const kimiRevisionStale = fallbackRevisionAtStart !== undefined && fallbackRevisionAtStart !== kimiRevision;
         const entry = entries.find((m) => m.model === meta.modelId);
-        const cfg = snap.kimi.providers
+        const cfg = kimiSnap.providers
           .flatMap((p) => p.models)
           .find((m) => m.model === meta.modelId || m.alias === meta.modelId);
         const efforts = entry?.efforts ?? cfg?.efforts;
@@ -396,12 +428,12 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         let catalog: ReadonlyArray<{ slug: string; displayName?: string; provider?: string }> | undefined;
         // 双目录合并：runtime 优先，config providers 按 alias + 上游 model 双键补充；
         // 纯数据返回，在代次/切引擎守卫通过后统一落桶，绝不在 hydrator 内提前写共享状态。
-        const mergedProviders = mergeKimiProviderMap(entries, snap.kimi.providers);
+        const mergedProviders = mergeKimiProviderMap(entries, kimiSnap.providers);
         const providerRecord: Record<string, string> = {};
         for (const [key, pid] of mergedProviders.entries()) providerRecord[key] = pid;
         const kimiProviderBaseUrls: Record<string, string> = {};
         const kimiModelBaseUrls: Record<string, string> = {};
-        for (const p of snap.kimi.providers) {
+        for (const p of kimiSnap.providers) {
           const providerOrigin = sanitizePublicEndpointUrl(p.baseUrl);
           if (p.id && providerOrigin && !(p.id in kimiProviderBaseUrls)) {
             kimiProviderBaseUrls[p.id] = providerOrigin;
@@ -416,7 +448,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         let cfgFallbackAliases: string[] | undefined;
         let fillOnlyProviders = false;
         if (entries.length) {
-          const cfgs = snap.kimi.providers.flatMap((p) => p.models);
+          const cfgs = kimiSnap.providers.flatMap((p) => p.models);
           catalog = entries
             .map((m) => ({ slug: m.model, displayName: m.displayName, ...(m.provider ? { provider: m.provider } : {}) }))
             .filter((e) => {
@@ -424,12 +456,12 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
               const matched = cfgs.find((c) => c.alias === e.slug);
               return matched?.model !== e.displayName;
             });
-        } else if (snap.kimi.providers?.length) {
+        } else if (kimiSnap.providers?.length) {
           // 运行时目录暂缺/瞬时为空：仅补空缺兜底，严禁把无 displayName 的配置别名送进
           // setModelLabels（会清空既有展示名）、覆盖已水合 modelFallback 或冲掉运行时独有 provider。
           const seen = new Set<string>();
           cfgFallbackAliases = [];
-          for (const p of snap.kimi.providers) {
+          for (const p of kimiSnap.providers) {
             for (const m of p.models) {
               if (!m.alias || seen.has(m.alias)) continue;
               seen.add(m.alias);
@@ -456,7 +488,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       'claude-aliases': async () => ({ efforts: CLAUDE_EFFORTS }),
       'omp-catalog': async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
       'pi-probe': async () => {
-        const settled = snap.pi?.installed
+        const settled = snap?.pi?.installed
           ? await engineCatalogFacade.settleSegment(
               warmPiCatalog({ explicitPath: deps.settings.get().piCliPath, force: false }).then(piCatalogSnapshotFromProbe),
               engineCatalogFacade.PI_CATALOG_BUDGET_MS,
@@ -499,7 +531,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       'dsh-catalog': () => hydrateFromRuntimeCatalog(deps.dshCatalog ? () => deps.dshCatalog!.get(false) : undefined),
     };
     // 必须先登记本次 Codex 配置快照，再捕获代次：否则后续尾部复核会把本次刚推进的代次误判为陈旧并丢弃刚发现的目录。
-    if (source === 'codex-config') {
+    if (source === 'codex-config' && snap) {
       deps.service.setCodexConfigSnapshot?.(snap.codex);
       deps.service.markModelBaseUrlsHydrated?.(meta.engine, configRevAfterSnap);
     }
@@ -511,30 +543,32 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       providerBucketScope !== undefined && typeof deps.service.codexCatalogEpoch === 'function'
         ? deps.service.codexCatalogEpoch(providerBucketScope)
         : undefined;
+    const tHydrator = Date.now();
     const { efforts, defaultEffort, catalog, kimiCommit, kimiRevision, kimiRevisionStale } = await hydrators[source]();
+    hydratorMs = Date.now() - tHydrator;
     // 在途水合期间若有更新的水合发起、配置作废、账号池或 Codex 配置已失效，或会话已切引擎/切槽/切 Provider，严禁倒灌旧快照
     if (currentHydrateGeneration(deps.service, hydrateKey) !== hydrateGen) {
-      return;
+      return { snapMs, hydratorMs };
     }
     if (safeEngineConfigsGeneration() !== configGenAtStart) {
-      return;
+      return { snapMs, hydratorMs };
     }
     if (kimiRevisionStale || (kimiRevision !== undefined && safeKimiCatalogRevision(deps) !== kimiRevision)) {
-      return;
+      return { snapMs, hydratorMs };
     }
     if (
       agyEpochAtStart !== undefined &&
       typeof deps.service.antigravityCatalogEpoch === 'function' &&
       deps.service.antigravityCatalogEpoch(agySlotScope) !== agyEpochAtStart
     ) {
-      return;
+      return { snapMs, hydratorMs };
     }
     if (
       codexEpochAtStart !== undefined &&
       typeof deps.service.codexCatalogEpoch === 'function' &&
       deps.service.codexCatalogEpoch(providerBucketScope) !== codexEpochAtStart
     ) {
-      return;
+      return { snapMs, hydratorMs };
     }
     const latestMeta = deps.sessions.metaOf?.(meta.id);
     if (
@@ -543,7 +577,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         (agySlotScope !== undefined && latestMeta.antigravityAccountSlot !== meta.antigravityAccountSlot) ||
         (providerBucketScope !== undefined && latestMeta.codexProviderId !== meta.codexProviderId))
     ) {
-      return;
+      return { snapMs, hydratorMs };
     }
     if (kimiCommit) {
       if (kimiCommit.cfgFallbackAliases?.length && !deps.service.hasCatalogFallback?.('kimi')) {
@@ -636,6 +670,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
   } catch {
     /* 目录探测失败静默（codex/claude/omp 仍有 buildRuntimeView 静态兜底） */
   }
+  return { snapMs, hydratorMs };
 }
 
 async function remoteSessionCreate(
@@ -644,9 +679,10 @@ async function remoteSessionCreate(
 ): Promise<{ sessionId: string; session: SessionSummary }> {
   const { deps } = host;
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
-  const engines = await host.engineList(false);
-  const info = engines.find((e) => e.id === engineId);
-  if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
+  const available = host.engineAvailable
+    ? await host.engineAvailable(engineId, false)
+    : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);
+  if (!available) throw new RemoteError(-32602, 'engine_unavailable');
   const title = typeof params.title === 'string' && params.title.trim() ? params.title.trim().slice(0, 80) : undefined;
   let cwd = '';
   if (typeof params.cwd === 'string' && params.cwd.trim()) {

@@ -95,6 +95,8 @@ import {
   type SteerCancelResult,
 } from './EngineAdapter';
 import { ChangeTracker } from './changeTracker';
+import { disposePluginStandbyPools, invalidatePluginStandbySlot } from './plugins';
+import type { WarmUpOutcome } from './session/sessionRuntimeLifecycle';
 import { type MarkReadOptions } from './session/markReadPatch';
 import type { OutboxEnqueueInput, OutboxMoveDirection, OutboxStore } from '../outbox';
 import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
@@ -643,6 +645,7 @@ export class SessionManager implements SessionPort {
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly userDataDir: string;
   private readonly offAgySlotInvalidated: () => void;
+  private readonly offAgySlotCredentialsChanged: () => void;
   private readonly agyRecovery: SessionAccountRecovery = createSessionAccountRecovery({
     rootDir: () => join(this.userDataDir, 'antigravity'),
     cliPath: () => this.settings.get().antigravityCliPath,
@@ -753,6 +756,8 @@ export class SessionManager implements SessionPort {
       resolveSubagentDefsForMeta,
       isShuttingDown: () => this.shuttingDown,
       setShuttingDown: (value) => { this.shuttingDown = value; },
+      isDesktopActiveSession: (sessionId) => sessionId === this.desktopActiveSessionId,
+      disposeStandbyPools: () => disposePluginStandbyPools(),
       getTarget: () => this.target,
       getBatchQueue: () => this.batchQueue,
       setBatchQueue: (q) => { this.batchQueue = q; },
@@ -865,6 +870,7 @@ export class SessionManager implements SessionPort {
       clearBackgroundTimers: () => this.clearBackgroundTimers(),
       disposeAccountPool: () => {
         this.offAgySlotInvalidated();
+        this.offAgySlotCredentialsChanged();
         return disposeEngineAccountPool();
       },
       cancel: (sessionId) => this.cancel(sessionId),
@@ -919,7 +925,12 @@ export class SessionManager implements SessionPort {
 
     this.loadPersistedMetas();
     this.offAgySlotInvalidated = this.agyRecovery.onSlotInvalidated((slot, reason) => {
+      void invalidatePluginStandbySlot(slot);
       void this.runtimeLifecycle.reconcileInvalidatedAntigravitySlot(slot, reason);
+    });
+    this.offAgySlotCredentialsChanged = this.agyRecovery.onSlotCredentialsChanged((slot) => {
+      void invalidatePluginStandbySlot(slot);
+      this.runtimeLifecycle.suspendIdleAdaptersForAntigravitySlot(slot);
     });
     void this.runtimeLifecycle.reconcileUnavailableAntigravitySlots();
     this.loadUsageRowCache();
@@ -1658,6 +1669,19 @@ export class SessionManager implements SessionPort {
       () => this.runtimeLifecycle.warmUp(sessionId),
       { sessionId },
     );
+  }
+
+  /** 带诊断结论的预热（区分 already-resident / started / skipped / failed）。 */
+  async warmUpDetailed(sessionId: string): Promise<WarmUpOutcome> {
+    return this.persistenceCoordinator.contextSeedStore.withReady(
+      () => this.runtimeLifecycle.warmUpDetailed(sessionId),
+      { sessionId },
+    );
+  }
+
+  /** 会话当前是否已绑定存活的引擎适配器实例（零 I/O）。 */
+  hasLiveAdapter(sessionId: string): boolean {
+    return Boolean(this.sessions.get(sessionId)?.adapter);
   }
 
   /** 会话是否仍存在（含重启后懒恢复的「已持久化待唤醒」状态）。 */

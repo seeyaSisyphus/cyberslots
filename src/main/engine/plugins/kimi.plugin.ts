@@ -89,6 +89,7 @@ export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
   capability: ENGINE_CAPABILITIES.kimi,
   certification: ENGINE_CERTIFIED_VERSIONS.kimi,
   protocolProfile: DEFAULT_KIMI_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 1 },
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

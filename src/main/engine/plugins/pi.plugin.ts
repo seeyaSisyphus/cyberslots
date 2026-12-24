@@ -47,6 +47,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
   protocolProfile: DEFAULT_PI_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 2 },
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'cli-probe',

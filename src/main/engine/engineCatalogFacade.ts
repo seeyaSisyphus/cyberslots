@@ -272,13 +272,43 @@ export interface EngineCatalogDeps {
   onOcProviderNames?: (names: Record<string, string>) => void;
 }
 
-let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
+let enginesCache: { at: number; snap: EngineConfigsSnapshot; generation: number; revision: number } | null = null;
 let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
 let enginesLoadingForce = false;
 let enginesLoadingGen = -1;
 let enginesSnapGen = 0;
 let enginesLoadGeneration = 0;
+let fullSnapLoadGen = 0;
 let enginesSnapRevision = 0;
+
+export interface SingleEngineConfigSnapResult {
+  readonly snap: EngineConfigsSnapshot;
+  readonly generation: number;
+  readonly revision: number;
+  /** 本次加载在落地前已被显式强刷/作废推进代次，调用方不得用其覆盖缓存或背书 revision。 */
+  readonly invalidated?: boolean;
+}
+
+interface SingleEngineSnapCacheEntry {
+  readonly at: number;
+  readonly snap: EngineConfigsSnapshot;
+  readonly generation: number;
+  readonly revision: number;
+}
+
+const singleEngineSnapCache = new BoundedLruCache<EngineId, SingleEngineSnapCacheEntry>({
+  maxEntries: 16,
+  maxBytes: 128 * 1024,
+  sizeOf: () => 2048,
+});
+const singleEngineLoadSeq = new Map<EngineId, number>();
+const singleEngineCommitSeq = new Map<EngineId, number>();
+const singleEngineSnapLoading = new Map<
+  EngineId,
+  { promise: Promise<SingleEngineConfigSnapResult>; gen: number; force: boolean; invalidateFull: boolean }
+>();
+const UNKNOWN_PROBE_LOG_THROTTLE_MS = 30_000;
+let lastUnknownProbeLogAt = 0;
 
 /** 当前引擎配置作废代次（单调递增，供远端目录水合守卫丢弃在途陈旧结果）。 */
 export function engineConfigsGeneration(): number {
@@ -350,6 +380,8 @@ export function invalidateEngineSettingsCatalog(opts?: { coldAntigravityPopulate
   enginesLoading = null;
   enginesLoadingForce = false;
   enginesLoadingGen = -1;
+  singleEngineSnapCache.clear();
+  singleEngineSnapLoading.clear();
   engineCatalogLoadingForce = false;
   engineCatalogLoadingKimiRevision = undefined;
 }
@@ -362,6 +394,8 @@ export function invalidateKimiCatalogCaches(): void {
   enginesLoading = null;
   enginesLoadingForce = false;
   enginesLoadingGen = -1;
+  singleEngineSnapCache.delete('kimi');
+  singleEngineSnapLoading.delete('kimi');
 }
 
 export function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
@@ -373,15 +407,63 @@ function watchPendingSegments(pending: readonly Promise<SegmentCatalog | null>[]
   for (const promise of pending) void promise.then(onSettled, onSettled);
 }
 
-function hasUnknownProbe(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): boolean {
+function unknownEnginesInSnap(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): EngineId[] {
   const keys = engines ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const out: EngineId[] = [];
   for (const id of keys) {
     const entry = snap?.[id] as { probeState?: string; authProbeState?: string; catalogProbeState?: string } | undefined;
     if (entry?.probeState === 'unknown' || entry?.authProbeState === 'unknown' || entry?.catalogProbeState === 'unknown') {
-      return true;
+      out.push(id);
     }
   }
-  return false;
+  return out;
+}
+
+function hasUnknownProbe(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): boolean {
+  return unknownEnginesInSnap(snap, engines).length > 0;
+}
+
+function noteUnknownEngineProbes(unknown: readonly EngineId[], scope: 'full' | EngineId): void {
+  if (unknown.length === 0) return;
+  const now = Date.now();
+  if (now - lastUnknownProbeLogAt < UNKNOWN_PROBE_LOG_THROTTLE_MS) return;
+  lastUnknownProbeLogAt = now;
+  log.debug('config', 'engine config probe unknown — skipped cache', {
+    scope,
+    unknownEngines: [...unknown],
+  });
+}
+
+function seedSingleEngineSnapCacheFromFull(
+  snap: EngineConfigsSnapshot,
+  generation: number,
+  revision: number,
+  at: number,
+  commitSnapshot: ReadonlyMap<EngineId, number>,
+): { merged: EngineConfigsSnapshot; hasPendingNewer: boolean } {
+  let merged: EngineConfigsSnapshot = snap;
+  let hasPendingNewer = false;
+  for (const id of Object.keys(ENGINE_LABELS) as EngineId[]) {
+    const committedNewer = (singleEngineCommitSeq.get(id) ?? 0) !== (commitSnapshot.get(id) ?? 0);
+    const loadingNow = singleEngineSnapLoading.has(id);
+    if (committedNewer || loadingNow) {
+      if (committedNewer) {
+        const newer = singleEngineSnapCache.get(id);
+        if (newer && newer.generation === generation) {
+          if (merged === snap) merged = { ...snap };
+          (merged as unknown as Record<string, unknown>)[id] = newer.snap[id];
+        } else {
+          hasPendingNewer = true;
+        }
+      }
+      if (loadingNow) hasPendingNewer = true;
+      continue;
+    }
+    if (!hasUnknownProbe(snap, [id])) {
+      singleEngineSnapCache.set(id, { at, snap, generation, revision });
+    }
+  }
+  return { merged, hasPendingNewer };
 }
 
 function startEngineSnapLoad(settings: SettingsStore, force = false): Promise<EngineConfigsSnapshot> {
@@ -390,10 +472,18 @@ function startEngineSnapLoad(settings: SettingsStore, force = false): Promise<En
   if (force) {
     enginesSnapGen += 1;
     enginesLoadGeneration += 1;
+    fullSnapLoadGen += 1;
     enginesSnapRevision += 1;
     enginesCache = null;
+    singleEngineSnapCache.clear();
+    singleEngineSnapLoading.clear();
+    singleEngineLoadSeq.clear();
+    singleEngineCommitSeq.clear();
   }
   const gen = enginesLoadGeneration;
+  const fullGenAtStart = fullSnapLoadGen;
+  const snapGenAtStart = enginesSnapGen;
+  const commitSnapshot = new Map(singleEngineCommitSeq);
   const s = settings.get();
   const p = readEngineConfigs({
     claudeCliPath: s.claudeCliPath,
@@ -403,10 +493,20 @@ function startEngineSnapLoad(settings: SettingsStore, force = false): Promise<En
     antigravityCliPath: s.antigravityCliPath,
     ...(force ? { force: true } : {}),
   }).then((snap) => {
-    if (gen === enginesLoadGeneration) {
-      // 含 unknown 探针结果的快照绝不写进 60s SWR 缓存，确保下次读取立即自愈。
-      if (!hasUnknownProbe(snap)) enginesCache = { at: Date.now(), snap };
+    if (gen === enginesLoadGeneration && fullGenAtStart === fullSnapLoadGen) {
+      const now = Date.now();
       enginesSnapRevision += 1;
+      const rev = enginesSnapRevision;
+      const unknown = unknownEnginesInSnap(snap);
+      // 单引擎维度缓存：任一引擎 unknown 不再连坐其余 7 引擎，也不得覆盖加载期间（含先启动后落地）的单引擎新结果；
+      // 合并已落盘的更新单引擎切片后仍回填 enginesCache，仅当更新切片仍在途未落盘时跳过写 enginesCache（契约 863 / 872）。
+      const { merged, hasPendingNewer } = seedSingleEngineSnapCacheFromFull(snap, snapGenAtStart, rev, now, commitSnapshot);
+      if (unknown.length === 0 && !hasPendingNewer) {
+        enginesCache = { at: now, snap: merged, generation: snapGenAtStart, revision: rev };
+      } else if (unknown.length > 0) {
+        noteUnknownEngineProbes(unknown, 'full');
+      }
+      return merged;
     }
     return snap;
   });
@@ -434,8 +534,120 @@ export async function loadEngineConfigsSnap(
   return enginesCache.snap;
 }
 
+/**
+ * 单引擎配置快照读取（返回同源 `{ snap, generation, revision }`，满足契约 872 禁止落盘后补读全局 revision）。
+ * 优先复用新鲜的全量或单引擎缓存；仅目标引擎本身 `unknown` 时跳过写缓存，不受其他引擎探针状态连坐。
+ */
+export async function loadSingleEngineConfigSnap(
+  engine: EngineId,
+  force: boolean,
+  settings: SettingsStore,
+  invalidateFull = true,
+): Promise<SingleEngineConfigSnapResult> {
+  const now = Date.now();
+  if (!force) {
+    const hit = singleEngineSnapCache.get(engine);
+    const fullFresh =
+      enginesCache && enginesCache.generation === enginesSnapGen && now - enginesCache.at < ENGINES_SNAP_FRESH_MS
+        ? enginesCache
+        : undefined;
+    if (hit && hit.generation === enginesSnapGen && (!fullFresh || hit.revision > fullFresh.revision)) {
+      if (now - hit.at < ENGINES_SNAP_FRESH_MS) {
+        return { snap: hit.snap, generation: hit.generation, revision: hit.revision };
+      }
+      // SWR：先返已有单引擎快照，后台静默刷新该引擎（不清空全量 enginesCache，避免 listAvailable 退回同步阻塞探测）。
+      void loadSingleEngineConfigSnap(engine, true, settings, false).catch(() => undefined);
+      return { snap: hit.snap, generation: hit.generation, revision: hit.revision };
+    }
+    if (fullFresh) {
+      return { snap: fullFresh.snap, generation: fullFresh.generation, revision: fullFresh.revision };
+    }
+    const inflight = singleEngineSnapLoading.get(engine);
+    if (inflight && inflight.gen === enginesLoadGeneration) return inflight.promise;
+  } else {
+    const inflight = singleEngineSnapLoading.get(engine);
+    if (
+      inflight &&
+      inflight.gen === enginesLoadGeneration &&
+      inflight.force &&
+      (!invalidateFull || inflight.invalidateFull)
+    ) {
+      return inflight.promise;
+    }
+    singleEngineSnapCache.delete(engine);
+    if (invalidateFull) {
+      // 显式单引擎强刷只推进 fullSnapLoadGen 与本引擎 singleEngineLoadSeq，作废在途全量与本引擎旧读取，
+      // 并同步作废聚合目录缓存与在途合流，不再连坐无关引擎的在途单引擎读取（契约 872）。
+      fullSnapLoadGen += 1;
+      enginesCache = null;
+      enginesLoading = null;
+      enginesLoadingForce = false;
+      enginesLoadingGen = -1;
+      singleEngineSnapLoading.delete(engine);
+      engineCatalogCache = null;
+      engineCatalogSegmentCache.clear();
+      agySegmentKeys.clear();
+      segmentLoadingMap.clear();
+      engineCatalogGeneration += 1;
+      segmentCacheGeneration += 1;
+      engineCatalogLoading = null;
+      engineCatalogLoadingForce = false;
+    }
+  }
+
+  const gen = enginesLoadGeneration;
+  const snapGenAtStart = enginesSnapGen;
+  const engineSeq = (singleEngineLoadSeq.get(engine) ?? 0) + 1;
+  singleEngineLoadSeq.set(engine, engineSeq);
+  const s = settings.get();
+  const load = readEngineConfigs({
+    claudeCliPath: s.claudeCliPath,
+    dshCliPath: s.dshCliPath,
+    dshSourceDir: s.dshSourceDir,
+    piCliPath: s.piCliPath,
+    antigravityCliPath: s.antigravityCliPath,
+    ...(force ? { force: true } : {}),
+    engines: [engine],
+  }).then((snap): SingleEngineConfigSnapResult => {
+    const finishedAt = Date.now();
+    const isCurrent = gen === enginesLoadGeneration && singleEngineLoadSeq.get(engine) === engineSeq;
+    const rev = isCurrent ? ++enginesSnapRevision : enginesSnapRevision;
+    if (isCurrent) {
+      if (!hasUnknownProbe(snap, [engine])) {
+        singleEngineSnapCache.set(engine, { at: finishedAt, snap, generation: snapGenAtStart, revision: rev });
+        singleEngineCommitSeq.set(engine, (singleEngineCommitSeq.get(engine) ?? 0) + 1);
+      } else {
+        noteUnknownEngineProbes([engine], engine);
+      }
+    }
+    return isCurrent
+      ? { snap, generation: snapGenAtStart, revision: rev }
+      : { snap, generation: snapGenAtStart, revision: rev, invalidated: true };
+  });
+
+  let tracked!: Promise<SingleEngineConfigSnapResult>;
+  tracked = load.finally(() => {
+    if (singleEngineSnapLoading.get(engine)?.promise === tracked) {
+      singleEngineSnapLoading.delete(engine);
+    }
+  });
+  singleEngineSnapLoading.set(engine, { promise: tracked, gen, force, invalidateFull });
+  return tracked;
+}
+
 export function refreshOmpCatalog(): ReturnType<typeof fetchOmpCatalogCached> {
   return fetchOmpCatalogCached(true);
+}
+
+/** 单引擎可用性查询（只探目标引擎，避免 `session.create` / `forkToEngine` 触发全 8 引擎探测）。 */
+export async function isEngineAvailable(
+  engine: EngineId,
+  force: boolean,
+  settings: SettingsStore,
+): Promise<boolean> {
+  let res = await loadSingleEngineConfigSnap(engine, force, settings);
+  if (res.invalidated) res = await loadSingleEngineConfigSnap(engine, false, settings);
+  return mergeEngineAvailabilityFromSnapshot(null, res.snap)[engine];
 }
 
 /** 引擎可用性列表（顺序跟随 settings.engineOrder；对 probeState==='unknown' 保守不折成不可用）。 */
@@ -599,6 +811,8 @@ async function buildCatalog(
     : loadEngineConfigsSnap(force, deps.settings);
   const configGenerationAtStart = engineConfigsGeneration();
   const snapshotGenerationAtStart = enginesLoadGeneration;
+  const fullGenAtStart = fullSnapLoadGen;
+  const singleCommitAtStart = new Map(singleEngineCommitSeq);
   const snap = await snapLoading;
   const ocRaw =
     wants('opencode') && deps.opencodeHost && snap.opencode?.installed !== false
@@ -736,7 +950,14 @@ async function buildCatalog(
     kimiCatalogResult?.revision !== undefined &&
     kimiCatalogResult.revision === currentKimiRevision,
   );
+  const staleSingle = targetEngines.some(
+    (engine) =>
+      (singleEngineCommitSeq.get(engine) ?? 0) !== (singleCommitAtStart.get(engine) ?? 0) ||
+      singleEngineSnapLoading.has(engine),
+  );
   const staleConfig = engineConfigsGeneration() !== configGenerationAtStart
+    || fullSnapLoadGen !== fullGenAtStart
+    || staleSingle
     || (enginesLoadGeneration !== snapshotGenerationAtStart && !hasCurrentKimiSnapshot);
   const degraded = staleKimi || staleConfig || [
     ocRaw && (!ocCatalog || ocCatalog.error),

@@ -52,10 +52,16 @@ export interface AcpProcessSpawnOptions {
 export interface AcpProcess {
   readonly pid: number | undefined;
   readonly stderrTail: readonly string[];
+  /** 进程是否已退出或已释放（供温备池摘除与健康校验用）。 */
+  readonly exited?: boolean;
   /** 写给引擎的 NDJSON 字节流（已挂 `tap.onWrite`）。 */
   readonly writable: WritableStream<Uint8Array>;
   /** 引擎回写的 NDJSON 字节流（已挂 `tap.onRead`）。 */
   readonly readable: ReadableStream<Uint8Array>;
+  /** 运行期重绑退出回调（1:1 温备池移交/回收用）。 */
+  setOnExit?(onExit: ((info: AcpProcessExitInfo) => void) | undefined): void;
+  /** 清空 stderr 环形尾（按代际/复用清零，守契约 173）。 */
+  clearStderrTail?(): void;
   dispose(): Promise<void>;
 }
 
@@ -86,6 +92,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   const maxStderrLines = options.stderrTailLines ?? DEFAULT_STDERR_TAIL_LINES;
   let disposed = false;
   let exited = false;
+  let currentOnExit = options.onExit;
 
   const output = new WritableStream<Uint8Array>({
     write(chunk) {
@@ -113,7 +120,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
     if (exited) return;
     exited = true;
     if (child.pid) unregisterDarwinManagedChild(child.pid);
-    options.onExit?.(info);
+    currentOnExit?.(info);
   };
 
   child.stderr.setEncoding('utf8');
@@ -135,8 +142,17 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   return {
     pid: child.pid,
     stderrTail,
+    get exited() {
+      return exited || disposed;
+    },
     writable: output,
     readable: input,
+    setOnExit(onExit) {
+      currentOnExit = onExit;
+    },
+    clearStderrTail() {
+      stderrTail.length = 0;
+    },
     async dispose() {
       if (disposed) return;
       disposed = true;

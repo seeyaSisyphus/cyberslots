@@ -45,6 +45,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   capability: ENGINE_CAPABILITIES.omp,
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
   protocolProfile: DEFAULT_OMP_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 30 * 60_000, restartCost: 3 },
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'shared-runtime',
@@ -130,6 +131,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
         cwd: meta.cwd,
         sessionId: meta.id,
         modelId: meta.modelId,
+        preferredModelId: settings.engineDefaults?.[meta.engine]?.modelId || undefined,
         permissionMode: meta.permissionMode,
         resumeSessionId: resolveOmpResumeTarget(meta.cwd, effectiveResumeSessionId),
         systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),

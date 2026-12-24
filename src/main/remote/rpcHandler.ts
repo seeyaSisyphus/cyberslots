@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { app } from 'electron';
 import { type AppSettings, type SessionMeta, type SubagentApplyStatus } from '@shared/types';
 import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type PublicSettings, type RemoteCronTask, type RemoteEngineSettingsCatalog } from '@shared/remote';
-import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines } from '../engine/engineCatalogFacade';
+import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, isEngineAvailable, listAvailableEngines } from '../engine/engineCatalogFacade';
 import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
@@ -145,6 +145,11 @@ export class RpcHandler {
   /** engine.listAvailable 数据源（remoteService 转发用，委托 engineCatalogFacade）。 */
   async engineList(force: boolean): Promise<EngineInfo[]> {
     return listAvailableEngines(force, this.deps.settings);
+  }
+
+  /** 单引擎可用性查询（避免远端 session.create / forkToEngine 触发全 8 引擎探测）。 */
+  async engineAvailable(engine: import('@shared/types').EngineId, force: boolean): Promise<boolean> {
+    return isEngineAvailable(engine, force, this.deps.settings);
   }
 
   /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录（委托 engineCatalogFacade）。 */
@@ -314,6 +319,7 @@ export class RpcHandler {
       sessionReadHost: () => this.sessionReadHost(),
       sessionControlHost: () => this.sessionControlHost(),
       engineList: (f) => this.engineList(f),
+      engineAvailable: (e, f) => this.engineAvailable(e, f),
       pushRuntime: (id) => this.pushRuntime(id),
       sessionSetArchived: (p) => this.sessionSetArchived(p),
       sessionDelete: (p) => this.sessionDelete(p),
@@ -360,7 +366,7 @@ export class RpcHandler {
       deps: this.deps,
       digestCache: this.digestCache,
       compactingSessions: this.compactingSessions,
-      hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m),
+      hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m).then(() => undefined),
     };
   }
 
@@ -373,6 +379,7 @@ export class RpcHandler {
       },
       compactingSessions: this.compactingSessions,
       engineList: (f) => this.engineList(f),
+      engineAvailable: (e, f) => this.engineAvailable(e, f),
       hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m),
       pushRuntime: (id) => this.pushRuntime(id),
     };

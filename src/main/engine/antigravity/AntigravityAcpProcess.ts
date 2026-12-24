@@ -46,10 +46,32 @@ export interface AntigravityAcpProcess {
   readonly channel?: AcpChannel;
   readonly pid: number | undefined;
   readonly stderrTail: readonly string[];
+  /** 进程是否已退出或已销毁（测试假进程可省略）。 */
+  readonly exited?: boolean;
+  /** 1:1 温备移交/回收时原子重绑 client 处理器与退出回调。 */
+  rebindHandlers?(
+    handlers: AntigravityAcpClientHandlers,
+    onExit?: AntigravityAcpProcessOptions['onExit'],
+  ): void;
+  /** 清空进程 stderr 环形尾（防止跨会话/代际污染失败归因，守契约 173）。 */
+  clearStderrTail?(): void;
   dispose(): Promise<void>;
 }
 
 export function createAntigravityAcpProcess(options: AntigravityAcpProcessOptions): AntigravityAcpProcess {
+  let activeHandlers: AntigravityAcpClientHandlers = options.handlers;
+  const delegatedHandlers: AntigravityAcpClientHandlers = {
+    sessionUpdate: (params) => activeHandlers.sessionUpdate(params),
+    requestPermission: (params) => activeHandlers.requestPermission(params),
+    ...(options.handlers.createElicitation
+      ? {
+          createElicitation: (params) =>
+            activeHandlers.createElicitation
+              ? activeHandlers.createElicitation(params)
+              : Promise.resolve({ action: 'cancel' as const }),
+        }
+      : {}),
+  };
   const process = spawnAcpProcess({
     command: options.command,
     args: options.args,
@@ -63,7 +85,7 @@ export function createAntigravityAcpProcess(options: AntigravityAcpProcessOption
   const channel = createSdkAcpChannel({
     writable: process.writable,
     readable: process.readable,
-    handlers: options.handlers,
+    handlers: delegatedHandlers,
     close: () => process.dispose(),
   });
   return {
@@ -71,6 +93,16 @@ export function createAntigravityAcpProcess(options: AntigravityAcpProcessOption
     channel,
     pid: process.pid,
     stderrTail: process.stderrTail,
+    get exited() {
+      return process.exited === true;
+    },
+    rebindHandlers(handlers, onExit) {
+      activeHandlers = handlers;
+      process.setOnExit?.(onExit);
+    },
+    clearStderrTail() {
+      process.clearStderrTail?.();
+    },
     dispose: () => channel.close(),
   };
 }

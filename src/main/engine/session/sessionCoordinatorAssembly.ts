@@ -145,6 +145,8 @@ export interface SessionCoordinatorAssemblyDeps {
   // Manager accessors & delegates
   isShuttingDown: () => boolean;
   setShuttingDown: (value: boolean) => void;
+  isDesktopActiveSession?: (sessionId: string) => boolean;
+  disposeStandbyPools?: () => Promise<void>;
   getTarget: () => RenderTarget | undefined;
   getBatchQueue: () => EngineEventEnvelope[];
   setBatchQueue: (q: EngineEventEnvelope[]) => void;
@@ -897,6 +899,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     runtimeWireRecorders: state.runtimeWireRecorders,
     isShuttingDown: deps.isShuttingDown,
     setShuttingDown: deps.setShuttingDown,
+    isDesktopActiveSession: deps.isDesktopActiveSession,
+    disposeStandbyPools: deps.disposeStandbyPools,
     isDispatching: deps.isDispatching,
     hasPendingDispatchAbort: (sessionId) => (state.pendingDispatchAborts.get(sessionId)?.size ?? 0) > 0,
     hasPendingWork: deps.hasPendingWork,

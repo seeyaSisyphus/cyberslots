@@ -43,6 +43,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   capability: ENGINE_CAPABILITIES.dsh,
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
   protocolProfile: DEFAULT_DSH_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 2 },
   supportsAgentPreset: true,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

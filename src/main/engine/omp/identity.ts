@@ -21,6 +21,7 @@ export {
   readOmpSnapshotAsync,
   fetchOmpCatalog,
   fetchOmpCatalogCached,
+  peekOmpCatalogCached,
 } from '../ompShared/resolveOmp';
 export type { OmpSpawnSpec, OmpInstallType } from '../ompShared/resolveOmp';
 

@@ -33,6 +33,7 @@ export type {
   EngineDescriptor,
   EngineEffortProvider,
   EngineHostRefs,
+  EngineRuntimePolicy,
   EngineSharedHostLifecyclePort,
   EngineTrustDriver,
   EngineWarmupPort,
@@ -111,6 +112,22 @@ export function openPluginAccountPool(
 
 export function getPluginWarmupService(engine: EngineId): EngineWarmupPort | undefined {
   return ENGINE_PLUGINS[engine].accountPoolProvider?.getWarmupService?.();
+}
+
+/** 销毁所有引擎插件持有的温备进程池（应用退出由 SessionManager 经插件门面调用，守 D10 依赖边界）。 */
+export async function disposePluginStandbyPools(): Promise<void> {
+  await Promise.allSettled(
+    Object.values(ENGINE_PLUGINS).map((plugin) => plugin.disposeStandbyPool?.()),
+  );
+}
+
+/** 作废指定账号槽在所有引擎插件中的温备进程。 */
+export async function invalidatePluginStandbySlot(
+  slot: import('@shared/antigravity').AntigravityAccountSlotId,
+): Promise<void> {
+  await Promise.allSettled(
+    Object.values(ENGINE_PLUGINS).map((plugin) => plugin.invalidateStandbySlot?.(slot)),
+  );
 }
 
 export function probePluginSkillProposals(

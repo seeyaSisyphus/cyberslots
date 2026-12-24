@@ -34,7 +34,6 @@ import type {
 import { L } from '../../i18n';
 import { announceAntigravityModes, antigravityInitialPermissionMode, antigravityInitialPlanActive, antigravityModeValue, antigravityReadOnlyAttestation, assertAntigravityModeMutable, assertAntigravityReadOnlyPlanAvailable, buildAntigravityLaunchArgs, buildAntigravitySessionParamsFor, observeAntigravityModeOption, reapplyAntigravityReadOnlyModeAfterResume, resolveAntigravitySessionPlanActive, shouldFailMissingAntigravityMode } from './antigravityReadOnly';
 import { log } from '../../log/logger';
-import { withDeadline } from '../../util/async';
 import { sdkChannelFromConnection, type AcpChannel } from '../acp/acpChannel';
 import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
 import { AcpSessionCore } from '../acp/acpSessionCore';
@@ -182,11 +181,19 @@ import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityCliMissingMessage,
   antigravitySpawnEnv,
-  antigravityVersionAtLeast,
-  probeAntigravityVersion,
   resolveAntigravityCli,
   type AntigravitySpawnSpec,
 } from './resolveAntigravity';
+import {
+  acquireAntigravityProcess,
+  buildFreshAntigravityLeaseMeta,
+  captureAntigravityStandbyToken,
+  maybeScheduleAntigravityStandbyReplenish,
+  releaseOrRecycleAntigravityProcess,
+  resolveAndCheckAntigravityVersion,
+  type AntigravityAcpStandbyPool,
+  type AntigravityLeaseMeta,
+} from './antigravityAcpStandbyPool';
 import {
   AntigravityInteractionCoordinator,
   type PendingElicitation,
@@ -254,6 +261,7 @@ export interface AntigravityAdapterOptions {
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
+  standbyPool?: AntigravityAcpStandbyPool;
   protocolProfile?: ResolvedProtocolProfile;
 }
 
@@ -351,6 +359,8 @@ export class AntigravityAdapter
   private needsTranscriptCursorSync = false;
   private pendingModelSystemPromptSync = false;
   private respawning = false;
+  private hadProcessError = false;
+  private standbyLeaseMeta: AntigravityLeaseMeta | undefined;
   private readonly preparedPromptTokens = new Set<string>();
   private lastPreparedEffortToken: string | undefined;
   private preparedEffortApplied: string | undefined;
@@ -866,11 +876,14 @@ export class AntigravityAdapter
   }
 
   async start(): Promise<{ engineSessionId: string }> {
+    const startAt = Date.now();
     if (this.disposed) throw new Error(L('Antigravity 适配器已释放', 'Antigravity adapter has been disposed'));
     if (this.started) return { engineSessionId: this.sessionId };
     this.core.clearGenerationState();
     this.questions.clear();
     this.pendingModelSystemPromptSync = false;
+    this.hadProcessError = false;
+    this.standbyLeaseMeta = undefined;
     this.kernel.setStatus('starting');
     if (this.opts.credentialIsolated === false) {
       const message = L(
@@ -881,14 +894,21 @@ export class AntigravityAdapter
       this.kernel.setStatus('error', 'account-unverified');
       throw new Error(message);
     }
-    const version = (this.opts.probeVersion ?? probeAntigravityVersion)(this.opts.cliPath);
+    const preStartStandbyToken = captureAntigravityStandbyToken(this.opts.standbyPool, this.opts.accountSlot);
+    const versionCheck = await resolveAndCheckAntigravityVersion({
+      cliPath: this.opts.cliPath,
+      minVersion: ANTIGRAVITY_ACP_VERIFIED_VERSION,
+      probeVersion: this.opts.probeVersion,
+    });
+    const { version, versionMs } = versionCheck;
+    if (this.disposed) throw new Error(L('Antigravity 适配器已释放', 'Antigravity adapter has been disposed'));
     this.detectedCliVersion = version;
     reconcileAntigravityNativePdfDocs(this.nativeDocsSet, {
       started: this.started,
       nativeAudioPrompt: this.nativeAudioPrompt,
       cliVersion: version,
     });
-    if (!antigravityVersionAtLeast(version, ANTIGRAVITY_ACP_VERIFIED_VERSION)) {
+    if (!versionCheck.ok) {
       const message = L(
         `Antigravity CLI 版本过低（${version ?? '未知'}），本适配器要求 >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}；请运行 agy update`,
         `Antigravity CLI is too old (${version ?? 'unknown'}); this adapter requires >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}. Run agy update`,
@@ -901,12 +921,43 @@ export class AntigravityAdapter
     const args = this.buildAcpArgs();
     this.activeAcpArgs = args;
     this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
+    const standbyEligible = Boolean(
+      this.opts.standbyPool && !this.readOnly && !(this.opts.extraDirs?.length),
+    );
     let spec: AntigravitySpawnSpec | undefined;
+    let standbyHit: 'ready' | 'inflight' | 'miss' = 'miss';
+    let claimedInitRaw: unknown;
+    let freshToken: { readonly generation: number; readonly slotGeneration: number } | undefined;
+    let credFingerprint: string | undefined;
+    const tSpawn = Date.now();
     try {
       spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
       if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
-      this.process = this.spawnAcpProcess(spec);
+      const acquired = await acquireAntigravityProcess({
+        spec,
+        standbyPool: this.opts.standbyPool,
+        standbyEligible,
+        accountSlot: this.opts.accountSlot,
+        env: this.opts.env,
+        cliVersion: this.detectedCliVersion,
+        preCapturedToken: preStartStandbyToken,
+        handlers: {
+          sessionUpdate: async (params) => this.onSessionUpdate(params),
+          requestPermission: async (params) => this.onPermissionRequest(params),
+          createElicitation: async (params) => this.onElicitation(params),
+        },
+        onExit: (info) => this.onProcessExit(info),
+        isDisposed: () => this.disposed,
+        spawnFresh: (spawnSpec) => this.spawnAcpProcess(spawnSpec),
+      });
+      this.process = acquired.process;
+      standbyHit = acquired.standbyHit;
+      claimedInitRaw = acquired.claimedInitRaw;
+      this.standbyLeaseMeta = acquired.leaseMeta;
+      freshToken = acquired.freshToken;
+      credFingerprint = acquired.credFingerprint;
     } catch (error) {
+      this.hadProcessError = true;
       const message = L(
         `无法启动 agy ACP：${error instanceof Error ? error.message : String(error)}`,
         `Failed to launch agy ACP: ${error instanceof Error ? error.message : String(error)}`,
@@ -915,35 +966,81 @@ export class AntigravityAdapter
       this.kernel.setStatus('error', 'spawn-failed');
       throw new Error(message);
     }
+    const spawnOrClaimMs = Date.now() - tSpawn;
 
     log.info('engine.antigravity', 'ACP process spawned', {
       command: spec?.label,
       cwd: this.opts.cwd,
       pid: this.process.pid,
       resumed: Boolean(this.opts.resumeSessionId),
+      standbyHit,
     });
 
     try {
       const channel = this.process?.channel ?? sdkChannelFromConnection(this.connection());
-      const initialize = await this.initializeAcpChannel(channel);
-      this.applyInitializeCapabilities(initialize.raw);
+      let initMs = 0;
+      if (standbyHit !== 'miss') {
+        this.applyInitializeCapabilities(claimedInitRaw);
+      } else {
+        const tInit = Date.now();
+        const initialize = await this.initializeAcpChannel(channel);
+        initMs = Date.now() - tInit;
+        this.applyInitializeCapabilities(initialize.raw);
+        this.standbyLeaseMeta = buildFreshAntigravityLeaseMeta({
+          standbyEligible,
+          spec,
+          accountSlot: this.opts.accountSlot,
+          env: this.opts.env,
+          cliVersion: this.detectedCliVersion,
+          credFingerprint,
+          token: freshToken,
+          initializeRaw: initialize.raw,
+        });
+      }
+      const tOpen = Date.now();
       const session = await this.openSession(channel);
+      const openSessionMs = Date.now() - tOpen;
       this.applySessionState(session, this.opts.resumeSessionId);
+      const tConfig = Date.now();
       const requestedModel = antigravityCanonicalModelId(this.opts.modelId ?? '', this.models);
       if (requestedModel && requestedModel !== this.model) await this.setModel(requestedModel);
       const requestedEffort = this.opts.effort ?? antigravityEffortFromModelId(this.opts.modelId ?? '', this.models);
       if (requestedEffort) await this.applyEffort(requestedEffort);
       await this.applyMode(this.readOnly);
+      const configMs = Date.now() - tConfig;
       this.readOnlyModeApplied = this.readOnly;
       this.readOnlyDriftSeen = false;
       this.started = true;
       this.resetFailureLogMark();
       this.emitUsageUpdate();
       this.kernel.setStatus('idle');
+      log.info('engine.antigravity', 'startup timing', {
+        resumed: Boolean(this.opts.resumeSessionId),
+        standbyHit,
+        versionMs,
+        spawnOrClaimMs,
+        initMs,
+        openSessionMs,
+        configMs,
+        totalMs: Date.now() - startAt,
+      });
+      maybeScheduleAntigravityStandbyReplenish({
+        standbyEligible,
+        standbyPool: this.opts.standbyPool,
+        spec,
+        accountSlot: this.opts.accountSlot,
+        env: this.opts.env,
+        cliVersion: this.detectedCliVersion,
+        credFingerprint,
+        leaseMeta: this.standbyLeaseMeta,
+        freshToken,
+      });
       const commandTimer = setTimeout(() => this.markCommandsReady?.(), 5_000);
       commandTimer.unref?.();
       return { engineSessionId: this.sessionId };
     } catch (error) {
+      this.hadProcessError = true;
+      this.standbyLeaseMeta = undefined;
       const report = classifyAntigravityStartFailure({
         error,
         quota: this.quota,
@@ -1469,11 +1566,14 @@ export class AntigravityAdapter
   private async applyEffort(effort: string): Promise<void> {
     const option = this.core.findConfigOption('thought_level');
     const available = configValues(option);
-    const current = typeof option?.currentValue === 'string' ? option.currentValue : undefined;
     let targetEffort = effort;
     if (!option || !available.includes(effort)) {
       if (option && this.opts.clampUnsupportedEffort && available.length > 0) {
-        const clamped = clampAntigravityEffort(effort, available, current);
+        const clamped = clampAntigravityEffort(
+          effort,
+          available,
+          typeof option.currentValue === 'string' ? option.currentValue : undefined,
+        );
         if (!clamped || !available.includes(clamped)) {
           log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
           return;
@@ -1485,7 +1585,6 @@ export class AntigravityAdapter
           model: this.model,
         });
         targetEffort = clamped;
-        if (current === targetEffort) return;
       } else {
         log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
         return;
@@ -1667,6 +1766,7 @@ export class AntigravityAdapter
       this.core.pendingPermissions.size > 0 ||
       this.questions.flowCount > 0 ||
       this.pipeline.question.pendingCount() > 0;
+    const wasTurnActive = this.turnActive;
     // dispose 全清：先按 dispose 理由交 pipeline/K6 结清（裸 resolved 由 K6 发），
     // 本地 flow/step 只按结算结果同步；随后 driver/turnKernel 收口，最后才重置本地视图。
     this.cancelPendingRequests('dispose');
@@ -1682,20 +1782,18 @@ export class AntigravityAdapter
     if (hadPending) await new Promise<void>((resolve) => setImmediate(resolve));
     const process = this.process;
     this.process = undefined;
-    if (process && this.nativeCloseSessions && this.sessionId && typeof process.connection.closeSession === 'function') {
-      try {
-        await withDeadline(
-          process.connection.closeSession({ sessionId: this.sessionId }),
-          1_000,
-          () => new Error('Antigravity session/close timed out'),
-        );
-      } catch (error) {
-        log.debug('engine.antigravity', 'session close skipped', {
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    await process?.dispose();
+    const leaseMeta = this.standbyLeaseMeta;
+    this.standbyLeaseMeta = undefined;
+    await releaseOrRecycleAntigravityProcess({
+      process,
+      sessionId: this.sessionId,
+      nativeCloseSessions: this.nativeCloseSessions,
+      canRecycleBase: !this.readOnly && !this.hadProcessError && !this.respawning && this.started && !wasTurnActive,
+      standbyPool: this.opts.standbyPool,
+      leaseMeta,
+      accountSlot: this.opts.accountSlot,
+      env: this.opts.env,
+    });
   }
 
   private startTurn(preserveFailureLogMark = false): void {
@@ -2290,6 +2388,7 @@ export class AntigravityAdapter
     this.pendingModelSystemPromptSync = false;
     this.transcriptWatcher.clearConsumedUnseenSteps();
     this.respawning = true;
+    this.standbyLeaseMeta = undefined;
     const previousProcess = this.process;
     this.process = undefined;
     this.workflow.cancelAll('canceled', { broadcast: true });
@@ -2371,6 +2470,8 @@ export class AntigravityAdapter
     error?: Error;
   }): void {
     if (this.disposed || this.respawning) return;
+    this.hadProcessError = true;
+    this.standbyLeaseMeta = undefined;
     this.executorFailure.clearPending();
     this.transcriptWatcher.stop();
     this.workflow.cancelAll('failed', {

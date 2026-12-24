@@ -239,12 +239,22 @@ export interface EngineSharedHostLifecyclePort {
   readonly subagentDegradedReason?: (settings: AppSettings, hosts: EngineHostRefs) => 'external' | 'residual' | undefined;
 }
 
+export interface EngineRuntimePolicy {
+  /** 进程形态：shared-host（复用共享守护进程，轻量会话适配器）vs per-session（每会话独立子进程）。 */
+  readonly processModel: 'shared-host' | 'per-session';
+  /** 空闲挂起 TTL（毫秒）。 */
+  readonly idleTtlMs: number;
+  /** 重启代价权重（1=低，2=中，3=高；超常驻上限时先淘汰低代价引擎）。 */
+  readonly restartCost: 1 | 2 | 3;
+}
+
 export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly id: Id;
   readonly tier: EngineTier;
   readonly capability: (typeof ENGINE_CAPABILITIES)[Id];
   readonly certification: readonly string[] | undefined;
   readonly protocolProfile: ProtocolProfile;
+  readonly runtimePolicy: EngineRuntimePolicy;
   /** Structured capability ports (P4.1 unified facade alongside flat hooks). */
   readonly catalogProvider?: EngineCatalogPort;
   readonly accountPoolProvider?: EngineAccountPoolPort;
@@ -286,6 +296,8 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
     parentEngineId: string,
     agentId: string,
   ) => Promise<WorkflowAgentTranscript>;
+  readonly disposeStandbyPool?: () => Promise<void>;
+  readonly invalidateStandbySlot?: (slot: AntigravityAccountSlotId) => Promise<void>;
   readonly createAdapter: (ctx: EngineAdapterBuildContext) => Promise<FacetedEngineAdapter>;
 }
 

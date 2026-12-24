@@ -81,6 +81,9 @@ export function createAntigravitySessionRecovery(deps: {
       : {}),
     ...(deps.accountPool.slotEmail ? { slotEmail: (slot) => deps.accountPool.slotEmail!(slot) } : {}),
     ...(deps.accountPool.onSlotInvalidated ? { onSlotInvalidated: (listener) => deps.accountPool.onSlotInvalidated!(listener) } : {}),
+    ...(deps.accountPool.onSlotCredentialsChanged
+      ? { onSlotCredentialsChanged: (listener) => deps.accountPool.onSlotCredentialsChanged!(listener) }
+      : {}),
     cancelProbe: async (slot) => {
       await deps.accountPool.cancelUsage(slot);
     },

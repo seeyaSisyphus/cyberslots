@@ -37,6 +37,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   capability: ENGINE_CAPABILITIES.opencode,
   certification: ENGINE_CERTIFIED_VERSIONS.opencode,
   protocolProfile: DEFAULT_OPENCODE_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 1 },
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

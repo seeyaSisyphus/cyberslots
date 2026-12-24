@@ -98,6 +98,7 @@ export interface OmpControlPlaneHost {
   getCwd: () => string;
   getUnattended: () => boolean;
   getReadOnly?: () => boolean;
+  isDisposed?: () => boolean;
   getSessionId?: () => string;
   onReadOnlySettlementFailed?: (reason: string) => void;
   getHostMcpServers: () => readonly HostMcpServerSpec[] | undefined;
@@ -368,10 +369,12 @@ export class OmpControlPlane {
     if (this.questions.getStepIdsForFlow(flowId).length === 0) this.questions.deleteFlow(flowId);
   }
 
-  async setupHostTools(): Promise<void> {
+  /** 异步连接宿主 MCP 桥（与 spawnEngine 解耦，支持并行预连；只读或空清单直接返回 undefined）。 */
+  async connectHostTools(): Promise<OmpHostToolsBridge | undefined> {
+    if (this.host.getReadOnly?.()) return undefined;
     const specs = this.host.getHostMcpServers();
-    if (!specs || specs.length === 0) return;
-    this.hostTools = await OmpHostToolsBridge.connect([...specs], {
+    if (!specs || specs.length === 0) return undefined;
+    return OmpHostToolsBridge.connect([...specs], {
       cwd: this.host.getCwd(),
       audit: (kind, detail, raw) => ompAudit(kind, detail, raw),
       warn: (message, data) => log.warn('engine.omp', message, data ?? {}),
@@ -379,6 +382,34 @@ export class OmpControlPlane {
       ompAudit('rejected-method', 'host-tools-bridge-connect-failed', String(err));
       return undefined;
     });
+  }
+
+  /**
+   * 连接（或采纳预连）并注册宿主工具桥；结算后必检 `isDisposed` / `isStillCurrent`，
+   * 杜绝并发 dispose 或启动换代时遗留孤儿 stdio MCP 子进程。
+   */
+  async setupHostTools(
+    preconnected?: Promise<OmpHostToolsBridge | undefined>,
+    isStillCurrent?: () => boolean,
+  ): Promise<void> {
+    if (this.host.getReadOnly?.()) {
+      if (preconnected) {
+        const stale = await preconnected.catch(() => undefined);
+        await stale?.close().catch(() => undefined);
+      }
+      return;
+    }
+    const bridge = preconnected ? await preconnected : await this.connectHostTools();
+    if (!bridge) return;
+    if (this.host.isDisposed?.() || (isStillCurrent && !isStillCurrent())) {
+      await bridge.close().catch(() => undefined);
+      return;
+    }
+    const prev = this.hostTools;
+    this.hostTools = bridge;
+    if (prev && prev !== bridge) {
+      await prev.close().catch(() => undefined);
+    }
     await this.registerHostTools();
   }
 

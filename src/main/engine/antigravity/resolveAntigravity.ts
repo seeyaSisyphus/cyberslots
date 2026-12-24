@@ -115,9 +115,24 @@ export function antigravityCliMissing(explicitPath?: string): boolean {
   return missing;
 }
 
+const cliPresenceInvalidators = new Set<() => void>();
+
+/** 注册 CLI 路径/安装状态作废钩子（供温备池等在 CLI 变更时立即销毁旧进程，零环依赖）。 */
+export function onAntigravityCliPresenceInvalidated(listener: () => void): () => void {
+  cliPresenceInvalidators.add(listener);
+  return () => cliPresenceInvalidators.delete(listener);
+}
+
 /** 作废定位缓存（设置/路径变更、诊断与单测用）。 */
 export function invalidateAntigravityCliPresence(): void {
   presenceCache = undefined;
+  for (const listener of cliPresenceInvalidators) {
+    try {
+      listener();
+    } catch {
+      /* ignore invalidator failure */
+    }
+  }
 }
 export function antigravitySpawnEnv(
   spec: Pick<AntigravitySpawnSpec, 'command'>,

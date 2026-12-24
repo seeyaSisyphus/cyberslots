@@ -96,6 +96,7 @@ export interface AntigravityRecoveryHost {
   ) => { efforts: string[]; defaultEffort?: string } | undefined;
   slotEmail?: (slot: AntigravityAccountSlotId) => string | undefined;
   onSlotInvalidated?: (listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void) => () => void;
+  onSlotCredentialsChanged?: (listener: (slot: AntigravityAccountSlotId) => void) => () => void;
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
   markRestricted(slot: AntigravityAccountSlotId): void;
   activateSlot?: (slot: AntigravityAccountSlotId) => void;
@@ -520,6 +521,10 @@ export class AntigravityRecovery {
     listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,
   ): () => void {
     return this.host.onSlotInvalidated?.(listener) ?? (() => undefined);
+  }
+
+  onSlotCredentialsChanged(listener: (slot: AntigravityAccountSlotId) => void): () => void {
+    return this.host.onSlotCredentialsChanged?.(listener) ?? (() => undefined);
   }
 
   private failoverFailureNotice(

@@ -285,6 +285,7 @@ export class OmpAdapter
       getCwd: () => this.opts.cwd,
       getUnattended: () => this.opts.unattended === true,
       getReadOnly: () => this.readOnly,
+      isDisposed: () => this.disposed,
       getSessionId: () => this.opts.sessionId ?? 'omp',
       onReadOnlySettlementFailed: () => this.failReadOnlyInteractionSettlement(),
       getHostMcpServers: () => this.opts.hostMcpServers,
@@ -307,6 +308,7 @@ export class OmpAdapter
       compactCards: this.compactCards,
       getInitialModelId: () => this.opts.modelId,
       getResumeSessionIdOpt: () => this.opts.resumeSessionId,
+      getReadOnly: () => this.readOnly,
       isDisposed: () => this.disposed,
       getTransport: () => this.transport,
       requireTransport: () => this.requireTransport(),
@@ -406,7 +408,7 @@ export class OmpAdapter
   }
 
   private ensureResumeModel(): Promise<void> {
-    return this.runtimeSync.ensureResumeModel();
+    return this.runtimeSync.ensureResumeModel(this.opts.preferredModelId).then(() => undefined);
   }
 
   private applyThinkingLevel(effort: string): Promise<void> {
@@ -428,6 +430,7 @@ export class OmpAdapter
   // ---------------------------------------------------------------- lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
+    const startAt = Date.now();
     if (this.readOnly) {
       this.readOnlyArmed = false;
       this.readOnlyDriftSeen = false;
@@ -437,13 +440,17 @@ export class OmpAdapter
     this.kernel.setStatus('starting');
     this.subagentBatch.subagentUsage.begin();
     this.background.resetBackgroundLedger();
-    await this.ensureResumeModel();
+    const resumeModelRes = await this.runtimeSync.ensureResumeModel(this.opts.preferredModelId);
 
     if (this.disposed) {
       log.warn('engine.omp', 'disposed before model validation', { cwd: this.opts.cwd });
       throw new Error('Engine disposed during start');
     }
-    const validatedModelId = await validateModelBeforeSpawn(this.runtimeSync.currentModelId, this.opts.cwd);
+    const validatedModelId = await validateModelBeforeSpawn(this.runtimeSync.currentModelId, this.opts.cwd, {
+      preferredModelId: this.opts.preferredModelId,
+      ...resumeModelRes,
+    });
+    const resolveModelMs = Date.now() - startAt;
     if (this.disposed) {
       log.warn('engine.omp', 'disposed after model validation', { cwd: this.opts.cwd });
       throw new Error('Engine disposed during start');
@@ -459,13 +466,37 @@ export class OmpAdapter
     }
 
     const adapterAtStart = this;
-    this.approvalMode.noteSpawned(await this.spawnEngine());
-    if (adapterAtStart !== this) {
-      log.debug('engine.omp', 'adapter changed during spawn, skipping cleanup of old instance', { cwd: this.opts.cwd });
-      return { engineSessionId: this.engineSessionId };
+    const expectedSpawnGen = this.spawnGen + 1;
+    // 与 spawnEngine + postSpawnHandshake 并行建立宿主 MCP 桥（只读分支跳过）；
+    // 若中途抛错或 dispose，finally 必定回收已连上的 bridge，杜绝孤儿 stdio 子进程。
+    let bridgeAdopted = false;
+    const bridgePromise = this.readOnly ? undefined : this.controlPlane.connectHostTools();
+    let spawnMs = 0;
+    let handshakeMs = 0;
+    let hostToolsMs = 0;
+    try {
+      const tSpawn = Date.now();
+      this.approvalMode.noteSpawned(await this.spawnEngine());
+      spawnMs = Date.now() - tSpawn;
+      if (adapterAtStart !== this) {
+        log.debug('engine.omp', 'adapter changed during spawn, skipping cleanup of old instance', { cwd: this.opts.cwd });
+        return { engineSessionId: this.engineSessionId };
+      }
+      const tHandshake = Date.now();
+      await this.runtimeSync.postSpawnHandshake();
+      handshakeMs = Date.now() - tHandshake;
+      const tHost = Date.now();
+      bridgeAdopted = true;
+      await this.controlPlane.setupHostTools(
+        bridgePromise,
+        () => !this.disposed && this.spawnGen === expectedSpawnGen,
+      );
+      hostToolsMs = Date.now() - tHost;
+    } finally {
+      if (bridgePromise && !bridgeAdopted) {
+        void bridgePromise.then((bridge) => bridge?.close().catch(() => undefined)).catch(() => undefined);
+      }
     }
-    await this.runtimeSync.postSpawnHandshake();
-    await this.controlPlane.setupHostTools();
 
     this.emitModes();
     if (this.runtimeSync.currentModelId) {
@@ -473,6 +504,15 @@ export class OmpAdapter
     }
     void this.runtimeSync.refreshModelCatalog();
     this.kernel.setStatus('idle');
+    log.info('engine.omp', 'startup timing', {
+      sessionId: this.opts.sessionId,
+      resumed: Boolean(this.opts.resumeSessionId),
+      resolveModelMs,
+      spawnMs,
+      handshakeMs,
+      hostToolsMs,
+      totalMs: Date.now() - startAt,
+    });
     return { engineSessionId: this.engineSessionId };
   }
 

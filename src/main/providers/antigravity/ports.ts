@@ -109,6 +109,9 @@ export interface AntigravityRecoveryPoolPort {
   onSlotInvalidated?(
     listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,
   ): () => void;
+  onSlotCredentialsChanged?(
+    listener: (slot: AntigravityAccountSlotId) => void,
+  ): () => void;
   cancelUsage(slot: AntigravityAccountSlotId): void;
   markRestricted(slot: AntigravityAccountSlotId): void;
   activateSlot(slot: AntigravityAccountSlotId): void;

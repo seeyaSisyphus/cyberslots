@@ -531,6 +531,17 @@ export function resetOmpCatalogCacheForTest(): void {
   ompCatalogGen += 1;
 }
 
+/** 只读窥视进程级目录缓存（含 SWR 过期副本；无可用成功目录返回 undefined）。 */
+export function peekOmpCatalogCached(): { readonly data: OmpCatalog; readonly stale: boolean } | undefined {
+  if (!ompCatalogCache || ompCatalogCache.data.error || ompCatalogCache.data.models.length === 0) {
+    return undefined;
+  }
+  return {
+    data: ompCatalogCache.data,
+    stale: Date.now() - ompCatalogCache.at >= OMP_CATALOG_TTL_MS,
+  };
+}
+
 export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
   if (!force && ompCatalogCache && !ompCatalogCache.data.error && ompCatalogCache.data.models.length > 0) {
     const age = Date.now() - ompCatalogCache.at;

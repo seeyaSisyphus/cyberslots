@@ -6,6 +6,7 @@ import {
   mergeAntigravityCatalogModels,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
+import { harnessEnabled } from '../../devHarness';
 import type { AntigravityCatalogSnapshot } from '@shared/ipc';
 import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
@@ -15,6 +16,10 @@ import { ANTIGRAVITY_BG_PENDING_TIMEOUT_MS } from '../antigravity/antigravityCon
 import { antigravityEffortViewForModel, getAntigravityCatalog } from '../antigravity/antigravityCatalog';
 import { antigravityCatalogSnapshotFromProbe, warmAntigravityCatalog } from '../antigravity/antigravityCatalogProbe';
 import { getAntigravityWarmupService } from '../antigravity/antigravityWarmup';
+import {
+  disposeDefaultAntigravityStandbyPool,
+  invalidateDefaultAntigravityStandbySlot,
+} from '../antigravity/antigravityAcpStandbyPool';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
 import { cachedAntigravityVersion, probeAntigravityVersion, resolveAntigravityCli } from '../antigravity/resolveAntigravity';
 import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
@@ -164,6 +169,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
   protocolProfile: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 30 * 60_000, restartCost: 3 },
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
   accountPoolProvider: {
@@ -198,6 +204,8 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
     },
   },
   reconcileToolHistory: (messages, sessionId) => reconcileAntigravityToolHistory(messages, sessionId),
+  disposeStandbyPool: () => disposeDefaultAntigravityStandbyPool(),
+  invalidateStandbySlot: (slot) => invalidateDefaultAntigravityStandbySlot(slot),
   createAdapter: async (ctx) => {
     const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, readOnly } = ctx;
     const [
@@ -206,12 +214,14 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       { createAntigravityRuntimeTap },
       { AntigravityAdapter },
       { createAntigravityAcpProcess },
+      { defaultAntigravityStandbyPool },
     ] = await Promise.all([
       import('../mcpToolHints'),
       import('../../providers/antigravity/accountPool'),
       import('../runtimeWire/antigravityTap'),
       import('../antigravity/AntigravityAdapter'),
       import('../antigravity/AntigravityAcpProcess'),
+      import('../antigravity/antigravityAcpStandbyPool'),
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     const cliPath = settings.antigravityCliPath || undefined;
@@ -238,6 +248,13 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
     const antigravityMcpServers = readOnly ? [] : [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
     if (!readOnly) builtinMcp.prewarm();
+    const useStandbyPool =
+      !readOnly &&
+      !runtimeWire &&
+      extraRoots.length === 0 &&
+      account.credentialIsolated !== false &&
+      !harnessEnabled() &&
+      !process.env.VITEST;
     return new AntigravityAdapter({
       cwd: meta.cwd,
       modelId: meta.modelId,
@@ -261,6 +278,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       credentialIsolated: account.credentialIsolated,
       quota,
       protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
+      ...(useStandbyPool ? { standbyPool: defaultAntigravityStandbyPool() } : {}),
       ...(account.env ? { env: account.env } : {}),
       ...(runtimeWire
         ? {

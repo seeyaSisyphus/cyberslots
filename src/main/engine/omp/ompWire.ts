@@ -214,6 +214,8 @@ export interface OmpAdapterOptions {
   /** 宿主会话 id（仅用于只读审计日志摘要，不入 wire）。 */
   sessionId?: string;
   modelId?: string;
+  /** 引擎级默认模型（模型不可用预校验回退时优先使用，对齐契约 173）。 */
+  preferredModelId?: string;
   permissionMode?: PermissionMode;
   /** 恢复既有引擎会话（**会话文件绝对路径** = 本适配器的 engineSessionId 主锚）。 */
   resumeSessionId?: string;

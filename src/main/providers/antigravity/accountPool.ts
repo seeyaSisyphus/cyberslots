@@ -209,6 +209,7 @@ export class AntigravityAccountPool {
   private readonly usageMeta = new Map<AntigravityAccountSlotId, AntigravityUsageGroupMeta>();
   private readonly channelHealth = new AntigravityChannelHealth();
   private readonly invalidationListeners = new Set<(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void>();
+  private readonly credentialsChangedListeners = new Set<(slot: AntigravityAccountSlotId) => void>();
   private readonly quotaListeners = new Set<(slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void>();
 
   constructor(options: AntigravityAccountPoolOptions) {
@@ -562,6 +563,13 @@ export class AntigravityAccountPool {
     };
   }
 
+  onSlotCredentialsChanged(listener: (slot: AntigravityAccountSlotId) => void): () => void {
+    this.credentialsChangedListeners.add(listener);
+    return () => {
+      this.credentialsChangedListeners.delete(listener);
+    };
+  }
+
   private emitSlotInvalidated(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out'): void {
     for (const listener of [...this.invalidationListeners]) {
       try {
@@ -570,6 +578,19 @@ export class AntigravityAccountPool {
         log.warn('engine.antigravity', 'slot invalidation listener failed', {
           slot,
           reason,
+          error: diagnostic(error),
+        });
+      }
+    }
+  }
+
+  private emitSlotCredentialsChanged(slot: AntigravityAccountSlotId): void {
+    for (const listener of [...this.credentialsChangedListeners]) {
+      try {
+        listener(slot);
+      } catch (error) {
+        log.warn('engine.antigravity', 'slot credentials-changed listener failed', {
+          slot,
           error: diagnostic(error),
         });
       }
@@ -605,7 +626,7 @@ export class AntigravityAccountPool {
   }
 
   isSlotUsable(slot: AntigravityAccountSlotId): boolean {
-    if (!this.slotMutable(slot) || this.loggedOut.has(slot)) {
+    if (!this.slotMutable(slot) || this.loggedOut.has(slot) || this.isSlotTransitioning(slot)) {
       return false;
     }
     if (!this.credentialIsolated(slot) || !this.hasStoredCredentials(slot)) return false;
@@ -652,6 +673,8 @@ export class AntigravityAccountPool {
     this.clearSlotModelAvailability(slot);
     this.channelHealth.clearSlot(slot);
     forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
+    this.bumpCredVersion(slot);
+    this.emitSlotCredentialsChanged(slot);
   }
 
   private currentCliVersion(): string | undefined {
@@ -1838,6 +1861,8 @@ export class AntigravityAccountPool {
           }
           this.persist();
           this.bumpCredVersion(slot);
+          // 换号重新登录成功必须立刻作废该槽位温备与回收代际，防止旧账号 PID 被新账号会话领取串号。
+          this.emitSlotCredentialsChanged(slot);
           await this.queryAccount(slot, true);
           this.emitPoolUpdated();
         },
@@ -2010,6 +2035,7 @@ export function createAntigravityRecoveryPoolPort(deps: {
     slotEffortsForModel: (slot, modelId) => pool().slotEffortsForModel(slot, modelId),
     slotEmail: (slot) => pool().slotEmail(slot),
     onSlotInvalidated: (listener) => pool().onSlotInvalidated(listener),
+    onSlotCredentialsChanged: (listener) => pool().onSlotCredentialsChanged(listener),
     cancelUsage: (slot) => pool().cancelUsage(slot),
     markRestricted: (slot) => pool().markRestricted(slot),
     activateSlot: (slot) => {

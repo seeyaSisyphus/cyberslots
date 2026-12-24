@@ -37,6 +37,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   capability: ENGINE_CAPABILITIES.claude,
   certification: ENGINE_CERTIFIED_VERSIONS.claude,
   protocolProfile: CLAUDE_PROTOCOL_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 1 },
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: true,
