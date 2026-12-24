@@ -47,6 +47,7 @@ import {
   type ComposerLayoutPatch,
   type ComposerModelProviderMode,
 } from '@shared/composerLayout';
+import { PREVIEW_SHORTCUT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
 
 import { useT, type MobileMsgKey } from '../../i18n';
 import type { PublicSettings, PublicSettingsPatch } from '../../rpc/protocol';
@@ -169,7 +170,7 @@ export function ComposerLayoutSettings({
   const showProviderHost = resolveComposerShowProviderHost(layout, 'mobile');
   const voiceEnabled = !!settings.stt?.enabled;
   const expandPlacement = resolveComposerPlacement(layout, 'mobile', 'expand') ?? 'auto';
-  const sampleProvider = modelProviderMode === 'always' ? 'Anthropic' : 'Trae';
+  const sampleProvider = modelProviderMode === 'always' ? 'Anthropic' : 'Claude';
   const sampleProviderParts = {
     provider: sampleProvider,
     model: 'Sonnet',
@@ -433,17 +434,27 @@ export function ComposerLayoutSettings({
                 <Plus size={14} />
               </span>
               {mobileShortcuts && (
+                /* 窄宽退避：快捷图标胶囊先吃满全部缺口（放大 shrink 因子 ≈ 严格优先级），放不下的图标在右缘羽化；
+                   模型胶囊仅在胶囊被压到 0 之后才截断 —— 发送钮恒在卡内（契约 659「模型与发送死守」）。 */
                 <span
                   data-composer-preview-shortcuts="on"
-                  className="inline-flex items-center gap-1 rounded-full bg-accent-soft/65 px-2 py-0.5 text-[10.5px] font-medium text-accent"
+                  className="flex min-w-0 shrink-[100000] items-center overflow-hidden rounded-full bg-accent-soft/65 py-0.5 text-[10.5px] font-medium text-accent"
                 >
-                  {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
-                    <ActionGlyph key={action} action={action} size={11} className="shrink-0 text-accent" />
-                  ))}
+                  <span
+                    className="flex min-w-0 items-center gap-1 px-3"
+                    style={{
+                      maskImage: PREVIEW_SHORTCUT_RIGHT_FADE_MASK,
+                      WebkitMaskImage: PREVIEW_SHORTCUT_RIGHT_FADE_MASK,
+                    }}
+                  >
+                    {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
+                      <ActionGlyph key={action} action={action} size={11} className="shrink-0 text-accent" />
+                    ))}
+                  </span>
                 </span>
               )}
               <div className="min-w-0 flex-1" />
-              <span className="inline-flex items-center rounded-full bg-bg-input px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+              <span className="inline-flex min-w-0 items-center rounded-full bg-bg-input px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
                 <ModelPillLabel
                   parts={sampleProviderParts}
                   showProvider={showModelProvider && !previewBar.hideModelProvider}

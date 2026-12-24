@@ -54,6 +54,7 @@ import {
   type ComposerPlatform,
   type ComposerWysiwygZone,
 } from '@shared/composerLayout';
+import { PREVIEW_SHORTCUT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
 import { isDesktopVoiceEnabled } from '@shared/stt';
 import { useT, type MsgKey } from '../i18n';
 import { ModelPillLabel } from './ModelPillLabel';
@@ -159,7 +160,7 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
   const showModelProvider = resolveComposerShowModelProvider(layout, platform);
   const modelProviderMode = resolveComposerModelProviderMode(layout, platform);
   const showProviderHost = resolveComposerShowProviderHost(layout, platform);
-  const sampleProvider = modelProviderMode === 'always' ? 'Anthropic' : 'Trae';
+  const sampleProvider = modelProviderMode === 'always' ? 'Anthropic' : 'Claude';
   const sampleProviderParts = {
     provider: sampleProvider,
     model: 'Sonnet',
@@ -591,15 +592,25 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                     )}
                   </div>
                 ) : (
-                  <div className="flex flex-1 items-center gap-1 px-1">
+                  <div className="flex min-w-0 flex-1 items-center gap-1 px-1">
                     {mobileShortcuts && (
+                      /* 窄宽退避：快捷图标胶囊是本行唯一可缩项（其余皆 shrink-0），放不下的图标在右缘羽化 ——
+                         模型胶囊与发送钮死守宽度，发送钮恒在卡内（契约 659）。 */
                       <span
                         data-composer-preview-shortcuts="on"
-                        className="inline-flex items-center gap-1 rounded-full bg-accent-soft/55 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                        className="flex min-w-0 shrink-[100000] items-center overflow-hidden rounded-full bg-accent-soft/55 py-0.5 text-[10px] font-medium text-accent"
                       >
-                        {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
-                          <ActionGlyph key={action} action={action} size={10} className="shrink-0 text-accent" />
-                        ))}
+                        <span
+                          className="flex min-w-0 items-center gap-1 px-3"
+                          style={{
+                            maskImage: PREVIEW_SHORTCUT_RIGHT_FADE_MASK,
+                            WebkitMaskImage: PREVIEW_SHORTCUT_RIGHT_FADE_MASK,
+                          }}
+                        >
+                          {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
+                            <ActionGlyph key={action} action={action} size={10} className="shrink-0 text-accent" />
+                          ))}
+                        </span>
                       </span>
                     )}
                   </div>

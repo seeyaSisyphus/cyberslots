@@ -31,3 +31,14 @@ export const WINDOW_TOP_FADE_MASK = 'linear-gradient(to bottom, transparent 0, #
  * 保留本常量仅供历史兼容。
  */
 export const TEXT_RIGHT_FADE_MASK = 'linear-gradient(to right, #000 0, #000 calc(100% - 48px), transparent 100%)';
+
+/**
+ * 设置页模拟输入框「激活快捷图标」胶囊的右缘渐隐（桌面 / 手机两处预览共用）。
+ *
+ * 羽化带宽度（12px）必须**恒等于**内层图标容器的右内边距（`px-3` 的右半）且不小于单个图标宽度：
+ * 胶囊放得下时羽化带恰好落在留白里（最后一个图标不被削弱）；放不下时任何露出半截的图标
+ * 必然整段落在羽化带内（边缘处淡到 0），读作「还有更多」而不是在胶囊圆角处硬切。
+ * 胶囊自身背景不参与渐隐，圆角轮廓恒定。
+ */
+export const PREVIEW_SHORTCUT_RIGHT_FADE_MASK =
+  'linear-gradient(to right, #000 calc(100% - 12px), transparent 100%)';

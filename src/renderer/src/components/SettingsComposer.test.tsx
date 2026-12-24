@@ -247,6 +247,10 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     clickTextButton(rowByText(onContainer, '设备'), '手机端');
     expect(onContainer.querySelector('[data-composer-preview-voice="on"]')).toBeTruthy();
     expect(onContainer.querySelectorAll('[data-composer-preview-shortcuts="on"] svg')).toHaveLength(7);
+    const shortcutsPill = onContainer.querySelector<HTMLElement>('[data-composer-preview-shortcuts="on"]')!;
+    expect(shortcutsPill.className).toContain('min-w-0');
+    expect(shortcutsPill.className).toContain('overflow-hidden');
+    expect(shortcutsPill.firstElementChild?.className).toContain('px-3');
     expect(onContainer.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
 
     const groups = onContainer.querySelectorAll('[data-settings-group]');
@@ -318,7 +322,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     const container = mount(makeSettings(), commit);
     const selectBtn = container.querySelector<HTMLButtonElement>('button[aria-label="输入框显示 Provider 名"]')!;
     expect(selectBtn.textContent).toContain('仅多 Provider（默认）');
-    expect(container.textContent).toContain('Trae/Sonnet');
+    expect(container.textContent).toContain('Claude/Sonnet');
 
     // 选「不显示」→ 写回 showModelProvider: false, showSingleProvider: false
     act(() => selectBtn.click());
@@ -334,7 +338,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     const offContainer = mount(makeSettings({ composerLayout: { desktop: { showModelProvider: false } } }), commit);
     const offSelectBtn = offContainer.querySelector<HTMLButtonElement>('button[aria-label="输入框显示 Provider 名"]')!;
     expect(offSelectBtn.textContent).toContain('不显示');
-    expect(offContainer.textContent).not.toContain('Trae/Sonnet');
+    expect(offContainer.textContent).not.toContain('Claude/Sonnet');
     expect(offContainer.textContent).toContain('Sonnet');
 
     act(() => offSelectBtn.click());

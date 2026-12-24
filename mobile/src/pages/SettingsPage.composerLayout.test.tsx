@@ -263,6 +263,10 @@ describe('SettingsPage · 外观内联 Option B WYSIWYG 功能区设置', () => 
       mobile: { placements: { expand: 'menu' } },
       mobileActiveShortcuts: true,
     });
+    const shortcutsPill = host.querySelector<HTMLElement>('[data-composer-preview-shortcuts="on"]')!;
+    expect(shortcutsPill.className).toContain('min-w-0');
+    expect(shortcutsPill.className).toContain('overflow-hidden');
+    expect(shortcutsPill.firstElementChild?.className).toContain('px-3');
   });
 
   it('旧宿主 undefined 只读升级提示，不渲染编辑控件', async () => {
@@ -322,6 +326,7 @@ describe('SettingsPage · 外观内联 Option B WYSIWYG 功能区设置', () => 
 
   it('★ 输入框显示 Provider 名三态下拉与显示自定义站点地址（Host）开关写回 mobile，且 applyPublicSettingsPatch 正确处理往返', async () => {
     const host = await renderPage(baseSettings({}));
+    expect(host.querySelector('[data-composer-preview-composer="1"]')?.textContent).toContain('Claude/Sonnet');
     const modeTrigger = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.includes('仅多 Provider（默认）'),
     )!;
