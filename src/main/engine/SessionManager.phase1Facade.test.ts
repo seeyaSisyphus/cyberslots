@@ -53,7 +53,7 @@ const PUBLIC_FACADES: Array<[name: string, arity: number]> = [
   ['moveRemoteQueued', 3],
   ['turnElapsedFor', 1],
   ['shadowRefusalFor', 1],
-  ['shadowMaintenance', 1],
+  ['shadowMaintenance', 2],
 ];
 
 /** 私有委托：只断言存在（签名由各自集成/单测覆盖）。 */

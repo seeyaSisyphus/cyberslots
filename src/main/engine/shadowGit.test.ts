@@ -907,7 +907,7 @@ describe('ShadowGit 空间治理：纯 --git-dir GC、空索引回收、大文�
     mkdirSync(gcRoot, { recursive: true });
     writeFileSync(join(gcRoot, 'file.txt'), 'hello\n');
     const tracker = new ChangeTracker();
-    const shadow = (tracker as unknown as { shadow: ShadowGit }).shadow;
+    const shadow = Reflect.get(tracker, 'shadow') as ShadowGit;
     shadow.limits = { maxFiles: 100, maxBytes: 1024 ** 3, minFreeBytes: 0, maxRepoBytes: 0, maxFileBytes: 1024 ** 2, allowDriveRoot: true };
     const snap = await shadow.snapshot(gcRoot);
     expect(snap).toBeTruthy();

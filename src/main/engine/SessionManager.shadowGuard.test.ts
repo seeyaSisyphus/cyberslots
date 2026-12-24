@@ -146,8 +146,8 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     const res = await sm.shadowMaintenance('gc');
 
     expect(gc).toHaveBeenCalledTimes(2);
-    expect(gc).toHaveBeenCalledWith('/root-x', ['s1']);
-    expect(gc).toHaveBeenCalledWith('/other', ['s2']);
+    expect(gc).toHaveBeenCalledWith('/root-x', ['s1'], undefined, undefined);
+    expect(gc).toHaveBeenCalledWith('/other', ['s2'], undefined, undefined);
     expect(res.gc).toEqual({ repos: 1, beforeBytes: 100, afterBytes: 40 });
     expect(sweep).toHaveBeenCalledWith(new Set(['/root-x', '/other']), { removeOrphans: false });
   });

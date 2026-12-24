@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -628,7 +628,8 @@ exit $rc
   });
 
   it('classifySessionPathCandidate 复用请求作用域祖先目录 realpath 缓存且保持叶节点行为', () => {
-    const repo = makeTempDir('cs-gitstate-dircache-');
+    const rawRepo = makeTempDir('cs-gitstate-dircache-');
+    const repo = realpathSync.native(rawRepo);
     mkdirSync(join(repo, 'src'), { recursive: true });
     writeFileSync(join(repo, 'src', 'a.ts'), 'a\n');
     writeFileSync(join(repo, 'src', 'b.ts'), 'b\n');

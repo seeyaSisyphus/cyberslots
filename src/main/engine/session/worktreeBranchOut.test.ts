@@ -1,4 +1,5 @@
 import { existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -1131,7 +1132,7 @@ describe('implementPlanInWorktree', () => {
   });
 
   it('★ OMP 隔离 Worktree 分叉遇中断历史启用 trimToClosedTurn 并在提交失败时清理副本，压缩态/forPlan/带种子时回退字节安全种子', async () => {
-    const tmpForkFile = join('/tmp', `omp-wt-rollback-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
+    const tmpForkFile = join(tmpdir(), `omp-wt-rollback-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
     writeFileSync(tmpForkFile, '{"type":"session","version":3}\n', 'utf8');
     const prepareSpy = vi.fn(() => ({
       parentOverflowing: false,

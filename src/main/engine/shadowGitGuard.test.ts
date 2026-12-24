@@ -244,7 +244,9 @@ describe('ShadowGit 容量闸门', () => {
     const alias = `${root}${process.platform === 'win32' ? '\\' : '/'}`;
     const shadow = new ShadowGit();
     shadow.limits = { ...loose, maxFiles: 1 };
-    const assessSpy = vi.spyOn(shadow as unknown as { assessRoot: () => Promise<unknown> }, 'assessRoot');
+    const assessRoot = Reflect.get(shadow, 'assessRoot') as (root: string, gitdir: string) => Promise<unknown>;
+    const assessSpy = vi.fn(assessRoot.bind(shadow));
+    Reflect.set(shadow, 'assessRoot', assessSpy);
 
     await expect(shadow.snapshot(root)).resolves.toBeNull();
     expect(shadow.refusalReason(root)?.reason).toBe('too-large');

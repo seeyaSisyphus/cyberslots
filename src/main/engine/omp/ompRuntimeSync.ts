@@ -29,6 +29,7 @@ import {
   extractOmpModelSlugs,
   extractOmpSavedResumeModel,
   extractOmpSubRecord,
+  hasExplicitOmpDefaultModelChange,
 } from './dialect/wireParse';
 import { OMP_NO_TIMEOUT, type OmpFrame, type OmpTransport } from './rpcTransport';
 import {
@@ -45,31 +46,6 @@ import {
 } from './ompWire';
 
 const OMP_RESUME_MODEL_TAIL_BYTES = 128 * 1024;
-
-function hasExplicitDefaultModelChange(raw: string): boolean {
-  if (!raw.includes('"model_change"')) return false;
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.includes('"model_change"')) continue;
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    if (!entry || typeof entry !== 'object') continue;
-    const rec = entry as Record<string, unknown>;
-    if (rec.type !== 'model_change' || rec.resolvedModelIsFallback === true) continue;
-    const role = typeof rec.role === 'string' && rec.role ? rec.role : 'default';
-    if (role !== 'default') continue;
-    if (typeof rec.model === 'string' && rec.model) return true;
-    if (typeof rec.provider === 'string' && rec.provider && typeof rec.modelId === 'string' && rec.modelId) {
-      return true;
-    }
-  }
-  return false;
-}
 
 /**
  * 异步从 omp 会话 JSONL 尾部窗口回溯最近一条有效的默认模型引用（大历史零同步阻塞主进程）。
@@ -101,7 +77,7 @@ export async function readSavedResumeModelAsync(resumePath: string): Promise<str
         }
         if (start >= 0) {
           const tail = buf.toString('utf8', start, bytesRead);
-          if (hasExplicitDefaultModelChange(tail)) {
+          if (hasExplicitOmpDefaultModelChange(tail)) {
             const fromTail = extractOmpSavedResumeModel(tail);
             if (fromTail) return fromTail;
           }

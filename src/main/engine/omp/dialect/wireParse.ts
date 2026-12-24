@@ -363,6 +363,28 @@ export function extractOmpControlPlaneArgs(frame: OmpFrame): Record<string, unkn
   return isRecord(frame.arguments) ? frame.arguments : {};
 }
 
+export function hasExplicitOmpDefaultModelChange(raw: string): boolean {
+  if (!raw.includes('"model_change"')) return false;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.includes('"model_change"')) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    if (entry.type !== 'model_change' || entry.resolvedModelIsFallback === true) continue;
+    const role = str(entry.role) ?? 'default';
+    if (role !== 'default') continue;
+    if (str(entry.model)) return true;
+    if (str(entry.provider) && str(entry.modelId)) return true;
+  }
+  return false;
+}
+
 export function extractOmpSavedResumeModel(raw: string): string | undefined {
   let saved: string | undefined;
   let hasExplicitDefault = false;

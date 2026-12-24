@@ -885,6 +885,6 @@ describe('ShadowGitGuard 维护', () => {
     await expect(pFirst).resolves.toEqual({ clean: EMPTY_CLEAN, gc: null });
     await pThird;
     expect(order).toEqual(['clean-1:start', 'clean-1:end', 'other-2:start', 'other-2:end']);
-    expect((hQueue.guard as unknown as { queuePending: number }).queuePending).toBe(0);
+    expect(Reflect.get(hQueue.guard, 'queuePending')).toBe(0);
   });
 });

@@ -14,6 +14,7 @@ import { OmpApprovalMode } from './approvalMode';
 import { OmpHostToolsBridge } from './hostToolsBridge';
 import { OmpControlPlane } from './ompControlPlane';
 import { OmpRuntimeSync, readSavedResumeModelAsync, validateModelBeforeSpawn } from './ompRuntimeSync';
+import { hasExplicitOmpDefaultModelChange } from './dialect/wireParse';
 
 function setup(
   opts: {
@@ -259,6 +260,7 @@ describe('OmpRuntimeSync', () => {
       ];
       writeFileSync(file, lines.join('\r\n'), 'utf8');
       expect(await readSavedResumeModelAsync(file)).toBe('p/latest-model');
+      expect(hasExplicitOmpDefaultModelChange(lines.join('\r\n'))).toBe(true);
 
       // 2) 窗口外存在显式 model_change、窗口内只有 assistant message：必须回退全文而非被 message 覆盖
       const file2 = join(dir, 'explicit-before-tail.jsonl');
@@ -287,6 +289,11 @@ describe('OmpRuntimeSync', () => {
       );
       expect(await readSavedResumeModelAsync(file4)).toBe('p/giant');
       expect(await readSavedResumeModelAsync(join(dir, 'missing.jsonl'))).toBeUndefined();
+      expect(
+        hasExplicitOmpDefaultModelChange(
+          JSON.stringify({ type: 'model_change', role: 'default', model: 'p/fallback', resolvedModelIsFallback: true }),
+        ),
+      ).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

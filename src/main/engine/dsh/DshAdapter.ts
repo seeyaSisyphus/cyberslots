@@ -143,6 +143,15 @@ import { dshPromptErrorText, queueDshPromptWithWriterRecovery } from './dshWrite
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import { DshMcpSessionController, type DshMcpSessionBridge } from './dshMcpSession';
+import {
+  dshDriftModesFrameArgs,
+  dshPresetForMode,
+  dshReadOnlyAbortedResult,
+  dshReadOnlyAttestationFailure,
+  dshReadOnlyEchoDriftReason,
+  dshReadOnlyProjectionDriftReason,
+  type DshReadOnlyAbortedResult,
+} from './dshReadOnlyPolicy';
 import type { DshServerHost } from './DshServerHost';
 
 /** 既有导出名保持稳定（ir/protocolProfile.test、dshWireDecoder.test 从这里取）。 */
@@ -562,24 +571,19 @@ export class DshAdapter
   }
 
   private assertReadOnlyAttestation(attested?: { hostGen: number; sessionId: string }, preDispatch = false): void {
-    if (!this.readOnly) return;
-    let detail: string | undefined;
-    if (this.disposed || !this.sessionID) {
-      detail = 'not-live';
-    } else if (this.readOnlySettlementFailed) {
-      detail = 'interaction-settlement-failed';
-    } else if (this.readOnlyDriftSeen && (!preDispatch || this.host.gen === this.boundGen)) {
-      detail = this.readOnlyDriftReason ?? 'permission-preset-drift';
-    } else if (
-      !preDispatch &&
-      (this.permissionSyncPending ||
-        !attested ||
-        this.host.gen !== attested.hostGen ||
-        this.boundGen !== attested.hostGen ||
-        this.sessionID !== attested.sessionId)
-    ) {
-      detail = 'stale-attestation';
-    }
+    const detail = dshReadOnlyAttestationFailure({
+      readOnly: this.readOnly,
+      disposed: this.disposed,
+      sessionId: this.sessionID,
+      readOnlySettlementFailed: this.readOnlySettlementFailed,
+      readOnlyDriftSeen: this.readOnlyDriftSeen,
+      readOnlyDriftReason: this.readOnlyDriftReason,
+      preDispatch,
+      permissionSyncPending: this.permissionSyncPending,
+      hostGen: this.host.gen,
+      boundGen: this.boundGen,
+      attested,
+    });
     if (detail) {
       throw new Error(
         L(
@@ -1246,12 +1250,11 @@ export class DshAdapter
     answerDshPermission(this.questionHost(), requestId, optionId, note);
   }
 
-  private readOnlyAbortedResult(): { enforcement: 'os-sandbox'; active: false; toolMode: 'read-only-tools'; detail: string } | undefined {
-    if (this.disposed) return { enforcement: 'os-sandbox', active: false, toolMode: 'read-only-tools', detail: 'not-live' };
-    if (this.readOnlySettlementFailed) {
-      return { enforcement: 'os-sandbox', active: false, toolMode: 'read-only-tools', detail: 'interaction-settlement-failed' };
-    }
-    return undefined;
+  private readOnlyAbortedResult(): DshReadOnlyAbortedResult | undefined {
+    return dshReadOnlyAbortedResult({
+      disposed: this.disposed,
+      readOnlySettlementFailed: this.readOnlySettlementFailed,
+    });
   }
 
   async assertReadOnlyEnforced(): Promise<{ enforcement: 'os-sandbox'; active: boolean; toolMode?: 'read-only-tools'; detail?: string }> {
@@ -1283,15 +1286,7 @@ export class DshAdapter
         detail: 'permission-preset-echo-missing',
       };
     }
-    const presetOk = projections.permissionPreset === 'read-only';
-    const planOk = projections.planActive === false;
-    const reason = !presetOk
-      ? 'permission-preset-drift'
-      : !planOk
-        ? projections.planActive === true
-          ? 'plan-drift'
-          : 'plan-echo-missing'
-        : undefined;
+    const reason = dshReadOnlyProjectionDriftReason(projections);
     if (reason) {
       if (this.readOnlyAttestedOnce) {
         this.markReadOnlyDrift(reason);
@@ -2218,12 +2213,8 @@ export class DshAdapter
   }
 
   private observeReadOnlyEcho(kind: 'permission' | 'sandbox' | 'approval', value: string | undefined): void {
-    if (!this.readOnly) return;
-    const expected = kind === 'permission' ? 'read-only' : kind === 'sandbox' ? 'read-only' : 'never';
-    if (value === expected) return;
-    // 首次断言完成前的滞后/旧快照回声不误杀；只在首次核验成功后启用漂移判死。
-    if (!this.readOnlyAttestedOnce) return;
-    this.markReadOnlyDrift(kind === 'permission' ? 'permission-preset-drift' : kind === 'sandbox' ? 'sandbox-drift' : 'approval-drift');
+    const drift = dshReadOnlyEchoDriftReason(kind, value, this.readOnly, this.readOnlyAttestedOnce);
+    if (drift) this.markReadOnlyDrift(drift);
   }
 
   private markReadOnlyDrift(reason: string): void {
@@ -2239,15 +2230,13 @@ export class DshAdapter
       phase: 'runtime',
       reason,
     });
-    this.kernel.applyIntent(
-      decodeDshModesFrame(reason === 'plan-drift' ? this.mode : 'auto', reason === 'plan-drift' ? true : this.planMode),
-    );
+    const [mode, planMode] = dshDriftModesFrameArgs(reason, this.mode, this.planMode);
+    this.kernel.applyIntent(decodeDshModesFrame(mode, planMode));
     void this.cancel().catch(() => undefined);
   }
 
   private presetForMode(mode: PermissionMode = this.mode): 'danger-full-access' | 'workspace-write' | 'read-only' {
-    if (this.readOnly) return 'read-only';
-    return mode === 'yolo' ? 'danger-full-access' : 'workspace-write';
+    return dshPresetForMode(this.readOnly, mode);
   }
 
   /** 若此前 `/permission` 同步未落地，发送前补对齐；`yolo` 失败 fail-closed 阻断回合。 */

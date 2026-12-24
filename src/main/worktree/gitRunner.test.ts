@@ -149,7 +149,7 @@ describe('gitRunner', () => {
 
     let finishedReads = 0;
     for (const p of readPromises) {
-      p.finally(() => {
+      void p.finally(() => {
         finishedReads += 1;
       });
     }
