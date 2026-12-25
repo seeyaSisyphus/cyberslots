@@ -23,6 +23,27 @@
 
 ---
 
+## Why CyberSlots
+
+A single AI Agent has blind spots, hits rate limits, and gets trapped defending its first draft — leaving you to catch bugs and babysit rework.
+
+**CyberSlots orchestrates the 8 local AI Agents you already use into one engineering team.** Make rivals challenge each other's plans through blind cross-rebuttal, delegate specialized subtasks in parallel via MCP, switch Agents mid-chat with full context, and enforce one iron rule: **the Agent that writes code never audits its own work** — all controllable from desktop or your phone.
+
+<p align="center">
+  <img src="docs/images/explainer-01-why-en.png" alt="Why Multi-Agent: Single-Agent Rework Loop vs 8-Agent Orchestration" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-02-race-en.png" alt="Adversarial Racing: 3-Way Blind Drafts, Cross-Rebuttal, Judge Synthesis, Worktree Build &amp; Blind Audit" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-03-collab-en.png" alt="Cross-Agent Delegation via MCP and Lossless Mid-Chat Switching" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-04-loop-en.png" alt="One-Man-Army Dev Loop: Console, Dev Browser with Shadow Git, and Full Mobile PWA" width="100%" />
+</p>
+
+---
+
 ## Highlights
 
 - **8 Engines, Direct Local CLI** — Supports **Claude Code, Codex, Kimi Code, opencode, Oh My Pi (omp), Pi, DeepSeek Harness (DSH), and Antigravity (agy)**. Zero proxies — reuses your local CLI configs and auth, switches engines mid-chat with automatic context handover, and unifies MCP / Skill projection and CLI updates.

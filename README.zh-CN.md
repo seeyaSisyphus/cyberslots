@@ -23,6 +23,27 @@
 
 ---
 
+## 为什么做 CyberSlots
+
+单一 AI Agent 总有盲区、会撞配额限流，还会困在自己的首稿假设里反复返工，最后只能由你来兜底修 Bug。
+
+**CyberSlots 把你本机的 8 大顶级 AI Agent 编排成一支协同工程团队。** 让对手只读盲跑、互相挑刺反驳，通过内置 MCP 后台并行派活，对话中途无损切换 Agent，并坚守一条铁律：**写代码的人绝不自审** —— 离开工位也能用手机掌控 One-Man-Army 全流程。
+
+<p align="center">
+  <img src="docs/images/explainer-01-why-zh.png" alt="核心思想：单一 Agent 返工死循环 vs 8 大本地 Agent 协同编排" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-02-race-zh.png" alt="多 Agent 对抗赛马：三路盲跑、交叉反驳、裁判融合、Worktree 隔离施工与独立盲审" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-03-collab-zh.png" alt="跨 Agent MCP 后台派活与对话中途 100% 上下文无损切人" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-04-loop-zh.png" alt="One-Man-Army 研发闭环：总控台、内置研发浏览器与影子 Git、全功能手机端 PWA" width="100%" />
+</p>
+
+---
+
 ## 核心亮点
 
 - **8 大引擎直连本机 CLI** — 支持 **Claude Code、Codex、Kimi Code、opencode、Oh My Pi (omp)、Pi、DeepSeek Harness (DSH)、Antigravity (agy)**。零中转代理，直接复用本机配置与登录态；支持**对话中途无感换引擎**、统一 MCP / Skill 投射与 CLI 版本管理。
@@ -31,7 +52,7 @@
 - **手机全功能 PWA 远控** — 扫码即连（局域网直连 + 自托管轻量中继自动切换）：发起会话与赛马、**运行中实时插话纠偏**、带 AI 风险解读的权限审批、看 Diff / 改代码 / 合流 Worktree、远程监控电脑负载、Web Push 推送，以及**实时查看并远程操控电脑与浏览器**。
 - **研发内置浏览器 & 三端 Computer Use** — 面向前端研发的内置浏览器，支持操作录制回放、页面框选批注、Console/Network 抓包一键发给 Agent，以及全套 DevTools / Playwright MCP 工具（性能追踪、无障碍/SEO 审计、像素比对、接口 Mock）。**Windows / macOS / Linux** 桌面控制采用「控件树优先 + 像素变化自校验」，更快、更省 Token。
 - **影子 Git & Worktree 隔离** — 仓库外影子 Git 每轮无感快照，零污染 `.git`，支持**提问级一键回退**（代码、对话与草稿同步还原）；会话级 Git Worktree 隔离多任务并行改代码并安全合流。
-- **IDE 级工作区与效率工具** — 内置 CodeMirror 6 编辑器、三视图 Diff、HTML / 自动纠错 Mermaid 实时预览、**总控台（One-Man Army，支持中断任务一键继续）**、分支侧聊（Sidechat）、排队与中途纠偏（Steer）、可视化定时任务、**SlotBot** 桌面萌宠，以及含缓存命中与真实 `tok/s` 的精细用量费用统计（`¥` / `$`）。
+- **IDE 级工作区与效率工具** — 内置 CodeMirror 6 编辑器、三视图 Diff、HTML / 自动纠错 Mermaid 实时预览、**总控台（One-Man-Army，支持中断任务一键继续）**、分支侧聊（Sidechat）、排队与中途纠偏（Steer）、可视化定时任务、**SlotBot** 桌面萌宠，以及含缓存命中与真实 `tok/s` 的精细用量费用统计（`¥` / `$`）。
 
 ## 界面一览
 
@@ -74,7 +95,7 @@
 
 <p align="center">
   <img src="docs/images/desktop-mission-control.png" alt="总控台" /><br />
-  <sub><strong>总控台（One-Man Army）</strong> — 跨引擎并行任务一屏统管</sub>
+  <sub><strong>总控台（One-Man-Army）</strong> — 跨引擎并行任务一屏统管</sub>
 </p>
 
 <p align="center">
