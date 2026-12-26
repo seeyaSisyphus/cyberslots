@@ -16,7 +16,7 @@
   </p>
 
   </div>
-  <video src="https://github.com/user-attachments/assets/bc3e622e-7dff-4475-95be-01ae6af9faf7" controls></video>
+  <video src="https://github.com/user-attachments/assets/37e4ca7e-fe2c-44dc-9945-4c9ac2f77282" controls></video>
   <div align="center">
     <img src="docs/images/desktop-new-session.png" alt="CyberSlots 八引擎新建会话与 Worktree 隔离" width="100%" />
 </div>
