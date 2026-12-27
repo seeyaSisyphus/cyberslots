@@ -150,6 +150,9 @@ describe('mobile-guard：产物新鲜度判定', () => {
     });
   });
 
+  // 本组只锁 mtime 语义，必须显式注入空 env：Release 流水线把 CS_BUILD_CHANNEL=release
+  // 设在 workflow 级 env，裸调 collectMobileStaleness 会读宿主环境，先用通道对账短路，
+  // 把「新鲜/落后」断言全变成 channel 不符（v1.3.4 verify 阶段实测踩到 10 例红）。
   describe('collectMobileStaleness（端到端，真 FS）', () => {
     it('刚构建完（产物文件最新）→ 判新鲜', () => {
       const root = makeRepo();
@@ -158,7 +161,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
           setMtime(join(root, f), T0);
         }
         setDistMtime(root, T1);
-        expect(collectMobileStaleness(root)).toBeNull();
+        expect(collectMobileStaleness(root, { env: {} })).toBeNull();
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -169,7 +172,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'mobile/src/main.ts'), T1);
-        expect(collectMobileStaleness(root)).toMatch(/落后/u);
+        expect(collectMobileStaleness(root, { env: {} })).toMatch(/落后/u);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -180,7 +183,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'src/shared/util.ts'), T1);
-        const r = collectMobileStaleness(root);
+        const r = collectMobileStaleness(root, { env: {} });
         expect(r).toContain('src/shared');
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -192,7 +195,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'mobile/vite.config.ts'), T1);
-        expect(collectMobileStaleness(root)).toContain('mobile/vite.config.ts');
+        expect(collectMobileStaleness(root, { env: {} })).toContain('mobile/vite.config.ts');
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -203,7 +206,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'mobile/src/components/Panel.tsx'), T1);
-        const r = collectMobileStaleness(root);
+        const r = collectMobileStaleness(root, { env: {} });
         expect(r).toMatch(/落后/u);
         expect(r).toContain('mobile/src');
       } finally {
@@ -216,7 +219,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'mobile/public/sw.js'), T1);
-        const r = collectMobileStaleness(root);
+        const r = collectMobileStaleness(root, { env: {} });
         expect(r).toMatch(/落后/u);
         expect(r).toContain('mobile/public');
       } finally {
@@ -229,7 +232,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       try {
         setDistMtime(root, T0);
         setMtime(join(root, 'mobile/tailwind.config.ts'), T1);
-        expect(collectMobileStaleness(root)).toContain('mobile/tailwind.config.ts');
+        expect(collectMobileStaleness(root, { env: {} })).toContain('mobile/tailwind.config.ts');
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -247,7 +250,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
           setMtime(join(root, f), T1);
         }
         setDistMtime(root, T2);
-        expect(collectMobileStaleness(root)).toBeNull();
+        expect(collectMobileStaleness(root, { env: {} })).toBeNull();
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -257,7 +260,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
       const root = makeRepo();
       try {
         rmSync(join(root, 'mobile/dist/index.html'));
-        expect(collectMobileStaleness(root)).toMatch(/从未构建/u);
+        expect(collectMobileStaleness(root, { env: {} })).toMatch(/从未构建/u);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -283,7 +286,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
         ]) {
           setMtime(join(root, f), T1);
         }
-        expect(collectMobileStaleness(root)).toBeNull();
+        expect(collectMobileStaleness(root, { env: {} })).toBeNull();
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -296,7 +299,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
         setDistMtime(root, T1);
         setMtime(join(root, 'mobile/src/main.ts'), T0);
         for (const f of MOBILE_INPUT_FILES) setMtime(join(root, f), T0);
-        expect(collectMobileStaleness(root)).toBeNull();
+        expect(collectMobileStaleness(root, { env: {} })).toBeNull();
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

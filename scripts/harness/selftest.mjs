@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { resolveScenarioRun } from './cli.mjs';
 import { assert, errorSignature, parseFiniteIntegerOption, positionalArgs } from './common.mjs';
 import { mobileDown, recordMobileCleanup } from './mobile.mjs';
-import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree } from './process.mjs';
+import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree, waitProcessExit } from './process.mjs';
 import { assertSandboxCwd, cleanupE2eProfile, downProfile, ensureSyntheticProfile, freePort, gcE2eProfiles, harnessEnv, profilePaths } from './profile.mjs';
 
 const previousHome = process.env.CS_DEV_HOME;
@@ -118,6 +118,25 @@ try {
   }
   assert(staleRejected, 'a stale supervisor identity must fail closed instead of killing the current process');
   assert(await processIdentity(process.pid), 'the current process must survive stale supervisor recovery');
+  // waitProcessExit 的等待语义：存活且身份一致必须继续等；身份被替换（pid 复用）按「原进程已退出」放行。
+  const probe = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const probeIdentity = await processIdentity(probe.pid);
+    assert(probeIdentity, 'child process identity must be readable');
+    let earlyReturn = false;
+    try {
+      await waitProcessExit(probe.pid, probeIdentity, 500);
+      earlyReturn = true;
+    } catch (error) {
+      assert(String(error?.message ?? error).includes('did not exit'), 'a live process with matching identity must keep waiting until the deadline');
+    }
+    assert(!earlyReturn, 'waitProcessExit must not return while the tracked process is still alive');
+    const reuseStartedAt = Date.now();
+    await waitProcessExit(probe.pid, 'reused:selftest', 5000);
+    assert(Date.now() - reuseStartedAt < 4000, 'a reused pid must be treated as exited instead of waiting for the deadline');
+  } finally {
+    probe.kill('SIGKILL');
+  }
   await writeFile(paths.lockFile, '{not-json');
   let corruptRejected = false;
   try {

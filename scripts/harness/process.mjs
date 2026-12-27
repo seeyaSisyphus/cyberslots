@@ -147,12 +147,29 @@ export async function waitProcessExit(pid, identity, timeoutMs = 30_000) {
       await sleep(100);
       continue;
     }
-    if (current !== identity) throw new Error(`inconclusive: process ${pid} was replaced by another process`);
+    if (current !== identity) {
+      // 等待语义下身份（创建时间）变了即证明原 pid 已被别的进程复用、原进程必然已退出：
+      // Windows 的 pid 回收很快，满载 CI 里我们自己的 powershell 探测进程就常被分到刚释放的 pid。
+      // 再采样一次，避免把单次读取抖动当成「已退出」（仍在运行的进程身份是稳定的）。
+      await sleep(200);
+      const confirm = await processIdentity(pid);
+      if (confirm?.startsWith('zombie:')) return;
+      if (!confirm || confirm === identity) {
+        await sleep(100);
+        continue;
+      }
+      console.error(`[harness] pid ${pid} was reused by another process; the tracked process is considered exited`);
+      return;
+    }
     await sleep(100);
   }
   if (!processAlive(pid)) return;
   const finalIdentity = await processIdentity(pid);
   if (finalIdentity?.startsWith('zombie:')) return;
+  if (finalIdentity && finalIdentity !== identity) {
+    console.error(`[harness] pid ${pid} was reused by another process; the tracked process is considered exited`);
+    return;
+  }
   throw new Error(`inconclusive: process ${pid} did not exit within ${timeoutMs}ms`);
 }
 
