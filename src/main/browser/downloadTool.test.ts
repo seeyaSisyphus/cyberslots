@@ -29,7 +29,9 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }): st
 describe("downloads MCP 只读工具", () => {
   it("参数校验要求 action/id 与有界 timeout", () => {
     expect(validateDownloadsArgs({ action: "list" })).toBeUndefined();
-    expect(validateDownloadsArgs({ action: "wait" })).toContain("id");
+    expect(validateDownloadsArgs({ action: "wait" })).toBeUndefined();
+    expect(validateDownloadsArgs({ action: "verify" })).toContain("id");
+    expect(validateDownloadsArgs({ action: "read" })).toContain("id");
     expect(validateDownloadsArgs({ action: "verify", id: "d1", timeoutMs: 120_000 })).toBeUndefined();
     expect(validateDownloadsArgs({ action: "wait", id: "d1", timeoutMs: 120_001 })).toContain("timeoutMs");
   });
@@ -190,5 +192,69 @@ describe("downloads MCP 只读工具", () => {
       errorCode: "CAPABILITY_UNSUPPORTED",
       capability: "downloadRead",
     });
+  });
+
+  it("P2-3：downloads wait 可不传 id 等待下一次新下载完成", async () => {
+    let calls = 0;
+    const host: DownloadsToolHost = {
+      agentDownloadSnapshot: vi.fn(async () => {
+        calls++;
+        if (calls === 1) return [];
+        return [
+          {
+            id: "dl-next",
+            name: "next.txt",
+            state: calls >= 3 ? ("completed" as const) : ("progressing" as const),
+            receivedBytes: 5,
+            totalBytes: 5,
+            sizeMatch: calls >= 3 ? true : undefined,
+            landed: calls >= 3,
+            startedAt: 1,
+            updatedAt: calls,
+            unread: calls >= 3,
+            redactedUrl: "https://a.example/next.txt",
+            host: "a.example",
+          },
+        ];
+      }),
+    };
+    const res = await runDownloadsTool(host, "s1", { action: "wait", timeoutMs: 2_000 });
+    expect(res.isError).toBeUndefined();
+    expect(JSON.parse(textOf(res))).toMatchObject({
+      ok: true,
+      download: { id: "dl-next", state: "completed", sizeMatch: true },
+    });
+    expect(textOf(res)).not.toContain("savePath");
+  });
+
+  it("P1-8：downloads wait 无 id 时若匹配记录被 taint 移出快照，超时绝不经旧缓存泄漏元数据", async () => {
+    let calls = 0;
+    const host: DownloadsToolHost = {
+      agentDownloadSnapshot: vi.fn(async () => {
+        calls++;
+        if (calls === 1) return [];
+        if (calls === 2) {
+          return [{
+            id: "dl-secret",
+            name: "secret-export.csv",
+            state: "progressing" as const,
+            receivedBytes: 1,
+            totalBytes: 10,
+            landed: false,
+            startedAt: 1,
+            updatedAt: 2,
+            unread: false,
+            redactedUrl: "https://secret.example/export.csv",
+            host: "secret.example",
+          }];
+        }
+        return [];
+      }),
+    };
+    const res = await runDownloadsTool(host, "s1", { action: "wait", timeoutMs: 350 });
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).not.toContain("dl-secret");
+    expect(textOf(res)).not.toContain("secret-export.csv");
+    expect(textOf(res)).not.toContain("secret.example");
   });
 });

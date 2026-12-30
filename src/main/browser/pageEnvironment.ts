@@ -7,7 +7,7 @@ import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
 import { isArgOrPolicyErrorEnvelope } from "./errorEnvelope";
 import { invokePageFn } from "./pageEval";
-import { isDegradedScreenshotUrl } from "./screenshotProvenance";
+import { isDegradedDocument } from "./screenshotProvenance";
 import {
   hasSkipErrorEnvProbe,
   markSkipErrorEnvProbe,
@@ -32,6 +32,7 @@ export interface PageEnvironment {
   degraded?: boolean;
   domNodeCount?: number;
   bodyTextLength?: number;
+  hasVisibleContent?: boolean;
   domSignature?: string;
   domSignatureComplete?: boolean;
   domSignatureTruncated?: boolean;
@@ -69,7 +70,7 @@ export const PAGE_ENV_PROBE_SCRIPT = `() => {
             if (text) {
               const parent = textNode.parentElement;
               const st = parent && typeof window.getComputedStyle === "function" ? window.getComputedStyle(parent) : null;
-              if (!st || (st.display !== "none" && st.visibility !== "hidden")) {
+              if (!st || (st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) !== 0)) {
                 const range = document.createRange();
                 range.selectNodeContents(textNode);
                 const rects = typeof range.getClientRects === "function" ? Array.from(range.getClientRects()) : [];
@@ -91,6 +92,20 @@ export const PAGE_ENV_PROBE_SCRIPT = `() => {
             }
             textNode = walker.nextNode();
           }
+          let hasVisibleContent = visualNodeCount > 0;
+          if (!hasVisibleContent && root && typeof root.querySelectorAll === "function") {
+            const media = root.querySelectorAll("canvas,svg,img,video,iframe");
+            for (let m = 0; m < media.length && m < 64; m++) {
+              const el = media[m];
+              const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+              if (st && (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0)) continue;
+              const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+              if (r && r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < viewportH && r.left < viewportW) {
+                hasVisibleContent = true;
+                break;
+              }
+            }
+          }
           const nodesTruncated = textNode !== null;
           const domSignature = visualNodeCount + ":" + visualTextLength + ":" + (visualHash >>> 0).toString(16);
           const domSignatureTruncated = nodesTruncated || charsTruncated;
@@ -106,6 +121,7 @@ export const PAGE_ENV_PROBE_SCRIPT = `() => {
             title: docTitle,
             domNodeCount,
             bodyTextLength,
+            hasVisibleContent,
             domSignature,
             domSignatureComplete,
             domSignatureTruncated,
@@ -135,7 +151,13 @@ export async function probePageEnvironment(
           ? page.url()
           : "";
     const redactedUrl = rawUrl ? sanitizeTargetUrl(rawUrl) : "";
-    const degraded = rawUrl ? isDegradedScreenshotUrl(rawUrl) : false;
+    const degraded = rawUrl
+      ? isDegradedDocument(rawUrl, {
+          domNodeCount: typeof value.domNodeCount === "number" ? value.domNodeCount : undefined,
+          bodyTextLength: typeof value.bodyTextLength === "number" ? value.bodyTextLength : undefined,
+          hasVisibleContent: typeof value.hasVisibleContent === "boolean" ? value.hasVisibleContent : undefined,
+        })
+      : false;
     const rawSig = typeof value.domSignature === "string" ? value.domSignature : "";
     const cleanSigBase = rawSig ? maskSensitiveInlineText(redactTextUrls(rawSig, "full")) : "";
     const urlHash = redactedUrl
@@ -166,6 +188,7 @@ export async function probePageEnvironment(
       ...(typeof value.bodyTextLength === "number" && Number.isFinite(value.bodyTextLength)
         ? { bodyTextLength: value.bodyTextLength }
         : {}),
+      ...(typeof value.hasVisibleContent === "boolean" ? { hasVisibleContent: value.hasVisibleContent } : {}),
       ...(domSignature ? { domSignature, domSignatureComplete: value.domSignatureComplete !== false } : {}),
       ...(value.domSignatureTruncated === true ? { domSignatureTruncated: true } : {}),
     };

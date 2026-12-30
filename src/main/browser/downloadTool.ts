@@ -3,7 +3,22 @@
  * 绝对路径永不离开主进程；SHA-256 由宿主从安全文件描述符流式计算。
  */
 import { L } from "../i18n";
-import { sleep } from "../util/async";
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 import type {
   AgentDownloadReadResult,
   AgentDownloadSnapshotItem,
@@ -136,6 +151,13 @@ export async function runDownloadsTool(
 
   const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : 30_000;
   const startedAt = Date.now();
+  const readSnapshot = () =>
+    originTabKey !== undefined
+      ? host.agentDownloadSnapshot!(sessionId, originTabKey)
+      : host.agentDownloadSnapshot!(sessionId);
+  let baselineIds: Set<string> | undefined;
+  let initialActiveIds: Set<string> | undefined;
+  let pinnedId = id;
   for (;;) {
     if (signal?.aborted) {
       return errorEnvelopeResult({
@@ -143,24 +165,37 @@ export async function runDownloadsTool(
         category: "runtime",
         recoverable: true,
         error: L("等待下载已取消", "Download wait cancelled"),
-        extra: { id },
+        extra: pinnedId ? { id: pinnedId } : undefined,
       });
     }
-    const downloads =
-      originTabKey !== undefined
-        ? await host.agentDownloadSnapshot(sessionId, originTabKey)
-        : await host.agentDownloadSnapshot(sessionId);
-    const item = downloads.find((entry) => entry.id === id);
-    if (!item) {
-      return errorEnvelopeResult({
-        errorCode: "DOWNLOAD_NOT_FOUND",
-        category: "runtime",
-        recoverable: false,
-        error: L(`未找到下载记录：${id}`, `Download not found: ${id}`),
-        extra: { id },
-      });
+    const downloads = await readSnapshot();
+    let item: AgentDownloadSnapshotItem | undefined;
+    if (id) {
+      item = downloads.find((entry) => entry.id === id);
+      if (!item) {
+        return errorEnvelopeResult({
+          errorCode: "DOWNLOAD_NOT_FOUND",
+          category: "runtime",
+          recoverable: false,
+          error: L(`未找到下载记录：${id}`, `Download not found: ${id}`),
+          extra: { id },
+        });
+      }
+    } else if (pinnedId) {
+      // 仅从最新快照查找已锁定记录；若因 taint/淘汰消失则保持 undefined（绝不复用旧元数据泄漏）。
+      item = downloads.find((entry) => entry.id === pinnedId);
+    } else {
+      if (!baselineIds) {
+        baselineIds = new Set(downloads.map((entry) => entry.id));
+        initialActiveIds = new Set(downloads.filter((entry) => !terminal(entry)).map((entry) => entry.id));
+      }
+      // Prefer newly started downloads (not present when wait began), otherwise any download that was active at start.
+      item =
+        downloads.find((entry) => !baselineIds!.has(entry.id)) ??
+        downloads.find((entry) => initialActiveIds!.has(entry.id));
+      if (item) pinnedId = item.id;
     }
-    if (terminal(item)) {
+    if (item && terminal(item)) {
       if (item.state !== "completed") {
         return errorEnvelopeResult({
           errorCode: "DOWNLOAD_NOT_COMPLETED",
@@ -188,9 +223,13 @@ export async function runDownloadsTool(
         category: "timeout",
         recoverable: true,
         error: L(`等待下载超时（${timeoutMs}ms）`, `Download wait timed out (${timeoutMs}ms)`),
-        extra: { id, timeoutMs, lastKnown: item },
+        extra: {
+          ...(id ? { id } : {}),
+          timeoutMs,
+          ...(item ? { lastKnown: item } : {}),
+        },
       });
     }
-    await sleep(Math.min(200, Math.max(1, timeoutMs - elapsed)));
+    await sleep(Math.min(200, Math.max(1, timeoutMs - elapsed)), signal);
   }
 }

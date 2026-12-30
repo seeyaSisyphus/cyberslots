@@ -28,12 +28,15 @@ import { BUDGET } from "./budget";
 import { formatPageTargetTag } from "./actionTargetEcho";
 import {
   applyStaticHtmlHarness,
+  buildNetworkIdlePartialResult,
   degradedNavErrorResult,
   isAllowedNavUrl,
   parseNavWaitUntil,
+  probeNetworkIdlePartial,
   toPlaywrightWaitUntil,
   type NavLifecycleOptions,
   type NavWaitUntil,
+  type NetworkIdlePartialMeta,
 } from "./navProbe";
 import {
   beginNetworkQuietTracker,
@@ -177,6 +180,7 @@ export interface PageToolHost {
     meta: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string },
   ): Promise<void>;
   getPageCdp?(ps: PageRuntimeSession, page: Page): Promise<CDPSession>;
+  advanceDocumentSeq?(sessionId: string, ref: SessionBucket, page: Page): void;
   gotoResolvingLostLifecycle(
     page: Page,
     url: string,
@@ -385,6 +389,39 @@ export async function runSelectPage(
   );
 }
 
+const MANAGED_PAGE_LIMIT = 20;
+
+async function evictOldestManagedPageIfFull(
+  host: PageToolHost,
+  sessionId: string,
+  ref: SessionBucket,
+  curActive: Page | undefined,
+): Promise<string> {
+  const liveOwned: Page[] = [];
+  for (const p of ref.appPages) {
+    if (p.isClosed()) continue;
+    const rec = host.ledger.recordOf(p);
+    if (rec?.origin === "browser" && rec.ownsPage && rec.owner === sessionId) {
+      liveOwned.push(p);
+    }
+  }
+  if (liveOwned.length < MANAGED_PAGE_LIMIT) return "";
+  const victim = liveOwned.find(
+    (p) => p !== curActive && !ref.isolatedContextOfPage?.has(p),
+  );
+  if (!victim) return "";
+  const victimId = host.ledger.idOf(victim);
+  if (victimId) host.ledger.markStale(victimId, L("达到受管页签上限，已回收最旧非活动页", "Managed page cap reached; evicted oldest inactive tab"));
+  host.dropPageCdp(ref.sessionFor(victim));
+  ref.appPages.delete(victim);
+  ref.deletePageSession(victim);
+  host.ledger.release(victim);
+  await victim.close().catch(() => undefined);
+  return victimId
+    ? L(`（已达受管页上限 ${MANAGED_PAGE_LIMIT}，回收最旧非活动页 pageId=${victimId}）`, ` (managed page cap ${MANAGED_PAGE_LIMIT} reached; evicted oldest inactive pageId=${victimId})`)
+    : "";
+}
+
 /** new_page：受管/日常新建受管标签页；app 接管会话明确拒绝；builtin 走后台 agent tab。 */
 export async function runNewPage(
   host: PageToolHost,
@@ -466,9 +503,9 @@ export async function runNewPage(
   const droppedMockIds = curActive ? droppedPageScopedMockIds(ref) : [];
   const mockNote = pageScopedMockDropSuffix(droppedMockIds);
   const isolatedSpec = parseIsolatedContextArg(args.isolatedContext);
-  const curOwns = curActive ? Boolean(host.ledger.recordOf(curActive)?.ownsPage) : false;
-  if (isolatedSpec === undefined && curActive && !curActive.isClosed() && curOwns && !ref.isolatedContextOfPage?.has(curActive))
-    await curActive.close().catch(() => undefined);
+  // P0-1：new_page 默认保留已有受管页（与内置浏览器行为一致），超上限仅回收最旧非活动页防进程泄漏。
+  const evictedNote =
+    isolatedSpec === undefined ? await evictOldestManagedPageIfFull(host, sessionId, ref, curActive) : "";
   if (!guard.alive(ref)) return staleResult();
   let isoInfo: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string } | undefined;
   let np: Page;
@@ -553,6 +590,7 @@ export async function runNewPage(
   const persistInitScript = args.persistInitScript === true;
   const npPs = ref.ensurePageSession(np, rec.id);
   let networkQuietResult: NetworkQuietResult | undefined;
+  let networkIdlePartial: NetworkIdlePartialMeta | undefined;
   const runNewNav = async (): Promise<PageToolResult | undefined> => {
     if (html && host.getPageCdp) {
       if (!guard.alive(ref)) {
@@ -561,7 +599,9 @@ export async function runNewPage(
       }
       const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(np) : undefined;
       try {
-        await applyStaticHtmlHarness((p) => host.getPageCdp!(npPs, p), np, html, timeout);
+        await applyStaticHtmlHarness((p) => host.getPageCdp!(npPs, p), np, html, timeout, {
+          onAfterSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, np),
+        });
       } catch (err) {
         htmlQuiet?.dispose();
         throw err;
@@ -591,6 +631,17 @@ export async function runNewPage(
         ) {
           await host.refreshPageInfo(npPs, np).catch(() => undefined);
           return degradedNavErrorResult(rec.id, redactUrlForTool(curUrl), url);
+        }
+        const partialMeta = await probeNetworkIdlePartial(np, waitUntil, navErr, timeout, {
+          source: "goto",
+          pageId: rec.id,
+          requestedUrl: url,
+          getCdp: host.getPageCdp ? (p) => host.getPageCdp!(npPs, p) : undefined,
+        });
+        if (partialMeta) {
+          networkIdlePartial = partialMeta;
+          await host.refreshPageInfo(npPs, np).catch(() => undefined);
+          return undefined;
         }
         throw navErr;
       }
@@ -631,6 +682,7 @@ export async function runNewPage(
       mainLang(),
     ) +
       formatNetworkQuietNotice(networkQuietResult) +
+      evictedNote +
       mockNote,
   );
 }
@@ -768,6 +820,7 @@ async function runBuiltinNewPage(
   const persistInitScript = args.persistInitScript === true;
   const pagePs = ref.ensurePageSession(page, host.ledger.idOf(page));
   let networkQuietResult: NetworkQuietResult | undefined;
+  let networkIdlePartial: NetworkIdlePartialMeta | undefined;
   const runBuiltinInitNav = async (): Promise<PageToolResult | undefined> => {
     if (html && host.getPageCdp) {
       if (!guard.alive(ref)) {
@@ -776,7 +829,9 @@ async function runBuiltinNewPage(
       }
       const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
       try {
-        await applyStaticHtmlHarness((p) => host.getPageCdp!(pagePs, p), page, html, timeout);
+        await applyStaticHtmlHarness((p) => host.getPageCdp!(pagePs, p), page, html, timeout, {
+          onAfterSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, page),
+        });
       } catch (err) {
         htmlQuiet?.dispose();
         throw err;
@@ -822,6 +877,17 @@ async function runBuiltinNewPage(
           await host.refreshPageInfo(pagePs, page).catch(() => undefined);
           const failPageId = host.ledger.idOf(page) ?? "";
           return degradedNavErrorResult(failPageId || undefined, redactUrlForTool(curUrl), url);
+        }
+        const partialMeta = await probeNetworkIdlePartial(page, waitUntil, navErr, timeout, {
+          source: "goto",
+          pageId: host.ledger.idOf(page) ?? undefined,
+          requestedUrl: url,
+          getCdp: host.getPageCdp ? (p) => host.getPageCdp!(pagePs, p) : undefined,
+        });
+        if (partialMeta) {
+          networkIdlePartial = partialMeta;
+          await host.refreshPageInfo(pagePs, page).catch(() => undefined);
+          return undefined;
         }
         throw navErr;
       }
@@ -904,8 +970,28 @@ async function runBuiltinNewPage(
       }
       if (!trusted.ok) {
         await abortCreatedOnCertFailure();
-        if (trusted.reason === "not-found" && firstThrowErr !== undefined) {
-          throw firstThrowErr;
+        if (trusted.reason === "not-found") {
+          if (firstThrowErr !== undefined) throw firstThrowErr;
+          if (builtinNavErr !== undefined) {
+            return textResult(
+              JSON.stringify({
+                ok: false,
+                errorCode: "DEGRADED_PAGE",
+                category: "navigation",
+                recoverable: false,
+                tabClosed: true,
+                error: L(
+                  "新建标签页导航落入错误页且未检测到可信证书错误，已关闭该新建页",
+                  "New tab navigation landed on an error page with no trustable certificate error; the new tab was closed",
+                ),
+                hint: L(
+                  "请排查目标站点可达性后重新调用 new_page（勿复用已关闭的新建页 ID）。",
+                  "Verify target reachability and call new_page again (do not reuse the closed tab ID).",
+                ),
+              }),
+              true,
+            );
+          }
         }
         return buildCertTrustFailureResult(certOrigin, trusted.reason, true);
       }
@@ -981,6 +1067,16 @@ async function runBuiltinNewPage(
     args.keepAlive === true
       ? L(" [keepAlive=true；跨回合与 LRU 冻结保留，releaseSession/重启仍回收]", " [keepAlive=true; preserved across turns and LRU freezing; releaseSession/restart still reclaim]")
       : "";
+  if (networkIdlePartial) {
+    return appendCertTrustScopeNote(
+      buildNetworkIdlePartialResult(networkIdlePartial, {
+        pageId,
+        title: pagePs.pageTitle ?? "",
+        note: `${keepNote}${fgNote}${mockNote}`.trim() || undefined,
+      }),
+      appliedCertTrustScope,
+    );
+  }
   return appendCertTrustScopeNote(
     textResult(
       truncate(

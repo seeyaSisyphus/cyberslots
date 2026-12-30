@@ -13,7 +13,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
-import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
 import { invokePageFn } from "./pageEval";
@@ -124,7 +124,7 @@ export async function applyStaticHtmlHarness(
   page: Page,
   html: string,
   timeoutMs: number,
-  opts?: { preserveCurrentUrl?: boolean },
+  opts?: { preserveCurrentUrl?: boolean; onAfterSetContent?: () => void | Promise<void> },
 ): Promise<void> {
   const cur = page.url();
   if (!opts?.preserveCurrentUrl && (!cur || cur !== "about:blank")) {
@@ -143,6 +143,131 @@ export async function applyStaticHtmlHarness(
     timeoutMs,
     L("注入静态 HTML 超时", "Timed out injecting static HTML"),
   );
+  // 仅在 Page.setDocumentContent 成功后提交文档代次，避免注入失败/超时污染当前文档证据归属。
+  await opts?.onAfterSetContent?.();
+}
+
+export interface NetworkIdlePartialCheckOptions {
+  source: "goto" | "reload";
+  preNavUrl?: string;
+  preNavLoaderId?: string;
+  getCdp?: (p: Page) => Promise<CDPSession>;
+  pageId?: string;
+  requestedUrl?: string;
+}
+
+export interface NetworkIdlePartialMeta {
+  readyState: "interactive" | "complete";
+  timeoutMs: number;
+  url: string;
+}
+
+/**
+ * 核验显式 `waitUntil: "networkidle"` 超时时，文档是否**真实提交新代次**且已达 interactive/complete。
+ * - 仅接受 `source: "goto" | "reload"`（排除 HTML 注入超时）；
+ * - 若已知 `preNavLoaderId` 与 `getCdp`，强制要求主帧 `loaderId` 已前进；
+ * - 绝不把停留在旧页面或未加载 `about:blank` 的超时误报为 partial 成功。
+ */
+export async function probeNetworkIdlePartial(
+  page: Page,
+  waitUntil: NavWaitUntil,
+  err: unknown,
+  timeoutMs: number,
+  opts: NetworkIdlePartialCheckOptions,
+): Promise<NetworkIdlePartialMeta | undefined> {
+  if (waitUntil !== "networkidle") return undefined;
+  if (opts.source !== "goto" && opts.source !== "reload") return undefined;
+  if (err instanceof Error && err.name === "AbortError") return undefined;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (!/timeout.*exceeded|timed out/i.test(msg)) return undefined;
+  const curUrl = typeof page.url === "function" ? page.url() : "";
+  if (!curUrl || /^chrome-error:\/\//i.test(curUrl)) return undefined;
+  const reqUrl = opts.requestedUrl?.trim() ?? "";
+  if (/^about:blank$/i.test(curUrl) && !/^about:blank$/i.test(reqUrl)) return undefined;
+  if (
+    opts.source === "goto" &&
+    opts.preNavUrl &&
+    curUrl === opts.preNavUrl &&
+    reqUrl !== opts.preNavUrl
+  ) {
+    return undefined;
+  }
+  if (opts.preNavLoaderId && opts.getCdp) {
+    const postLoaderId = await readMainFrameLoaderId(opts.getCdp, page);
+    if (!postLoaderId || postLoaderId === opts.preNavLoaderId) return undefined;
+  }
+  const state = await withTimeout(
+    invokePageFn<{ readyState?: string }>(page, "() => ({ readyState: document.readyState })"),
+    NAV_PROBE_TIMEOUT_MS,
+    "networkidle readyState probe",
+  ).catch(() => undefined);
+  const readyState = state?.readyState;
+  if (readyState !== "interactive" && readyState !== "complete") return undefined;
+  return {
+    readyState,
+    timeoutMs,
+    url: redactUrlForTool(curUrl),
+  };
+}
+
+export function buildNetworkIdlePartialResult(
+  meta: NetworkIdlePartialMeta,
+  extra?: {
+    pageId?: string;
+    title?: string;
+    initScriptExecuted?: boolean;
+    mocksLost?: readonly string[];
+    headers?: Record<string, string>;
+    note?: string;
+    recoveredFromErrorPage?: boolean;
+  },
+): PageToolResult {
+  return textResult(
+    JSON.stringify({
+      ok: true,
+      partial: true,
+      waitUntil: "networkidle",
+      networkIdleTimedOut: true,
+      readyState: meta.readyState,
+      timeoutMs: meta.timeoutMs,
+      ...(extra?.pageId ? { pageId: extra.pageId } : {}),
+      url: meta.url,
+      title: maskSensitiveInlineText(redactTextUrls(extra?.title ?? "", "full")),
+      ...(extra?.initScriptExecuted !== undefined ? { initScriptExecuted: extra.initScriptExecuted } : {}),
+      ...(extra?.mocksLost?.length ? { mocksLost: extra.mocksLost } : {}),
+      ...(extra?.recoveredFromErrorPage ? { recoveredFromErrorPage: true } : {}),
+      ...(extra?.headers ? { headers: extra.headers } : {}),
+      hint: L(
+        "页面已提交并加载，但在超时窗口内未达到 networkidle（常由长轮询/SSE/埋点引起）；建议改用 waitUntil: 'network-quiet' 进行有界静默等待。",
+        "Document committed and loaded, but networkidle did not settle before timeout (often due to polling/SSE/beacons); prefer waitUntil: 'network-quiet' for bounded settling.",
+      ),
+      ...(extra?.note ? { note: extra.note } : {}),
+    }),
+  );
+}
+
+/** 兼容直调入口（内部复用 `probeNetworkIdlePartial` 与 `buildNetworkIdlePartialResult`）。 */
+export async function tryBuildNetworkIdlePartialResult(
+  page: Page,
+  waitUntil: NavWaitUntil,
+  err: unknown,
+  timeoutMs: number,
+  opts?: Partial<NetworkIdlePartialCheckOptions> & { title?: string; suffix?: string },
+): Promise<PageToolResult | undefined> {
+  const meta = await probeNetworkIdlePartial(page, waitUntil, err, timeoutMs, {
+    source: opts?.source ?? "goto",
+    preNavUrl: opts?.preNavUrl,
+    preNavLoaderId: opts?.preNavLoaderId,
+    getCdp: opts?.getCdp,
+    pageId: opts?.pageId,
+    requestedUrl: opts?.requestedUrl,
+  });
+  if (!meta) return undefined;
+  return buildNetworkIdlePartialResult(meta, {
+    pageId: opts?.pageId,
+    title: opts?.title,
+    note: opts?.suffix?.trim() || undefined,
+  });
 }
 
 /** 探针轮询间隔（动作作用域 waitActionNavigated 复用同一节奏）。 */
@@ -638,6 +763,8 @@ export interface NavOrReloadHost {
   getCdp: (p: Page) => Promise<CDPSession>;
   getDroppedMocks?: () => readonly string[];
   clearSnapshotCaches?: () => void;
+  /** 静态 HTML 注入前推进文档代次（隔离跨用例 console/network 证据）。 */
+  advanceDocumentSeq?: () => void;
   /** 错误页 reload 的原目标（优先 pendingUrl，回退 lastValidUrl）；仅允许安全导航协议。 */
   recoveryUrl?: string;
 }
@@ -740,6 +867,7 @@ export async function runNavOrReloadAction(
   const marker = params.initScript ? nextNavInitMarker() : undefined;
   let recoveredFromErrorPage = false;
   let networkQuietResult: NetworkQuietResult | undefined;
+  let networkIdlePartial: NetworkIdlePartialMeta | undefined;
   let mainDocHeaders: Record<string, string> | undefined;
   const lifecycleOpts: NavLifecycleOptions = {
     ...(params.signal ? { signal: params.signal } : {}),
@@ -772,6 +900,7 @@ export async function runNavOrReloadAction(
           try {
             await applyStaticHtmlHarness(h.getCdp, page, html, params.timeoutMs, {
               preserveCurrentUrl: hasExplicitUrl,
+              onAfterSetContent: h.advanceDocumentSeq,
             });
           } catch (err) {
             htmlQuiet?.dispose();
@@ -828,10 +957,26 @@ export async function runNavOrReloadAction(
         extractNetErrorCode(navErr),
       );
     }
-    throw navErr;
+    if (!html) {
+      const partialMeta = await probeNetworkIdlePartial(page, effectiveWaitUntil, navErr, params.timeoutMs, {
+        source: params.kind === "reload" ? "reload" : "goto",
+        preNavUrl: previousUrlRaw,
+        preNavLoaderId,
+        getCdp: h.getCdp,
+        pageId: h.pageId,
+        requestedUrl: params.kind === "navigate" ? url : h.recoveryUrl,
+      });
+      if (partialMeta) {
+        networkIdlePartial = partialMeta;
+      } else {
+        throw navErr;
+      }
+    } else {
+      throw navErr;
+    }
   }
 
-  if (waitUntil !== "commit" && waitUntil !== "domcontentloaded" && waitUntil !== "network-quiet") {
+  if (!networkIdlePartial && waitUntil !== "commit" && waitUntil !== "domcontentloaded" && waitUntil !== "network-quiet") {
     await h.settleDomQuiet(page);
   }
   h.applyBuiltinBackgroundViewport();
@@ -891,6 +1036,17 @@ export async function runNavOrReloadAction(
       : "";
   const quietNote = formatNetworkQuietNotice(networkQuietResult);
   const headersNote = mainDocHeaders ? ` [headers=${JSON.stringify(mainDocHeaders)}]` : "";
+  if (networkIdlePartial) {
+    return buildNetworkIdlePartialResult(networkIdlePartial, {
+      pageId: h.pageId,
+      title,
+      initScriptExecuted: postNav.initScriptExecuted,
+      mocksLost: newlyLostMocks.length > 0 ? newlyLostMocks : undefined,
+      recoveredFromErrorPage: recoveredFromErrorPage || undefined,
+      headers: mainDocHeaders,
+      note: h.outcomeSuffix().trim() || undefined,
+    });
+  }
   const confirmBody =
     params.kind === "reload"
       ? L(
