@@ -17,9 +17,21 @@ export function throwIfAborted(signal?: AbortSignal): void {
   throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
-/** 等待 ms 毫秒后 resolve。 */
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** 等待 ms 毫秒后 resolve；传入 signal 时，中途 abort 会**立刻 resolve**（供轮询循环尽快复核）。 */
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**

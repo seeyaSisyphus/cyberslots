@@ -3,22 +3,7 @@
  * 绝对路径永不离开主进程；SHA-256 由宿主从安全文件描述符流式计算。
  */
 import { L } from "../i18n";
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
+import { sleep } from "../util/async";
 import type {
   AgentDownloadReadResult,
   AgentDownloadSnapshotItem,

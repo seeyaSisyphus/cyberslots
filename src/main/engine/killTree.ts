@@ -26,7 +26,10 @@ export function killEngineTree(child: ChildProcess, opts?: { group?: boolean }):
  * 注意不能用 child.killed 判死——它只表示信号已发出，不代表进程已退出。
  */
 export function awaitEngineTreeExit(child: ChildProcess, timeoutMs = KILL_TREE_GRACE_MS): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  // exitCode / signalCode 在真实 ChildProcess 上初值为 null，但部分 shim 会缺省为
+  // undefined —— 必须按 null 归一判定，否则 `undefined !== null` 会误判「已退出」而
+  // 在热重启链路里提前放行、让旧进程继续持有状态文件锁。
+  if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return Promise.resolve();
   return new Promise((resolve) => {
     const done = (): void => {
       clearTimeout(timer);
