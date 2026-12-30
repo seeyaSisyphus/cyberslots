@@ -108,7 +108,7 @@ function RacePitChip({
         : t(raceDisplayStatusKey(displayStatus));
   const roleLabel = t(raceRoleKey(role));
   const cfg = race.roles[role];
-  const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
+  const model = cfg ? modelLabel(cfg.engine, cfg.modelId, rv?.displayModelLabel) || t('raceDefaultModel') : '';
   const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${model}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
 
   const focusable = !!onFocus && !isSkipped;

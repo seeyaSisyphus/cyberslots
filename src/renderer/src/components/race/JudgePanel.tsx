@@ -217,7 +217,7 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
         {t('raceAdoptTitle')}
         {judge && (
           <span className="font-mono text-[10.5px] font-normal text-ink-faint">
-            {t('raceJudgePrefix')}{ENGINE_LABELS[judge.engine]} · {modelLabel(judge.engine, judge.modelId) || t('raceDefaultModel')}
+            {t('raceJudgePrefix')}{ENGINE_LABELS[judge.engine]} · {modelLabel(judge.engine, judge.modelId, race.roleViews.judge?.displayModelLabel) || t('raceDefaultModel')}
             {judge.effort ? ` · ${judge.effort}` : ''}
           </span>
         )}
@@ -233,6 +233,7 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
           preJudge={preJudge}
           detail={race.bodies?.preJudgeDetail}
           roleConfig={race.roles.preJudge ?? race.roles.judge}
+          projectedModelLabel={(race.roles.preJudge ? race.roleViews.preJudge : race.roleViews.judge)?.displayModelLabel}
           actions={!isAutoMode}
         />
       )}
@@ -307,11 +308,13 @@ function PreJudgeBanner({
   preJudge,
   detail,
   roleConfig,
+  projectedModelLabel,
   actions = false,
 }: {
   preJudge: NonNullable<RaceViewModel['preJudgeRecommendation']>;
   detail?: string;
   roleConfig?: RaceViewRoleConfig;
+  projectedModelLabel?: string;
   actions?: boolean;
 }): JSX.Element {
   const t = useT();
@@ -359,7 +362,7 @@ function PreJudgeBanner({
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
           engine={roleConfig?.engine}
-          subtitle={formatRaceRoleSubtitle(roleConfig, modelLabel, t('raceDefaultModel'))}
+          subtitle={formatRaceRoleSubtitle(roleConfig, modelLabel, t('raceDefaultModel'), projectedModelLabel)}
           text={detail || preJudge.summary}
           onClose={() => setZoom(false)}
         />
@@ -428,7 +431,7 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
                     setZoomRacerPlan({
                       title: t('raceZoomPlanTitle', { letter: r.letter }),
                       engine: cfg?.engine,
-                      subtitle: formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel')),
+                      subtitle: formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'), race.roleViews[r.role]?.displayModelLabel),
                       text: r.plan,
                     })
                   }
@@ -489,7 +492,12 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
           engine={preJudgeRoleConfig?.engine}
-          subtitle={formatRaceRoleSubtitle(preJudgeRoleConfig, modelLabel, t('raceDefaultModel'))}
+          subtitle={formatRaceRoleSubtitle(
+            preJudgeRoleConfig,
+            modelLabel,
+            t('raceDefaultModel'),
+            (race.roles.preJudge ? race.roleViews.preJudge : race.roleViews.judge)?.displayModelLabel,
+          )}
           text={preJudgeDetail || preJudge.summary}
           onClose={() => setPreJudgeZoom(false)}
         />
@@ -589,7 +597,7 @@ function ReviewStep({
           <ArtifactZoom
             title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
             engine={race.roles.judge?.engine}
-            subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'))}
+            subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'), race.roleViews.judge?.displayModelLabel)}
             text={finalPlanText}
             onClose={() => setZoomed(false)}
           />
@@ -637,7 +645,7 @@ function ReviewStep({
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
           engine={race.roles.judge?.engine}
-          subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'))}
+          subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'), race.roleViews.judge?.displayModelLabel)}
           text={finalPlanText}
           onClose={() => setZoomed(false)}
         />
@@ -738,7 +746,7 @@ function Working({
   const cancelling = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:judge`]));
   const cfg = race.roles.judge;
   const subtitle = cfg
-    ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
+    ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId, race.roleViews.judge?.displayModelLabel) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
     : '';
   const strategyName = race.adoptStrategy ? adoptStrategyLabel(t, race.adoptStrategy) : '';
   const pjSpec = preJudgeModeSpec(race.preJudgeMode);

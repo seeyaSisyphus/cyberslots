@@ -7,7 +7,7 @@
 import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Share2, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { LayerScopeProvider } from '../../layers/LayerScope';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -33,7 +33,7 @@ import {
 } from '../../i18n';
 import { countSeedEntries } from '@shared/raceSeed';
 import { useChatStore } from '../../store/chatStore';
-import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
+import { useEngineCatalogs, useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import MdLink from '../MdLink';
@@ -75,11 +75,11 @@ function roleSubtitle(
   t: (key: MsgKey, params?: TParams) => string,
   race: RaceViewModel,
   role: RacerRole | 'builder' | AuditorRole,
-  modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
+  modelLabel: (engine: EngineId | undefined, modelId: string | undefined, projectedLabel?: string) => string,
 ): string {
   const cfg = race.roles[role];
   if (!cfg) return '';
-  const model = modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel');
+  const model = modelLabel(cfg.engine, cfg.modelId, race.roleViews[role]?.displayModelLabel) || t('raceDefaultModel');
   return `${ENGINE_LABELS[cfg.engine]} · ${model}${cfg.effort ? ` · ${cfg.effort}` : ''}`;
 }
 
@@ -121,6 +121,12 @@ function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
 export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const race = useRaceStore((s) => s.races[raceId]);
+  const raceEngines = useMemo(
+    () => [...new Set(Object.values(race?.roles ?? {}).map((r) => r?.engine).filter((e): e is EngineId => Boolean(e)))],
+    [race?.roles],
+  );
+  // 按需懒加载本场参赛引擎的模型目录（DSH/OMP 等），确保重启直开赛马视图也能展示目录别名。
+  useEngineCatalogs(raceEngines.length > 0, raceEngines);
   const allRaces = useRaceStore((s) => s.races);
   const hasRacerC = Boolean(race?.roles?.racerC);
   const dismissedSig = useRaceStore((s) => s.errorDismissed[raceId]);

@@ -63,7 +63,7 @@ export default function ArtifactsPreview({
               plan={r.plan}
               rebuttal={r.rebuttal}
               engine={cfg.engine}
-              engineLabel={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel')) ?? ''}
+              engineLabel={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'), roleView?.displayModelLabel) ?? ''}
               onEliminate={
                 canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
               }

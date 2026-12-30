@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquarePlus, X } from 'lucide-react';
 
-import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { engineRoleModelLabel, raceModelDisplayLabelForPair } from '@shared/claudeModelLabels';
 import { resolveAuditRoleLabels, type AuditorRole } from '@shared/raceAuditRoles';
 import type { RaceViewModel, RaceViewRoleConfig } from '@shared/raceViewModel';
 import { useI18nStore, useT } from '../i18n';
@@ -102,7 +102,7 @@ export default function RaceArtifactSheet({
       list.push({ kind: 'audit', label: t('raceStageAuditing'), roleConfig: race.roles?.auditor });
     }
     if (race.preJudgeRecommendation) {
-      list.push({ kind: 'preJudgeDetail', label: t('racePreJudgeDetail'), roleConfig: race.roles?.preJudge });
+      list.push({ kind: 'preJudgeDetail', label: t('racePreJudgeDetail'), roleConfig: race.roles?.preJudge ?? race.roles?.judge });
     }
     if (race.hasContextSeed) {
       list.push({
@@ -230,7 +230,9 @@ export default function RaceArtifactSheet({
             >
               <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0" />
               <span className="truncate leading-[1.2]">
-                {engineRoleModelLabel(currentCfg.engine, currentCfg.modelId, modelLabels, locale, { short: true }) || currentCfg.engine}
+                {(race
+                  ? raceModelDisplayLabelForPair(race, currentCfg.engine, currentCfg.modelId, locale, { short: true })
+                  : engineRoleModelLabel(currentCfg.engine, currentCfg.modelId, modelLabels, locale, { short: true })) || currentCfg.engine}
               </span>
             </span>
           )}

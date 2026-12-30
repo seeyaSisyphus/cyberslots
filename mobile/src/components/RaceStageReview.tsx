@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ChevronRight, Eye, Maximize2, RotateCcw, Scissors, SlidersHorizontal, Trash2 } from 'lucide-react';
 
-import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { engineRoleModelLabel, raceModelDisplayLabelForPair, raceRoleDisplayModelLabel } from '@shared/claudeModelLabels';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 import { hasAuditBody, type RaceRole, type RaceStage } from '@shared/race';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
@@ -374,7 +374,7 @@ export function MobileRaceRoleCard({
         {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：同排其余项一律 shrink-0。 */}
         {cfg?.modelId && (
           <span className="min-w-0 truncate text-[10.5px] font-mono leading-[1.2] text-ink-faint">
-            {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
+            {raceRoleDisplayModelLabel(cfg.engine, cfg.modelId, race.roleViews[role]?.displayModelLabel, race.modelLabels, locale, { short: true })}
           </span>
         )}
         {isWinner && (
@@ -555,10 +555,12 @@ interface ReviewArtifactChip {
 
 function ReviewArtifactChips({
   chips,
+  race,
   modelLabels,
   onViewArtifact,
 }: {
   chips: ReviewArtifactChip[];
+  race?: RaceViewModel<string>;
   modelLabels?: Record<string, string>;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
 }): JSX.Element | null {
@@ -589,7 +591,9 @@ function ReviewArtifactChips({
               <span className="shrink-0">{c.title}</span>
               {c.modelId && (
                 <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] opacity-60">
-                  {engineRoleModelLabel(c.engine, c.modelId, modelLabels, locale, { short: true })}
+                  {race
+                    ? raceModelDisplayLabelForPair(race, c.engine, c.modelId, locale, { short: true })
+                    : engineRoleModelLabel(c.engine, c.modelId, modelLabels, locale, { short: true })}
                 </span>
               )}
             </button>
@@ -699,7 +703,7 @@ export default function RaceStageReview({
               </div>
             </div>
           )}
-          <ReviewArtifactChips chips={chips} modelLabels={race.modelLabels} onViewArtifact={onViewArtifact} />
+          <ReviewArtifactChips chips={chips} race={race} modelLabels={race.modelLabels} onViewArtifact={onViewArtifact} />
         </>
       );
     }
@@ -853,7 +857,7 @@ export default function RaceStageReview({
               </div>
             </div>
           )}
-          <ReviewArtifactChips chips={chips} modelLabels={race.modelLabels} onViewArtifact={onViewArtifact} />
+          <ReviewArtifactChips chips={chips} race={race} modelLabels={race.modelLabels} onViewArtifact={onViewArtifact} />
         </>
       );
     }

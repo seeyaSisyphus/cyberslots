@@ -35,9 +35,9 @@ import {
   type RaceViewModel,
   type RaceViewRoleConfig,
 } from '@shared/raceViewModel';
-import type { RaceArtifactSelection } from '@shared/types';
+import type { EngineId, RaceArtifactSelection } from '@shared/types';
 
-import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
+import { useEngineCatalogs, useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { useRailExpanded } from '../../hooks/useRailExpanded';
 import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -369,29 +369,31 @@ function artifactSummaryPreview(text: string): string {
   return flat.length > 50 ? `${flat.slice(0, 50)}…` : flat;
 }
 
-/** 产物对应的角色配置，用于放大弹窗头部展示引擎/模型/思考档。 */
-function roleConfigForArtifactKind(
+/** 产物对应的角色配置与预投影展示名，用于放大弹窗头部展示引擎/模型/思考档。 */
+function roleForArtifactKind(
   race: RaceViewModel,
   kind: RaceArtifactEntry['kind'],
-): RaceViewRoleConfig | undefined {
+): { cfg: RaceViewRoleConfig | undefined; displayModelLabel: string | undefined } {
   switch (kind) {
     case 'planA':
     case 'rebuttalA':
-      return race.roles.racerA;
+      return { cfg: race.roles.racerA, displayModelLabel: race.roleViews.racerA?.displayModelLabel };
     case 'planB':
     case 'rebuttalB':
-      return race.roles.racerB;
+      return { cfg: race.roles.racerB, displayModelLabel: race.roleViews.racerB?.displayModelLabel };
     case 'planC':
     case 'rebuttalC':
-      return race.roles.racerC;
+      return { cfg: race.roles.racerC, displayModelLabel: race.roleViews.racerC?.displayModelLabel };
     case 'finalPlan':
-      return race.roles.judge;
-    case 'preJudge':
-      return race.roles.preJudge ?? race.roles.judge;
+      return { cfg: race.roles.judge, displayModelLabel: race.roleViews.judge?.displayModelLabel };
+    case 'preJudge': {
+      const role = race.roles.preJudge ? 'preJudge' : 'judge';
+      return { cfg: race.roles[role], displayModelLabel: race.roleViews[role]?.displayModelLabel };
+    }
     case 'audit':
-      return race.roles.auditor;
+      return { cfg: race.roles.auditor, displayModelLabel: race.roleViews.auditor?.displayModelLabel };
     default:
-      return undefined;
+      return { cfg: undefined, displayModelLabel: undefined };
   }
 }
 
@@ -424,6 +426,12 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     instanceKey: race?.id,
     canExpand,
   });
+  // 展开产物/打开放大弹窗时按需懒加载本场引擎目录（折叠态保持零拉取）。
+  const raceEngines = useMemo(
+    () => [...new Set(Object.values(race?.roles ?? {}).map((r) => r?.engine).filter((e): e is EngineId => Boolean(e)))],
+    [race?.roles],
+  );
+  useEngineCatalogs(Boolean(race && (open || zoomedArtifact) && raceEngines.length > 0), raceEngines);
   const artifacts = useMemo(
     () => (race && canExpandInline ? getRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
@@ -764,12 +772,12 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
       {/* 产物只读放大弹窗 */}
       {zoomedArtifact && (() => {
-        const cfg = roleConfigForArtifactKind(race, zoomedArtifact.kind);
+        const { cfg, displayModelLabel } = roleForArtifactKind(race, zoomedArtifact.kind);
         return (
           <ArtifactZoom
             title={zoomedArtifact.title}
             engine={cfg?.engine}
-            subtitle={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'))}
+            subtitle={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'), displayModelLabel)}
             text={zoomedArtifact.text}
             onQuote={() => handleQuoteArtifact(zoomedArtifact)}
             onClose={() => setZoomedArtifact(null)}

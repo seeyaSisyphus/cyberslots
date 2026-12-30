@@ -24,7 +24,13 @@ import type { EngineConfigsSnapshot, OmpCatalog, PiConfigModelView } from '@shar
 
 import { useChatStore } from '../store/chatStore';
 import { resetEngineConfigsSnapshotForTest, setEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
-import { useEngineCatalogs, type EngineCatalogs } from './useEngineCatalogs';
+import {
+  resetCodexProviderCatalogsCacheForTest,
+  useCodexProviderCatalogs,
+  useEngineCatalogs,
+  useEngineModelLabel,
+  type EngineCatalogs,
+} from './useEngineCatalogs';
 
 /** 目录首项是 p/x —— 「默认模型取可见集首项」的判据全靠这个顺序。 */
 const OMP_CATALOG: OmpCatalog = {
@@ -88,6 +94,7 @@ function seedStore(settings: Record<string, unknown>): void {
     loadOpencodeCatalog: vi.fn(async () => undefined) as never,
     loadOmpCatalog: vi.fn(async () => undefined) as never,
     loadDshCatalog: vi.fn(async () => undefined) as never,
+    loadPiCatalog: vi.fn(async () => undefined) as never,
     loadKimiCatalog: vi.fn(async () => undefined) as never,
     loadAntigravityCatalog: vi.fn(async () => undefined) as never,
   } as never);
@@ -99,6 +106,7 @@ const values = (engine: Parameters<EngineCatalogs['modelOptions']>[0]): string[]
 beforeEach(() => {
   holder.current = null;
   resetEngineConfigsSnapshotForTest();
+  resetCodexProviderCatalogsCacheForTest();
   (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
     {},
     { get: () => () => Promise.resolve(undefined) },
@@ -285,6 +293,7 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
       loadOpencodeCatalog: vi.fn(async () => undefined) as never,
       loadOmpCatalog: vi.fn(async () => undefined) as never,
       loadDshCatalog: vi.fn(async () => undefined) as never,
+      loadPiCatalog: vi.fn(async () => undefined) as never,
       loadKimiCatalog: vi.fn(async () => undefined) as never,
       loadAntigravityCatalog: vi.fn(async () => undefined) as never,
     } as never);
@@ -301,5 +310,80 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
     expect(opts.find((o) => o.value === 'sonnet')?.label).toBe('wb/g:deepseek-flash（Sonnet）');
     // value 仍是别名槽位（CLI `--model` 的下发真值），不是实际模型 id。
     expect(opts.map((o) => o.value)).toContain('sonnet');
+  });
+
+  it('useEngineCatalogs 按 engines 过滤懒加载 pi；useCodexProviderCatalogs 多组件并发挂载只发 1 次 IPC', async () => {
+    const loadPi = vi.fn(async () => undefined);
+    const getCatalogs = vi.fn(async () => []);
+    (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
+      { codexProviderCatalogsGet: getCatalogs },
+      { get: (target, key) => (key in target ? (target as Record<PropertyKey, unknown>)[key] : () => Promise.resolve(undefined)) },
+    );
+    seedStore({});
+    useChatStore.setState({ loadPiCatalog: loadPi as never, codexProviderCatalogs: {} });
+
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const localRoot = createRoot(el);
+    function MultiConsumer(): null {
+      useEngineCatalogs(true, ['dsh']);
+      useCodexProviderCatalogs();
+      useCodexProviderCatalogs();
+      useCodexProviderCatalogs();
+      return null;
+    }
+    await act(async () => {
+      localRoot.render(<MultiConsumer />);
+      await Promise.resolve();
+    });
+    expect(loadPi).not.toHaveBeenCalled();
+    expect(getCatalogs).toHaveBeenCalledTimes(1);
+
+    function PiConsumer(): null {
+      useEngineCatalogs(true, ['pi']);
+      return null;
+    }
+    await act(async () => {
+      localRoot.render(<PiConsumer />);
+      await Promise.resolve();
+    });
+    expect(loadPi).toHaveBeenCalledTimes(1);
+    expect(getCatalogs).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      localRoot.unmount();
+    });
+    el.remove();
+  });
+
+  it('useEngineModelLabel：多斜杠 ID 回落 projectedLabel、本地真实 displayName 覆盖陈旧预投影、Claude 冷启动保留真实别名但拦中文内置名', async () => {
+    seedStore({ language: 'en' });
+    useChatStore.setState({
+      opencodeCatalog: null,
+      dshCatalog: {
+        models: [{ slug: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'deepseek-v4.1-flash' }],
+        presets: [],
+      },
+      claudeModelLabels: null,
+      codexProviderCatalogs: {},
+    });
+    let labelFn: ReturnType<typeof useEngineModelLabel> | null = null;
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const localRoot = createRoot(el);
+    function Probe(): null {
+      labelFn = useEngineModelLabel();
+      return null;
+    }
+    await act(async () => {
+      localRoot.render(<Probe />);
+    });
+    expect(labelFn!('opencode', 'openrouter/anthropic/claude-3.5-sonnet', 'Claude 3.5 Sonnet')).toBe('Claude 3.5 Sonnet');
+    expect(labelFn!('dsh', 'deepseek/deepseek-v4.1-flash', 'Stale Old Label')).toBe('deepseek-v4.1-flash');
+    expect(labelFn!('claude', 'sonnet', 'deepseek-v4-pro')).toBe('deepseek-v4-pro');
+    expect(labelFn!('claude', 'default', 'Default（跟随登录）')).toBe('Default (follows login)');
+    await act(async () => {
+      localRoot.unmount();
+    });
+    el.remove();
   });
 });

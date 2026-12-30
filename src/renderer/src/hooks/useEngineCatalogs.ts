@@ -9,8 +9,9 @@
  * `models.update.catalog` 与设置页懒加载的 KAP 目录，config 别名展示语义优先。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 
+import { antigravityCanonicalModelId } from '@shared/antigravity';
 import type { CodexProviderCatalog } from '@shared/codexProvider';
 import type { DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import {
@@ -33,10 +34,11 @@ import {
   buildEffectiveModelOptions,
   formatSelectedModelLabel,
   hiddenModelSlugs,
+  stripSlugPrefix,
   summarizeModelProviders,
   type WireVisibilityRow,
 } from '@shared/modelCatalog';
-import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { CLAUDE_MODELS, usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import { useChatStore } from '../store/chatStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
 import { rlog } from '../log/logger';
@@ -67,24 +69,89 @@ export interface EngineCatalogs {
   modelKnown(engine: EngineId, modelId: string): boolean;
 }
 
-/** Codex Provider 目录并集真源：优先主进程缓存（桌面/手机发现都写入），旧宿主回落渲染 store。 */
+type CodexProviderCatalogsFn = () => Promise<CodexProviderCatalog[] | undefined>;
+const codexProviderCacheListeners = new Set<() => void>();
+let codexProviderMainList: CodexProviderCatalog[] | null = null;
+let codexProviderLastFn: CodexProviderCatalogsFn | undefined;
+let codexProviderLastSnap: EngineConfigsSnapshot | null = null;
+let codexProviderLastStore: unknown = undefined;
+let codexProviderReqSeq = 0;
+
+function codexCatalogListsEqual(
+  a: readonly CodexProviderCatalog[] | null,
+  b: readonly CodexProviderCatalog[],
+): boolean {
+  if (!a || a.length !== b.length) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function subscribeCodexProviderCatalogs(listener: () => void): () => void {
+  codexProviderCacheListeners.add(listener);
+  return () => {
+    codexProviderCacheListeners.delete(listener);
+  };
+}
+
+function readCodexProviderMainList(): CodexProviderCatalog[] | null {
+  return codexProviderMainList;
+}
+
+function notifyCodexProviderCatalogs(): void {
+  for (const listener of codexProviderCacheListeners) listener();
+}
+
+function ensureCodexProviderCatalogsFresh(
+  fn: CodexProviderCatalogsFn | undefined,
+  snap: EngineConfigsSnapshot | null,
+  storeCatalogs: unknown,
+): void {
+  if (typeof fn !== 'function') return;
+  if (
+    codexProviderLastFn === fn &&
+    codexProviderLastSnap === snap &&
+    codexProviderLastStore === storeCatalogs
+  ) {
+    return;
+  }
+  const fnChanged = codexProviderLastFn !== fn;
+  codexProviderLastFn = fn;
+  codexProviderLastSnap = snap;
+  codexProviderLastStore = storeCatalogs;
+  if (fnChanged) codexProviderMainList = null;
+  const seq = ++codexProviderReqSeq;
+  void Promise.resolve(fn())
+    .then((list) => {
+      if (seq !== codexProviderReqSeq) return;
+      if (Array.isArray(list) && !codexCatalogListsEqual(codexProviderMainList, list)) {
+        codexProviderMainList = list;
+        notifyCodexProviderCatalogs();
+      }
+    })
+    .catch(() => undefined);
+}
+
+/** 测试隔离：清空共享 `codexProviderCatalogs` 单槽缓存。 */
+export function resetCodexProviderCatalogsCacheForTest(): void {
+  codexProviderMainList = null;
+  codexProviderLastFn = undefined;
+  codexProviderLastSnap = null;
+  codexProviderLastStore = undefined;
+  codexProviderReqSeq += 1;
+}
+
+/** Codex Provider 目录并集真源：模块级单槽缓存 + 同快照请求去重合流（避免多组件并发 N× IPC），
+ *  优先主进程缓存（桌面/手机发现都写入），旧宿主回落渲染 store。 */
 export function useCodexProviderCatalogs(): CodexProviderCatalog[] {
   const snap = useEngineConfigsSnapshot();
   const storeCatalogs = useChatStore((s) => s.codexProviderCatalogs);
   const storeList = useMemo(() => Object.values(storeCatalogs ?? {}), [storeCatalogs]);
-  const [mainList, setMainList] = useState<CodexProviderCatalog[] | null>(null);
+  const mainList = useSyncExternalStore(
+    subscribeCodexProviderCatalogs,
+    readCodexProviderMainList,
+    readCodexProviderMainList,
+  );
   useEffect(() => {
-    const fn = window.cyberslots?.codexProviderCatalogsGet;
-    if (typeof fn !== 'function') return;
-    let cancelled = false;
-    void fn()
-      .then((list) => {
-        if (!cancelled && Array.isArray(list)) setMainList(list);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
+    ensureCodexProviderCatalogsFresh(window.cyberslots?.codexProviderCatalogsGet, snap, storeCatalogs);
   }, [snap, storeCatalogs]);
   return useMemo(() => {
     const byProvider = new Map<string, CodexProviderCatalog>();
@@ -122,6 +189,7 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const loadKimiCatalog = useChatStore((s) => s.loadKimiCatalog);
   const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const settings = useChatStore((s) => s.settings);
@@ -222,9 +290,10 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
     if (wants('opencode')) void loadOpencodeCatalog();
     if (wants('omp')) void loadOmpCatalog();
     if (wants('dsh')) void loadDshCatalog();
+    if (wants('pi')) void loadPiCatalog();
     if (wants('kimi')) void loadKimiCatalog();
     if (wants('antigravity')) void loadAntigravityCatalog();
-  }, [active, enginesKey, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadKimiCatalog, loadAntigravityCatalog, refreshEngineConfigsTracked]);
+  }, [active, enginesKey, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadPiCatalog, loadKimiCatalog, loadAntigravityCatalog, refreshEngineConfigsTracked]);
 
   return useMemo(
     () => ({ snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, rawModelOptions, visibilityRows, effectiveModelOptions, defaultModel, defaultEffort, effortOptions, catalogKnown, modelKnown }),
@@ -232,16 +301,102 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
   );
 }
 
+const BUILTIN_CLAUDE_SLOT_LABELS = new Set<string>([
+  ...CLAUDE_MODELS.map((m) => m.label),
+  'Default (follows login)',
+  'Default（跟随登录）',
+]);
+
 /** 「引擎 · 模型」展示位（赛马角色行/产物芯片/泳道头部/审计卡）的统一取数：
- *  claude 的 modelId 是别名槽位（sonnet/opus/…），第三方网关转接后必须显示实际
- *  模型名而非裸别名；无映射回落内置友好名。`short` 形态（默认开）只出真实名，
- *  不附「（Sonnet）」后缀 —— 赛马各展示位都是窄列，别名后缀纯噪音。 */
-export function useEngineModelLabel(): (engine: EngineId | undefined, modelId: string | undefined) => string {
+ *  复用共享 `modelDisplayLabel`，覆盖 Claude 网关别名以及 DSH/OMP/OpenCode/Pi/Antigravity/Kimi/Codex
+ *  等目录型引擎的 `displayName`；若渲染层目录尚未加载，回落主进程预投影的 `projectedLabel`。
+ *  `short` 形态默认开启（窄列仅展示短名，不附「（Sonnet）」后缀）。 */
+export function useEngineModelLabel(): (
+  engine: EngineId | undefined,
+  modelId: string | undefined,
+  projectedLabel?: string,
+  customAcpModelLabels?: Record<string, string>,
+) => string {
+  const snap = useEngineConfigsSnapshot();
+  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
+  const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const piModels = useChatStore((s) => s.piModels);
+  const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const codexProviderCatalogs = useCodexProviderCatalogs();
+  const kimiCatalog = useKimiRuntimeCatalog();
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   return useCallback(
-    (engine, modelId) => engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true }),
-    [claudeLabels, lang],
+    (engine, modelId, projectedLabel, customAcpModelLabels) => {
+      if (!modelId) return '';
+      if (!engine) return modelId;
+      const codexCatalog = [
+        ...(snap?.codex.catalogModels ?? []),
+        ...codexProviderCatalogs.flatMap((catalog) => catalog.models),
+      ];
+      const fromCatalog = modelDisplayLabel(engine, modelId, {
+        codexCatalog,
+        ompCatalog,
+        opencodeCatalog: ocCatalog,
+        dshCatalog,
+        piModels,
+        antigravityModels,
+        kimiCatalog: kimiCatalog ? [...kimiCatalog] : undefined,
+        kimiModels: snap?.kimi.providers?.flatMap((provider) => provider.models),
+        claudeLabels,
+        customAcpModelLabels,
+        lang,
+        short: true,
+      });
+      const trimmedProjected = projectedLabel?.trim();
+      if (usesClaudeModelLabels(engine)) {
+        // 本地已有网关别名映射时以本端语言为准；冷启动尚未水合时，允许回落预投影中的非内置真实别名，
+        // 仍拒绝中文内置槽位兜底文案泄漏进英文界面。
+        if (
+          !claudeLabels?.[modelId] &&
+          trimmedProjected &&
+          trimmedProjected !== modelId &&
+          !BUILTIN_CLAUDE_SLOT_LABELS.has(trimmedProjected)
+        ) {
+          return trimmedProjected;
+        }
+        return fromCatalog;
+      }
+      const hasLocalDisplayName = (() => {
+        switch (engine) {
+          case 'codex':
+            return codexCatalog.some((m) => m.slug === modelId && Boolean(m.displayName));
+          case 'omp':
+            return Boolean(ompCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
+          case 'opencode':
+            return Boolean(ocCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
+          case 'dsh':
+            return Boolean(dshCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
+          case 'pi':
+            return piModels.some((m) => m.slug === modelId && Boolean(m.displayName));
+          case 'antigravity': {
+            const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
+            return antigravityModels.some((m) => m.slug === canonical && Boolean(m.displayName));
+          }
+          case 'kimi':
+            return Boolean(kimiCatalog?.some((m) => m.model === modelId && Boolean(m.displayName)));
+          case 'acp':
+            return Boolean(customAcpModelLabels?.[modelId]);
+          default:
+            return false;
+        }
+      })();
+      if (hasLocalDisplayName) return fromCatalog;
+      if (trimmedProjected && trimmedProjected !== modelId) {
+        const prefixFree = stripSlugPrefix(modelId);
+        if (!fromCatalog || fromCatalog === modelId || fromCatalog === prefixFree) {
+          return trimmedProjected;
+        }
+      }
+      return fromCatalog;
+    },
+    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, codexProviderCatalogs, kimiCatalog, claudeLabels, lang],
   );
 }
 

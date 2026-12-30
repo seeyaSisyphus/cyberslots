@@ -70,7 +70,7 @@ import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { resolveRaceSurfaceActions, roleStatusForStageView, type RaceViewModel } from '@shared/raceViewModel';
-import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { raceRoleDisplayModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { renderToolStandalone } from './TurnParts';
@@ -863,9 +863,17 @@ export default function RaceLaneSheet({
       : terminalState === 'stopped' || (!terminalState && state === 'stopped')
         ? 'var(--warn)'
         : 'var(--ink-faint)';
-  // 模型位走 engineRoleModelLabel：claude 别名槽位被网关转接时显示真实模型名
-  // （裸 sonnet 会被误读成「跑的就是 Sonnet」）；引擎已有左侧图标，副标题不再重复引擎名，避免挤掉思考深度。
-  const modelText = cfg ? engineRoleModelLabel(cfg.engine, cfg.modelId, race?.modelLabels, locale, { short: true }) : '';
+  // 模型位走 raceRoleDisplayModelLabel：Claude 别名映射与 DSH/OMP 等目录型引擎 displayName 均显示可读名。
+  const modelText = cfg
+    ? raceRoleDisplayModelLabel(
+        cfg.engine,
+        cfg.modelId,
+        shownRole ? race?.roleViews[shownRole]?.displayModelLabel : undefined,
+        race?.modelLabels,
+        locale,
+        { short: true },
+      )
+    : '';
   const effortText = cfg?.effort ?? '';
   const roleLabel = (() => {
     if (!shownRole) return '';

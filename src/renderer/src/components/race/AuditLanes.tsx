@@ -48,11 +48,11 @@ function auditorSubtitle(
   t: (key: MsgKey, params?: TParams) => string,
   race: RaceViewModel,
   role: AuditorRole,
-  modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
+  modelLabel: (engine: EngineId | undefined, modelId: string | undefined, projectedLabel?: string) => string,
 ): string {
   const cfg = race.roles[role];
   if (!cfg) return '';
-  const model = modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel');
+  const model = modelLabel(cfg.engine, cfg.modelId, race.roleViews[role]?.displayModelLabel) || t('raceDefaultModel');
   return `${ENGINE_LABELS[cfg.engine]} · ${model}${cfg.effort ? ` · ${cfg.effort}` : ''}`;
 }
 

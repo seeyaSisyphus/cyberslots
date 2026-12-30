@@ -20,11 +20,12 @@ import { Tip } from '../Tip';
 /** 角色元信息副标题 = 「引擎 · 模型 · 思考档」（与 RaceLane / 裁判卡头部同构）。 */
 export function formatRaceRoleSubtitle(
   cfg: Pick<RaceViewRoleConfig, 'engine' | 'modelId' | 'effort'> | undefined,
-  modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
+  modelLabel: (engine: EngineId | undefined, modelId: string | undefined, projectedLabel?: string) => string,
   defaultModelLabel: string,
+  projectedLabel?: string,
 ): string | undefined {
   if (!cfg) return undefined;
-  const model = modelLabel(cfg.engine, cfg.modelId) || defaultModelLabel;
+  const model = modelLabel(cfg.engine, cfg.modelId, projectedLabel) || defaultModelLabel;
   return `${engineLabel(cfg.engine)} · ${model}${cfg.effort ? ` · ${cfg.effort}` : ''}`;
 }
 

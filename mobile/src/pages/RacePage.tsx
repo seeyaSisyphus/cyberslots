@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, CircleAlert, CopyPlus, Play, RotateCcw, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useI18nStore, useT } from '../i18n';
-import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { raceModelDisplayLabelForPair } from '@shared/claudeModelLabels';
 import { useForeground } from '../hooks/useForeground';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -236,7 +236,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     // AI 初审意见也是本场产出物（采纳后依然可回看全文，2026-09-30 报障）：
     // 正文走 race.artifact kind='preJudgeDetail'，与桌面「详情」弹窗同源。
     if (race?.preJudgeRecommendation) {
-      const cfg = race.roles.preJudge;
+      const cfg = race.roles.preJudge ?? race.roles.judge;
       deliveryChips.push({
         kind: 'preJudgeDetail',
         title: t('racePreJudgeDetail'),
@@ -296,7 +296,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         <span className="shrink-0">{c.title}</span>
         {c.modelId && (
           <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] opacity-60">
-            {engineRoleModelLabel(c.engine, c.modelId, race?.modelLabels, locale, { short: true })}
+            {raceModelDisplayLabelForPair(race, c.engine, c.modelId, locale, { short: true })}
           </span>
         )}
       </button>
