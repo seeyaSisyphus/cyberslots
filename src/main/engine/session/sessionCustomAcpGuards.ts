@@ -24,9 +24,15 @@ import {
   type EngineSwitchOptions,
   type PermissionMode,
   type SessionMeta,
+  type SessionWorktree,
+  type WorktreeEntry,
 } from '@shared/types';
 import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import { pathOps } from '../../util/pathFlavor';
+import { canonicalPathOf, isPathWithinPhysical } from '../../util/pathIdentity';
+import { isSameWorkspacePath, normalizeWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
 
 export type CustomAcpMetaFields = Pick<
   SessionMeta,
@@ -76,7 +82,7 @@ export function copyNativeForkUsageBaseline(
   };
 }
 
-/** 创建会话前的自定义 ACP 守卫（禁赛马 / 禁 XAgent / 禁 Worktree / 校验配置处于 active）。 */
+/** 创建会话前的自定义 ACP 守卫（禁赛马 / 禁 XAgent / 校验配置处于 active）。 */
 export function resolveCustomAcpProfileForCreate(req: SessionCreateRequest): AdminCustomAcpProfile | undefined {
   if (!isCustomAcpEngine(req.engine)) return undefined;
   if (isHiddenDerivedSession(req)) {
@@ -84,14 +90,6 @@ export function resolveCustomAcpProfileForCreate(req: SessionCreateRequest): Adm
       L(
         '自定义 ACP 引擎暂不支持赛马或跨引擎子代理。',
         'Custom ACP engines are not supported for Race or cross-engine subagents.',
-      ),
-    );
-  }
-  if (req.worktree?.mode === 'new') {
-    throw new Error(
-      L(
-        '自定义 ACP 引擎暂不支持 Worktree 隔离创建。',
-        'Custom ACP engines do not support Worktree isolation yet.',
       ),
     );
   }
@@ -150,7 +148,34 @@ export function assertCustomAcpReadyForRuntime(meta: SessionMeta, hasLiveAdapter
   }
 }
 
-/** 启动期统一信任闸（内置引擎遵循 workspaceAutoTrust；自定义 ACP 永不自动信任且纯聊天归一 `<chat-only>`）。 */
+/** 判断自定义 ACP 会话是否满足 Worktree 派生前提（失活/删除/需重绑/无活进程且不可恢复均拒绝）。 */
+export function isCustomAcpReadyForWorktreeIsolate(meta: SessionMeta, hasLiveAdapter: boolean): boolean {
+  if (!isCustomAcpEngine(meta.engine)) return true;
+  try {
+    assertCustomAcpReadyForRuntime(meta, hasLiveAdapter);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 收集自定义 ACP 启动/预热期需要逐一校验信任的去重目录列表（纯聊天恒归一 `<chat-only>`）。 */
+function customAcpTrustRoots(meta: SessionMeta, isScratchChatDir: boolean): string[] {
+  if (!meta.cwd || isScratchChatDir) return [CUSTOM_ACP_CHAT_ONLY_CWD];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [meta.cwd, ...(meta.workspaceRoots ?? [])]) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const key = workspacePathKey(trimmed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : [CUSTOM_ACP_CHAT_ONLY_CWD];
+}
+
+/** 启动期统一信任闸（内置引擎遵循 workspaceAutoTrust；自定义 ACP 永不自动信任且逐根校验）。 */
 export async function ensureSessionStartTrust(params: {
   meta: SessionMeta;
   isScratchChatDir: boolean;
@@ -161,10 +186,11 @@ export async function ensureSessionStartTrust(params: {
 }): Promise<void> {
   const { meta, isScratchChatDir, workspaceAutoTrust, isTrusted, confirm, createUntrustedError } = params;
   if (isCustomAcpEngine(meta.engine)) {
-    const trustCwd = !meta.cwd || isScratchChatDir ? CUSTOM_ACP_CHAT_ONLY_CWD : meta.cwd;
     const profileId = meta.customAcpEngineId;
-    if (!(await isTrusted(meta.engine, trustCwd, profileId)).trusted) {
-      throw createUntrustedError(meta.engine, trustCwd, profileId);
+    for (const root of customAcpTrustRoots(meta, isScratchChatDir)) {
+      if (!(await isTrusted(meta.engine, root, profileId)).trusted) {
+        throw createUntrustedError(meta.engine, root, profileId);
+      }
     }
     return;
   }
@@ -279,6 +305,33 @@ export function isLiveNonResumableCustomAcp(meta: SessionMeta): boolean {
   return isCustomAcpEngine(meta.engine) && meta.acpResumable === false && Boolean(meta.engineSessionId);
 }
 
+/**
+ * 判断自定义 ACP 会话是否允许后台预热：
+ * 仅放行 active + 非归档/锁定 + 非只读不可恢复 + 已信任的会话（切引擎后即可预热拉取模型目录），
+ * 未信任/不可恢复/停用或已删配置的会话仍跳过，避免预热期折成 failed。
+ */
+export async function canWarmUpCustomAcp(
+  meta: SessionMeta,
+  params: {
+    isScratchChatDir: boolean;
+    isTrusted: (engine: EngineId, cwd: string, profileId?: string) => Promise<{ trusted: boolean }>;
+  },
+): Promise<boolean> {
+  if (!isCustomAcpEngine(meta.engine)) return true;
+  if (meta.archived || meta.locked) return false;
+  const profileId = meta.customAcpEngineId?.trim();
+  if (!profileId || customAcpProfileStore.getTargetState(profileId) !== 'active') return false;
+  if (meta.acpResumable === false && Boolean(meta.engineSessionId)) return false;
+  try {
+    for (const root of customAcpTrustRoots(meta, params.isScratchChatDir)) {
+      if (!(await params.isTrusted(meta.engine, root, profileId)).trusted) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 普通 fork 守卫（禁自定义 ACP Sidechat）。 */
 export function assertCustomAcpForkAllowed(meta: SessionMeta, opts?: { sidechat?: boolean }): void {
   if (opts?.sidechat && isCustomAcpEngine(meta.engine)) {
@@ -291,7 +344,134 @@ export function assertCustomAcpForkAllowed(meta: SessionMeta, opts?: { sidechat?
   }
 }
 
-/** 切引擎预检/执行前的自定义 ACP 守卫（禁 Worktree 切入，返回校验通过的目标 profile）。 */
+export interface CustomAcpGrantedTarget {
+  readonly engine: EngineId;
+  readonly profileId: string;
+  readonly cwd: string;
+}
+
+function isFilesystemRoot(p: string): boolean {
+  const c = canonicalPathOf(p);
+  return pathOps(c).dirname(c) === c;
+}
+
+function resolveEffectiveEntryPath(base: string, relCwd: string | undefined): string | undefined {
+  if (!base) return undefined;
+  const trimmed = relCwd?.trim();
+  if (!trimmed) return base;
+  const ops = pathOps(base);
+  if (ops.isAbsolute(trimmed)) return undefined;
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return base;
+  if (parts.some((seg) => seg === '..')) return undefined;
+  const joined = ops.join(base, ...parts);
+  return isPathWithinPhysical(joined, base) ? joined : undefined;
+}
+
+/**
+ * 自定义 ACP 隔离检出信任继承：仅当源路径与目标路径在同一 managed entry 的有效子路径
+ * （`path + relCwd`）物理边界内成对匹配（`create` 绑 `entry.sourceRepo ↔ entry.path`；
+ * `forkFrom` 绑 `parentEntry.path ↔ entry.path`，拒绝根目录 `/`、`C:\` 与 UNC 根），
+ * 且源路径已为同一 profile 显式授信、目标路径尚未授信时，静默写入精确授权并返回本次新增项供回滚撤销。
+ */
+export async function inheritCustomAcpWorktreeTrust(params: {
+  engine: EngineId;
+  profileId?: string;
+  worktree: SessionWorktree;
+  parentWorktree?: SessionWorktree;
+  sourcePaths: readonly string[];
+  mapSourceToTarget: (sourcePath: string) => string;
+  isTrusted: (engine: EngineId, cwd: string, profileId?: string) => Promise<{ trusted: boolean }>;
+  confirm: (engine: EngineId, cwd: string, profileId?: string) => Promise<unknown>;
+}): Promise<CustomAcpGrantedTarget[]> {
+  const { engine, worktree, parentWorktree, sourcePaths, mapSourceToTarget, isTrusted, confirm } = params;
+  const profileId = params.profileId?.trim();
+  if (!isCustomAcpEngine(engine) || !profileId) return [];
+  const managedEntries = worktree.entries.filter((e) => e.managed && e.sourceRepo && e.path);
+  if (managedEntries.length === 0) return [];
+
+  const findPairedRoots = (entry: WorktreeEntry): { sourceRoot: string; targetRoot: string } | undefined => {
+    const targetRoot = resolveEffectiveEntryPath(entry.path, entry.relCwd);
+    if (!targetRoot) return undefined;
+    if (!parentWorktree) {
+      const sourceRoot = resolveEffectiveEntryPath(entry.sourceRepo, entry.relCwd);
+      return sourceRoot ? { sourceRoot, targetRoot } : undefined;
+    }
+    const match = parentWorktree.entries.find(
+      (pe) =>
+        pe.managed &&
+        Boolean(pe.path) &&
+        workspacePathKey(pe.repoRoot) === workspacePathKey(entry.repoRoot) &&
+        (pe.relCwd ?? '') === (entry.relCwd ?? ''),
+    );
+    if (!match) return undefined;
+    const sourceRoot = resolveEffectiveEntryPath(match.path, match.relCwd);
+    return sourceRoot ? { sourceRoot, targetRoot } : undefined;
+  };
+
+  const seenSources = new Set<string>();
+  const seenTargets = new Set<string>();
+  const addedGrants: CustomAcpGrantedTarget[] = [];
+  for (const rawSource of sourcePaths) {
+    const src = normalizeWorkspacePath(rawSource);
+    if (!src) continue;
+    const srcKey = workspacePathKey(src);
+    if (seenSources.has(srcKey)) continue;
+    seenSources.add(srcKey);
+    const mapped = normalizeWorkspacePath(mapSourceToTarget(src));
+    if (!mapped || isSameWorkspacePath(mapped, src)) continue;
+    const matchedEntry = managedEntries.find((entry) => {
+      const pair = findPairedRoots(entry);
+      if (!pair) return false;
+      if (isFilesystemRoot(pair.sourceRoot) || isFilesystemRoot(pair.targetRoot)) return false;
+      if (isFilesystemRoot(entry.path) || isFilesystemRoot(entry.sourceRepo)) return false;
+      if (!isPathWithinPhysical(src, pair.sourceRoot)) return false;
+      return isPathWithinPhysical(mapped, pair.targetRoot);
+    });
+    if (!matchedEntry) continue;
+    const targetKey = workspacePathKey(mapped);
+    if (seenTargets.has(targetKey)) continue;
+    const chk = await isTrusted(engine, src, profileId).catch(() => ({ trusted: false }));
+    if (!chk.trusted) continue;
+    const targetAlready = await isTrusted(engine, mapped, profileId).catch(() => ({ trusted: false }));
+    if (targetAlready.trusted) continue;
+    seenTargets.add(targetKey);
+    try {
+      await confirm(engine, mapped, profileId);
+      addedGrants.push({ engine, profileId, cwd: mapped });
+    } catch (err) {
+      log.warn(
+        'trust',
+        'custom acp worktree trust inherit failed',
+        { engine, profileId, target: mapped },
+        err instanceof Error ? err : undefined,
+      );
+    }
+  }
+  return addedGrants;
+}
+
+/** 回滚补偿：按本次新增清单逐条撤销自定义 ACP 精确信任授权（best-effort 不遮盖原始异常）。 */
+export async function revokeCustomAcpWorktreeTrust(
+  grants: readonly CustomAcpGrantedTarget[],
+  revoke: ((engine: EngineId, cwd: string, profileId?: string) => Promise<void>) | undefined,
+): Promise<void> {
+  if (!revoke || grants.length === 0) return;
+  for (const grant of grants) {
+    try {
+      await revoke(grant.engine, grant.cwd, grant.profileId);
+    } catch (err) {
+      log.warn(
+        'trust',
+        'custom acp worktree trust revoke failed',
+        { engine: grant.engine, profileId: grant.profileId, target: grant.cwd },
+        err instanceof Error ? err : undefined,
+      );
+    }
+  }
+}
+
+/** 切引擎预检/执行前的自定义 ACP 守卫（返回校验通过的目标 profile）。 */
 export function resolveCustomAcpSwitchTarget(
   srcMeta: SessionMeta,
   targetEngine: EngineId,
@@ -299,14 +479,6 @@ export function resolveCustomAcpSwitchTarget(
   requireActiveProfile = true,
 ): AdminCustomAcpProfile | undefined {
   if (!isCustomAcpEngine(targetEngine)) return undefined;
-  if (srcMeta.worktree) {
-    throw new Error(
-      L(
-        '隔离 Worktree 会话暂不支持切换到自定义 ACP 引擎。',
-        'Isolated Worktree sessions cannot switch to custom ACP engines yet.',
-      ),
-    );
-  }
   if (!requireActiveProfile) return undefined;
   const targetProfileId =
     opts?.customAcpEngineId?.trim() || (isCustomAcpEngine(srcMeta.engine) ? srcMeta.customAcpEngineId : undefined);

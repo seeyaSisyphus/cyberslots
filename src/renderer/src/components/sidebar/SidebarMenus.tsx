@@ -216,7 +216,7 @@ export function EnginePick({
                       setDshSubmenu(false);
                       close();
                       onPick(ACP_MANIFEST.id, {
-                        worktree: false,
+                        worktree: worktreeOn && wtInspect?.available === true,
                         customAcpEngineId: profile.id,
                       });
                     }}

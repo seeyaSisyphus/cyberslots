@@ -312,13 +312,20 @@ function applyRuntimePatchToUi(
 ): SessionUiState {
   const next: SessionUiState = { ...ui };
   if ('models' in patch) {
-    next.models = patch.models
-      ? {
-          current: patch.models.current,
-          available: patch.models.available.length ? patch.models.available : ui.models.available,
-          catalog: patch.models.catalog?.length ? patch.models.catalog : ui.models.catalog,
-        }
-      : { current: '', available: [] };
+    if (patch.models) {
+      const nextLabels =
+        patch.models.labels && Object.keys(patch.models.labels).length > 0
+          ? patch.models.labels
+          : ui.models.labels;
+      next.models = {
+        current: patch.models.current,
+        available: patch.models.available.length ? patch.models.available : ui.models.available,
+        catalog: patch.models.catalog?.length ? patch.models.catalog : ui.models.catalog,
+        ...(nextLabels ? { labels: nextLabels } : {}),
+      };
+    } else {
+      next.models = { current: '', available: [] };
+    }
   }
   if ('modes' in patch) {
     next.modes = patch.modes

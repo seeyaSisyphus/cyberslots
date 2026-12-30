@@ -20,6 +20,7 @@ import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
+import { parseUntrustedWorkspaceError } from '@shared/customAcp';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { formatSessionLinkTitleSource } from '@shared/sessionLinkChips';
 import { isXAgentDispatchUnavailableError, withoutXAgentDispatchId, type XAgentDispatchSpec } from '@shared/xagentDispatch';
@@ -433,10 +434,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
+          const parsed = parseUntrustedWorkspaceError(err);
           useTrustStore.getState().requestTrust({
             engine: req.engine,
-            cwd: trustCwd,
-            ...(trustProfileId ? { profileId: trustProfileId } : {}),
+            cwd: parsed?.cwd ?? trustCwd,
+            ...(parsed?.profileId ?? trustProfileId ? { profileId: parsed?.profileId ?? trustProfileId } : {}),
             resume: () => get().createSession(req),
           });
           return undefined;
@@ -1271,13 +1273,26 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 弹信任框，确认信任后整体重发本条（避免重复消息）。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           const m = get().sessions.find((x) => x.id === sessionId);
+          const parsed = parseUntrustedWorkspaceError(err);
           removePendingMessage(set, sessionId, userMsg.id);
           // dispatch ack 的调用方必须知道「尚未投递」；steerQueued 会把恢复动作
           // 接回自身，避免这里吞掉信任等待并误删队列项。
           if (ack === 'dispatch') throw err;
-          requestSessionTrustIfApplicable(m, () =>
-            get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
-          );
+          if (parsed && m?.engine) {
+            useTrustStore.getState().requestTrust({
+              engine: m.engine,
+              cwd: parsed.cwd,
+              ...(parsed.profileId ?? (m.customAcpEngineId && m.engine === parsed.engine ? m.customAcpEngineId : undefined)
+                ? { profileId: parsed.profileId ?? m.customAcpEngineId }
+                : {}),
+              resume: () =>
+                get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
+            });
+          } else {
+            requestSessionTrustIfApplicable(m, () =>
+              get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
+            );
+          }
           errorHandled = true;
           return;
         }

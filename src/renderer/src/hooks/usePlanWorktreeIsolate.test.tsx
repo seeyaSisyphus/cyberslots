@@ -23,6 +23,7 @@ import type { WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import { setI18nLang } from '../i18nLang';
 import { useChatStore } from '../store/chatStore';
 import { useToastStore } from '../store/toastStore';
+import { useTrustStore } from '../store/trustStore';
 import {
   isPlanWorktreeIsolateBusy,
   resetPlanWorktreeIsolateCacheForTest,
@@ -964,5 +965,94 @@ describe('usePlanWorktreeIsolate', () => {
     expect(mockPrecheck).toHaveBeenCalledTimes(5);
     expect(latest.eligible).toBe(true);
     await m2.unmount();
+  });
+
+  it('Plan 首投因 UNTRUSTED_WORKSPACE 返回 prompt-failed 时唤起 TrustDialog 并以 resumeChildSessionId 续投收尾（不重分支，不丢 warnings）', async () => {
+    const sid = 's-plan-untrusted';
+    const childMeta = makeMeta('child-wt-1', {
+      engine: 'acp',
+      customAcpEngineId: 'mcode',
+      cwd: '/tmp/wt/child-1',
+      status: 'closed',
+      worktree: {
+        branch: 'cs/plan-untrusted',
+        entries: [
+          {
+            sourceRepo: '/repo',
+            repoRoot: '/repo',
+            branch: 'cs/plan-untrusted',
+            path: '/tmp/wt/child-1',
+            managed: true,
+            baseCommit: 'abc',
+            baseBranch: 'main',
+          },
+        ],
+      },
+    });
+    const sendPromptTo = vi.fn(async () => undefined);
+    useChatStore.setState({
+      sessions: [makeMeta(sid, { engine: 'acp', customAcpEngineId: 'mcode', status: 'awaiting', planMode: true })],
+      activeSessionId: sid,
+      sendPromptTo,
+    });
+    useTrustStore.setState({ pendingTrust: null });
+    mockPrecheck.mockResolvedValueOnce(makePrecheck({ eligible: true }));
+    mockImplement
+      .mockResolvedValueOnce({
+        meta: childMeta,
+        warnings: ['依赖清单漂移'],
+        stage: 'prompt-failed',
+        promptError: 'UNTRUSTED_WORKSPACE: acp: mcode: /tmp/wt/child-1',
+      } satisfies WorktreeImplementPlanResult)
+      .mockResolvedValueOnce({
+        meta: { ...childMeta, status: 'running' },
+        warnings: [],
+        stage: 'dispatched',
+      } satisfies WorktreeImplementPlanResult);
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true, messageId: 'plan-msg-1', planRequestId: 'req-untrusted' }, (r) => {
+      latest = r;
+    });
+    expect(latest.eligible).toBe(true);
+
+    await act(async () => {
+      await latest.implementInWorktree();
+    });
+
+    expect(useToastStore.getState().active).toMatchObject({ kind: 'warn', message: '依赖清单漂移' });
+    const pendingTrust = useTrustStore.getState().pendingTrust;
+    expect(pendingTrust).toMatchObject({
+      engine: 'acp',
+      profileId: 'mcode',
+      cwd: '/tmp/wt/child-1',
+    });
+    await act(async () => {
+      await pendingTrust!.resume();
+    });
+    expect(sendPromptTo).not.toHaveBeenCalled();
+    expect(mockImplement).toHaveBeenCalledTimes(2);
+    expect(mockImplement).toHaveBeenLastCalledWith({
+      sessionId: sid,
+      resumeChildSessionId: 'child-wt-1',
+      messageId: 'plan-msg-1',
+      planRequestId: 'req-untrusted',
+    });
+
+    // 错配引擎不弹 TrustDialog
+    useTrustStore.setState({ pendingTrust: null });
+    mockImplement.mockResolvedValueOnce({
+      meta: childMeta,
+      warnings: [],
+      stage: 'prompt-failed',
+      promptError: 'UNTRUSTED_WORKSPACE: codex: /tmp/wt/child-1',
+    } satisfies WorktreeImplementPlanResult);
+    await act(async () => {
+      await latest.implementInWorktree();
+    });
+    expect(useTrustStore.getState().pendingTrust).toBeNull();
+
+    useTrustStore.setState({ pendingTrust: null });
+    await mounted.unmount();
   });
 });

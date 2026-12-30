@@ -148,6 +148,42 @@ describe('chatStore mainOwnedOutbox bridge', () => {
     } satisfies OutboxMutationResult);
     await expect(useChatStore.getState().steerQueued(SID, 'q2')).resolves.toBe('none');
     expect(useTrustStore.getState().pendingTrust).toMatchObject({ engine: 'codex', cwd: '/ws' });
+
+    // 自定义 ACP 多目录次根 + IPC 包装错误：弹出真实次根与 profileId
+    useChatStore.setState({
+      sessions: [session({ engine: 'acp', customAcpEngineId: 'mcode', cwd: '/ws-1', workspaceRoots: ['/ws-1', '/ws-2'] })],
+      queues: { [SID]: [{ id: 'q3', text: 'acp-msg' }] },
+    });
+    dbl.api.outboxSteer.mockResolvedValueOnce({
+      sessionId: SID,
+      items: [{ id: 'q3', text: 'acp-msg' }],
+      outcome: 'rejected',
+      error: "Error invoking remote method 'outbox:steer': UntrustedWorkspaceError: UNTRUSTED_WORKSPACE: acp: mcode: /ws-2",
+    } satisfies OutboxMutationResult);
+    await expect(useChatStore.getState().steerQueued(SID, 'q3')).resolves.toBe('none');
+    expect(useTrustStore.getState().pendingTrust).toMatchObject({
+      engine: 'acp',
+      profileId: 'mcode',
+      cwd: '/ws-2',
+    });
+
+    // 自定义 ACP 纯聊天无正文路径兜底：归一为 <chat-only> 并保留 profileId
+    useChatStore.setState({
+      sessions: [session({ engine: 'acp', customAcpEngineId: 'mcode', chatMode: 'chat', cwd: '/tmp/scratch-chat/s1' })],
+      queues: { [SID]: [{ id: 'q4', text: 'chat-msg' }] },
+    });
+    dbl.api.outboxSteer.mockResolvedValueOnce({
+      sessionId: SID,
+      items: [{ id: 'q4', text: 'chat-msg' }],
+      outcome: 'rejected',
+      error: 'UNTRUSTED_WORKSPACE',
+    } satisfies OutboxMutationResult);
+    await expect(useChatStore.getState().steerQueued(SID, 'q4')).resolves.toBe('none');
+    expect(useTrustStore.getState().pendingTrust).toMatchObject({
+      engine: 'acp',
+      profileId: 'mcode',
+      cwd: '<chat-only>',
+    });
   });
 
   it('ignores renderer queue event handlers (cron.enqueue, remote.*, turn.ended auto-dispatch) when Main owns outbox', () => {

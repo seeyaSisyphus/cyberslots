@@ -154,6 +154,23 @@ describe('create（隔离检出创建）', () => {
     expect(mapRootToWorktree(wt, repo)).toBe(e.path);
   });
 
+  it('自定义 ACP 引擎支持 create 与 forkFrom 隔离检出创建', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'acp');
+    expect(wt.entries).toHaveLength(1);
+    expect(wt.entries[0]!.managed).toBe(true);
+    expect(existsSync(wt.entries[0]!.path)).toBe(true);
+    expect(branchExists(repo, wt.entries[0]!.branch)).toBe(true);
+
+    const forked = await worktreeService.forkFrom(wt, 'acp');
+    expect(forked.worktree.entries).toHaveLength(1);
+    expect(existsSync(forked.worktree.entries[0]!.path)).toBe(true);
+    expect(forked.worktree.branch).not.toBe(wt.branch);
+
+    await worktreeService.cleanup(forked.worktree);
+    await worktreeService.cleanup(wt);
+  });
+
   it('子目录项目：relCwd 映射进检出内同相对位置', async () => {
     const repo = await makeRepo();
     await mkdir(join(repo, 'packages', 'web'), { recursive: true });

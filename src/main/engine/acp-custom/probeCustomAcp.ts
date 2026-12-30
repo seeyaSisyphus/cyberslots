@@ -60,18 +60,27 @@ function mergeProbeConfigOptions(
 function formatProbeErrorMessage(
   baseMessage: string,
   exitInfo: AcpProcessExitInfo | undefined,
+  stderrSummary?: string,
 ): string {
   if (exitInfo?.error?.message && baseMessage === 'ACP stdout stream ended') {
     return exitInfo.error.message;
   }
-  if (baseMessage !== 'ACP stdout stream ended' || !exitInfo) return baseMessage;
-  if (exitInfo.code !== null && exitInfo.code !== undefined) {
-    return `${baseMessage} (exit code ${exitInfo.code})`;
+  if (baseMessage !== 'ACP stdout stream ended') return baseMessage;
+  const firstStderrLine = stderrSummary
+    ?.split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean)
+    ?.slice(0, 240);
+  if (exitInfo?.code === 127 && /github copilot cli was not found/i.test(stderrSummary ?? '')) {
+    return 'GitHub Copilot CLI is not installed (exit code 127). Run `copilot` in an interactive terminal to install it, or run `npm i -g @github/copilot`.';
   }
-  if (exitInfo.signal) {
-    return `${baseMessage} (signal ${exitInfo.signal})`;
-  }
-  return baseMessage;
+  const suffix =
+    exitInfo?.code !== null && exitInfo?.code !== undefined
+      ? ` (exit code ${exitInfo.code})`
+      : exitInfo?.signal
+        ? ` (signal ${exitInfo.signal})`
+        : '';
+  return firstStderrLine ? `${baseMessage}${suffix}: ${firstStderrLine}` : `${baseMessage}${suffix}`;
 }
 
 export async function probeCustomAcpProfile(
@@ -414,7 +423,7 @@ export async function probeCustomAcpProfile(
     } catch (sessionErr) {
       const classified = classifyCustomAcpError(sessionErr);
       const diag = await collectFailureDiagnostics(!classified.isAuthRequired && (channelClosed || proc.exited === true));
-      const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit));
+      const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit, diag.stderrSummary));
       const result: CustomAcpProbeResult = {
         profileId,
         mode,
@@ -449,7 +458,7 @@ export async function probeCustomAcpProfile(
     const diag = await collectFailureDiagnostics(
       !protocolMismatch && !classified.isAuthRequired && (channelClosed || proc.exited === true),
     );
-    const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit));
+    const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit, diag.stderrSummary));
     const result: CustomAcpProbeResult = {
       profileId,
       mode,

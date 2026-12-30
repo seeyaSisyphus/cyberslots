@@ -38,6 +38,8 @@ export interface CustomAcpCatalogPreset {
   readonly expectedNpmPackages?: readonly string[];
   /** 已知同名但不支持当前预设 ACP 协议的冲突 npm 包名黑名单（命中时跳过该候选继续扫描）。 */
   readonly rejectedNpmPackages?: readonly string[];
+  /** 已知仅作转发器的路径段（优先跳过并继续扫描后续真实 CLI，仅无替代项时回落展示）。 */
+  readonly deprioritizedPathSegments?: readonly string[];
 }
 
 /** 启发式扫描（`*-acp` / `*-acp-server`）必须排除的内置引擎相关命令名。 */
@@ -151,6 +153,7 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     commands: ['copilot'],
     args: ['--acp'],
     promptUsageMode: 'cumulative',
+    deprioritizedPathSegments: ['copilot-shim'],
     colorToken: 'slate',
     homepageUrl: 'https://github.com/features/copilot/cli',
   },

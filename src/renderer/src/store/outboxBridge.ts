@@ -2,7 +2,9 @@
  * Renderer outbox bridge — thin mirror & IPC proxy to Main's authoritative OutboxStore.
  */
 
+import { parseUntrustedWorkspaceError, resolveTrustTargetCwd } from '@shared/customAcp';
 import { isMainOwnedQueueEventType } from '@shared/engineEventPerfPolicy';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { ChatSelection, EngineEvent, EngineId, QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
 import { useTrustStore } from './trustStore';
 import { rlog } from '../log/logger';
@@ -267,12 +269,20 @@ export async function bridgeSteerQueued<S extends OutboxBridgeState>(
 
   if (res.error?.includes('UNTRUSTED_WORKSPACE')) {
     const meta = get().sessions.find((x) => x.id === sessionId);
-    if (meta?.cwd) {
-      useTrustStore.getState().requestTrust({
-        engine: meta.engine as EngineId,
-        cwd: meta.cwd,
-        resume: () => get().steerQueued(sessionId, id).then(() => undefined),
-      });
+    const parsed = parseUntrustedWorkspaceError(res.error);
+    if (meta?.engine) {
+      const matchedParsed = parsed && parsed.engine === meta.engine ? parsed : null;
+      const targetCwd = matchedParsed?.cwd ?? resolveTrustTargetCwd(meta.engine as EngineId, meta.chatMode, meta.cwd);
+      const profileId =
+        matchedParsed?.profileId ?? (isCustomAcpEngine(meta.engine) && meta.customAcpEngineId ? meta.customAcpEngineId : undefined);
+      if (targetCwd) {
+        useTrustStore.getState().requestTrust({
+          engine: meta.engine as EngineId,
+          cwd: targetCwd,
+          ...(profileId ? { profileId } : {}),
+          resume: () => get().steerQueued(sessionId, id).then(() => undefined),
+        });
+      }
     }
     return 'none';
   }

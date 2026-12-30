@@ -1116,6 +1116,8 @@ export interface WorktreeImplementPlanRequest {
   sessionId: string;
   messageId?: string;
   planRequestId?: string;
+  /** 首投因未授信等返回 prompt-failed 后，复投既有子会话并补完源侧收尾（严禁重新派生）。 */
+  resumeChildSessionId?: string;
 }
 
 export interface WorktreeImplementPlanResult {

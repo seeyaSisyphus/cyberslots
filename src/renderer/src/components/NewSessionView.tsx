@@ -167,12 +167,12 @@ export default function NewSessionView(): JSX.Element {
         if (isEditableTarget(e.target)) return;
         if (creating || nonGitConfirm) return;
         e.preventDefault();
-        void start(externalProjectTarget.cwd, undefined, isCustomAcpSelected ? false : worktreeOn, externalProjectTarget.name);
+        void start(externalProjectTarget.cwd, undefined, worktreeOn, externalProjectTarget.name);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine, isCustomAcpSelected, selectedCustomAcpId]);
+  }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine, selectedCustomAcpId]);
 
   const handleWorktreeToggle = (val: boolean): void => {
     setWorktreeOn(val);
@@ -317,7 +317,7 @@ export default function NewSessionView(): JSX.Element {
       setError(t('dshChatOnlyHint'));
       return;
     }
-    const effectiveWorktree = !isCustomAcpSelected && Boolean(worktree);
+    const effectiveWorktree = Boolean(worktree);
     if (isCustomAcpSelected && !selectedCustomAcpProfile) {
       setError(t('customAcpEmpty'));
       return;
@@ -585,8 +585,8 @@ export default function NewSessionView(): JSX.Element {
           </div>
         </div>
       </div>
-      {/* 隔离 worktree 设置行：自定义 ACP 首期不支持 Worktree 隔离；DSH 聊天模式不读写文件，隐藏开关并给轻提示 */}
-      {!isCustomAcpSelected && chatOnlySelected && (
+      {/* 隔离 worktree 设置行：DSH 聊天模式不读写文件，隐藏开关并给轻提示 */}
+      {chatOnlySelected && (
         <div
           data-testid="dsh-chat-only-hint"
           className="flex w-full max-w-[504px] items-center justify-center gap-1.5 rounded-xl bg-bg-panel/60 px-3 py-2 text-[11.5px] text-ink-faint"
@@ -595,7 +595,7 @@ export default function NewSessionView(): JSX.Element {
           <span>{t('dshChatOnlyHint')}</span>
         </div>
       )}
-      {!isCustomAcpSelected && !chatOnlySelected && (
+      {!chatOnlySelected && (
       <div
         data-testid="worktree-toggle-row"
         onClick={() => handleWorktreeToggle(!worktreeOn)}

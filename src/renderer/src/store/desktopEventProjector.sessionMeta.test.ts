@@ -224,4 +224,74 @@ describe('desktopEventProjector F5 · session.meta 同步与 undefined 清零', 
     expect(bumpCalls).toEqual(['s1', 's1']);
     expect(get().sessions[0]?.updatedAt).toBe(1200);
   });
+
+  it('models.update 的 labels 经本地归约与 runtimePatch 均写入 ui.models.labels，后续缺省/空对象保留，切引擎清空', () => {
+    const h = createHarness();
+    const initialLabels = {
+      'minimax/MiniMax-M4': 'M4',
+      'custom_provider:ixx/ixx-common-agent': 'ixx-common-agent',
+    };
+
+    // 1) 本地 fold 路径（无 runtimePatch）写入 labels
+    h.send({
+      seq: 1,
+      event: {
+        type: 'models.update',
+        current: 'minimax/MiniMax-M4',
+        available: ['minimax/MiniMax-M4', 'custom_provider:ixx/ixx-common-agent'],
+        labels: initialLabels,
+      },
+    });
+    expect(h.getState().ui.s1?.models.labels).toEqual(initialLabels);
+
+    // 2) 后续缺省 labels 或空 labels: {} 的 models.update 保留既有 labels
+    h.send({
+      seq: 2,
+      event: {
+        type: 'models.update',
+        current: 'custom_provider:ixx/ixx-common-agent',
+        available: [],
+        labels: {},
+      },
+    });
+    expect(h.getState().ui.s1?.models.labels).toEqual(initialLabels);
+
+    // 3) session.meta 仅切 modelId 时保留既有 labels
+    h.send({
+      seq: 3,
+      event: { type: 'session.meta', patch: { modelId: 'minimax/MiniMax-M4' } },
+    });
+    expect(h.getState().ui.s1?.models.labels).toEqual(initialLabels);
+
+    // 4) 主进程下发 runtimePatch（携带更新后的 labels）时正确刷新
+    const updatedLabels = {
+      ...initialLabels,
+      'minimax/DeepSeek-Flash': 'DeepSeek-Flash-1214',
+    };
+    h.send({
+      seq: 4,
+      event: {
+        type: 'models.update',
+        current: 'minimax/DeepSeek-Flash',
+        available: ['minimax/MiniMax-M4', 'minimax/DeepSeek-Flash', 'custom_provider:ixx/ixx-common-agent'],
+        labels: updatedLabels,
+      },
+      runtimePatch: {
+        models: {
+          current: 'minimax/DeepSeek-Flash',
+          available: ['minimax/MiniMax-M4', 'minimax/DeepSeek-Flash', 'custom_provider:ixx/ixx-common-agent'],
+          labels: updatedLabels,
+        },
+      },
+    });
+    expect(h.getState().ui.s1?.models.labels).toEqual(updatedLabels);
+
+    // 5) 切引擎清空 models 时不残留 labels
+    h.send({
+      seq: 5,
+      event: { type: 'session.meta', patch: { engine: 'pi' } },
+    });
+    expect(h.getState().ui.s1?.models).toEqual({ current: '', available: [] });
+    expect(h.getState().ui.s1?.models.labels).toBeUndefined();
+  });
 });

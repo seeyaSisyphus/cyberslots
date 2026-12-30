@@ -42,7 +42,7 @@ import { log } from '../log/logger';
 import {
   isBareCommand,
   isExecutableFile,
-  isJsEntry,
+  isJsOrNodeShebangEntry,
   isRegularFile,
   isShimScript,
   isUncPath,
@@ -906,7 +906,7 @@ export class CustomAcpProfileStore {
       candidate = onPath;
     } else if (!isAbsolute(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
       return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
-    } else if (!(isJsEntry(trimmed) ? isRegularFile(trimmed) : isExecutableFile(trimmed, this.platform))) {
+    } else if (!(isJsOrNodeShebangEntry(trimmed, { rejectUnc: true }) ? isRegularFile(trimmed) : isExecutableFile(trimmed, this.platform))) {
       return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
     }
 
@@ -1177,6 +1177,27 @@ export class CustomAcpProfileStore {
         grantedAt: Date.now(),
       });
       await this.persistLocked();
+    });
+  }
+
+  /** 精确撤销单条 `(profileId, realPath, cwdKey)` 授权（仅供新建/派生回滚事务撤销本次新增项）。 */
+  async removeTrustedGrant(profileId: string, cwd: string): Promise<void> {
+    this.ensureLoaded();
+    await this.withStateTransaction(async () => {
+      if (this.storeCorrupt) return;
+      const profile = this.state.profiles.find((p) => p.id === profileId);
+      if (!profile) return;
+      const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
+      if (!resolved.ok) return;
+      const realKey = pathKeyOf(resolved.realPath);
+      const cwdKey = normalizeTrustCwdKey(cwd);
+      const before = this.state.trustedGrants.length;
+      this.state.trustedGrants = this.state.trustedGrants.filter(
+        (g) => !(g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey),
+      );
+      if (this.state.trustedGrants.length !== before) {
+        await this.persistLocked();
+      }
     });
   }
 

@@ -39,6 +39,8 @@ export interface CopyFeedback {
   copyRich: (payload: RichCopyPayload, key?: string) => Promise<boolean>;
   /** 手动进入反馈态（供自行完成写入的调用方，如 FilePreview 的整文复制）。 */
   markCopied: (key?: string) => void;
+  /** 立即清除当前反馈态与在途定时器（如再次发起扫描前或失败时撤销旧成功态）。 */
+  reset: () => void;
 }
 
 /**
@@ -88,7 +90,12 @@ export function useCopyFeedback(ms = 1500): CopyFeedback {
     [markCopied],
   );
 
+  const reset = useCallback((): void => {
+    clearTimer();
+    setCopiedKey(null);
+  }, [clearTimer]);
+
   const isCopied = useCallback((key: string = DEFAULT_KEY): boolean => copiedKey === key, [copiedKey]);
 
-  return { copiedKey, isCopied, copy, copyRich, markCopied };
+  return { copiedKey, isCopied, copy, copyRich, markCopied, reset };
 }

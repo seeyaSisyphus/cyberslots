@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
-import { ENGINE_MANIFESTS } from '@shared/engines';
+import { ENGINE_MANIFESTS, isCustomAcpEngine } from '@shared/engines';
 import type {
   WorktreeBranchToWorktreeRequest,
   WorktreeBranchToWorktreeResult,
@@ -39,6 +39,7 @@ import type { WorktreeCleanupResidue, WorktreeIsolatePrecheck } from '@shared/wo
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { NotifyOptions } from '../../notify';
+import type { TrustService } from '../../trust/trustService';
 import type { WorktreeError } from '../../worktree/gitRunner';
 import type { worktreeService } from '../../worktree/WorktreeService';
 import { workspacePathKey } from '../../workspace/workspacePaths';
@@ -63,6 +64,11 @@ import {
   commitDerivedSession,
 } from './sessionCreateTransaction';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
+import {
+  copyCustomAcpMetaFields,
+  inheritCustomAcpWorktreeTrust,
+  revokeCustomAcpWorktreeTrust,
+} from './sessionCustomAcpGuards';
 import { resolveForkFileLevel } from './sessionForkHelpers';
 import type { LiveSession } from './sessionTypes';
 import {
@@ -77,6 +83,7 @@ import {
 export interface WorktreeBranchOutHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings };
+  readonly trust?: Pick<TrustService, 'isTrusted' | 'confirm'> & Partial<Pick<TrustService, 'revoke'>>;
   readonly worktree: Pick<
     typeof worktreeService,
     'create' | 'inspectForIsolate' | 'markOwnership' | 'cleanup'
@@ -516,6 +523,7 @@ async function branchSessionToWorktreeLocked(
     ...(engineSupportsSessionProviderSwitch(src.meta.engine) && src.meta.codexProviderId?.trim()
       ? { codexProviderId: src.meta.codexProviderId.trim() }
       : {}),
+    ...copyCustomAcpMetaFields(src.meta),
     cwd: strictMap.mappedCwd,
     chatMode: src.meta.chatMode,
     workspaceId: snapshot.workspaceId,
@@ -568,6 +576,19 @@ async function branchSessionToWorktreeLocked(
     createdAt: Date.now(),
   };
 
+  const addedTrustGrants =
+    isCustomAcpEngine(src.meta.engine) && host.trust
+      ? await inheritCustomAcpWorktreeTrust({
+          engine: src.meta.engine,
+          profileId: src.meta.customAcpEngineId,
+          worktree: created.worktree,
+          sourcePaths: [snapshot.activeCwd, ...snapshot.roots],
+          mapSourceToTarget: (r) => host.mapRootToWorktree(created.worktree, r),
+          isTrusted: (eng, root, pid) => host.trust!.isTrusted(eng, root, pid),
+          confirm: (eng, root, pid) => host.trust!.confirm(eng, root, pid),
+        })
+      : [];
+
   try {
     await commitDerivedSession(
       {
@@ -602,6 +623,10 @@ async function branchSessionToWorktreeLocked(
     if (handover.createdOmpForkFile) {
       await removeOmpForkFile(handover.createdOmpForkFile).catch(() => undefined);
     }
+    await revokeCustomAcpWorktreeTrust(
+      addedTrustGrants,
+      host.trust?.revoke ? (eng, root, pid) => host.trust!.revoke!(eng, root, pid) : undefined,
+    );
     throw err;
   }
 
@@ -658,13 +683,33 @@ export async function implementPlanInWorktree(
     '在隔离工作区实施计划',
     'implementing plan in isolated worktree',
     async () => {
-      const branched = await branchSessionToWorktreeLocked(host, src, {
-        sessionId: req.sessionId,
-        exitPlanMode: true,
-        forPlan: true,
-        planRequestId: req.planRequestId,
-      });
-      const childMeta = branched.meta;
+      let childMeta: SessionMeta;
+      let warnings: string[];
+      if (req.resumeChildSessionId) {
+        const existingChild = host.sessions.get(req.resumeChildSessionId);
+        if (
+          !existingChild ||
+          existingChild.meta.parentId !== req.sessionId ||
+          !existingChild.meta.worktree ||
+          existingChild.meta.engine !== src.meta.engine
+        ) {
+          throw host.createWorktreeError(
+            'INELIGIBLE',
+            'resumeChildSessionId does not match an isolated child session of this source session',
+          );
+        }
+        childMeta = existingChild.meta;
+        warnings = [];
+      } else {
+        const branched = await branchSessionToWorktreeLocked(host, src, {
+          sessionId: req.sessionId,
+          exitPlanMode: true,
+          forPlan: true,
+          planRequestId: req.planRequestId,
+        });
+        childMeta = branched.meta;
+        warnings = branched.warnings;
+      }
 
       const implementPrompt = L('按上面的计划开始实施吧。', 'Go ahead and implement the plan above.');
       let promptError: string | undefined;
@@ -690,12 +735,13 @@ export async function implementPlanInWorktree(
         log.warn('worktree', 'implement plan prompt dispatch failed after child created', {
           sourceSessionId: req.sessionId,
           childSessionId: childMeta.id,
+          resumed: Boolean(req.resumeChildSessionId),
           error: promptError,
         });
         const freshChild = host.sessions.get(childMeta.id)?.meta ?? childMeta;
         return {
           meta: { ...freshChild },
-          warnings: branched.warnings,
+          warnings,
           stage: 'prompt-failed',
           promptError,
         };
@@ -755,7 +801,7 @@ export async function implementPlanInWorktree(
       const freshChild = host.sessions.get(childMeta.id)?.meta ?? childMeta;
       return {
         meta: { ...freshChild },
-        warnings: branched.warnings,
+        warnings,
         stage: 'dispatched',
       };
     },

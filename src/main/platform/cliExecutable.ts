@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
 import { isWindowsPath } from '../util/pathFlavor';
+import { isExtensionlessPath, probeNodeShebangFile } from './cliNodeShebang';
 import { expandWindowsEnvRefs, pathEntriesFor } from './processEnv';
 
 export interface CliResolveFileSystem {
@@ -109,6 +110,28 @@ export function isBareCommand(command: string): boolean {
 
 export function isJsEntry(filePath: string): boolean {
   return /\.(mjs|cjs|js)$/i.test(filePath);
+}
+
+/** 仅对无扩展名、非 `.asar`（及按需非 UNC）常规文件探测首行 `#!...node` shebang。 */
+export function isNodeShebangEntry(
+  filePath: string,
+  opts: { fileSystem?: CliResolveFileSystem; rejectUnc?: boolean } = {},
+): boolean {
+  const customFs = opts.fileSystem && opts.fileSystem !== nodeFileSystem ? opts.fileSystem : undefined;
+  return probeNodeShebangFile(filePath, {
+    fileSystem: customFs,
+    rejectUnc: opts.rejectUnc,
+    isUnc: isUncPath,
+    withNoAsar: withNoAsarForPath,
+  });
+}
+
+/** 判定路径为 `.js/.mjs/.cjs` 或首行 `#!...node` 的无扩展名常规文件。 */
+export function isJsOrNodeShebangEntry(
+  filePath: string,
+  opts: { fileSystem?: CliResolveFileSystem; rejectUnc?: boolean } = {},
+): boolean {
+  return isJsEntry(filePath) || isNodeShebangEntry(filePath, opts);
 }
 
 export function isShimScript(filePath: string): boolean {
@@ -526,7 +549,9 @@ function extractPurePassthroughInvocation(
     return target && !target.startsWith('-') ? { target } : undefined;
   }
   const [interp, target] = [tokens[0]!, tokens[1]!];
-  if (!isJsInterpreterToken(interp.value) || !isJsEntry(target.value)) return undefined;
+  if (!isJsInterpreterToken(interp.value) || (!isJsEntry(target.value) && !isExtensionlessPath(target.value))) {
+    return undefined;
+  }
   return { target: target.value, interpreter: interp.value };
 }
 
@@ -642,7 +667,7 @@ function unwrapPackageShimFromTargets(
   shimPath: string,
   platform: NodeJS.Platform,
   fileSystem: CliResolveFileSystem,
-  opts?: { strictSingleTarget?: boolean; rejectUnc?: boolean },
+  opts?: { strictSingleTarget?: boolean; rejectUnc?: boolean; allowNodeShebang?: boolean },
 ): string | undefined {
   const shimOps = pathOpsFor(shimPath, platform);
   const normalizedShimDir = shimOps.normalize(shimOps.dirname(shimPath)).replace(/[\\/]+$/, '');
@@ -651,12 +676,19 @@ function unwrapPackageShimFromTargets(
   if (opts?.strictSingleTarget) {
     const resolvedTargets: string[] = [];
     for (const raw of rawTargets) {
-      if (!/\.(?:js|mjs|cjs|exe)$/i.test(raw)) return undefined;
+      const isKnownExt = /\.(?:js|mjs|cjs|exe)$/i.test(raw);
+      if (!isKnownExt && !(opts.allowNodeShebang && isExtensionlessPath(raw))) return undefined;
       const target = resolveAnchoredPath(raw, shimPath, platform);
       if (!target) return undefined;
       if (opts.rejectUnc && isUncPath(target)) return undefined;
       if (!inBinDir && !/[\\/]node_modules[\\/]/i.test(target)) return undefined;
       if (/\.asar[\\/]/i.test(target)) return undefined;
+      const realTarget = resolveCliRealpath(target, fileSystem);
+      if (opts.rejectUnc && isUncPath(realTarget)) return undefined;
+      if (/\.asar(?:[\\/]|$)/i.test(realTarget)) return undefined;
+      if (!isKnownExt && !isNodeShebangEntry(realTarget, { fileSystem, rejectUnc: opts.rejectUnc })) {
+        return undefined;
+      }
       resolvedTargets.push(target);
     }
     if (resolvedTargets.length === 0) return undefined;
@@ -760,6 +792,37 @@ export function extractShimNpmPackageHint(shimPath: string, opts: CliResolveOpti
   return match[1].replace(/\\/g, '/').toLowerCase();
 }
 
+/**
+ * 仅用于 UI 预填提示：在严格 shim 解包被拒绝时，从脚本透传目标里只读提取首个存在、
+ * 非 UNC、非 `.asar`、非套娃脚本的本地可执行/JS/Node shebang 真实文件路径（绝不直接用于自动执行）。
+ */
+export function extractShimSuggestedTarget(
+  shimPath: string,
+  opts: CliResolveOptions & { rejectUnc?: boolean } = {},
+): string | undefined {
+  if (!isShimScript(shimPath)) return undefined;
+  if (opts.rejectUnc && isUncPath(shimPath)) return undefined;
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  const text = readShimText(shimPath, fileSystem);
+  if (!text) return undefined;
+  const platform = opts.platform ?? process.platform;
+  const rawTargets = inspectShimPassthrough(text, shimPath);
+  for (const raw of rawTargets) {
+    const target = resolveAnchoredPath(raw, shimPath, platform);
+    if (!target) continue;
+    if (opts.rejectUnc && isUncPath(target)) continue;
+    if (/\.asar(?:[\\/]|$)/i.test(target) || isShimScript(target)) continue;
+    const realTarget = resolveCliRealpath(target, fileSystem);
+    if (opts.rejectUnc && isUncPath(realTarget)) continue;
+    if (/\.asar(?:[\\/]|$)/i.test(realTarget) || isShimScript(realTarget)) continue;
+    if (!fileSystem.isFile(realTarget)) continue;
+    if (/\.(?:exe|js|mjs|cjs)$/i.test(realTarget) || isNodeShebangEntry(realTarget, { fileSystem, rejectUnc: opts.rejectUnc })) {
+      return realTarget;
+    }
+  }
+  return undefined;
+}
+
 function resolvePs1SiblingFallback(
   realPath: string,
   rawTargets: string[],
@@ -844,6 +907,7 @@ export function resolveCliEntry(
   const buildJs = (target: string, unwrapped: boolean): ResolvedCliEntry | undefined => {
     const resolvedTarget = opts.strictShimUnwrap ? resolveCliRealpath(target, fileSystem) : target;
     if (opts.rejectUnc && isUncPath(resolvedTarget)) return undefined;
+    if (opts.strictShimUnwrap && /\.asar(?:[\\/]|$)/i.test(resolvedTarget)) return undefined;
     const spec = opts.buildJsSpec
       ? opts.buildJsSpec(resolvedTarget, extraArgs)
       : {
@@ -854,7 +918,14 @@ export function resolveCliEntry(
         };
     return spec ? { ...spec, realPath: resolvedTarget, unwrapped } : undefined;
   };
-  if (isJsEntry(realPath)) return buildJs(realPath, false);
+  if (
+    isJsEntry(realPath) ||
+    (opts.strictShimUnwrap &&
+      !/\.asar(?:[\\/]|$)/i.test(realPath) &&
+      isNodeShebangEntry(realPath, { fileSystem, rejectUnc: opts.rejectUnc }))
+  ) {
+    return buildJs(realPath, false);
+  }
   if (isShimScript(realPath) || (opts.strictShimUnwrap && isShimScript(filePath))) {
     const platform = opts.platform ?? process.platform;
     const anchorPath = opts.strictShimUnwrap && isShimScript(filePath) ? filePath : realPath;
@@ -867,17 +938,22 @@ export function resolveCliEntry(
         ? unwrapPackageShimFromTargets(passthroughTargets, anchorPath, platform, fileSystem, {
             strictSingleTarget: opts.strictShimUnwrap,
             rejectUnc: opts.rejectUnc,
+            allowNodeShebang: opts.strictShimUnwrap,
           })
         : undefined) ?? (!hasCustomEnv ? opts.fallbackJsLookup?.(ops.dirname(anchorPath)) : undefined);
     if (target) {
       if (opts.rejectUnc && isUncPath(target)) return undefined;
-      if (isJsEntry(target)) {
+      const targetRealPath = opts.strictShimUnwrap ? resolveCliRealpath(target, fileSystem) : target;
+      if (opts.rejectUnc && isUncPath(targetRealPath)) return undefined;
+      if (opts.strictShimUnwrap && /\.asar(?:[\\/]|$)/i.test(targetRealPath)) return undefined;
+      if (
+        isJsEntry(target) ||
+        (opts.strictShimUnwrap && isNodeShebangEntry(targetRealPath, { fileSystem, rejectUnc: opts.rejectUnc }))
+      ) {
         const jsSpec = buildJs(target, true);
         if (jsSpec) return jsSpec;
       }
       if (/\.exe$/i.test(target)) {
-        const targetRealPath = opts.strictShimUnwrap ? resolveCliRealpath(target, fileSystem) : target;
-        if (opts.rejectUnc && isUncPath(targetRealPath)) return undefined;
         return { command: target, args: extraArgs, label: target, shell: false, realPath: targetRealPath, unwrapped: true };
       }
     }

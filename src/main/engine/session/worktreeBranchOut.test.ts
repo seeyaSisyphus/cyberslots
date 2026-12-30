@@ -13,6 +13,7 @@ vi.mock('../../i18n', () => ({
   L: (zh: string) => zh,
 }));
 
+import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { EngineEvent, EngineId, SessionMeta, SessionWorktree, UnifiedMessage, WorktreeBranchPathStyle } from '@shared/types';
 import { canonicalWorkspaceRoot } from '../../workspace/workspacePaths';
@@ -93,6 +94,7 @@ function makeHost(overrides?: {
   replayBudget?: number;
   adapter?: FacetedEngineAdapter;
   prepareFileLevelFork?: WorktreeBranchOutHost['prepareFileLevelFork'];
+  trust?: WorktreeBranchOutHost['trust'];
 }): {
   host: WorktreeBranchOutHost;
   savedMessages: Map<string, UnifiedMessage[]>;
@@ -160,6 +162,7 @@ function makeHost(overrides?: {
   const host: WorktreeBranchOutHost = {
     sessions,
     settings: { get: () => makeTestAppSettings({ workspaces: [], engineDefaults: {} }) },
+    ...(overrides?.trust ? { trust: overrides.trust } : {}),
     worktree: {
       create,
       inspectForIsolate: vi.fn(async () => ({
@@ -789,6 +792,108 @@ describe('branchSessionToWorktree', () => {
     expect(kimiFork).not.toHaveBeenCalled();
     expect(kimiForkSource).not.toHaveBeenCalled();
     expect(kimiRes.meta.contextSeedIsHandover).toBe(true);
+
+    const acpFork = vi.fn(async () => ({ engineSessionId: 'should-not-use' }));
+    const acpTrustConfirmed: Array<{ engine: EngineId; cwd: string; profileId?: string }> = [];
+    const targetStateSpy = vi
+      .spyOn(customAcpProfileStore, 'getTargetState')
+      .mockImplementation((id) => (id === 'mcode' ? 'active' : 'disabled'));
+    try {
+      const acpHost = makeHost({
+        live: makeLive(
+          makeMeta({
+            engine: 'acp',
+            customAcpEngineId: 'mcode',
+            customAcpEngineLabel: 'MiniMax Code',
+            customAcpEngineIcon: { kind: 'monogram', text: 'MC', colorToken: 'blue' },
+            customAcpConfigRevision: 3,
+          }),
+          makeFakeEngineAdapter({ fork: acpFork }),
+        ),
+        messages: { 'src-1': [{ kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 }] },
+        trust: {
+          isTrusted: vi.fn(async (_eng, cwd, pid) => ({
+            trusted: cwd === ROOT && pid === 'mcode',
+            source: 'store' as const,
+          })),
+          confirm: vi.fn(async (eng, cwd, pid) => {
+            acpTrustConfirmed.push({ engine: eng, cwd, profileId: pid });
+            return { propagated: false };
+          }),
+        },
+      });
+      const acpRes = await branchSessionToWorktree(acpHost.host, { sessionId: 'src-1' });
+      expect(acpFork).not.toHaveBeenCalled();
+      expect(acpRes.meta.contextSeedIsHandover).toBe(true);
+      expect(acpRes.meta.customAcpEngineId).toBe('mcode');
+      expect(acpRes.meta.customAcpEngineLabel).toBe('MiniMax Code');
+      expect(acpRes.meta.customAcpEngineIcon).toEqual({ kind: 'monogram', text: 'MC', colorToken: 'blue' });
+      expect(acpRes.meta.customAcpConfigRevision).toBe(3);
+      expect(acpTrustConfirmed).toEqual([{ engine: 'acp', cwd: WT_PATH, profileId: 'mcode' }]);
+
+      // 失活自定义 ACP profile 在预检阶段即拒绝
+      const disabledHost = makeHost({
+        live: makeLive(makeMeta({ engine: 'acp', customAcpEngineId: 'disabled-prof' })),
+      });
+      expect((await evaluateWorktreeIsolateEligibility(disabledHost.host, 'src-1')).reason).toBe('not-eligible');
+
+      // commitDerivedSession 失败时撤销本次新增授权
+      const revokedOnRollback: string[] = [];
+      const rollbackHost = makeHost({
+        live: makeLive(makeMeta({ engine: 'acp', customAcpEngineId: 'mcode' })),
+        trust: {
+          isTrusted: vi.fn(async (_eng, cwd, pid) => ({ trusted: cwd === ROOT && pid === 'mcode', source: 'store' as const })),
+          confirm: vi.fn(async () => ({ propagated: false })),
+          revoke: vi.fn(async (_eng, cwd) => {
+            revokedOnRollback.push(cwd);
+          }),
+        },
+      });
+      rollbackHost.mocks.saveMessages.mockRejectedValueOnce(new Error('db write fail'));
+      await expect(branchSessionToWorktree(rollbackHost.host, { sessionId: 'src-1' })).rejects.toThrow('db write fail');
+      expect(revokedOnRollback).toEqual([WT_PATH]);
+
+      // implementPlanInWorktree 使用 resumeChildSessionId 续投既有子会话并完成源侧收尾（零重分支）
+      const planHost = makeHost({
+        live: makeLive(makeMeta({ engine: 'acp', customAcpEngineId: 'mcode', status: 'awaiting', planMode: true })),
+        messages: {
+          'src-1': [
+            { kind: 'text', id: 'plan-doc-1', turnId: 1, text: 'plan', streaming: false, planDoc: true, planExitRequestId: 'exit-1', createdAt: 1 },
+          ],
+        },
+      });
+      planHost.host.sessions.set('existing-child', makeLive(makeMeta({
+        id: 'existing-child',
+        parentId: 'src-1',
+        engine: 'acp',
+        customAcpEngineId: 'mcode',
+        cwd: WT_PATH,
+        worktree: makeCreatedWorktree(),
+      })));
+      const resumed = await implementPlanInWorktree(planHost.host, {
+        sessionId: 'src-1',
+        messageId: 'plan-doc-1',
+        planRequestId: 'plan-req-1',
+        resumeChildSessionId: 'existing-child',
+      });
+      expect(resumed.stage).toBe('dispatched');
+      expect(planHost.mocks.create).not.toHaveBeenCalled();
+      expect(planHost.mocks.prompt).toHaveBeenCalledWith(
+        'existing-child',
+        expect.stringContaining('计划'),
+        undefined,
+        undefined,
+        expect.any(String),
+        undefined,
+        undefined,
+        'dispatch',
+      );
+      expect(planHost.mocks.markPlanImplemented).toHaveBeenCalledWith('src-1', 'plan-doc-1');
+      expect(planHost.mocks.markPlanImplemented).toHaveBeenCalledWith('existing-child', 'plan-doc-1');
+      expect(planHost.mocks.close).toHaveBeenCalledWith('src-1');
+    } finally {
+      targetStateSpy.mockRestore();
+    }
 
     const claudeFork = vi.fn(async () => ({ engineSessionId: 'should-not-call-rpc-fork' }));
     const claudeHost = makeHost({

@@ -346,4 +346,102 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(withBex.items.find((item) => item.id === 'muse')?.runnable).toBe(true);
     expect(withBex.items.find((item) => item.id === 'muse')?.commandName).toBe('muse-code-acp');
   });
+
+  it('无扩展名 #!/usr/bin/env node 的 npm shim 可安全解包并探测随附 Node；复杂 shim 仍拒绝但透出 suggestedPath', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const npmDir = join(rootDir, 'extless-npm');
+    const grokPkgDir = join(npmDir, 'node_modules', '@xai-official', 'grok');
+    const cbPkgDir = join(npmDir, 'node_modules', '@tencent-ai', 'codebuddy-code');
+    const clinePkgDir = join(npmDir, 'node_modules', 'cline');
+    mkdirSync(join(grokPkgDir, 'bin'), { recursive: true });
+    mkdirSync(join(cbPkgDir, 'bin'), { recursive: true });
+    mkdirSync(join(clinePkgDir, 'bin'), { recursive: true });
+    mkdirSync(join(npmDir, 'runtime'), { recursive: true });
+    const bundledNode = makeExe(join(npmDir, 'runtime'), 'node.exe', 'MZ');
+
+    writeFileSync(join(grokPkgDir, 'package.json'), JSON.stringify({ name: '@xai-official/grok', version: '1.0.0' }), 'utf8');
+    const grokEntry = join(grokPkgDir, 'bin', 'grok');
+    writeFileSync(grokEntry, '#!/usr/bin/env node\nconsole.log("grok");\n', 'utf8');
+    writeFileSync(
+      join(npmDir, 'grok.cmd'),
+      '@ECHO off\r\nSET dp0=%~dp0\r\n"%_prog%"  "%dp0%\\node_modules\\@xai-official\\grok\\bin\\grok" %*\r\n',
+      'utf8',
+    );
+
+    writeFileSync(join(cbPkgDir, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '1.0.0' }), 'utf8');
+    const cbEntry = join(cbPkgDir, 'bin', 'codebuddy');
+    writeFileSync(cbEntry, '#!/usr/bin/env node\nconsole.log("cb");\n', 'utf8');
+    writeFileSync(
+      join(npmDir, 'codebuddy.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n',
+      'utf8',
+    );
+
+    // 复杂 shim（含自定义 SET）仍被拒绝，但 prefill 候选 suggestedPath 指向底层真实入口
+    writeFileSync(join(clinePkgDir, 'package.json'), JSON.stringify({ name: 'cline', version: '1.0.0' }), 'utf8');
+    const clineEntry = join(clinePkgDir, 'bin', 'cline');
+    writeFileSync(clineEntry, '#!/usr/bin/env node\nconsole.log("cline");\n', 'utf8');
+    writeFileSync(
+      join(npmDir, 'cline.cmd'),
+      '@ECHO off\r\nSET CUSTOM_FLAG=1\r\nnode "%~dp0\\node_modules\\cline\\bin\\cline" %*\r\n',
+      'utf8',
+    );
+
+    const res = await discoverLocalCustomAcp({
+      env: { PATH: npmDir, PATHEXT: '.EXE;.CMD' },
+      homeDir: rootDir,
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+
+    const grok = res.items.find((item) => item.id === 'grok')!;
+    expect(grok.runnable).toBe(true);
+    expect(grok.resolvedPath).toBe(grokEntry);
+    expect(grok.detectedNodeRuntime).toBe(bundledNode);
+
+    const cb = res.items.find((item) => item.id === 'codebuddy')!;
+    expect(cb.runnable).toBe(true);
+    expect(cb.resolvedPath).toBe(cbEntry);
+    expect(cb.detectedNodeRuntime).toBe(bundledNode);
+
+    const cline = res.items.find((item) => item.id === 'cline')!;
+    expect(cline.runnable).toBe(false);
+    expect(cline.issue).toBe('shim-unwrapped-rejected');
+    expect(cline.resolvedPath).toBeUndefined();
+    expect(cline.suggestedPath).toBe(clineEntry);
+  });
+
+  it('GitHub Copilot 对 VS Code copilot-shim 降权：有真实 CLI 时优先真实 CLI，仅存在转发器时回落并标记 deprioritizedForwarder', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const shimDir = join(rootDir, 'Microsoft VS Code', 'bin', 'copilot-shim');
+    const realDir = join(rootDir, 'real-copilot');
+    mkdirSync(shimDir, { recursive: true });
+    mkdirSync(realDir, { recursive: true });
+    const shimBin = makeExe(shimDir, 'copilot.exe', 'MZ');
+
+    const onlyShim = await discoverLocalCustomAcp({
+      env: { PATH: shimDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    const fallbackItem = onlyShim.items.find((item) => item.id === 'copilot');
+    expect(fallbackItem).toBeDefined();
+    expect(fallbackItem!.commandPath).toBe(shimBin);
+    expect(fallbackItem!.deprioritizedForwarder).toBe(true);
+    expect(fallbackItem!.note).toContain('forwarder');
+
+    const realBin = makeExe(realDir, 'copilot.exe', 'MZ');
+    const withReal = await discoverLocalCustomAcp({
+      env: { PATH: `${shimDir};${realDir}`, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    const realItem = withReal.items.find((item) => item.id === 'copilot');
+    expect(realItem).toBeDefined();
+    expect(realItem!.commandPath).toBe(realBin);
+    expect(realItem!.deprioritizedForwarder).toBeUndefined();
+  });
 });

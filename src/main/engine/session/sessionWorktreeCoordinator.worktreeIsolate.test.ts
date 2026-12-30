@@ -37,6 +37,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { WorktreeAppService, type WorktreeSessionsPort } from '../../app/worktreeApp';
+import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 import { WorktreeError } from '../../worktree/gitRunner';
 import {
   mapRootToWorktree,
@@ -958,5 +959,113 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
       join(entries[0]!.path, 'packages', 'sibling-b'),
     ]);
     await worktreeService.cleanup(branched.meta.worktree!);
+  }, 60000);
+
+  it('worktreeMigrate 拒绝失活的自定义 ACP profile（建检出前中止），且 sessionWorkspaceUpdate 歧义早退零副作用', async () => {
+    const h = makeHarness();
+    const sid = 's-acp-inactive';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, engine: 'acp', customAcpEngineId: 'disabled-prof', cwd: testRepo, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    const stateSpy = vi.spyOn(customAcpProfileStore, 'getTargetState').mockReturnValue('disabled');
+    const createSpy = vi.spyOn(worktreeService, 'create');
+    try {
+      await expect(h.coordinator.worktreeMigrate({ sessionId: sid, carryChanges: false })).rejects.toThrow(/停用|disabled/i);
+      expect(createSpy).not.toHaveBeenCalled();
+
+      // 歧义早退测试：两个 Workspace 实体指纹相同，未传 workspaceId 时必须先返回 ambiguous，零建检出、零 entries 突变
+      const extraRepo = join(tmpdir(), `cs-ambig-repo-${Date.now()}`);
+      mkdirSync(extraRepo, { recursive: true });
+      const wtRepo = join(tmpdir(), `cs-ambig-wt-${Date.now()}`);
+      mkdirSync(wtRepo, { recursive: true });
+      try {
+        h.setSettings(
+          makeTestAppSettings({
+            workspaces: [
+              { id: 'ws-1', name: 'WS1', folders: [testRepo, extraRepo], createdAt: 1 },
+              { id: 'ws-2', name: 'WS2', folders: [testRepo, extraRepo], createdAt: 2 },
+            ],
+            engineDefaults: {},
+          }),
+        );
+        const ambigSid = 's-ambig-wt';
+        h.sessions.set(ambigSid, {
+          meta: makeMeta({
+            id: ambigSid,
+            engine: 'acp',
+            customAcpEngineId: 'mcode',
+            cwd: wtRepo,
+            workspaceRoots: [wtRepo],
+            worktree: {
+              branch: 'cs/ambig',
+              entries: [
+                {
+                  sourceRepo: testRepo,
+                  repoRoot: testRepo,
+                  branch: 'cs/ambig',
+                  path: wtRepo,
+                  managed: true,
+                  baseCommit: 'abc',
+                  baseBranch: 'main',
+                },
+              ],
+            },
+          }),
+          adapter: undefined,
+          adapterEpoch: 0,
+          adapterLastUsedAt: 1,
+          bgAlive: 0,
+          bgPending: 0,
+        });
+        const res = await h.coordinator.sessionWorkspaceUpdate({
+          sessionId: ambigSid,
+          members: [wtRepo, extraRepo],
+        });
+        expect(res.ambiguous?.map((w) => w.id)).toEqual(['ws-1', 'ws-2']);
+        expect(createSpy).not.toHaveBeenCalled();
+        expect(h.sessions.get(ambigSid)!.meta.worktree!.entries).toHaveLength(1);
+
+        // 后段 settings.set 抛错时，不得污染 entries 且必须清理已建检出
+        h.setSettings(makeTestAppSettings({ workspaces: [], engineDefaults: {} }));
+        const cleanupSpy = vi.spyOn(worktreeService, 'cleanup').mockResolvedValueOnce(undefined);
+        const origSetSettings = h.coordinator['host'].settings.set;
+        h.coordinator['host'].settings.set = () => {
+          throw new Error('settings persist boom');
+        };
+        const fakeExtRepo = join(tmpdir(), `cs-rollback-wt-${Date.now()}`);
+        mkdirSync(fakeExtRepo, { recursive: true });
+        createSpy.mockResolvedValueOnce({
+          worktree: {
+            branch: 'cs/ambig',
+            entries: [
+              { sourceRepo: extraRepo, repoRoot: extraRepo, branch: 'cs/ambig', path: fakeExtRepo, managed: true, baseCommit: 'def', baseBranch: 'main' },
+            ],
+          },
+          warnings: [],
+        });
+        try {
+          await expect(
+            h.coordinator.sessionWorkspaceUpdate({ sessionId: ambigSid, members: [wtRepo, extraRepo] }),
+          ).rejects.toThrow('settings persist boom');
+          expect(h.sessions.get(ambigSid)!.meta.worktree!.entries).toHaveLength(1);
+          expect(cleanupSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          h.coordinator['host'].settings.set = origSetSettings;
+          cleanupSpy.mockRestore();
+          rmSync(fakeExtRepo, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(extraRepo, { recursive: true, force: true });
+        rmSync(wtRepo, { recursive: true, force: true });
+      }
+    } finally {
+      createSpy.mockRestore();
+      stateSpy.mockRestore();
+    }
   }, 60000);
 });

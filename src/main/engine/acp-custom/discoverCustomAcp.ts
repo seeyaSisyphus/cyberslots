@@ -31,9 +31,10 @@ import {
 import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 import { findBundledNodeRuntimeAsync, inspectNpmPackageNameAsync } from '../../config/customAcpRuntime';
 import {
+  extractShimSuggestedTarget,
   isBareCommand,
   isExecutableFile,
-  isJsEntry,
+  isJsOrNodeShebangEntry,
   isShimScript,
   isUncPath,
   resolveCliEntry,
@@ -182,26 +183,37 @@ function matchesPresetPackageConstraints(preset: CustomAcpCatalogPreset, npmPack
   return true;
 }
 
+function matchesDeprioritizedPath(preset: CustomAcpCatalogPreset, candidatePath: string): boolean {
+  if (!preset.deprioritizedPathSegments?.length) return false;
+  const segments = candidatePath.toLowerCase().split(/[\\/]+/);
+  return preset.deprioritizedPathSegments.some((seg) => segments.includes(seg.toLowerCase()));
+}
+
 function resolveCandidateEntry(
   candidatePath: string,
   args: readonly string[],
   opts: DiscoverCustomAcpOptions,
   platform: NodeJS.Platform,
-): { runnable: boolean; resolvedPath?: string; issue?: 'shim-unwrapped-rejected' } {
+): { runnable: boolean; resolvedPath?: string; suggestedPath?: string; issue?: 'shim-unwrapped-rejected' } {
   if (isUncPath(candidatePath)) return { runnable: false, issue: 'shim-unwrapped-rejected' };
+  const env = opts.env ?? process.env;
   const spec = resolveCliEntry(candidatePath, [...args], {
-    env: opts.env ?? process.env,
+    env,
     platform,
     nodeRuntime: opts.nodeRuntime,
     unwrappedShimPolicy: 'reject',
     rejectUnc: true,
     strictShimUnwrap: true,
   });
-  if (!spec) {
-    return { runnable: false, issue: 'shim-unwrapped-rejected' };
-  }
-  if (isUncPath(spec.realPath)) {
-    return { runnable: false, issue: 'shim-unwrapped-rejected' };
+  if (!spec || isUncPath(spec.realPath)) {
+    const suggestedPath = isShimScript(candidatePath)
+      ? extractShimSuggestedTarget(candidatePath, { env, platform, rejectUnc: true })
+      : undefined;
+    return {
+      runnable: false,
+      issue: 'shim-unwrapped-rejected',
+      ...(suggestedPath ? { suggestedPath } : {}),
+    };
   }
   return { runnable: true, resolvedPath: spec.realPath };
 }
@@ -212,7 +224,11 @@ async function detectCandidateNodeRuntime(
   opts: DiscoverCustomAcpOptions,
   platform: NodeJS.Platform,
 ): Promise<string | undefined> {
-  if (!resolved.runnable || !resolved.resolvedPath || !isJsEntry(resolved.resolvedPath)) {
+  if (
+    !resolved.runnable ||
+    !resolved.resolvedPath ||
+    !isJsOrNodeShebangEntry(resolved.resolvedPath, { rejectUnc: true })
+  ) {
     return undefined;
   }
   return findBundledNodeRuntimeAsync({
@@ -311,7 +327,11 @@ function presetToCandidate(
   resolved: ReturnType<typeof resolveCandidateEntry>,
   detectedNodeRuntime: string | undefined,
   existingProfileId: string | undefined,
+  deprioritizedForwarder = false,
 ): DiscoveredCustomAcpCandidate {
+  const note = deprioritizedForwarder
+    ? 'Detected a forwarder shim; ensure the real CLI is installed (for GitHub Copilot, run copilot in an interactive terminal or npm i -g @github/copilot).'
+    : preset.note;
   return {
     id: preset.id,
     label: preset.label,
@@ -319,14 +339,16 @@ function presetToCandidate(
     commandName,
     commandPath,
     ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+    ...(resolved.suggestedPath ? { suggestedPath: resolved.suggestedPath } : {}),
     ...(detectedNodeRuntime ? { detectedNodeRuntime } : {}),
     args: [...preset.args],
     ...(preset.defaultEnv ? { defaultEnv: { ...preset.defaultEnv } } : {}),
     ...(preset.promptUsageMode ? { promptUsageMode: preset.promptUsageMode } : {}),
     colorToken: preset.colorToken,
     ...(preset.homepageUrl ? { homepageUrl: preset.homepageUrl } : {}),
-    ...(preset.note ? { note: preset.note } : {}),
+    ...(note ? { note } : {}),
     runnable: resolved.runnable,
+    ...(deprioritizedForwarder ? { deprioritizedForwarder: true } : {}),
     ...(resolved.issue ? { issue: resolved.issue } : {}),
     alreadyAdded: Boolean(existingProfileId),
     ...(existingProfileId ? { existingProfileId } : {}),
@@ -360,8 +382,10 @@ export async function discoverLocalCustomAcp(
           commandName: string;
           commandPath: string;
           resolved: ReturnType<typeof resolveCandidateEntry>;
+          deprioritizedForwarder: boolean;
         }
       | undefined;
+    let fallbackMatch: typeof matched;
     for (const cmd of preset.commands) {
       for (const listing of dirListings) {
         if (listing.files.size === 0) continue;
@@ -377,23 +401,30 @@ export async function discoverLocalCustomAcp(
             continue;
           }
         }
-        matched = { commandName: cmd, commandPath: hit, resolved };
+        if (matchesDeprioritizedPath(preset, hit)) {
+          if (!fallbackMatch) {
+            fallbackMatch = { commandName: cmd, commandPath: hit, resolved, deprioritizedForwarder: true };
+          }
+          continue;
+        }
+        matched = { commandName: cmd, commandPath: hit, resolved, deprioritizedForwarder: false };
         break;
       }
       if (matched) break;
     }
-    if (!matched) continue;
+    const chosen = matched ?? fallbackMatch;
+    if (!chosen) continue;
 
     seenPresetIds.add(preset.id);
-    const { resolved } = matched;
-    const detectedNodeRuntime = await detectCandidateNodeRuntime(matched.commandPath, resolved, opts, platform);
-    const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? matched.commandPath);
+    const { resolved } = chosen;
+    const detectedNodeRuntime = await detectCandidateNodeRuntime(chosen.commandPath, resolved, opts, platform);
+    const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? chosen.commandPath);
     seenCanonicalPaths.add(canonicalKey);
     const existingProfileId = findExistingProfileId(
       existingIndex,
       preset.id,
-      matched.commandName,
-      matched.commandPath,
+      chosen.commandName,
+      chosen.commandPath,
       resolved.resolvedPath,
       canonicalKey,
     );
@@ -401,11 +432,12 @@ export async function discoverLocalCustomAcp(
     items.push(
       presetToCandidate(
         preset,
-        matched.commandName,
-        matched.commandPath,
+        chosen.commandName,
+        chosen.commandPath,
         resolved,
         detectedNodeRuntime,
         existingProfileId,
+        chosen.deprioritizedForwarder,
       ),
     );
   }
@@ -453,6 +485,7 @@ export async function discoverLocalCustomAcp(
           commandName: baseName,
           commandPath: fullPath,
           ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+          ...(resolved.suggestedPath ? { suggestedPath: resolved.suggestedPath } : {}),
           ...(detectedNodeRuntime ? { detectedNodeRuntime } : {}),
           args: [],
           colorToken: defaultColorTokenForProfileId(baseName),

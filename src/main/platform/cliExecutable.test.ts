@@ -8,8 +8,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   extractShimBundledInterpreters,
   extractShimNpmPackageHint,
+  extractShimSuggestedTarget,
   findCommandOnPath,
   hasCustomShimEnvironment,
+  isNodeShebangEntry,
   isRegularFile,
   prepareCliSpawnSpec,
   readCliFileBounded,
@@ -860,5 +862,137 @@ describe('extractShimBundledInterpreters / extractShimNpmPackageHint', () => {
       '\\\\evil\\share\\node.exe': {},
     });
     expect(extractShimBundledInterpreters(uncShim, { ...uncOpts, rejectUnc: true })).toEqual([]);
+  });
+});
+
+describe('无扩展名 Node shebang 入口（strictShimUnwrap）与 extractShimSuggestedTarget', () => {
+  it('strictShimUnwrap 解包首行 #!...node 的无扩展名 npm 入口，拒绝 sh/python/ELF 与非 node_modules/UNC/asar', () => {
+    const grokBin = 'C:\\npm\\node_modules\\@xai-official\\grok\\bin\\grok';
+    const grokShim = 'C:\\npm\\grok.cmd';
+    const grokOpts = windowsOptions({
+      [grokShim]: {
+        text: [
+          '@ECHO off',
+          'SET dp0=%~dp0',
+          'IF EXIST "%dp0%\\node.exe" (',
+          '  SET "_prog=%dp0%\\node.exe"',
+          ') ELSE (',
+          '  SET "_prog=node"',
+          ')',
+          '"%_prog%"  "%dp0%\\node_modules\\@xai-official\\grok\\bin\\grok" %*',
+        ].join('\r\n'),
+      },
+      [grokBin]: { text: '#!/usr/bin/env node\nconsole.log("grok");\n' },
+    });
+    const spec = requiredEntry(
+      resolveCliEntry(grokShim, ['agent', 'stdio'], {
+        ...grokOpts,
+        nodeRuntime: 'C:\\nodejs\\node.exe',
+        strictShimUnwrap: true,
+        unwrappedShimPolicy: 'reject',
+        rejectUnc: true,
+      }),
+    );
+    expect(spec).toMatchObject({
+      command: 'C:\\nodejs\\node.exe',
+      args: [grokBin, 'agent', 'stdio'],
+      shell: false,
+      realPath: grokBin,
+      unwrapped: true,
+    });
+
+    // 直接传入无扩展名 Node shebang 入口同样走 node 运行
+    const directSpec = requiredEntry(
+      resolveCliEntry(grokBin, ['agent', 'stdio'], {
+        ...grokOpts,
+        nodeRuntime: 'C:\\nodejs\\node.exe',
+        strictShimUnwrap: true,
+        rejectUnc: true,
+      }),
+    );
+    expect(directSpec).toMatchObject({
+      command: 'C:\\nodejs\\node.exe',
+      args: [grokBin, 'agent', 'stdio'],
+      shell: false,
+      realPath: grokBin,
+      unwrapped: false,
+    });
+
+    // 支持 env -S node 与绝对路径 /usr/local/bin/node；拒绝 sh / python / node-gyp / ELF / 空文件 / 含 NUL
+    const absBin = 'C:\\npm\\node_modules\\pkg\\bin\\abs';
+    const envSBin = 'C:\\npm\\node_modules\\pkg\\bin\\envs';
+    const shBin = 'C:\\npm\\node_modules\\pkg\\bin\\shcli';
+    const pyBin = 'C:\\npm\\node_modules\\pkg\\bin\\pycli';
+    const nodeGypBin = 'C:\\npm\\node_modules\\pkg\\bin\\ngyp';
+    const elfBin = 'C:\\npm\\node_modules\\pkg\\bin\\elfcli';
+    const outsideBin = 'C:\\tools\\bin\\cli';
+    const asarTarget = 'C:\\npm\\app.asar\\node_modules\\pkg\\bin\\cli';
+    const checkFs = virtualFileSystem(
+      {
+        [absBin]: { text: '#!/usr/local/bin/node\n' },
+        [envSBin]: { text: '#!/usr/bin/env -S node\n' },
+        [shBin]: { text: '#!/bin/sh\necho hi\n' },
+        [pyBin]: { text: '#!/usr/bin/env python3\n' },
+        [nodeGypBin]: { text: '#!/usr/bin/env node-gyp\n' },
+        [elfBin]: { text: '\x7fELF\x00binary' },
+        [outsideBin]: { text: '#!/usr/bin/env node\n' },
+        [asarTarget]: { text: '#!/usr/bin/env node\n' },
+        'C:\\npm\\sh.cmd': { text: '"%~dp0\\node_modules\\pkg\\bin\\shcli" %*\r\n' },
+        'C:\\npm\\outside.cmd': { text: '"C:\\tools\\bin\\cli" %*\r\n' },
+        'C:\\npm\\asar.cmd': { text: '"%~dp0\\app.asar\\node_modules\\pkg\\bin\\cli" %*\r\n' },
+      },
+      'win32',
+    );
+    const checkOpts: CliResolveOptions = { env: { Path: 'C:\\npm', PATHEXT: '.CMD' }, platform: 'win32', fileSystem: checkFs };
+    expect(isNodeShebangEntry(absBin, { fileSystem: checkFs })).toBe(true);
+    expect(isNodeShebangEntry(envSBin, { fileSystem: checkFs })).toBe(true);
+    expect(isNodeShebangEntry(shBin, { fileSystem: checkFs })).toBe(false);
+    expect(isNodeShebangEntry(pyBin, { fileSystem: checkFs })).toBe(false);
+    expect(isNodeShebangEntry(nodeGypBin, { fileSystem: checkFs })).toBe(false);
+    expect(isNodeShebangEntry(elfBin, { fileSystem: checkFs })).toBe(false);
+    expect(isNodeShebangEntry(asarTarget, { fileSystem: checkFs })).toBe(false);
+    expect(resolveCliEntry('C:\\npm\\sh.cmd', [], { ...checkOpts, strictShimUnwrap: true, unwrappedShimPolicy: 'reject' })).toBeUndefined();
+    expect(resolveCliEntry('C:\\npm\\outside.cmd', [], { ...checkOpts, strictShimUnwrap: true, unwrappedShimPolicy: 'reject' })).toBeUndefined();
+    expect(resolveCliEntry('C:\\npm\\asar.cmd', [], { ...checkOpts, strictShimUnwrap: true, unwrappedShimPolicy: 'reject' })).toBeUndefined();
+
+    // symlink realpath 指向 UNC 或 .asar 时也必须拒绝
+    const uncLink = 'C:\\npm\\node_modules\\pkg\\bin\\unclink';
+    const uncLinkOpts = windowsOptions({
+      'C:\\npm\\unclink.cmd': { text: '"%~dp0\\node_modules\\pkg\\bin\\unclink" %*\r\n' },
+      [uncLink]: { realpath: '\\\\evil\\share\\bin\\grok' },
+      '\\\\evil\\share\\bin\\grok': { text: '#!/usr/bin/env node\n' },
+    });
+    expect(
+      resolveCliEntry('C:\\npm\\unclink.cmd', [], {
+        ...uncLinkOpts,
+        strictShimUnwrap: true,
+        unwrappedShimPolicy: 'reject',
+        rejectUnc: true,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('extractShimSuggestedTarget 仅返回存在、非 UNC、非 asar 的底层候选路径作表单预填', () => {
+    const cli = 'C:\\npm\\node_modules\\pkg\\bin\\codebuddy';
+    const shim = 'C:\\npm\\codebuddy.cmd';
+    const opts = windowsOptions({
+      [shim]: { text: '@echo off\r\nSET CUSTOM_FLAG=1\r\nnode "%~dp0\\node_modules\\pkg\\bin\\codebuddy" %*\r\n' },
+      [cli]: { text: '#!/usr/bin/env node\n' },
+    });
+    expect(resolveCliEntry(shim, [], { ...opts, strictShimUnwrap: true, unwrappedShimPolicy: 'reject', rejectUnc: true })).toBeUndefined();
+    expect(extractShimSuggestedTarget(shim, { ...opts, rejectUnc: true })).toBe(cli);
+
+    const uncShim = 'C:\\npm\\unc.cmd';
+    const uncOpts = windowsOptions({
+      [uncShim]: { text: 'SET X=1\r\n"\\\\srv\\share\\tool.exe" %*\r\n' },
+      '\\\\srv\\share\\tool.exe': {},
+    });
+    expect(extractShimSuggestedTarget(uncShim, { ...uncOpts, rejectUnc: true })).toBeUndefined();
+
+    const missingShim = 'C:\\npm\\missing.cmd';
+    const missingOpts = windowsOptions({
+      [missingShim]: { text: 'SET X=1\r\n"%~dp0\\missing.exe" %*\r\n' },
+    });
+    expect(extractShimSuggestedTarget(missingShim, { ...missingOpts, rejectUnc: true })).toBeUndefined();
   });
 });

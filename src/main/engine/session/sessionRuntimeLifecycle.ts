@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { isCustomAcpEngine } from '@shared/engines';
 import {
   assertCustomAcpReadyForRuntime,
+  canWarmUpCustomAcp,
   ensureSessionStartTrust,
   isLiveNonResumableCustomAcp,
 } from './sessionCustomAcpGuards';
@@ -354,8 +355,26 @@ export class SessionRuntimeLifecycle {
     const s = this.host.sessions.get(sessionId);
     if (!s || !isKnownEngineId(s.meta.engine)) return 'skipped';
     if (s.adapter) return 'already-resident';
-    // 自定义 ACP 跳过后台冷启：仅首条用户消息触发按需启动（避免未信任/不可恢复会话在预热期折成 failed）。
-    if (isCustomAcpEngine(s.meta.engine)) return 'skipped';
+    if (isCustomAcpEngine(s.meta.engine)) {
+      const genAtCheck = s.runtimeGen ?? 0;
+      const profileAtCheck = s.meta.customAcpEngineId;
+      const allowed = await canWarmUpCustomAcp(s.meta, {
+        isScratchChatDir: this.isScratchChatDir(s.meta),
+        isTrusted: (eng, cwd, pid) => this.host.trust.isTrusted(eng, cwd, pid),
+      });
+      if (!allowed) return 'skipped';
+      const latest = this.host.sessions.get(sessionId);
+      if (
+        !latest ||
+        latest !== s ||
+        (latest.runtimeGen ?? 0) !== genAtCheck ||
+        !isCustomAcpEngine(latest.meta.engine) ||
+        latest.meta.customAcpEngineId !== profileAtCheck
+      ) {
+        return 'skipped';
+      }
+      if (latest.adapter) return 'already-resident';
+    }
     if (isWarmUpBlockedByModelFailures(s, this.host.supportsModelNotFoundHeal(s.meta.engine))) {
       return 'skipped';
     }

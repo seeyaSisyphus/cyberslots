@@ -28,17 +28,24 @@ export async function precheckCreateSessionTrust(
 ): Promise<{ deferred: boolean; cwd: string; profileId?: string }> {
   const target = resolveCreateSessionTrustTarget(req, settings);
   if (!target.mustCheck) return { deferred: false, cwd: target.cwd, profileId: target.profileId };
-  const chk = await window.cyberslots
-    .trustCheck({ engine: req.engine, cwd: target.cwd, ...(target.profileId ? { profileId: target.profileId } : {}) })
-    .catch(() => undefined);
-  if (chk && !chk.trusted) {
-    useTrustStore.getState().requestTrust({
-      engine: req.engine,
-      cwd: target.cwd,
-      ...(target.profileId ? { profileId: target.profileId } : {}),
-      resume,
-    });
-    return { deferred: true, cwd: target.cwd, profileId: target.profileId };
+  const ws = req.workspaceId ? settings?.workspaces.find((w) => w.id === req.workspaceId) : undefined;
+  const candidates =
+    ws && ws.folders.length > 1
+      ? [...new Set(ws.folders.map((f) => resolveTrustTargetCwd(req.engine, 'work', f)).filter(Boolean))]
+      : [target.cwd];
+  for (const cwd of candidates) {
+    const chk = await window.cyberslots
+      .trustCheck({ engine: req.engine, cwd, ...(target.profileId ? { profileId: target.profileId } : {}) })
+      .catch(() => undefined);
+    if (chk && !chk.trusted) {
+      useTrustStore.getState().requestTrust({
+        engine: req.engine,
+        cwd,
+        ...(target.profileId ? { profileId: target.profileId } : {}),
+        resume,
+      });
+      return { deferred: true, cwd, profileId: target.profileId };
+    }
   }
   return { deferred: false, cwd: target.cwd, profileId: target.profileId };
 }

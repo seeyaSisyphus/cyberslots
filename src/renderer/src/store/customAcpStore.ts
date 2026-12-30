@@ -28,7 +28,7 @@ interface CustomAcpStore {
   probingId: string | null;
   lastProbeById: Record<string, CustomAcpProbeResult>;
   load(): Promise<void>;
-  discover(): Promise<void>;
+  discover(): Promise<boolean>;
   pickExecutable(): Promise<string | null>;
   subscribe(): () => void;
   upsert(input: AdminCustomAcpProfileInput): Promise<AdminCustomAcpStoreSnapshot>;
@@ -103,15 +103,15 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
   },
 
   async discover() {
-    if (get().discovering) return;
-    if (typeof window === 'undefined' || !window.cyberslots?.customAcpDiscover) return;
+    if (get().discovering) return false;
+    if (typeof window === 'undefined' || !window.cyberslots?.customAcpDiscover) return false;
     const requestId = ++customAcpDiscoverSeq;
     set({ discovering: true, discoverError: null });
     try {
       const result = await window.cyberslots.customAcpDiscover();
       if (requestId !== customAcpDiscoverSeq) {
         set({ discovering: false });
-        return;
+        return false;
       }
       set({
         discovered: result.items,
@@ -119,14 +119,16 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
         discovering: false,
         discoverError: null,
       });
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       rlog.warn('custom-acp', 'failed to discover local ACP CLIs', { err: message });
       if (requestId !== customAcpDiscoverSeq) {
         set({ discovering: false });
-        return;
+        return false;
       }
       set({ discovering: false, discoverError: message });
+      return false;
     }
   },
 

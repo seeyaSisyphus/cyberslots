@@ -1,4 +1,4 @@
-import { resolveTrustTargetCwd } from '@shared/customAcp';
+import { CUSTOM_ACP_CHAT_ONLY_CWD, resolveTrustTargetCwd } from '@shared/customAcp';
 import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { MessageHistoryIndex, MessagePageRequest, MessagePageResult, SessionSubagentModelResult } from '@shared/ipc';
@@ -734,27 +734,34 @@ const pendingTailCorrectionBySession = new Map<
       const forkWs = forkMeta?.workspaceId
         ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
         : undefined;
-      const rawForkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
       const targetIsCustomAcp = isCustomAcpEngine(engine);
-      const forkCwd = resolveTrustTargetCwd(engine, forkMeta?.chatMode, rawForkCwd);
       const targetProfileId = targetIsCustomAcp ? (opts?.customAcpEngineId ?? forkMeta?.customAcpEngineId) : undefined;
-      if ((forkCwd || targetIsCustomAcp) && (targetIsCustomAcp || !get().settings?.workspaceAutoTrust)) {
-        const chk = await window.cyberslots
-          .trustCheck({ engine, cwd: forkCwd, ...(targetProfileId ? { profileId: targetProfileId } : {}) })
-          .catch(() => undefined);
-        if (isForkStale()) {
-          set({ engineSwitch: null });
-          return;
-        }
-        if (chk && !chk.trusted) {
-          set({ engineSwitch: null });
-          useTrustStore.getState().requestTrust({
-            engine,
-            cwd: forkCwd,
-            ...(targetProfileId ? { profileId: targetProfileId } : {}),
-            resume: () => get().forkToEngine(id, engine, opts),
-          });
-          return;
+      const rawCandidates = forkMeta?.worktree
+        ? [forkMeta.cwd, ...(forkMeta.workspaceRoots ?? [])]
+        : forkWs
+          ? [forkWs.folders[0] ?? '', ...(targetIsCustomAcp ? forkWs.folders.slice(1) : [])]
+          : [forkMeta?.cwd ?? '', ...(targetIsCustomAcp ? (forkMeta?.workspaceRoots ?? []) : [])];
+      const candidates = [...new Set(rawCandidates.map((r) => resolveTrustTargetCwd(engine, forkMeta?.chatMode, r)).filter(Boolean))];
+      if (candidates.length === 0 && targetIsCustomAcp) candidates.push(CUSTOM_ACP_CHAT_ONLY_CWD);
+      if (candidates.length > 0 && (targetIsCustomAcp || !get().settings?.workspaceAutoTrust)) {
+        for (const forkCwd of candidates) {
+          const chk = await window.cyberslots
+            .trustCheck({ engine, cwd: forkCwd, ...(targetProfileId ? { profileId: targetProfileId } : {}) })
+            .catch(() => undefined);
+          if (isForkStale()) {
+            set({ engineSwitch: null });
+            return;
+          }
+          if (chk && !chk.trusted) {
+            set({ engineSwitch: null });
+            useTrustStore.getState().requestTrust({
+              engine,
+              cwd: forkCwd,
+              ...(targetProfileId ? { profileId: targetProfileId } : {}),
+              resume: () => get().forkToEngine(id, engine, opts),
+            });
+            return;
+          }
         }
       }
       set({ creating: true, creatingEngine: engine });

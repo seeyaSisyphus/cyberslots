@@ -7,18 +7,19 @@
  *  - UI 公理 D1/D2：卡片内部控件采用柔和无框底衬（bg-bg-input / bg-bg-hover），杜绝 Box-in-Box 叠框。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
   FolderOpen,
   Pencil,
   Play,
   Plus,
   RefreshCw,
-  ShieldAlert,
+  Shield,
   Sparkles,
   Trash2,
   X,
@@ -38,6 +39,8 @@ import {
 import { hasCustomAcpPresetGlyph } from '@shared/customAcpGlyphs';
 import { ACP_MANIFEST, BUILT_IN_ENGINE_IDS, type BuiltInEngineId } from '@shared/engines';
 import { stripIpcError } from '@shared/ipcError';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT, type MsgKey } from '../i18n';
 import { useCustomAcpStore } from '../store/customAcpStore';
 import { showToast } from '../store/toastStore';
@@ -160,6 +163,42 @@ function buildDraftIcon(draft: ProfileDraft, labelForFallback: string): CustomAc
   return { kind: 'monogram', text, colorToken: draft.colorToken };
 }
 
+function ProfileDeleteButton({
+  profileId,
+  disabled,
+  onConfirm,
+}: {
+  profileId: string;
+  disabled: boolean;
+  onConfirm: () => void;
+}): JSX.Element {
+  const t = useT();
+  const deleteConfirm = useArmedConfirm({
+    disabled,
+    resetKey: profileId,
+    onConfirm,
+  });
+  const label = deleteConfirm.armed ? t('confirmDelete') : t('customAcpDelete');
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={label}
+      data-armed={deleteConfirm.armed ? 'true' : undefined}
+      onClick={() => deleteConfirm.trigger()}
+      onBlur={() => deleteConfirm.reset()}
+      className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11.5px] transition disabled:opacity-40 ${
+        deleteConfirm.armed
+          ? 'bg-err/15 font-medium text-err hover:bg-err/20'
+          : 'text-ink-faint hover:bg-bg-hover hover:text-err'
+      }`}
+    >
+      <Trash2 size={11} />
+      <span>{label}</span>
+    </button>
+  );
+}
+
 export function SettingsCustomAcp(): JSX.Element {
   const t = useT();
   const snapshot = useCustomAcpStore((s) => s.snapshot);
@@ -187,8 +226,16 @@ export function SettingsCustomAcp(): JSX.Element {
   const [formError, setFormError] = useState<string | null>(null);
   const [newEnvKey, setNewEnvKey] = useState('');
   const [newEnvVal, setNewEnvVal] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [probeDisabledByHarness, setProbeDisabledByHarness] = useState(false);
+  const rescanFeedback = useCopyFeedback();
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!loaded) void load();
@@ -223,7 +270,7 @@ export function SettingsCustomAcp(): JSX.Element {
       id: candidate.id,
       label: candidate.label,
       enabled: true,
-      command: candidate.runnable ? candidate.commandPath : '',
+      command: candidate.runnable ? candidate.commandPath : (candidate.suggestedPath ?? ''),
       nodeRuntime: '',
       argsText: candidate.args.join('\n'),
       defaultModel: '',
@@ -426,10 +473,17 @@ export function SettingsCustomAcp(): JSX.Element {
     }
   };
 
+  const handleRescan = async (): Promise<void> => {
+    rescanFeedback.reset();
+    const ok = await discover();
+    if (!mountedRef.current) return;
+    if (ok) rescanFeedback.markCopied();
+    else rescanFeedback.reset();
+  };
+
   const handleDelete = async (id: string): Promise<void> => {
     try {
       await remove(id);
-      setConfirmDeleteId(null);
       if (draft?.id === id) setDraft(null);
     } catch (err) {
       showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
@@ -477,8 +531,11 @@ export function SettingsCustomAcp(): JSX.Element {
         </div>
       )}
 
-      <div className="flex items-start gap-2.5 rounded-xl bg-warn/10 px-4 py-3 text-[12px] leading-5 text-ink-soft">
-        <ShieldAlert size={15} className="mt-0.5 shrink-0 text-warn" />
+      <div
+        data-testid="custom-acp-security-notice"
+        className="flex items-start gap-2.5 rounded-xl bg-bg-panel/80 px-4 py-3 text-[12px] leading-5 text-ink-soft"
+      >
+        <Shield size={15} className="mt-0.5 shrink-0 text-ink-faint" />
         <span>{t('customAcpRiskBanner')}</span>
       </div>
 
@@ -497,11 +554,23 @@ export function SettingsCustomAcp(): JSX.Element {
           <button
             type="button"
             disabled={discovering}
-            onClick={() => void discover()}
-            className="inline-flex items-center gap-1.5 rounded-full bg-bg-input px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+            onClick={() => void handleRescan()}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-bg-input px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
           >
-            <RefreshCw size={13} className={discovering ? 'animate-spin' : ''} />
-            <span>{discovering ? t('customAcpScanning') : t('customAcpRescan')}</span>
+            {discovering ? (
+              <RefreshCw size={13} className="animate-spin" />
+            ) : rescanFeedback.isCopied() ? (
+              <Check size={13} className="text-ok" />
+            ) : (
+              <RefreshCw size={13} />
+            )}
+            <span className={!discovering && rescanFeedback.isCopied() ? 'text-ok' : undefined}>
+              {discovering
+                ? t('customAcpScanning')
+                : rescanFeedback.isCopied()
+                  ? t('customAcpRescanned')
+                  : t('customAcpRescan')}
+            </span>
           </button>
         </div>
 
@@ -603,6 +672,9 @@ export function SettingsCustomAcp(): JSX.Element {
                     )}
                     {!candidate.runnable && (
                       <div className="text-[11px] leading-4 text-warn">{t('customAcpShimRejectedHint')}</div>
+                    )}
+                    {candidate.runnable && candidate.deprioritizedForwarder && (
+                      <div className="text-[11px] leading-4 text-warn">{t('customAcpForwarderShimHint')}</div>
                     )}
                     {candidate.detectedNodeRuntime && candidate.runnable && (
                       <div className="truncate font-mono text-[11px] leading-4 text-ink-faint">
@@ -1167,35 +1239,11 @@ export function SettingsCustomAcp(): JSX.Element {
                       <Pencil size={11} />
                       <span>{t('customAcpEdit')}</span>
                     </button>
-                    {confirmDeleteId === profile.id ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(profile.id)}
-                          className="rounded-lg bg-err px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90"
-                        >
-                          {t('customAcpDelete')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="rounded-lg bg-bg-input px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
-                        >
-                          {t('customAcpCancel')}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={readOnlyStore}
-                        aria-label={t('customAcpDelete')}
-                        onClick={() => setConfirmDeleteId(profile.id)}
-                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-                      >
-                        <Trash2 size={11} />
-                        <span>{t('customAcpDelete')}</span>
-                      </button>
-                    )}
+                    <ProfileDeleteButton
+                      profileId={profile.id}
+                      disabled={readOnlyStore}
+                      onConfirm={() => void handleDelete(profile.id)}
+                    />
                   </div>
                 </div>
               </div>

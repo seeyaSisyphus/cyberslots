@@ -208,7 +208,11 @@ export class CustomAcpControls {
         }, this.host.controlTimeoutMs);
         this.applyControlResponse(res, { modelOptionId: modelOption.id, modelValue: target }, seqs);
         this.emitModelAndEffortIfStarted();
-        return this.currentModel === target ? 'hot' : defer();
+        // ACP v1 未规定 session/set_config_option(model) 是否影响在途回合的后续模型调用
+        // （如 mcode 0.9.4 在回合开始固化快照）；回读一致仅表示会话级已持久化（无需下轮重发），
+        // 生效时机回执保守统一返回 'next-turn'，避免谎报热切。
+        if (this.currentModel !== target) return defer();
+        return 'next-turn';
       } catch (err) {
         if (classifyCustomAcpError(err).isMethodNotFound) {
           this.modelControlUnsupported = true;
@@ -229,7 +233,9 @@ export class CustomAcpControls {
         }, this.host.controlTimeoutMs);
         this.applyControlResponse(res, { modelValue: target }, seqs);
         this.emitModelAndEffortIfStarted();
-        return this.currentModel === target ? 'hot' : defer();
+        // 同上：session/set_model 回读一致仅确认会话级已持久化，不谎报在途回合热切。
+        if (this.currentModel !== target) return defer();
+        return 'next-turn';
       } catch (err) {
         if (classifyCustomAcpError(err).isMethodNotFound) {
           this.modelControlUnsupported = true;
@@ -279,8 +285,10 @@ export class CustomAcpControls {
       this.applyControlResponse(res, { thoughtOptionId: thoughtOption.id, thoughtValue: target ?? '' }, seqs);
       this.emitModelAndEffortIfStarted();
       const effective = this.currentEffort || undefined;
-      if (!target) return { effect: 'hot', effective };
-      return effective === target ? { effect: 'hot', effective } : defer(effective);
+      // ACP v1 未规定 thought_level 变更是否影响在途回合的后续模型调用（如 mcode 0.9.4 为回合级快照）；
+      // 回读一致时清除重发标记，但对宿主回执保守返回 'next-turn'。
+      if (target && effective !== target) return defer(effective);
+      return { effect: 'next-turn', effective };
     } catch (err) {
       if (classifyCustomAcpError(err).isMethodNotFound) {
         this.effortControlUnsupported = true;
@@ -545,9 +553,9 @@ export class CustomAcpControls {
       return;
     }
     try {
-      const effect = await this.setModel(wantModel);
-      if (effect !== 'hot' && derived.model.current !== wantModel) {
-        const fallbackLabel = derived.model.current || 'CLI default';
+      await this.setModel(wantModel);
+      if (this.nextTurnModelRequired || this.currentModel !== wantModel) {
+        const fallbackLabel = this.currentModel || derived.model.current || 'CLI default';
         notices.push({
           kind: 'system.notice',
           turnId: 0,
@@ -622,13 +630,15 @@ export class CustomAcpControls {
     }
     try {
       const outcome = await this.setEffort(wantEffort);
-      if (outcome.effect !== 'hot' && derived.effort.current !== wantEffort) {
+      const effectiveEffort = outcome.effective ?? this.currentEffort;
+      if (this.nextTurnEffortRequired || effectiveEffort !== wantEffort) {
+        const fallbackLabel = effectiveEffort ?? derived.effort.current;
         notices.push({
           kind: 'system.notice',
           turnId: 0,
           text: L(
-            `${sourceZh}「${wantEffort}」未能即时应用，已保留 CLI 默认「${derived.effort.current}」。`,
-            `${sourceEn} "${wantEffort}" could not be applied immediately; keeping CLI default "${derived.effort.current}".`,
+            `${sourceZh}「${wantEffort}」未能即时应用，已保留 CLI 默认「${fallbackLabel}」。`,
+            `${sourceEn} "${wantEffort}" could not be applied immediately; keeping CLI default "${fallbackLabel}".`,
           ),
         });
       }
@@ -655,7 +665,12 @@ export class CustomAcpControls {
       const target = this.desiredInitialModel;
       let applied = false;
       try {
-        applied = !target || (await this.setModel(target)) === 'hot';
+        if (!target) {
+          applied = true;
+        } else {
+          await this.setModel(target);
+          applied = !this.nextTurnModelRequired;
+        }
       } catch {
         applied = false;
       } finally {
@@ -683,7 +698,8 @@ export class CustomAcpControls {
       const target = this.desiredInitialEffort;
       let applied = false;
       try {
-        applied = (await this.setEffort(target)).effect === 'hot';
+        await this.setEffort(target);
+        applied = !this.nextTurnEffortRequired;
       } catch {
         applied = false;
       } finally {

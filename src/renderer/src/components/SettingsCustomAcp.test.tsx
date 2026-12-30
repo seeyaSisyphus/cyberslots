@@ -73,6 +73,7 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
           kind: 'popular',
           commandName: 'codebuddy',
           commandPath: 'C:\\npm\\codebuddy.cmd',
+          suggestedPath: 'C:\\npm\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy',
           args: ['--acp'],
           colorToken: 'blue',
           runnable: false,
@@ -156,12 +157,14 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
     );
     expect(customAcpProbe).toHaveBeenCalledWith('cline', 'handshake');
 
-    // shim 被拒的候选点「选择真实文件」打开预填表单，点「浏览…」回填路径
+    // shim 被拒的候选点「选择真实文件」打开表单并预填 suggestedPath，点「浏览…」可覆盖回填路径
     const pickBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '选择真实文件');
     expect(pickBtn).toBeDefined();
     await act(async () => {
       pickBtn!.click();
     });
+    const prefilledInputs = [...container.querySelectorAll('input')];
+    expect(prefilledInputs.some((i) => i.value === 'C:\\npm\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy')).toBe(true);
     const browseBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '浏览…');
     expect(browseBtn).toBeDefined();
     await act(async () => {
@@ -977,5 +980,92 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
         icon: { kind: 'preset', presetId: 'grok', text: 'GB', colorToken: 'slate' },
       }),
     );
+  });
+
+  it('安全提示卡使用中性样式、重新扫描成功后原地显示对勾反馈、删除采用单按钮原地二次确认', async () => {
+    vi.useFakeTimers();
+    try {
+      const customAcpDiscover = vi
+        .fn()
+        .mockResolvedValueOnce({ scannedAt: Date.now(), items: [] })
+        .mockRejectedValueOnce(new Error('scan failed'));
+      const customAcpDelete = vi.fn().mockResolvedValue(emptySnap);
+      Object.defineProperty(window, 'cyberslots', {
+        configurable: true,
+        value: { customAcpDiscover, customAcpDelete },
+      });
+      useCustomAcpStore.setState({
+        snapshot: {
+          ...emptySnap,
+          profiles: [{
+            id: 'qoder', label: 'Qoder', enabled: true, command: 'qoder', args: ['--acp'],
+            envMeta: [], icon: { kind: 'monogram', text: 'QD', colorToken: 'blue' },
+            configRevision: 1, status: 'unverified',
+          }],
+        },
+        loaded: true,
+        discoverScannedAt: Date.now(),
+        discovered: [],
+      });
+
+      await act(async () => {
+        root.render(<SettingsCustomAcp />);
+      });
+
+      // 1. 安全提示卡采用中性底色与图标，不再使用 warn 报错/告警色
+      const notice = container.querySelector('[data-testid="custom-acp-security-notice"]');
+      expect(notice).not.toBeNull();
+      expect(notice!.className).toContain('bg-bg-panel/80');
+      expect(notice!.className).not.toContain('bg-warn');
+      expect(notice!.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('text-warn');
+
+      // 2. 点击「重新扫描」成功后原地变「已扫描」+ 对勾；1.5s 内紧接着再次扫描失败立即清掉旧成功态
+      const rescanBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '重新扫描')!;
+      await act(async () => {
+        rescanBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(customAcpDiscover).toHaveBeenCalledTimes(1);
+      expect(rescanBtn.textContent?.trim()).toBe('已扫描');
+      expect(rescanBtn.querySelector('svg.lucide-check, svg.text-ok')).toBeTruthy();
+
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+        rescanBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(customAcpDiscover).toHaveBeenCalledTimes(2);
+      expect(rescanBtn.textContent?.trim()).toBe('重新扫描');
+      expect(rescanBtn.querySelector('svg.text-ok')).toBeNull();
+
+      // 3. 删除按钮原地二次确认：首击仅原地切换为「再点一次确认删除」，不出现「取消」按钮；3s 超时自动复归；再次两击完成删除
+      const delBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '删除')!;
+      await act(async () => {
+        delBtn.click();
+      });
+      expect(delBtn.textContent?.trim()).toBe('再点一次确认删除');
+      expect(delBtn.getAttribute('data-armed')).toBe('true');
+      expect([...container.querySelectorAll('button')].some((b) => b.textContent?.trim() === '取消')).toBe(false);
+      expect(customAcpDelete).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(delBtn.textContent?.trim()).toBe('删除');
+      expect(delBtn.getAttribute('data-armed')).toBeNull();
+
+      await act(async () => {
+        delBtn.click();
+      });
+      await act(async () => {
+        delBtn.click();
+        await Promise.resolve();
+      });
+      expect(customAcpDelete).toHaveBeenCalledWith('qoder');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

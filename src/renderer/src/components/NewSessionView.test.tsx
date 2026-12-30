@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, EngineMap } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
 import NewSessionView from './NewSessionView';
 
 const roots: Root[] = [];
@@ -28,6 +29,10 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   localStorage.clear();
+  useCustomAcpStore.setState({
+    snapshot: { profiles: [], groupAnchor: {}, encryptionAvailable: false },
+    loaded: false,
+  });
   vi.restoreAllMocks();
 });
 
@@ -81,6 +86,60 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
       toggleWrap!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(localStorage.getItem('cyberslots:new-session-worktree')).toBe('false');
+  });
+
+  it('选中自定义 ACP 引擎时仍展示隔离 worktree 开关并透传 worktree: new 与 customAcpEngineId', async () => {
+    localStorage.setItem('cyberslots:new-session-worktree', 'true');
+    const createSession = vi.fn().mockResolvedValue({ id: 'new-acp-wt' });
+    useChatStore.setState({ createSession });
+    useCustomAcpStore.setState({
+      loaded: true,
+      snapshot: {
+        profiles: [
+          {
+            id: 'mcode',
+            label: 'MiniMax Code',
+            enabled: true,
+            command: 'mcode',
+            args: ['acp'],
+            envMeta: [],
+            generation: 'g1',
+            configRevision: 1,
+            status: 'initialized',
+          },
+        ],
+        groupAnchor: {},
+        encryptionAvailable: true,
+      },
+    });
+    const { container } = await mount();
+
+    const acpBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('MiniMax Code'),
+    );
+    expect(acpBtn).toBeDefined();
+    await act(async () => {
+      acpBtn!.click();
+    });
+
+    const toggleWrap = container.querySelector('[data-testid="worktree-toggle-row"]');
+    expect(toggleWrap).not.toBeNull();
+    expect(toggleWrap!.textContent).toContain('隔离 worktree');
+
+    const projBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('ws-a'));
+    expect(projBtn).toBeDefined();
+    await act(async () => {
+      projBtn!.click();
+    });
+
+    expect(createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: 'acp',
+        customAcpEngineId: 'mcode',
+        cwd: 'C:\\repo\\ws-a',
+        worktree: { mode: 'new' },
+      }),
+    );
   });
 
   it('★ 契约 319③：隔离开关是与三入口卡片同轴的整行设置条（不是居中孤儿小药丸）', async () => {

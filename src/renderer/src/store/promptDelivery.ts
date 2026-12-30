@@ -12,7 +12,7 @@
  *    轻量 Toast；空闲且队空 → `sendPromptTo`（失败走错误 Toast）。
  */
 
-import { resolveTrustTargetCwd } from '@shared/customAcp';
+import { parseUntrustedWorkspaceError, resolveTrustTargetCwd } from '@shared/customAcp';
 import { isCustomAcpEngine } from '@shared/engines';
 import {
   AUTOMATED_PROMPT_BLOCKED,
@@ -227,13 +227,16 @@ export async function deliverOrQueuePromptImpl(
     }
     if (msg.includes('UNTRUSTED_WORKSPACE')) {
       const m = get().sessions.find((x) => x.id === sessionId);
+      const parsed = parseUntrustedWorkspaceError(msg);
       if (m?.engine) {
-        const targetCwd = resolveTrustTargetCwd(m.engine as EngineId, m.chatMode, m.cwd);
+        const targetCwd = parsed?.cwd ?? resolveTrustTargetCwd(m.engine as EngineId, m.chatMode, m.cwd);
+        const profileId =
+          parsed?.profileId ?? (isCustomAcpEngine(m.engine) && m.customAcpEngineId ? m.customAcpEngineId : undefined);
         if (targetCwd) {
           useTrustStore.getState().requestTrust({
             engine: m.engine as EngineId,
             cwd: targetCwd,
-            ...(isCustomAcpEngine(m.engine) && m.customAcpEngineId ? { profileId: m.customAcpEngineId } : {}),
+            ...(profileId ? { profileId } : {}),
             resume: () => deliverOrQueuePromptImpl(get, sessionId, opts).then(() => undefined),
           });
         }

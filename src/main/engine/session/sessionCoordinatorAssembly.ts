@@ -750,6 +750,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   const switchCoordinator = new SessionSwitchCoordinator({
     sessions: state.sessions,
     settings: deps.settings,
+    trust: deps.trust,
     userDataDir: deps.userDataDir,
     messageStore: deps.messageStore,
     resolveModelContextWindow: deps.resolveModelContextWindow,

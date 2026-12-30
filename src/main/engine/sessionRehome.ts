@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { formatEngineSwitchDetail, fullHandoverBlocked } from '@shared/engineSwitch';
-import { engineSupportsOverflowCompact } from '@shared/engines';
+import { engineSupportsOverflowCompact, isCustomAcpEngine } from '@shared/engines';
 import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import type { WorktreeMergeFinalizeEntry } from '@shared/ipc';
 import type { AppSettings, EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
@@ -532,7 +532,15 @@ export async function runPrepareCwdRehome(
   const messages = host.getHydratedMessagesAsync
     ? await host.getHydratedMessagesAsync(s.meta.id)
     : host.getMessages(s.meta.id);
-  if (!cwdBoundResumeBlocked(s.meta, s.meta.engineSessionId) || !hasConversationalHistory(messages)) {
+  const cwdBlocked = cwdBoundResumeBlocked(s.meta, s.meta.engineSessionId);
+  const nonResumableCustomAcp =
+    isCustomAcpEngine(s.meta.engine) && s.meta.acpResumable === false && Boolean(s.meta.engineSessionId);
+  const needsFreshAfterCwdChange = cwdBlocked || nonResumableCustomAcp;
+  if (!needsFreshAfterCwdChange || !hasConversationalHistory(messages)) {
+    if (needsFreshAfterCwdChange) {
+      s.meta.engineSessionId = undefined;
+      s.meta.engineSessionCwd = s.meta.cwd;
+    }
     s.meta.contextSeed = joinSeed(s.meta.contextSeed, trailingNote);
     host.persistMetas();
     return;

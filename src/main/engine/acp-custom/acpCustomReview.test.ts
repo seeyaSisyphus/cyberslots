@@ -276,7 +276,7 @@ describe('Custom ACP review regressions', () => {
       const shortTimeout = await makeAdapter(agent, [], { controlTimeoutMs: 10 });
       await shortTimeout.start();
       await expect(shortTimeout.setModel('beta')).rejects.toThrow(/timed out/);
-      expect(await shortTimeout.setModel('beta')).toBe('hot');
+      expect(await shortTimeout.setModel('beta')).toBe('next-turn');
       await shortTimeout.dispose();
     } finally {
       await adapter.dispose();
@@ -821,7 +821,7 @@ describe('Custom ACP review regressions', () => {
           ],
         });
       });
-      expect(await adapter.setModel('beta')).toBe('hot');
+      expect(await adapter.setModel('beta')).toBe('next-turn');
       const lastModels = events.filter((e): e is Extract<EngineEvent, { type: 'models.update' }> => e.type === 'models.update').at(-1);
       const lastEffort = events.filter((e): e is Extract<EngineEvent, { type: 'thinking.update' }> => e.type === 'thinking.update').at(-1);
       expect(lastModels?.current).toBe('beta');

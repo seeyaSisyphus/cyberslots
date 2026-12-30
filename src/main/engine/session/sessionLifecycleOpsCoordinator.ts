@@ -11,6 +11,7 @@ import {
 import {
   buildCustomAcpMetaFields,
   ensureCreateSessionTrust,
+  inheritCustomAcpWorktreeTrust,
   resolveCreateSessionInitialState,
   resolveCustomAcpProfileForCreate,
 } from './sessionCustomAcpGuards';
@@ -365,12 +366,14 @@ export class SessionLifecycleOpsCoordinator {
     );
     const customAcpProfile = resolveCustomAcpProfileForCreate(req);
 
-    const creatingWorktree = !customAcpProfile && req.worktree?.mode === 'new' && !!cwd;
+    const creatingWorktree = req.worktree?.mode === 'new' && !!cwd;
     const xagentCrossEngineWork = Boolean(parentMeta && parentIsWork && req.engine !== parentMeta.engine);
     const pendingStoreConfirmRoots = await ensureCreateSessionTrust({
       engine: req.engine,
       cwd,
-      extraRoots: parentMeta && parentIsWork ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd)) : [],
+      extraRoots: (parentMeta && parentIsWork ? parentRoots : (workspace?.folders ?? [])).filter(
+        (r) => r && !isSameWorkspacePath(r, cwd),
+      ),
       xagentCrossEngineWork,
       workspaceAutoTrust: settings.workspaceAutoTrust,
       profileId: customAcpProfile?.id,
@@ -390,15 +393,21 @@ export class SessionLifecycleOpsCoordinator {
             ? [cwd]
             : undefined;
     if (creatingWorktree) {
+      let trustSourcePaths: string[] = [];
+      let trustMap: (sourcePath: string) => string;
+      let trustParentWorktree: SessionWorktree | undefined;
       if (parentMeta?.worktree && this.host.worktree.forkFrom) {
         const forked = await this.host.worktree.forkFrom(parentMeta.worktree, req.engine);
         worktreeMeta = forked.worktree;
         worktreeWarnings = forked.warnings;
+        trustParentWorktree = parentMeta.worktree;
         const translateRoot = (r: string): string =>
           forked.pathMap.find((m) => isSameWorkspacePath(m.from, r))?.to ??
           this.host.mapRootToWorktree(forked.worktree, r);
         effectiveCwd = translateRoot(cwd);
         effectiveRoots = effectiveRoots?.map(translateRoot);
+        trustSourcePaths = [cwd, ...parentRoots];
+        trustMap = translateRoot;
       } else {
         const baseFolders =
           parentRoots.length > 0 ? parentRoots : workspace ? workspace.folders : [cwd];
@@ -407,6 +416,8 @@ export class SessionLifecycleOpsCoordinator {
         worktreeWarnings = created.warnings;
         effectiveCwd = this.host.mapRootToWorktree(created.worktree, cwd);
         effectiveRoots = effectiveRoots?.map((r) => this.host.mapRootToWorktree(created.worktree, r));
+        trustSourcePaths = [cwd, ...baseFolders];
+        trustMap = (r) => this.host.mapRootToWorktree(created.worktree, r);
       }
       await this.host.worktree.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
         log.warn(
@@ -416,6 +427,18 @@ export class SessionLifecycleOpsCoordinator {
           err instanceof Error ? err : undefined,
         );
       });
+      if (customAcpProfile) {
+        await inheritCustomAcpWorktreeTrust({
+          engine: req.engine,
+          profileId: customAcpProfile.id,
+          worktree: worktreeMeta,
+          parentWorktree: trustParentWorktree,
+          sourcePaths: trustSourcePaths,
+          mapSourceToTarget: trustMap,
+          isTrusted: (eng, root, pid) => this.host.trust.isTrusted(eng, root, pid),
+          confirm: (eng, root, pid) => this.host.trust.confirm(eng, root, pid),
+        });
+      }
     }
     if (pendingStoreConfirmRoots.length > 0) {
       if (!creatingWorktree) {

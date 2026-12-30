@@ -12,6 +12,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { parseUntrustedWorkspaceError } from '@shared/customAcp';
+import type { EngineId } from '@shared/types';
 import {
   WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS,
   parseWorktreeIsolateError,
@@ -29,6 +31,7 @@ import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { clearPlanWorktreeBusyForTest, markPlanWorktreeBusy, useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
+import { useTrustStore } from '../store/trustStore';
 import { sessionWorkspaceRoots } from '../workspaceContext';
 
 export interface UsePlanWorktreeIsolateOptions {
@@ -423,41 +426,89 @@ export function usePlanWorktreeIsolate({
 
     setSessionBusy(sessionId, true);
     try {
+      const handleImplementResult = (
+        res: Awaited<ReturnType<NonNullable<typeof window.cyberslots.worktreeImplementPlanInWorktree>>>,
+        isResume: boolean,
+      ): void => {
+        if (!isResume) {
+          // 若用户在途未切走才切入新会话；已切走时仅入库，绝不抢当前焦点。
+          if (useChatStore.getState().activeSessionId === sessionId) {
+            useChatStore.getState().adoptBranchedSession(res.meta);
+          } else {
+            useChatStore.getState().adoptBranchedSession(res.meta, { switchTo: false });
+          }
+        } else {
+          useChatStore.setState((s) => ({
+            sessions: [res.meta, ...s.sessions.filter((x) => x.id !== res.meta.id)],
+          }));
+        }
+        const branch = res.meta.worktree?.branch ?? '';
+        const warningText = (res.warnings ?? []).filter(Boolean).join(translate('punctSemicolon'));
+        if (res.stage === 'prompt-failed') {
+          const untrusted = parseUntrustedWorkspaceError(res.promptError);
+          if (untrusted && untrusted.engine === res.meta.engine) {
+            if (warningText) {
+              showToast({
+                message: warningText,
+                kind: 'warn',
+                duration: WARNING_TOAST_DURATION_MS,
+              });
+            }
+            useTrustStore.getState().requestTrust({
+              engine: untrusted.engine as EngineId,
+              cwd: untrusted.cwd,
+              ...(untrusted.profileId ? { profileId: untrusted.profileId } : {}),
+              resume: async () => {
+                try {
+                  const retried = await api({
+                    sessionId,
+                    resumeChildSessionId: res.meta.id,
+                    ...(messageId ? { messageId } : {}),
+                    ...(planRequestId ? { planRequestId } : {}),
+                  });
+                  handleImplementResult(retried, true);
+                } catch (retryErr) {
+                  rlog.error('chat', 'worktreeImplementPlanInWorktree resume failed', { sessionId, childId: res.meta.id }, retryErr);
+                  const parsed = parseWorktreeIsolateError(retryErr);
+                  const errSpec = worktreeIsolateSubmitErrorSpec(parsed.kind, parsed.message);
+                  showToast({
+                    message: errSpec ? translate(errSpec.key, errSpec.params) : parsed.message,
+                    kind: 'error',
+                  });
+                }
+              },
+            });
+          } else {
+            const baseMsg = translate('worktreeIsolatePlanPromptFailed', { branch });
+            showToast({
+              message: warningText
+                ? `${baseMsg}${translate('punctParenOpen')}${warningText}${translate('punctParenClose')}`
+                : baseMsg,
+              kind: 'warn',
+              ...(warningText ? { duration: WARNING_TOAST_DURATION_MS } : {}),
+            });
+          }
+        } else if (warningText) {
+          const baseMsg = translate('worktreeIsolateSuccess', { branch });
+          showToast({
+            message: `${baseMsg}${translate('punctParenOpen')}${warningText}${translate('punctParenClose')}`,
+            kind: 'warn',
+            duration: WARNING_TOAST_DURATION_MS,
+          });
+        } else {
+          showToast({
+            message: translate('worktreeIsolateSuccess', { branch }),
+            kind: 'success',
+          });
+        }
+      };
+
       const res = await api({
         sessionId,
         ...(messageId ? { messageId } : {}),
         ...(planRequestId ? { planRequestId } : {}),
       });
-      // 若用户在途未切走才切入新会话；已切走时仅入库，绝不抢当前焦点。
-      if (useChatStore.getState().activeSessionId === sessionId) {
-        useChatStore.getState().adoptBranchedSession(res.meta);
-      } else {
-        useChatStore.getState().adoptBranchedSession(res.meta, { switchTo: false });
-      }
-      const branch = res.meta.worktree?.branch ?? '';
-      const warningText = (res.warnings ?? []).filter(Boolean).join(translate('punctSemicolon'));
-      if (res.stage === 'prompt-failed') {
-        const baseMsg = translate('worktreeIsolatePlanPromptFailed', { branch });
-        showToast({
-          message: warningText
-            ? `${baseMsg}${translate('punctParenOpen')}${warningText}${translate('punctParenClose')}`
-            : baseMsg,
-          kind: 'warn',
-          ...(warningText ? { duration: WARNING_TOAST_DURATION_MS } : {}),
-        });
-      } else if (warningText) {
-        const baseMsg = translate('worktreeIsolateSuccess', { branch });
-        showToast({
-          message: `${baseMsg}${translate('punctParenOpen')}${warningText}${translate('punctParenClose')}`,
-          kind: 'warn',
-          duration: WARNING_TOAST_DURATION_MS,
-        });
-      } else {
-        showToast({
-          message: translate('worktreeIsolateSuccess', { branch }),
-          kind: 'success',
-        });
-      }
+      handleImplementResult(res, false);
     } catch (err) {
       rlog.error('chat', 'worktreeImplementPlanInWorktree ipc failed', { sessionId }, err);
       const parsed = parseWorktreeIsolateError(err);

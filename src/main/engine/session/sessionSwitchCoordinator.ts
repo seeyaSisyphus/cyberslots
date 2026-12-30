@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import { ENGINE_MANIFESTS } from '@shared/engines';
 import * as acpGuard from './sessionCustomAcpGuards';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { codexProviderScopeMatches, type CodexProviderSessionScope } from '../modelContextWindow';
@@ -31,6 +32,7 @@ import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceConte
 import { markPendingRaceHandoffsConsumedForFork, projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
+import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import { resolveAntigravitySlotModelFallback } from '../engineCatalogFacade';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
@@ -105,6 +107,7 @@ export type { SeedHistoryForOptions, SeedHistoryForResult, SeedOriginInjection }
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings };
+  readonly trust?: Pick<TrustService, 'isTrusted' | 'confirm'> & Partial<Pick<TrustService, 'revoke'>>;
   readonly userDataDir?: string;
   readonly messageStore: MessageStore;
   resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
@@ -427,6 +430,7 @@ export class SessionSwitchCoordinator {
     const historyRecovered = history !== rawHistory;
 
     let forkedWorktree: SessionWorktree | undefined;
+    let forkTranslate: ((p: string) => string) | undefined;
     let forkedWarnings: string[] = [];
     let cwd = src.meta.cwd;
     let workspaceRoots = src.meta.workspaceRoots;
@@ -439,6 +443,7 @@ export class SessionSwitchCoordinator {
         log.warn('worktree', 'ownership mark failed on fork', { sessionId: id }, err instanceof Error ? err : undefined);
       });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      forkTranslate = translate;
       cwd = translate(cwd);
       workspaceRoots = workspaceRoots?.map(translate);
     }
@@ -454,7 +459,9 @@ export class SessionSwitchCoordinator {
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const createdOmpForkFile = fileFork?.ompForkFile && fileFork.engineSessionId ? fileFork.engineSessionId : undefined;
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
-    const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
+    const preferLazyFork =
+      (cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine)) ||
+      (Boolean(forkedWorktree) && !ENGINE_MANIFESTS[src.meta.engine]?.worktreeForkNativeCwdSafe);
     const forkable = asForkable(src.adapter);
     const native =
       !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !preferLazyFork && forkable
@@ -524,6 +531,19 @@ export class SessionSwitchCoordinator {
       pinned: false,
       locked: false,
     };
+    const addedTrustGrants =
+      forkedWorktree && forkTranslate && this.host.trust
+        ? await acpGuard.inheritCustomAcpWorktreeTrust({
+            engine: src.meta.engine,
+            profileId: src.meta.customAcpEngineId,
+            worktree: forkedWorktree,
+            parentWorktree: src.meta.worktree,
+            sourcePaths: [src.meta.cwd, ...(src.meta.workspaceRoots ?? [])],
+            mapSourceToTarget: forkTranslate,
+            isTrusted: (eng, root, pid) => this.host.trust!.isTrusted(eng, root, pid),
+            confirm: (eng, root, pid) => this.host.trust!.confirm(eng, root, pid),
+          })
+        : [];
     this.host.sessions.set(id, {
       meta,
       adapter: undefined,
@@ -532,22 +552,31 @@ export class SessionSwitchCoordinator {
       bgAlive: 0,
       bgPending: 0,
     });
-    const result = await commitForkOrRollback({
-      id,
-      parentId: sessionId,
-      meta,
-      history,
-      sidechat: !!opts?.sidechat,
-      createdOmpForkFile,
-      forkedWorktree,
-      applySidechatDefaults: (m) => this.host.applySidechatDefaults(m),
-      persistMetas: () => this.host.persistMetas(),
-      persistMetasOrThrow: this.host.persistMetasOrThrow ? () => this.host.persistMetasOrThrow!() : undefined,
-      persistMetasNow: this.host.persistMetasNow ? () => this.host.persistMetasNow!() : undefined,
-      saveMessages: (sid, msgs, saveOpts) => this.host.saveMessages(sid, msgs, saveOpts),
-      deleteSession: (sid) => this.host.sessions.delete(sid),
-      cleanupWorktree: (wt) => this.host.worktree.cleanup(wt),
-    });
+    let result: Awaited<ReturnType<typeof commitForkOrRollback>>;
+    try {
+      result = await commitForkOrRollback({
+        id,
+        parentId: sessionId,
+        meta,
+        history,
+        sidechat: !!opts?.sidechat,
+        createdOmpForkFile,
+        forkedWorktree,
+        applySidechatDefaults: (m) => this.host.applySidechatDefaults(m),
+        persistMetas: () => this.host.persistMetas(),
+        persistMetasOrThrow: this.host.persistMetasOrThrow ? () => this.host.persistMetasOrThrow!() : undefined,
+        persistMetasNow: this.host.persistMetasNow ? () => this.host.persistMetasNow!() : undefined,
+        saveMessages: (sid, msgs, saveOpts) => this.host.saveMessages(sid, msgs, saveOpts),
+        deleteSession: (sid) => this.host.sessions.delete(sid),
+        cleanupWorktree: (wt) => this.host.worktree.cleanup(wt),
+      });
+    } catch (err) {
+      await acpGuard.revokeCustomAcpWorktreeTrust(
+        addedTrustGrants,
+        this.host.trust?.revoke ? (eng, root, pid) => this.host.trust!.revoke!(eng, root, pid) : undefined,
+      );
+      throw err;
+    }
     // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
     // 忙源切换公告仅用于普通 fork 对话与切引擎。
     if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
@@ -1136,6 +1165,7 @@ export class SessionSwitchCoordinator {
     ).messages;
     const id = randomUUID();
     let forkedWorktree: SessionWorktree | undefined;
+    let forkTranslate: ((p: string) => string) | undefined;
     let forkedWarnings: string[] = [];
     let cwd = src.meta.cwd;
     let workspaceRoots = src.meta.workspaceRoots;
@@ -1147,6 +1177,7 @@ export class SessionSwitchCoordinator {
         log.warn('worktree', 'ownership mark failed on engine fork', { sessionId: id }, err instanceof Error ? err : undefined);
       });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      forkTranslate = translate;
       cwd = translate(cwd);
       workspaceRoots = workspaceRoots?.map(translate);
     }
@@ -1310,86 +1341,108 @@ export class SessionSwitchCoordinator {
       pinned: false,
       locked: false,
     };
-    this.host.sessions.set(id, {
-      meta,
-      adapter: undefined,
-      adapterEpoch: 0,
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    if (pendingInject) {
-      this.host.handoverReceipts.set(id, {
-        mode: handover.mode,
-        turns: plan.turns,
-        droppedTurns: 0,
-        truncated: false,
-        seedChars: 0,
-        native: true,
+    const addedTrustGrants =
+      forkedWorktree && forkTranslate && acpProfile && this.host.trust
+        ? await acpGuard.inheritCustomAcpWorktreeTrust({
+            engine,
+            profileId: acpProfile.id,
+            worktree: forkedWorktree,
+            parentWorktree: src.meta.worktree,
+            sourcePaths: [src.meta.cwd, ...(src.meta.workspaceRoots ?? [])],
+            mapSourceToTarget: forkTranslate,
+            isTrusted: (eng, root, pid) => this.host.trust!.isTrusted(eng, root, pid),
+            confirm: (eng, root, pid) => this.host.trust!.confirm(eng, root, pid),
+          })
+        : [];
+    let divider!: UnifiedMessage;
+    try {
+      this.host.sessions.set(id, {
+        meta,
+        adapter: undefined,
+        adapterEpoch: 0,
+        adapterLastUsedAt: Date.now(),
+        bgAlive: 0,
+        bgPending: 0,
       });
-    } else {
-      this.host.handoverReceipts.set(id, {
-        mode: handover.mode,
-        turns: native ? native.stats.turns : seedCarriedTurns,
-        droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
-        truncated: native ? false : (seed?.truncated ?? false),
-        seedChars: carriedChars,
-        seedTokens: handoverTokens,
-        ...(handover.mode === 'keep-prose' && !native
-          ? {
-              keptToolOutputs: keptOut,
-              droppedToolOutputs: droppedOut,
-              keptSubagentOutputs: keptSub,
-              ...(compactedDiff > 0 ? { compactedDiffOutputs: compactedDiff } : {}),
-            }
-          : compactedDiff > 0
-            ? { compactedDiffOutputs: compactedDiff }
+      if (pendingInject) {
+        this.host.handoverReceipts.set(id, {
+          mode: handover.mode,
+          turns: plan.turns,
+          droppedTurns: 0,
+          truncated: false,
+          seedChars: 0,
+          native: true,
+        });
+      } else {
+        this.host.handoverReceipts.set(id, {
+          mode: handover.mode,
+          turns: native ? native.stats.turns : seedCarriedTurns,
+          droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+          truncated: native ? false : (seed?.truncated ?? false),
+          seedChars: carriedChars,
+          seedTokens: handoverTokens,
+          ...(handover.mode === 'keep-prose' && !native
+            ? {
+                keptToolOutputs: keptOut,
+                droppedToolOutputs: droppedOut,
+                keptSubagentOutputs: keptSub,
+                ...(compactedDiff > 0 ? { compactedDiffOutputs: compactedDiff } : {}),
+              }
+            : compactedDiff > 0
+              ? { compactedDiffOutputs: compactedDiff }
+              : {}),
+          native: !!native,
+          ...(native
+            ? {
+                nativeStats: {
+                  toolCalls: native.stats.toolCalls,
+                  images: native.stats.images,
+                  imagesSkipped: native.stats.imagesSkipped,
+                },
+              }
             : {}),
-        native: !!native,
-        ...(native
-          ? {
-              nativeStats: {
-                toolCalls: native.stats.toolCalls,
-                images: native.stats.images,
-                imagesSkipped: native.stats.imagesSkipped,
-              },
-            }
-          : {}),
-      });
-    }
-    this.host.persistMetas();
+        });
+      }
+      this.host.persistMetas();
 
-    const lang = mainLang();
-    const capImages = nativeCodec?.capability.images ?? false;
-    const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
-    const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
-    const { fromLabel, toLabel } = acpGuard.resolveEngineSwitchLabels(src.meta, engine, acpProfile);
-    const divider: UnifiedMessage = {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text: formatEngineSwitchTitle(fromLabel, toLabel, handoverMode, lang),
-      detail: formatEngineSwitchDetail({
-        mode: handoverMode,
-        lang,
-        turns: native ? native.stats.turns : seedCarriedTurns,
-        droppedTurns: seed?.droppedTurns ?? 0,
-        chars: carriedChars,
-        tokens: handoverTokens,
-        keptToolOutputs: keptOut,
-        droppedToolOutputs: droppedOut,
-        keptSubagents: keptSub,
-        ...(compactedDiff > 0 ? { compactedDiffOutputs: compactedDiff } : {}),
-        truncated: seed?.truncated ?? false,
-        nativeDetail: nativeSummary?.[lang] ?? '',
-      }),
-      createdAt: Date.now(),
-    };
-    await this.host.saveMessages(
-      id,
-      [...markPendingRaceHandoffsConsumedForFork(history, handover.mode), divider],
-      { copyTranscriptsFrom: sessionId },
-    );
+      const lang = mainLang();
+      const capImages = nativeCodec?.capability.images ?? false;
+      const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
+      const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
+      const { fromLabel, toLabel } = acpGuard.resolveEngineSwitchLabels(src.meta, engine, acpProfile);
+      divider = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: formatEngineSwitchTitle(fromLabel, toLabel, handoverMode, lang),
+        detail: formatEngineSwitchDetail({
+          mode: handoverMode,
+          lang,
+          turns: native ? native.stats.turns : seedCarriedTurns,
+          droppedTurns: seed?.droppedTurns ?? 0,
+          chars: carriedChars,
+          tokens: handoverTokens,
+          keptToolOutputs: keptOut,
+          droppedToolOutputs: droppedOut,
+          keptSubagents: keptSub,
+          ...(compactedDiff > 0 ? { compactedDiffOutputs: compactedDiff } : {}),
+          truncated: seed?.truncated ?? false,
+          nativeDetail: nativeSummary?.[lang] ?? '',
+        }),
+        createdAt: Date.now(),
+      };
+      await this.host.saveMessages(
+        id,
+        [...markPendingRaceHandoffsConsumedForFork(history, handover.mode), divider],
+        { copyTranscriptsFrom: sessionId },
+      );
+    } catch (err) {
+      await acpGuard.revokeCustomAcpWorktreeTrust(
+        addedTrustGrants,
+        this.host.trust?.revoke ? (eng, root, pid) => this.host.trust!.revoke!(eng, root, pid) : undefined,
+      );
+      throw err;
+    }
     if (src.meta.status === 'error' && !sourceBusyAtEntry) {
       src.meta.status = src.adapter ? 'idle' : 'closed';
       this.host.persistMetas();

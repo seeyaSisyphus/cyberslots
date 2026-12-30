@@ -203,6 +203,8 @@ export interface DiscoveredCustomAcpCandidate {
   commandPath: string;
   /** 若可安全解包并直跑则为规范化真实路径。 */
   resolvedPath?: string;
+  /** 仅在 `runnable: false` 且从 shim 文本只读解析出存在的本地真实文件候选时填充，仅用于表单预填。 */
+  suggestedPath?: string;
   /** 若在安装目录旁探测到随附/同目录 Node.js 运行时，则展示该路径（只读信息）。 */
   detectedNodeRuntime?: string;
   /** 预填启动参数。 */
@@ -216,6 +218,8 @@ export interface DiscoveredCustomAcpCandidate {
   note?: string;
   /** 是否可通过当前 strictShimUnwrap / rejectUnc 策略安全直接启动。 */
   runnable: boolean;
+  /** 命中了已知转发器目录（如 VS Code `copilot-shim`）且本机无其他真实 CLI 替代项时置 true。 */
+  deprioritizedForwarder?: boolean;
   issue?: CustomAcpDiscoveryIssue;
   /** 是否已存在于当前自定义 ACP 配置列表中。 */
   alreadyAdded: boolean;
@@ -459,4 +463,30 @@ export function resolveTrustTargetCwd(
     return CUSTOM_ACP_CHAT_ONLY_CWD;
   }
   return rawCwd?.trim() ?? '';
+}
+
+export const UNTRUSTED_WORKSPACE_PREFIX = 'UNTRUSTED_WORKSPACE';
+
+/** 从主进程抛出的 UntrustedWorkspaceError 文案中解析真实失败的 engine / profileId / cwd（兼容 Windows 盘符冒号）。 */
+export function parseUntrustedWorkspaceError(
+  err: unknown,
+): { engine: string; cwd: string; profileId?: string } | null {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const idx = raw.indexOf(`${UNTRUSTED_WORKSPACE_PREFIX}:`);
+  if (idx < 0) return null;
+  const rest = raw.slice(idx + UNTRUSTED_WORKSPACE_PREFIX.length + 1).trim();
+  const firstColon = rest.indexOf(':');
+  if (firstColon <= 0) return null;
+  const engine = rest.slice(0, firstColon).trim();
+  const afterEngine = rest.slice(firstColon + 1).trim();
+  if (!engine || !afterEngine) return null;
+  if (isCustomAcpEngine(engine)) {
+    const secondColon = afterEngine.indexOf(':');
+    if (secondColon <= 0) return null;
+    const profileId = afterEngine.slice(0, secondColon).trim();
+    const cwd = afterEngine.slice(secondColon + 1).trim();
+    if (!CUSTOM_ACP_PROFILE_ID_RE.test(profileId) || !cwd) return null;
+    return { engine, profileId, cwd };
+  }
+  return { engine, cwd: afterEngine };
 }

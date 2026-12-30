@@ -661,6 +661,8 @@ describe('Custom ACP v1 适配栈（纯解码器 + 探针 + 真实子进程 E2E�
           }
         } else if (msg.method === 'session/set_mode') {
           stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
         }
       }
     });
@@ -696,21 +698,25 @@ describe('Custom ACP v1 适配栈（纯解码器 + 探针 + 真实子进程 E2E�
       expect(lastThinkEv.available).toEqual(['low', 'high']);
       expect(lastThinkEv.model).toBe('beta');
 
-      // setModel 切回 alpha 返回 hot，且思考深度扩展到三档
-      expect(await adapter.setModel('alpha')).toBe('hot');
+      // setModel 切回 alpha：ACP v1 不保证在途回合热切，保守回执 next-turn（会话级已持久化），且思考深度扩展到三档
+      expect(await adapter.setModel('alpha')).toBe('next-turn');
       const afterAlpha = [...events].reverse().find((e) => e.type === 'thinking.update') as Extract<EngineEvent, { type: 'thinking.update' }>;
       expect(afterAlpha.available).toEqual(['low', 'medium', 'high']);
       expect(afterAlpha.model).toBe('alpha');
 
-      // setEffort 切换返回 hot
-      expect(await adapter.setEffort('medium')).toEqual({ effect: 'hot', effective: 'medium' });
+      // setEffort 切换保守回执 next-turn 并透出回读生效档
+      expect(await adapter.setEffort('medium')).toEqual({ effect: 'next-turn', effective: 'medium' });
 
-      // 清空 effort 真实下发空值复位，成功后回传 Agent 的默认档
-      expect(await adapter.setEffort(undefined)).toEqual({ effect: 'hot', effective: 'low' });
+      // 清空 effort 真实下发空值复位，成功后回传 Agent 的默认档（回执同样保守为 next-turn）
+      expect(await adapter.setEffort(undefined)).toEqual({ effect: 'next-turn', effective: 'low' });
+      const configCallsAfterClear = sentRequests.filter((r) => r.method === 'session/set_config_option').length;
       expect(sentRequests.filter((r) => r.method === 'session/set_config_option').at(-1)?.params).toMatchObject({
         configId: 'thought_level',
         value: '',
       });
+      // 已确认会话级更新后，下一回合 prompt 不应重复补发 session/set_config_option
+      await adapter.prompt('after confirmed switch');
+      expect(sentRequests.filter((r) => r.method === 'session/set_config_option').length).toBe(configCallsAfterClear);
 
       // -32602 显式拒绝必须抛错供 SessionManager 回滚
       rejectInvalidModel = true;
@@ -806,7 +812,7 @@ describe('Custom ACP v1 适配栈（纯解码器 + 探针 + 真实子进程 E2E�
     );
     try {
       await adapter.start();
-      expect(await adapter.setModel('gem-2')).toBe('hot');
+      expect(await adapter.setModel('gem-2')).toBe('next-turn');
       expect(seenMethods).toContain('session/set_model');
       const last = [...events].reverse().find((e) => e.type === 'models.update') as Extract<EngineEvent, { type: 'models.update' }>;
       expect(last.current).toBe('gem-2');
@@ -1250,5 +1256,38 @@ process.stdin.on('data', (chunk) => {
     const badRes = await probeCustomAcpProfile('missing-sid', 'session', { store, cwd: rootDir });
     expect(badRes.status).toBe('spawn-failed');
     expect(badRes.error).toContain('sessionId');
+  }, 60_000);
+
+  it('探针早退 127 且 stdout 无帧时：优先透出 stderr 首行摘要，命中 Copilot CLI 缺失给出安装指引', async () => {
+    const missingCopilot = join(rootDir, 'missing-copilot.mjs');
+    writeFileSync(
+      missingCopilot,
+      `process.stderr.write('GitHub Copilot CLI was not found. Run copilot in a terminal to install it.\\n');\nprocess.exit(127);\n`,
+      'utf8',
+    );
+    const genericExit = join(rootDir, 'generic-127.mjs');
+    writeFileSync(
+      genericExit,
+      `process.stderr.write('custom-cli: missing dependency libfoo\\nsecond line\\n');\nprocess.exit(127);\n`,
+      'utf8',
+    );
+    const store = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(),
+      nodeRuntime: process.execPath,
+    });
+    await store.upsert({ id: 'copilot-shim', label: 'Copilot Shim', command: missingCopilot, args: ['--acp'], enabled: true });
+    await store.upsert({ id: 'generic-cli', label: 'Generic CLI', command: genericExit, args: ['--acp'], enabled: true });
+
+    const copilotRes = await probeCustomAcpProfile('copilot-shim', 'handshake', { store, cwd: rootDir });
+    expect(copilotRes.status).toBe('spawn-failed');
+    expect(copilotRes.exitCode).toBe(127);
+    expect(copilotRes.error).toContain('GitHub Copilot CLI is not installed (exit code 127)');
+    expect(copilotRes.error).toContain('npm i -g @github/copilot');
+
+    const genericRes = await probeCustomAcpProfile('generic-cli', 'handshake', { store, cwd: rootDir });
+    expect(genericRes.status).toBe('spawn-failed');
+    expect(genericRes.exitCode).toBe(127);
+    expect(genericRes.error).toBe('ACP stdout stream ended (exit code 127): custom-cli: missing dependency libfoo');
   }, 60_000);
 });

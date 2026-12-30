@@ -336,6 +336,7 @@ export class WorktreeAppService {
       sessionId,
       ...(req.messageId ? { messageId: req.messageId } : {}),
       ...(req.planRequestId ? { planRequestId: req.planRequestId } : {}),
+      ...(req.resumeChildSessionId ? { resumeChildSessionId: req.resumeChildSessionId } : {}),
     });
   }
 

@@ -76,6 +76,7 @@ export interface KimiTrustBridge {
 export interface CustomAcpTrustBridge {
   isTrusted(profileId: string, cwd: string): boolean;
   confirm(profileId: string, cwd: string): Promise<void>;
+  revoke?(profileId: string, cwd: string): Promise<void>;
 }
 
 /** 目录比较键（兼容导出）：唯一实现见 `util/pathFlavor.pathKeyOf`。 */
@@ -176,6 +177,14 @@ export class TrustService {
       log.warn('trust', 'engine trust propagation failed', { engine, cwd }, err instanceof Error ? err : undefined);
       return { propagated: false, warning: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** 撤销本次事务新增的自定义 ACP 精确信任授权（内置引擎忽略，仅用于回滚补偿）。 */
+  async revoke(engine: EngineId, cwd: string, profileId?: string): Promise<void> {
+    if (!isCustomAcpEngine(engine) || !profileId || !this.customAcpBridge?.revoke) return;
+    const normalizedCwd = cwd.trim() || CUSTOM_ACP_CHAT_ONLY_CWD;
+    await this.customAcpBridge.revoke(profileId, normalizedCwd);
+    log.info('trust', 'custom acp trust revoked', { engine, profileId, chatOnly: normalizedCwd === CUSTOM_ACP_CHAT_ONLY_CWD });
   }
 
   /**

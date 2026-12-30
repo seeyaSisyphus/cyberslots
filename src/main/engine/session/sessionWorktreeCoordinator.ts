@@ -79,6 +79,12 @@ import {
   worktreeMigrateNote,
 } from '../workspaceFacts';
 import { assertSessionWriteControlAllowed } from './sessionAccessGuard';
+import {
+  assertCustomAcpReadyForRuntime,
+  inheritCustomAcpWorktreeTrust,
+  revokeCustomAcpWorktreeTrust,
+  type CustomAcpGrantedTarget,
+} from './sessionCustomAcpGuards';
 import type { LiveSession } from './sessionTypes';
 import {
   branchSessionToWorktree,
@@ -126,7 +132,7 @@ export interface WorktreeHost {
   persistMetas: () => void;
   appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   readonly userDataDir: string;
-  readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
+  readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'> & Partial<Pick<TrustService, 'revoke'>>;
   readonly worktree: Pick<
     typeof worktreeService,
     | 'stashResidues'
@@ -471,43 +477,12 @@ export class SessionWorktreeCoordinator {
     }
 
     return this.runWorktreeOp(s, '调整工作区', 'changing the workspace', async () => {
-    let midJoinWarnings: string[] = [];
-    if (s.meta.worktree && added.length > 0) {
-      try {
-        const ext = await this.host.worktree.create(
-          added,
-          s.meta.engine,
-          s.meta.worktree.branch,
-          s.meta.worktree.branchPathStyle ? { pathStyle: s.meta.worktree.branchPathStyle } : undefined,
-        );
-        s.meta.worktree.entries.push(...ext.worktree.entries);
-        members = members.map((m) => this.host.mapRootToWorktree(ext.worktree, m));
-        if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
-          activeCwd = this.host.mapRootToWorktree(ext.worktree, activeCwd);
-        }
-        midJoinWarnings = ext.warnings;
-        log.info('worktree', 'mid-session folders isolated', {
-          sessionId: s.meta.id,
-          branch: s.meta.worktree.branch,
-          added: added.length,
-          entries: ext.worktree.entries.length,
-        });
-      } catch (err) {
-        if (!(this.host.isWorktreeError(err) && err.code === 'NOT_GIT')) throw err;
-        midJoinWarnings = [
-          L(
-            `以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${added.join('\n')}`,
-            `Not in git repositories, changes go straight to the source folders:\n${added.join('\n')}`,
-          ),
-        ];
-      }
-    }
-
     const wt = s.meta.worktree;
     const entityMembers = wt ? members.map((m) => this.host.mapWorktreeToRoot(wt, m)) : members;
     let workspaceId: string | undefined;
     let nextSettings = settings;
     let workspaceName: string | undefined;
+    let pendingNewWorkspace: WorkspaceInfo | undefined;
     if (entityMembers.length > 1 && setChanged) {
       const matches = findWorkspacesByFingerprint(settings.workspaces, entityMembers);
       if (matches.length > 1 && !req.workspaceId) {
@@ -525,20 +500,12 @@ export class SessionWorktreeCoordinator {
         workspaceId = selected.id;
         workspaceName = selected.name;
       } else {
-        const created: WorkspaceInfo = {
+        pendingNewWorkspace = {
           id: randomUUID(),
           name: workspaceDisplayName(entityMembers),
           folders: entityMembers,
           createdAt: Date.now(),
         };
-        nextSettings = this.host.settings.set({ workspaces: [...settings.workspaces, created] });
-        workspaceId = created.id;
-        workspaceName = created.name;
-        log.info('workspace', 'workspace created from session', {
-          sessionId: s.meta.id,
-          workspaceId: created.id,
-          folders: entityMembers,
-        });
       }
     } else if (members.length > 1) {
       workspaceId = s.meta.workspaceId;
@@ -546,40 +513,135 @@ export class SessionWorktreeCoordinator {
         ? settings.workspaces.find((w) => w.id === workspaceId)?.name
         : undefined;
     }
-    const prevWorkspaceId = s.meta.workspaceId;
-    const prevCwd = s.meta.cwd;
-    s.meta.workspaceId = workspaceId;
-    s.meta.workspaceRoots = members;
-    this.host.pinEngineSessionCwd(s);
-    s.meta.cwd = activeCwd;
-    s.meta.chatMode = 'work';
-    this.host.persistMetas();
-    if (activeChanged) {
-      await this.rebindChangesRoot(s.meta.id, prevCwd, activeCwd, 'workspace active folder switch', {
-        preserveIsolateHistory: true,
-      });
-    }
-    this.host.forward(s.meta.id, {
-      type: 'session.meta',
-      patch: { cwd: activeCwd, workspaceId, workspaceRoots: members, chatMode: 'work' },
-    });
 
-    const needsRestart = activeChanged || added.length > 0 || removed.length > 0;
-    const adapter = needsRestart ? this.host.retireAdapter(s) : undefined;
-    if (needsRestart) this.host.cancelTurnRetry(s.meta.id, 'closed', false);
-    const trailingNote = joinSeed(
-      workspaceChangeNote({
-        label: workspaceName,
-        fallbackLabel: workspaceDisplayName(members),
-        activeCwd,
-        roots: members,
-        added,
-        removed,
-        activeChanged,
-      }),
-      warningNote(midJoinWarnings),
-    );
-    await this.restartAfterRehome(s, adapter, trailingNote);
+    const prevEntries = s.meta.worktree ? [...s.meta.worktree.entries] : undefined;
+    const prevWorkspaceId = s.meta.workspaceId;
+    const prevWorkspaceRoots = s.meta.workspaceRoots ? [...s.meta.workspaceRoots] : undefined;
+    const prevCwd = s.meta.cwd;
+    const prevChatMode = s.meta.chatMode;
+    const prevEngineSessionCwd = s.meta.engineSessionCwd;
+    let createdExt: SessionWorktree | undefined;
+    let addedGrants: CustomAcpGrantedTarget[] = [];
+    let createdWorkspace = false;
+    let metaMutated = false;
+
+    let midJoinWarnings: string[] = [];
+    try {
+      if (s.meta.worktree && added.length > 0) {
+        try {
+          const ext = await this.host.worktree.create(
+            added,
+            s.meta.engine,
+            s.meta.worktree.branch,
+            s.meta.worktree.branchPathStyle ? { pathStyle: s.meta.worktree.branchPathStyle } : undefined,
+          );
+          createdExt = ext.worktree;
+          addedGrants = await inheritCustomAcpWorktreeTrust({
+            engine: s.meta.engine,
+            profileId: s.meta.customAcpEngineId,
+            worktree: ext.worktree,
+            sourcePaths: added,
+            mapSourceToTarget: (r) => this.host.mapRootToWorktree(ext.worktree, r),
+            isTrusted: (eng, root, pid) => this.host.trust.isTrusted(eng, root, pid),
+            confirm: (eng, root, pid) => this.host.trust.confirm(eng, root, pid),
+          });
+          members = members.map((m) => this.host.mapRootToWorktree(ext.worktree, m));
+          if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
+            activeCwd = this.host.mapRootToWorktree(ext.worktree, activeCwd);
+          }
+          midJoinWarnings = ext.warnings;
+          log.info('worktree', 'mid-session folders isolated', {
+            sessionId: s.meta.id,
+            branch: s.meta.worktree.branch,
+            added: added.length,
+            entries: (prevEntries?.length ?? 0) + ext.worktree.entries.length,
+          });
+        } catch (err) {
+          if (createdExt || !(this.host.isWorktreeError(err) && err.code === 'NOT_GIT')) throw err;
+          midJoinWarnings = [
+            L(
+              `以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${added.join('\n')}`,
+              `Not in git repositories, changes go straight to the source folders:\n${added.join('\n')}`,
+            ),
+          ];
+        }
+      }
+
+      if (pendingNewWorkspace) {
+        nextSettings = this.host.settings.set({ workspaces: [...settings.workspaces, pendingNewWorkspace] });
+        createdWorkspace = true;
+        workspaceId = pendingNewWorkspace.id;
+        workspaceName = pendingNewWorkspace.name;
+        log.info('workspace', 'workspace created from session', {
+          sessionId: s.meta.id,
+          workspaceId: pendingNewWorkspace.id,
+          folders: entityMembers,
+        });
+      }
+      metaMutated = true;
+      if (s.meta.worktree && createdExt) {
+        s.meta.worktree.entries.push(...createdExt.entries);
+      }
+      s.meta.workspaceId = workspaceId;
+      s.meta.workspaceRoots = members;
+      this.host.pinEngineSessionCwd(s);
+      s.meta.cwd = activeCwd;
+      s.meta.chatMode = 'work';
+      this.host.persistMetas();
+      if (activeChanged) {
+        await this.rebindChangesRoot(s.meta.id, prevCwd, activeCwd, 'workspace active folder switch', {
+          preserveIsolateHistory: true,
+        });
+      }
+      this.host.forward(s.meta.id, {
+        type: 'session.meta',
+        patch: { cwd: activeCwd, workspaceId, workspaceRoots: members, chatMode: 'work' },
+      });
+
+      const needsRestart = activeChanged || added.length > 0 || removed.length > 0;
+      const adapter = needsRestart ? this.host.retireAdapter(s) : undefined;
+      if (needsRestart) this.host.cancelTurnRetry(s.meta.id, 'closed', false);
+      const trailingNote = joinSeed(
+        workspaceChangeNote({
+          label: workspaceName,
+          fallbackLabel: workspaceDisplayName(members),
+          activeCwd,
+          roots: members,
+          added,
+          removed,
+          activeChanged,
+        }),
+        warningNote(midJoinWarnings),
+      );
+      await this.restartAfterRehome(s, adapter, trailingNote);
+    } catch (err) {
+      if (metaMutated) {
+        if (s.meta.worktree && prevEntries) s.meta.worktree.entries = prevEntries;
+        s.meta.workspaceId = prevWorkspaceId;
+        s.meta.workspaceRoots = prevWorkspaceRoots;
+        s.meta.cwd = prevCwd;
+        s.meta.chatMode = prevChatMode;
+        s.meta.engineSessionCwd = prevEngineSessionCwd;
+        this.host.persistMetas();
+      }
+      if (createdWorkspace) {
+        try {
+          this.host.settings.set({ workspaces: settings.workspaces });
+        } catch (rollbackErr) {
+          log.warn('workspace', 'rollback created workspace failed', { sessionId: s.meta.id }, rollbackErr instanceof Error ? rollbackErr : undefined);
+        }
+      }
+      await revokeCustomAcpWorktreeTrust(
+        addedGrants,
+        this.host.trust.revoke ? (eng, cwd, pid) => this.host.trust.revoke!(eng, cwd, pid) : undefined,
+      );
+      if (createdExt) {
+        await this.host.worktree.cleanup(createdExt).catch((cleanupErr) => {
+          log.warn('worktree', 'rollback mid-session checkout cleanup failed', { sessionId: s.meta.id }, cleanupErr instanceof Error ? cleanupErr : undefined);
+        });
+      }
+      throw err;
+    }
 
     log.info('session', 'session workspace updated', {
       sessionId: s.meta.id,
@@ -1171,6 +1233,7 @@ export class SessionWorktreeCoordinator {
     if (!this.host.policyOf(s.meta).worktreeMigratable) {
       throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
     }
+    assertCustomAcpReadyForRuntime(s.meta, Boolean(s.adapter));
     this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
     return this.runWorktreeOp(s, '迁移到隔离区', 'migrating to an isolated worktree', async () => {
       const roots = this.effectiveWorkspaceRoots(s.meta);
@@ -1196,6 +1259,15 @@ export class SessionWorktreeCoordinator {
             err instanceof Error ? err : undefined,
           );
         });
+      await inheritCustomAcpWorktreeTrust({
+        engine: s.meta.engine,
+        profileId: s.meta.customAcpEngineId,
+        worktree: created.worktree,
+        sourcePaths: [s.meta.cwd, ...roots],
+        mapSourceToTarget: (r) => this.host.mapRootToWorktree(created.worktree, r),
+        isTrusted: (eng, root, pid) => this.host.trust.isTrusted(eng, root, pid),
+        confirm: (eng, root, pid) => this.host.trust.confirm(eng, root, pid),
+      });
       const prevCwd = s.meta.cwd;
       this.host.pinEngineSessionCwd(s);
       s.meta.cwd = this.host.mapRootToWorktree(created.worktree, s.meta.cwd);
@@ -1242,6 +1314,7 @@ export class SessionWorktreeCoordinator {
     return {
       sessions: this.host.sessions,
       settings: this.host.settings,
+      trust: this.host.trust,
       worktree: {
         create: (...args) => this.host.worktree.create(...args),
         // 严禁把 inspectForIsolate 解构成自由函数：WorktreeService / ChangeTracker 方法依赖内部 this（P0-2）。
@@ -1282,18 +1355,12 @@ export class SessionWorktreeCoordinator {
 
   worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult> {
     const s = this.host.sessions.get(req.sessionId);
-    if (s && isCustomAcpEngine(s.meta.engine)) {
-      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
-    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return branchSessionToWorktree(this.branchOutHost(), req);
   }
 
   worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult> {
     const s = this.host.sessions.get(req.sessionId);
-    if (s && isCustomAcpEngine(s.meta.engine)) {
-      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
-    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return implementPlanInWorktree(this.branchOutHost(), req);
   }

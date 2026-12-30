@@ -1208,6 +1208,7 @@ function startApp(): void {
     trustService.setCustomAcpTrustBridge({
       isTrusted: (profileId, cwd) => customAcpProfileStore.isTrustedGrant(profileId, cwd),
       confirm: (profileId, cwd) => customAcpProfileStore.addTrustedGrant(profileId, cwd),
+      revoke: (profileId, cwd) => customAcpProfileStore.removeTrustedGrant(profileId, cwd),
     });
     customAcpProfileStore.onChange((snapshot) => {
       emitMetadataInvalidated('custom-acp-profiles');

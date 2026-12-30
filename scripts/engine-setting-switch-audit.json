@@ -71,8 +71,12 @@
     },
     "acp": {
       "model": {
-        "cause": "not-applicable",
-        "reason": "自定义 ACP（Phase 1）不暴露跨 CLI 统一的模型切换控制面，模型由目标 ACP CLI 自身配置决定。"
+        "cause": "policy-conservative",
+        "reason": "ACP v1 协议未规定 session/set_config_option(model) 或 session/set_model 在回合中是否影响后续模型调用；如 mcode 0.9.4 在回合开始固化模型快照，回执一致仅确认会话级已持久化，故统一保守按 next-turn 提示。"
+      },
+      "effort": {
+        "cause": "policy-conservative",
+        "reason": "ACP v1 协议未规定 session/set_config_option(thought_level) 在回合中是否影响后续模型调用；如 mcode 0.9.4 在回合开始固化思考档快照，回执一致仅确认会话级已持久化，故统一保守按 next-turn 提示。"
       },
       "permission": {
         "cause": "policy-conservative",

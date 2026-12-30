@@ -930,8 +930,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       },
                     ]
                   : []),
-                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发（自定义 ACP 首期不支持）。
-                ...(isWork && !meta.worktree && !isCustomAcp
+                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发。
+                ...(isWork && !meta.worktree
                   ? [
                       {
                         icon: <GitBranch size={13} />,

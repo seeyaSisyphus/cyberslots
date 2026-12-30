@@ -22,6 +22,7 @@ import { recoverInterruptedMessages } from '../historyRecovery';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
+import { isCustomAcpReadyForWorktreeIsolate } from './sessionCustomAcpGuards';
 import type { LiveSession } from './sessionTypes';
 
 export interface WorkspaceIsolateSnapshot {
@@ -223,7 +224,8 @@ export async function evaluateWorktreeIsolatePolicy(
     s.meta.chatMode !== 'work' ||
     s.meta.worktree ||
     s.meta.sidechat ||
-    !host.policyOf(s.meta).worktreeMigratable
+    !host.policyOf(s.meta).worktreeMigratable ||
+    !isCustomAcpReadyForWorktreeIsolate(s.meta, Boolean(s.adapter))
   ) {
     return rejectPrecheck(sessionId, 'not-eligible');
   }

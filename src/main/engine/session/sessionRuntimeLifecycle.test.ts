@@ -5,6 +5,7 @@ import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRuntimeLifecycle';
 import { SessionStartGate } from './sessionStartGate';
 import { log } from '../../log/logger';
+import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 import type { LiveSession } from './sessionTypes';
 
 function makeFakeAdapter(overrides?: Partial<FacetedEngineAdapter>): FacetedEngineAdapter {
@@ -245,6 +246,50 @@ describe('SessionRuntimeLifecycle — 按引擎分档空闲挂起、成本优先
     expect(await lifecycle.warmUpDetailed('cold-ok')).toBe('started');
     expect(await lifecycle.warmUpDetailed('cold-fail')).toBe('failed');
     expect(await lifecycle.warmUpDetailed('missing')).toBe('skipped');
+  });
+
+  it('warmUpDetailed 对自定义 ACP 仅放行 active + 已信任 + 非只读不可恢复会话', async () => {
+    const now = Date.now();
+    const makeAcp = (id: string, over: Partial<SessionMeta> = {}): LiveSession => {
+      const s = makeSession(id, 'acp', now, false);
+      s.meta.customAcpEngineId = 'mcode';
+      s.meta.modelId = '';
+      Object.assign(s.meta, over);
+      return s;
+    };
+    const sessions = new Map<string, LiveSession>([
+      ['acp-fresh', makeAcp('acp-fresh')],
+      ['acp-resumable', makeAcp('acp-resumable', { engineSessionId: 'e-ok', acpResumable: true })],
+      ['acp-untrusted', makeAcp('acp-untrusted', { cwd: '/untrusted' })],
+      ['acp-nonresumable', makeAcp('acp-nonresumable', { engineSessionId: 'e-old', acpResumable: false })],
+      ['acp-disabled', makeAcp('acp-disabled', { customAcpEngineId: 'disabled-prof' })],
+      ['acp-archived', makeAcp('acp-archived', { archived: true })],
+    ]);
+    const ensureRuntime = vi.fn(async (s: LiveSession) => {
+      s.adapter = makeFakeAdapter();
+    });
+    const host = makeHost(sessions, {
+      ensureRuntime,
+      trust: {
+        isTrusted: vi.fn(async (_eng, cwd, pid) => ({ trusted: pid === 'mcode' && cwd !== '/untrusted' })),
+        confirm: vi.fn(async () => undefined),
+      },
+    });
+    const stateSpy = vi
+      .spyOn(customAcpProfileStore, 'getTargetState')
+      .mockImplementation((pid) => (pid === 'mcode' ? 'active' : 'disabled'));
+    try {
+      const lifecycle = new SessionRuntimeLifecycle(host);
+      expect(await lifecycle.warmUpDetailed('acp-fresh')).toBe('started');
+      expect(await lifecycle.warmUpDetailed('acp-resumable')).toBe('started');
+      expect(await lifecycle.warmUpDetailed('acp-untrusted')).toBe('skipped');
+      expect(await lifecycle.warmUpDetailed('acp-nonresumable')).toBe('skipped');
+      expect(await lifecycle.warmUpDetailed('acp-disabled')).toBe('skipped');
+      expect(await lifecycle.warmUpDetailed('acp-archived')).toBe('skipped');
+      expect(ensureRuntime).toHaveBeenCalledTimes(2);
+    } finally {
+      stateSpy.mockRestore();
+    }
   });
 
   it('SessionStartGate 严格遵守重通道 2 并发上限与 minHeavyGapMs 串行节流，杜绝等待 gap 期间超发', async () => {

@@ -55,7 +55,6 @@ import type {
   WorktreeMergePrecheck,
   WorktreeQuickCommitEntry,
 } from '@shared/ipc';
-import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineId, SessionWorktree, WorktreeBranchPathStyle, WorktreeEntry } from '@shared/types';
 import { sanitizeWorktreeBranchSlug, validateWorktreeBranchName } from '@shared/worktreeBranchName';
 import { WORKTREE_RESIDUES_MARKER, type WorktreeCleanupResidue } from '@shared/worktreeIsolate';
@@ -345,9 +344,6 @@ class WorktreeService {
     wantedBranch?: string,
     opts?: WorktreeCreateOptions,
   ): Promise<{ worktree: SessionWorktree; warnings: string[] }> {
-    if (isCustomAcpEngine(engine)) {
-      throw new WorktreeError('CREATE_FAILED', 'Worktree isolation is not supported for custom ACP engines.');
-    }
     const started = Date.now();
     const exactBranch = opts?.exactBranch === true;
     const nonGitPolicy: 'passthrough' | 'reject' =
@@ -1121,9 +1117,6 @@ class WorktreeService {
    * 仍抛 SOURCE_MISSING。
    */
   async forkFrom(parent: SessionWorktree, engine: EngineId): Promise<{ worktree: SessionWorktree; warnings: string[]; pathMap: { from: string; to: string }[] }> {
-    if (isCustomAcpEngine(engine)) {
-      throw new WorktreeError('CREATE_FAILED', 'Worktree isolation is not supported for custom ACP engines.');
-    }
     const started = Date.now();
     const wanted = baseBranchName();
     const entries: WorktreeEntry[] = [];
