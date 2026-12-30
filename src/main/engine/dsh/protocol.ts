@@ -804,6 +804,14 @@ export function isDshRpcTimeout(call: DshRpcCall): boolean {
   return call.timedOut === true || DSH_TIMEOUT_MESSAGE_RE.test(call.transport);
 }
 
+const DSH_TRANSIENT_FETCH_RE = /^(?:fetch failed|network error|socket hang up|other side closed|terminated|(?:(?:read|write|connect)\s+)?(?:ECONNRESET|EPIPE))$/i;
+
+/** 判别是否为本机 loopback 瞬态传输失败（仅供幂等控制面命令显式开启重试，排除 HTTP 4xx/5xx 与非信封体）。 */
+export function isDshTransientTransportFailure(call: DshRpcCall): boolean {
+  if (call.ok || !('transport' in call)) return false;
+  return DSH_TRANSIENT_FETCH_RE.test(call.transport.trim());
+}
+
 /** 提取 DshRpcCall 失败时的统一诊断文本。 */
 export function dshRpcFailureDetail(call: Exclude<DshRpcCall, { ok: true }>): string {
   return 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
@@ -847,8 +855,8 @@ export async function dshRpc(conn: DshConnection, endpoint: string, args: Record
 }
 
 /**
- * 幂等控制面 RPC 的超时重试封装：首轮遇到超时且未中止时，按最新连接重试 1 次。
- * 用于 `session/create`（同 id 在服务端串行化并复用空白会话）与只读 `session/projections`。
+ * 幂等控制面 RPC 的超时重试封装：首轮遇到超时（或显式开启 `retryOnTransportError` 时的瞬态 fetch failed）且未中止时，按最新连接重试 1 次。
+ * 用于 `session/create`（同 id 在服务端串行化并复用空白会话）、只读 `session/projections` 与幂等 `/permission`。
  */
 export async function dshRpcWithTimeoutRetry(opts: {
   conn: () => DshConnection | undefined;
@@ -856,12 +864,16 @@ export async function dshRpcWithTimeoutRetry(opts: {
   args: Record<string, unknown>;
   timeoutMs: number;
   isAborted?: () => boolean;
+  retryOnTransportError?: boolean;
   onTimeoutRetry?: (detail: string) => void;
 }): Promise<DshRpcCall | undefined> {
   const firstConn = opts.conn();
   if (!firstConn) return undefined;
   const firstCall = await dshRpc(firstConn, opts.endpoint, opts.args, opts.timeoutMs);
-  if (firstCall.ok || !isDshRpcTimeout(firstCall) || opts.isAborted?.()) return firstCall;
+  const retryable =
+    isDshRpcTimeout(firstCall) ||
+    (opts.retryOnTransportError === true && isDshTransientTransportFailure(firstCall));
+  if (firstCall.ok || !retryable || opts.isAborted?.()) return firstCall;
   opts.onTimeoutRetry?.(dshRpcFailureDetail(firstCall));
   const retryConn = opts.conn();
   if (!retryConn) return firstCall;

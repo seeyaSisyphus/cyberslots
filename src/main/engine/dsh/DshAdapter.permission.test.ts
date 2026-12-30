@@ -27,7 +27,7 @@ afterAll(() => {
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import { normalizeEventsItem, normalizeFollowItem } from './protocol';
+import { isDshTransientTransportFailure, normalizeEventsItem, normalizeFollowItem } from './protocol';
 import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 interface RpcReq {
@@ -406,5 +406,88 @@ describe('DshAdapter · 权限档同步、冷恢复超时重试与 fail-closed',
 
     await adapter.start();
     expect(srv.permissionLines()).toEqual(['/permission danger-full-access']);
+  });
+
+  it('★ start() 下 yolo 的 /permission 遇单次瞬态 fetch failed 自动重试一次成功', async () => {
+    let attempts = 0;
+    const srv = stubServer({
+      onPermissionCommand: (_line, _attempt, req) => {
+        attempts += 1;
+        if (attempts === 1) throw new TypeError('fetch failed');
+        return okResponse(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      },
+    });
+    const { adapter, events } = makeAdapter('yolo');
+
+    await adapter.start();
+    expect(attempts).toBe(2);
+    expect(srv.permissionLines()).toEqual(['/permission danger-full-access', '/permission danger-full-access']);
+    expect(modeEvents(events).at(-1)).toEqual({ current: 'yolo', planMode: false });
+  });
+
+  it('★ start() 下 yolo 的 /permission 遇两次瞬态 fetch failed 仍 fail-closed 上抛', async () => {
+    let attempts = 0;
+    stubServer({
+      onPermissionCommand: () => {
+        attempts += 1;
+        throw new TypeError('fetch failed');
+      },
+    });
+    const { adapter, events } = makeAdapter('yolo');
+
+    await expect(adapter.start()).rejects.toThrow(/fetch failed/);
+    expect(attempts).toBe(2);
+    expect(modeEvents(events)).toEqual([]);
+  });
+
+  it('★ start() 下 yolo 的 /permission 遇 HTTP 500 不误重试（仅重试瞬态 transport / 超时）', async () => {
+    let attempts = 0;
+    stubServer({
+      onPermissionCommand: () => {
+        attempts += 1;
+        return new Response('boom', { status: 500 });
+      },
+    });
+    const { adapter, events } = makeAdapter('yolo');
+
+    await expect(adapter.start()).rejects.toThrow(/HTTP 500/);
+    expect(attempts).toBe(1);
+    expect(modeEvents(events)).toEqual([]);
+  });
+
+  it('★ setMode 热切 yolo 遇单次瞬态 fetch failed 自动重试一次成功，disposed 后不重试', async () => {
+    let failOnce = false;
+    const srv = stubServer({
+      onPermissionCommand: (_line, _attempt, req) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new TypeError('fetch failed');
+        }
+        return okResponse(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      },
+    });
+    const { adapter, events } = makeAdapter('default');
+    await adapter.start();
+    srv.markStarted();
+    const beforeCount = srv.permissionLines().length;
+
+    failOnce = true;
+    await adapter.setMode('yolo');
+    expect(srv.permissionLines().length - beforeCount).toBe(2);
+    expect(modeEvents(events).at(-1)).toEqual({ current: 'yolo', planMode: false });
+  });
+
+  it('★ isDshTransientTransportFailure 覆盖真实 Node/undici 文案并拦截非瞬态错误', () => {
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'fetch failed' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'other side closed' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'terminated' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'read ECONNRESET' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'write EPIPE' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'connect ECONNRESET' })).toBe(true);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'HTTP 500' })).toBe(false);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'non-envelope response' })).toBe(false);
+    expect(isDshTransientTransportFailure({ ok: false, transport: 'This operation was aborted' })).toBe(false);
+    expect(isDshTransientTransportFailure({ ok: false, error: { code: 'internal', message: 'fetch failed' } })).toBe(false);
+    expect(isDshTransientTransportFailure({ ok: true, value: {} })).toBe(false);
   });
 });

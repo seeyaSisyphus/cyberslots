@@ -1207,7 +1207,7 @@ export class DshAdapter
     // 先下发 `/permission <preset>` 再翻本地态（对齐 setModel / setPlanMode）：
     // 失败/被拒时原样上抛，让 SessionManager 回滚 meta，绝不留下「界面新、引擎旧」。
     if (this.sessionID) {
-      await this.assertPermissionPreset({ mode, throwOnFailure: true });
+      await this.assertPermissionPreset({ mode, retryOnTimeout: true, throwOnFailure: true });
     } else {
       this.permissionSyncPending = true;
     }
@@ -1237,7 +1237,7 @@ export class DshAdapter
         this.planMode = want;
       }
       this.kernel.applyIntent(decodeDshModesFrame(this.mode, this.planMode));
-      await this.assertPermissionPreset();
+      await this.assertPermissionPreset({ retryOnTimeout: true });
     };
     const next = this.planChain.then(run, run);
     // 链尾吞掉拒绝（否则一次失败会把后续所有切换连带 reject）：调用方仍从
@@ -2377,12 +2377,13 @@ export class DshAdapter
           args,
           timeoutMs,
           isAborted: () => this.disposed,
+          retryOnTransportError: true,
           onTimeoutRetry: (detail) => {
-            log.warn('dsh', 'permission preset timed out, retrying once', {
+            log.warn('dsh', 'permission preset transient failure, retrying once', {
               sessionId: this.sessionID,
               preset,
               timeoutMs,
-              ...(this.readOnly ? { reason: 'timeout' } : { detail }),
+              ...(this.readOnly ? { reason: 'transient-failure' } : { detail }),
             });
           },
         })
