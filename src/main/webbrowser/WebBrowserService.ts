@@ -1387,6 +1387,7 @@ export class WebBrowserService {
     this.relay.cancelSession(g.sessionId);
     this.passwords.cancelForSession(g.sessionId);
     this.annotator.clearDebugWatchers(g.sessionId);
+    this.agentCertTrust.clearSession(g.sessionId);
     this.bridge.clearSessionState(g.sessionId, opts);
     destroyGroupImpl(this.tabLifecycleHost(), g);
   }
@@ -2120,9 +2121,38 @@ export class WebBrowserService {
     return this.agentCertTrust.errorFor(this.groups.get(this.bridge.resolveGroupSessionId(sessionId)), sessionId, origin, identity);
   }
 
-  /** 审批后登记当前 agent tab 的临时证书信任；不得写全局 trustedCerts。 */
-  agentTrustCertificate(sessionId: string, origin: string, fingerprint: string, identity: AgentTabIdentity) {
-    return this.agentCertTrust.trust(this.groups.get(this.bridge.resolveGroupSessionId(sessionId)), sessionId, origin, fingerprint, identity);
+  /** 当前调用方 agent tab 或本会话是否已信任该精确 origin + 指纹。 */
+  agentIsCertificateTrusted(sessionId: string, origin: string, fingerprint: string, identity?: AgentTabIdentity): boolean {
+    return this.agentCertTrust.isTrustedForCaller(
+      this.groups.get(this.bridge.resolveGroupSessionId(sessionId)),
+      sessionId,
+      origin,
+      fingerprint,
+      identity,
+    );
+  }
+
+  /** 审批后登记当前 agent tab（及可选会话级）的临时证书信任；不得写全局 trustedCerts。 */
+  agentTrustCertificate(
+    sessionId: string,
+    origin: string,
+    fingerprint: string,
+    identity: AgentTabIdentity,
+    opts?: { sessionScope?: boolean },
+  ) {
+    return this.agentCertTrust.trust(
+      this.groups.get(this.bridge.resolveGroupSessionId(sessionId)),
+      sessionId,
+      origin,
+      fingerprint,
+      identity,
+      opts,
+    );
+  }
+
+  /** 清理某会话的纯内存会话级临时证书信任。 */
+  agentClearSessionCertificates(sessionId: string): void {
+    this.agentCertTrust.clearSession(sessionId);
   }
 
   /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载（隔离/tainted 页签出生即硬拒写全局信任库）。 */
@@ -2561,6 +2591,7 @@ export class WebBrowserService {
     clearTimeout(this.popupSaveTimer ?? undefined);
     this.popupSaveTimer = null;
     this.tabRestore.flush(this.groups.values(), this.cfg().restoreTabs !== false);
+    this.agentCertTrust.clearAll();
     this.relay.dispose();
     this.settingsUnsub?.();
     this.settingsUnsub = undefined;

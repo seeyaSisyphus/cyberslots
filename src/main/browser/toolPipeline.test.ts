@@ -367,6 +367,7 @@ describe("ToolPipeline", () => {
       const outFile = join(ws, "shot.png");
       const dispatch1 = vi.fn(async () => textResult("wrote"));
       const { host: h1 } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
         uploadRoots: () => [ws],
         payloadDir: () => iso,
         requestApproval: vi.fn(async () => {
@@ -386,6 +387,7 @@ describe("ToolPipeline", () => {
       const subFile = join(subDir, "out.png");
       const dispatch2 = vi.fn(async () => textResult("wrote"));
       const { host: h2 } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
         uploadRoots: () => [ws],
         payloadDir: () => iso,
         requestApproval: vi.fn(async () => {
@@ -408,6 +410,7 @@ describe("ToolPipeline", () => {
         mkdirSync(join(outside, "b"), { recursive: true });
         const dispatch3 = vi.fn(async () => textResult("wrote"));
         const { host: h3 } = makeHost({
+          getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
           uploadRoots: () => [ws],
           payloadDir: () => iso,
           requestApproval: vi.fn(async () => {
@@ -583,6 +586,7 @@ describe("ToolPipeline", () => {
       const deepTarget = join(anc, "x", "y", "shot.png");
       const dispatchAnc = vi.fn(async () => textResult("wrote"));
       const { host: hAnc } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
         uploadRoots: () => [ws],
         payloadDir: () => iso,
         requestApproval: vi.fn(async () => {
@@ -596,6 +600,56 @@ describe("ToolPipeline", () => {
       });
       expect(ancRes.isError).toBe(true);
       expect(dispatchAnc).not.toHaveBeenCalled();
+    });
+
+    it("certificateFingerprint 在 YOLO 首次弹窗携带 exact origin+指纹 memKey，会话允许或已信任后幂等免重复弹窗", async () => {
+      const args = { url: "https://localhost:8443/app", certificateFingerprint: "sha256/AbCdEf" };
+      const reqSpy = vi.fn(async (_sid, _def, _args, _reason, memKey?: string) => {
+        if (memKey) h.grants.add(memKey);
+        return { approved: true };
+      });
+      const dispatch = vi.fn(async () => textResult("navigated"));
+      const { host: h } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
+        requestApproval: reqSpy,
+      });
+      const pipe = new ToolPipeline(h, { dispatch });
+
+      // 首次即使 YOLO 也必须审批，且给出 exact origin+指纹 memKey
+      const r1 = await pipe.execute("s1", "navigate_page", args);
+      expect(r1.isError).toBeUndefined();
+      expect(reqSpy).toHaveBeenCalledTimes(1);
+      expect(reqSpy.mock.calls[0]?.[4]).toBe("s1|cert:https://localhost:8443|sha256/AbCdEf");
+
+      // 本会话允许后，同源同指纹重复 navigate_page 或 new_page 均免审批
+      const r2 = await pipe.execute("s1", "navigate_page", { ...args, url: "https://localhost:8443/other" });
+      expect(r2.isError).toBeUndefined();
+      const r3 = await pipe.execute("s1", "new_page", { ...args, url: "https://localhost:8443/tab2" });
+      expect(r3.isError).toBeUndefined();
+      expect(reqSpy).toHaveBeenCalledTimes(1);
+
+      // 换端口或换指纹仍必须重新审批
+      const r4 = await pipe.execute("s1", "navigate_page", {
+        url: "https://localhost:9443/app",
+        certificateFingerprint: "sha256/AbCdEf",
+      });
+      expect(r4.isError).toBeUndefined();
+      expect(reqSpy).toHaveBeenCalledTimes(2);
+
+      // 未点击本会话允许但单页签已信任（isCertificateTrusted === true）：同页签重复携带亦幂等跳过弹窗
+      const req2 = vi.fn(async () => ({ approved: true }));
+      const { host: hTab } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
+        requestApproval: req2,
+        isCertificateTrusted: () => true,
+      });
+      const rTab = await new ToolPipeline(hTab, { dispatch: vi.fn(async () => textResult("ok")) }).execute(
+        "s1",
+        "navigate_page",
+        args,
+      );
+      expect(rTab.isError).toBeUndefined();
+      expect(req2).not.toHaveBeenCalled();
     });
   });
 });

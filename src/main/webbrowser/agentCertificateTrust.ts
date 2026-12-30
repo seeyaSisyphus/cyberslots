@@ -1,6 +1,7 @@
 /**
- * Agent 自签 HTTPS 的临时证书信任：绑定真实 agent WebTab + origin + fingerprint。
- * 不写全局设置；tab 关闭即失效，派生会话/端口/证书均互不继承。
+ * Agent 自签 HTTPS 的临时证书信任：绑定真实 agent WebTab（或经用户显式「本会话允许」的调用方会话）+ origin + fingerprint。
+ * 不写全局设置；单页签信任随 tab 关闭失效，会话级信任仅驻内存且严格按 callerSessionId 隔离，
+ * 隔离/受保护分区永不继承，随会话回收/组销毁/应用退出清空。
  */
 import type { WebGroup, WebTab } from './webBrowserTypes';
 import { canCallerAccessTab } from './webAgentGroupScope';
@@ -10,12 +11,18 @@ export { httpsOriginOf } from '../util/certificateTrust';
 export type { AgentCertificateError, AgentCertificateTrustResult, AgentTabIdentity } from '../util/certificateTrust';
 
 function certificateKey(origin: string, fingerprint: string): string {
-  return `${origin}|${fingerprint}`;
+  return `${origin.toLowerCase()}|${fingerprint.trim()}`;
+}
+
+function isIsolatedTab(tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'>): boolean {
+  return Boolean(tab.partitionOverride || tab.secretContextId);
 }
 
 export class AgentCertificateTrust {
   private readonly errors = new WeakMap<WebTab, AgentCertificateError>();
   private readonly trusted = new WeakMap<WebTab, Set<string>>();
+  /** 按调用方 callerSessionId 隔离的会话级临时证书信任（纯内存，严禁持久化，隔离页签不继承）。 */
+  private readonly sessionTrusted = new Map<string, Set<string>>();
 
   noteError(tab: WebTab, rawUrl: string, error: string, fingerprint: string): void {
     if (tab.owner !== 'agent') return;
@@ -36,10 +43,47 @@ export class AgentCertificateTrust {
     this.errors.delete(tab);
   }
 
+  clearSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.sessionTrusted.delete(sessionId);
+  }
+
+  clearAll(): void {
+    this.sessionTrusted.clear();
+  }
+
   isTrusted(tab: WebTab, rawUrl: string, fingerprint: string): boolean {
-    if (tab.owner !== 'agent') return false;
+    if (tab.owner !== 'agent' || isIsolatedTab(tab)) return false;
     const origin = httpsOriginOf(rawUrl);
-    return !!origin && this.trusted.get(tab)?.has(certificateKey(origin, fingerprint)) === true;
+    if (!origin || !fingerprint.trim()) return false;
+    const key = certificateKey(origin, fingerprint);
+    if (this.trusted.get(tab)?.has(key) === true) return true;
+    return Boolean(tab.sessionId && this.sessionTrusted.get(tab.sessionId)?.has(key) === true);
+  }
+
+  /** 判定调用方（会话级或指定非隔离 agent tab）是否已信任该精确 origin + 指纹（用于审批与导航幂等跳过）。 */
+  isTrustedForCaller(
+    g: WebGroup | undefined,
+    callerSessionId: string,
+    origin: string,
+    fingerprint: string,
+    identity?: AgentTabIdentity,
+  ): boolean {
+    const fp = fingerprint.trim();
+    if (!callerSessionId || !origin || !fp) return false;
+    const key = certificateKey(origin, fp);
+    if (identity) {
+      if (!g || g.epoch !== identity.epoch) return false;
+      const tab = g.tabs.find(
+        (candidate) =>
+          candidate.id === identity.tabId
+          && candidate.owner === 'agent'
+          && canCallerAccessTab(g, candidate, callerSessionId),
+      );
+      if (!tab || isIsolatedTab(tab)) return false;
+      if (this.trusted.get(tab)?.has(key) === true) return true;
+    }
+    return this.sessionTrusted.get(callerSessionId)?.has(key) === true;
   }
 
   errorFor(
@@ -63,6 +107,7 @@ export class AgentCertificateTrust {
     origin: string,
     fingerprint: string,
     identity: AgentTabIdentity,
+    opts?: { sessionScope?: boolean },
   ): AgentCertificateTrustResult {
     const record = this.errorFor(g, callerSessionId, origin, identity);
     if (!record) return { ok: false, reason: 'not-found' };
@@ -74,10 +119,16 @@ export class AgentCertificateTrust {
       && this.errors.get(candidate)?.origin === origin
       && candidate.certError?.fingerprint === fingerprint,
     );
-    if (!tab) return { ok: false, reason: 'not-found' };
+    if (!tab || isIsolatedTab(tab)) return { ok: false, reason: 'not-found' };
+    const key = certificateKey(origin, fingerprint);
     const set = this.trusted.get(tab) ?? new Set<string>();
-    set.add(certificateKey(origin, fingerprint));
+    set.add(key);
     this.trusted.set(tab, set);
+    if (opts?.sessionScope === true && callerSessionId) {
+      const sessSet = this.sessionTrusted.get(callerSessionId) ?? new Set<string>();
+      sessSet.add(key);
+      this.sessionTrusted.set(callerSessionId, sessSet);
+    }
     return { ok: true, certificate: record };
   }
 }

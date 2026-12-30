@@ -171,8 +171,8 @@ async function appendCertificateEvidence(
     retryUrl: redactUrlForTool(certificate.retryUrl),
   };
   const hint = L(
-    "如确认这是你的自签开发站点，请用相同 navigate_page 调用并传 certificateFingerprint=certificate.fingerprint；将逐次审批，仅当前 agent 标签页、当前 origin、当前指纹在本次生命周期内生效。",
-    "If this is your self-signed development site, retry the same navigate_page with certificateFingerprint=certificate.fingerprint. Per-call approval is required; trust is limited to this agent tab, origin, and fingerprint for this tab lifetime.",
+    "如确认这是你的自签开发站点，请用相同 navigate_page 调用并传 certificateFingerprint=certificate.fingerprint；审批时可选「本会话允许」跨页签复用该 origin+指纹（不写全局设置），信任成功后同源后续导航无需重复携带该参数。",
+    "If this is your self-signed development site, retry navigate_page with certificateFingerprint=certificate.fingerprint. Choose 'Allow for session' to reuse this exact origin+fingerprint across tabs in this session (never written to global settings); after trust succeeds, omit certificateFingerprint on subsequent same-origin navigations.",
   );
   return {
     ...result,
@@ -322,6 +322,12 @@ export interface BrowserToolRunHost {
     identity: AgentTabIdentity,
   ) => AgentCertificateError | undefined | Promise<AgentCertificateError | undefined>;
   invalidateBuiltinTab?: (sessionId: string, tabId: string) => boolean | void;
+  isCertificateTrusted?: (
+    sessionId: string,
+    origin: string,
+    fingerprint: string,
+    identity?: AgentTabIdentity,
+  ) => boolean | Promise<boolean>;
   trustCertificate?: (
     sessionId: string,
     origin: string,
@@ -817,19 +823,27 @@ async function runBrowserToolBodyDispatch(
       const certificateOrigin = isReload ? "" : httpsOriginOf(String(args.url ?? ""));
       const certificateIdentity = builtinMeta ? { epoch: builtinMeta.epoch, tabId: builtinMeta.tabId } : undefined;
       if (!isReload && typeof args.certificateFingerprint === "string") {
-        const trusted = h.trustCertificate && certificateIdentity
-          ? await h.trustCertificate(sessionId, certificateOrigin, args.certificateFingerprint.trim(), certificateIdentity)
-          : { ok: false as const, reason: "not-found" as const };
-        if (!trusted.ok) {
-          return textResult(JSON.stringify({
-            ok: false,
-            errorCode: trusted.reason === "fingerprint-mismatch" ? "CERTIFICATE_FINGERPRINT_MISMATCH" : "CERTIFICATE_ERROR_NOT_FOUND",
-            origin: certificateOrigin,
-            hint: L(
-              "先导航到该自签 origin 获取当前证书错误与指纹，再原样回传 certificateFingerprint；不接受其他 origin 或旧指纹。",
-              "Navigate to the self-signed origin first to obtain its current certificate error and fingerprint, then pass that exact certificateFingerprint; other origins and stale fingerprints are rejected.",
-            ),
-          }), true);
+        const fp = args.certificateFingerprint.trim();
+        const alreadyTrusted = Boolean(
+          h.isCertificateTrusted &&
+            certificateIdentity &&
+            (await h.isCertificateTrusted(sessionId, certificateOrigin, fp, certificateIdentity)),
+        );
+        if (!alreadyTrusted) {
+          const trusted = h.trustCertificate && certificateIdentity
+            ? await h.trustCertificate(sessionId, certificateOrigin, fp, certificateIdentity)
+            : { ok: false as const, reason: "not-found" as const };
+          if (!trusted.ok) {
+            return textResult(JSON.stringify({
+              ok: false,
+              errorCode: trusted.reason === "fingerprint-mismatch" ? "CERTIFICATE_FINGERPRINT_MISMATCH" : "CERTIFICATE_ERROR_NOT_FOUND",
+              origin: certificateOrigin,
+              hint: L(
+                "先导航到该自签 origin 获取当前证书错误与指纹，再原样回传 certificateFingerprint；不接受其他 origin 或旧指纹。",
+                "Navigate to the self-signed origin first to obtain its current certificate error and fingerprint, then pass that exact certificateFingerprint; other origins and stale fingerprints are rejected.",
+              ),
+            }), true);
+          }
         }
       }
       const result = await withNavCoverageMigration(

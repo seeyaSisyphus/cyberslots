@@ -221,9 +221,11 @@ import {
   GrantMemory,
   approvalSummary,
   buildBrowserApprovalPolicy,
+  certificateGrantKey,
   type BrowserToolDef,
   type SaveTargetLike,
 } from "./policy";
+import { httpsOriginOf } from "../util/certificateTrust";
 import { isDevtoolsHiddenWhenOff } from "./toolSpec";
 import { filterBrowserToolsByProfile } from "./schemaProfiles";
 import {
@@ -1118,6 +1120,7 @@ export class BrowserService {
     this.broker.rejectSession(sessionId);
     // 2) 「本会话允许」记忆按 sessionId 前缀清键。
     this.grants.deletePrefix(`${sessionId}|`);
+    this.builtinWebBrowser()?.agentClearSessionCertificates(sessionId);
     this.secretLeaseManager.revokeSession(sessionId);
     // 3) 关标签页 + 清桶（先关页让在途执行段快速失败，再清桶；在途 newPage 也兜底关掉）。
     //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉；
@@ -2111,6 +2114,8 @@ export class BrowserService {
         this.probeActionSensitive(sessionId, def, args),
       resolveProbePage: (sessionId, toolName, args) =>
         this.resolveProbePage(sessionId, toolName, args),
+      isCertificateTrusted: (sessionId, def, args, explicitTarget) =>
+        this.isCertificateTrustedForCall(sessionId, def, args, explicitTarget),
       requestApproval: (sessionId, def, args, reason, memKey, saveTarget, signal) =>
         this.requestApproval(sessionId, def, args, reason, memKey, saveTarget, signal),
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
@@ -2424,8 +2429,10 @@ export class BrowserService {
         this.builtinWebBrowser()?.agentCertificateError(sessionId, origin, identity),
       invalidateBuiltinTab: (sessionId, tabId) =>
         this.builtinWebBrowser()?.agentInvalidate(sessionId, tabId),
+      isCertificateTrusted: (sessionId, origin, fingerprint, identity) =>
+        this.builtinWebBrowser()?.agentIsCertificateTrusted(sessionId, origin, fingerprint, identity) ?? false,
       trustCertificate: (sessionId, origin, fingerprint, identity) =>
-        this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity) ?? { ok: false, reason: "not-found" },
+        this.trustCertificate(sessionId, origin, fingerprint, identity),
       isCurrentPage: (ps, page) =>
         [...this.pages.values()].includes(ps.bucket) && ps.bucket.activePage() === page,
       awaitDialogSettle: (sessionId, opts) => this.awaitDialogSettle(sessionId, opts),
@@ -2611,18 +2618,45 @@ export class BrowserService {
     return this.builtinWebBrowser()?.agentCertificateError(sessionId, origin, identity);
   }
 
+  private isCertificateTrustedForCall(
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+    explicitTarget?: ExecutionContext["explicitTarget"],
+  ): boolean {
+    const wb = this.builtinWebBrowser();
+    if (!wb) return false;
+    const origin = httpsOriginOf(String(args.url ?? ""));
+    const fp = typeof args.certificateFingerprint === "string" ? args.certificateFingerprint.trim() : "";
+    if (!origin || !fp) return false;
+    if (def.name === "new_page") {
+      if (args.isolatedContext) return false;
+      return wb.agentIsCertificateTrusted(sessionId, origin, fp);
+    }
+    const bucket = this.pages.get(sessionId);
+    const page = explicitTarget?.page ?? bucket?.activePage();
+    const meta = page ? bucket?.builtinPageMeta.get(page) : undefined;
+    const identity = meta ? { epoch: meta.epoch, tabId: meta.tabId } : undefined;
+    return wb.agentIsCertificateTrusted(sessionId, origin, fp, identity);
+  }
+
   private trustCertificate(
     sessionId: string,
     origin: string,
     fingerprint: string,
     identity: { epoch: number; tabId: string },
   ) {
-    return (
-      this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity) ?? {
+    const certKey = certificateGrantKey(sessionId, origin, fingerprint);
+    const sessionScope = Boolean(certKey && this.grants.has(certKey));
+    const res =
+      this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity, {
+        sessionScope,
+      }) ?? {
         ok: false as const,
         reason: "not-found" as const,
-      }
-    );
+      };
+    if (!res.ok && certKey) this.grants.delete(certKey);
+    return res;
   }
 
   /** new_page 只观察旧页 dialog；旧页由动作主动关闭，close/crash 不得 abort 自己。 */
@@ -3273,7 +3307,7 @@ export class BrowserService {
       sessionId,
       def,
       args,
-      defaultApprovalText: approvalSummary(def.name, args),
+      defaultApprovalText: approvalSummary(def.name, args, saveTarget),
       reason,
       host: this.host,
       pages: this.pages,

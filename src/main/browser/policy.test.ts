@@ -988,6 +988,31 @@ describe("可视化测试新原语与参数", () => {
       expect(gate.reason).toContain("sha256/fp-current");
       expect(gate.reason).not.toContain("token=secret");
     }
+    expect(grantKey("s1", toolDef("navigate_page")!, args)).toBe("s1|cert:https://localhost:9531|sha256/fp-current");
+    expect(approvalSummary("navigate_page", args)).toContain("[信任自签证书]");
+    expect(approvalSummary("new_page", args)).toContain("[信任自签证书]");
+    expect(approvalSummary("click", { selector: "#go", repeat: 3 })).toContain("[连点 ×3]");
+    expect(
+      approvalSummary("get_network", { requestId: "r1", responseFilePath: "/ws/out.json" }, {
+        canonicalRealPath: "/ws/out.json",
+        isolated: false,
+        exists: false,
+      }),
+    ).toContain("[写入工作区]");
+    expect(
+      approvalSummary("get_network", { requestId: "r1", responseFilePath: "/ws/out.json" }, {
+        canonicalRealPath: "/ws/out.json",
+        isolated: false,
+        exists: true,
+      }),
+    ).toContain("[覆盖已有文件]");
+    expect(
+      approvalSummary("take_screenshot", { filePath: "/iso/a.png" }, {
+        canonicalRealPath: "/iso/a.png",
+        isolated: true,
+        exists: false,
+      }),
+    ).toContain("[写入隔离目录]");
   });
 
   it("verify_page 校验断言规范、matrix 边界与安全摘要", () => {

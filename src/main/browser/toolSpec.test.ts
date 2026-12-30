@@ -31,6 +31,12 @@ const WS_FRESH: SaveTargetLike = {
   exists: false,
 };
 
+const WS_EXISTING: SaveTargetLike = {
+  canonicalRealPath: "/ws/out.bin",
+  isolated: false,
+  exists: true,
+};
+
 const ISO_FRESH: SaveTargetLike = {
   canonicalRealPath: "/userdata/browser-payloads/s1/out.bin",
   isolated: true,
@@ -116,9 +122,9 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       saveTarget?: SaveTargetLike;
       expectPerCall: boolean;
     }> = [
-      // Certificate fingerprint
-      { tool: "navigate_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: true },
-      { tool: "new_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: true },
+      // Certificate fingerprint: prompts in yolo (via navigateApprovalReason) but supports exact session grantKey
+      { tool: "navigate_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: false },
+      { tool: "new_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: false },
       // Mock route high-risk & continueHeaders (top-level + batch)
       { tool: "mock_route", args: { urlPattern: "/api", fetchReal: true }, expectPerCall: true },
       { tool: "mock_route", args: { urlPattern: "/api", headers: { "Set-Cookie": "a=1" } }, expectPerCall: true },
@@ -133,22 +139,25 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       // Heap snapshot even in isolated dir
       { tool: "memory_snapshot", args: { mode: "heap", filePath: ISO_FRESH.canonicalRealPath }, host: "a.example", saveTarget: ISO_FRESH, expectPerCall: true },
       { tool: "memory_snapshot", args: { mode: "heap" }, host: "a.example", expectPerCall: true },
-      // All 6 SAVE_PATH_TOOL_NAMES under omitted / workspace / overwrite / fresh-isolated
+      // All 6 SAVE_PATH_TOOL_NAMES under omitted / workspace-existing / iso-existing (per_call) vs workspace-fresh / iso-fresh (session-grantable)
       ...[...SAVE_PATH_TOOL_NAMES].filter((t) => t !== "memory_snapshot").flatMap((tool) => [
         { tool, args: { filePath: "/ws/out.png", baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: undefined, expectPerCall: true },
-        { tool, args: { filePath: WS_FRESH.canonicalRealPath, baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: WS_FRESH, expectPerCall: true },
+        { tool, args: { filePath: WS_EXISTING.canonicalRealPath, baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: WS_EXISTING, expectPerCall: true },
         { tool, args: { filePath: ISO_EXISTING.canonicalRealPath, baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: ISO_EXISTING, expectPerCall: true },
+        { tool, args: { filePath: WS_FRESH.canonicalRealPath, baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: WS_FRESH, expectPerCall: false },
         { tool, args: { filePath: ISO_FRESH.canonicalRealPath, baselinePath: "/ws/base.png" }, host: "a.example", saveTarget: ISO_FRESH, expectPerCall: false },
       ]),
-      // get_network responseFilePath under omitted / workspace / overwrite / fresh-isolated
+      // get_network responseFilePath under omitted / overwrite (per_call) vs workspace-fresh / iso-fresh (domain+dir/isolated session-grantable)
       { tool: "get_network", args: { requestId: "r1", responseFilePath: "/ws/b.json" }, host: "a.example", saveTarget: undefined, expectPerCall: true },
-      { tool: "get_network", args: { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, host: "a.example", saveTarget: WS_FRESH, expectPerCall: true },
+      { tool: "get_network", args: { requestId: "r1", responseFilePath: WS_EXISTING.canonicalRealPath }, host: "a.example", saveTarget: WS_EXISTING, expectPerCall: true },
       { tool: "get_network", args: { requestId: "r1", responseFilePath: ISO_EXISTING.canonicalRealPath }, host: "a.example", saveTarget: ISO_EXISTING, expectPerCall: true },
+      { tool: "get_network", args: { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, host: "a.example", saveTarget: WS_FRESH, expectPerCall: false },
       { tool: "get_network", args: { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, host: "a.example", saveTarget: ISO_FRESH, expectPerCall: false },
-      // evaluate_script saveToFile across all 4 saveTarget states
+      // evaluate_script saveToFile across all 5 saveTarget states
       { tool: "evaluate_script", args: { script: "1", saveToFile: "/ws/out.json" }, saveTarget: undefined, expectPerCall: true },
-      { tool: "evaluate_script", args: { script: "1", saveToFile: WS_FRESH.canonicalRealPath }, saveTarget: WS_FRESH, expectPerCall: true },
+      { tool: "evaluate_script", args: { script: "1", saveToFile: WS_EXISTING.canonicalRealPath }, saveTarget: WS_EXISTING, expectPerCall: true },
       { tool: "evaluate_script", args: { script: "1", saveToFile: ISO_EXISTING.canonicalRealPath }, saveTarget: ISO_EXISTING, expectPerCall: true },
+      { tool: "evaluate_script", args: { script: "1", saveToFile: WS_FRESH.canonicalRealPath }, saveTarget: WS_FRESH, expectPerCall: false },
       { tool: "evaluate_script", args: { script: "1", saveToFile: ISO_FRESH.canonicalRealPath }, saveTarget: ISO_FRESH, expectPerCall: false },
     ];
 
@@ -164,10 +173,11 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       }
     }
 
-    // 全量遍历全部 52 个 BROWSER_TOOLS × 参数变体 × saveTarget 4 态，穷举验证全局安全不变量
+    // 全量遍历全部 52 个 BROWSER_TOOLS × 参数变体 × saveTarget 5 态，穷举验证全局安全不变量
     const saveTargetStates: Array<SaveTargetLike | undefined> = [
       undefined,
       WS_FRESH,
+      WS_EXISTING,
       ISO_EXISTING,
       ISO_FRESH,
     ];
@@ -241,15 +251,21 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       "approve",
     );
 
-    // visual_compare with workspace filePath must NOT bypass via visual_compare autoMode early return
+    // visual_compare: new workspace diff file allows in yolo (matching baseline read), while overwriting existing file MUST still require per-call approval in yolo
     const vcDef = toolDef("visual_compare")!;
     expect(decideGate(vcDef, { baselinePath: "/ws/b.png", filePath: WS_FRESH.canonicalRealPath }, [], "yolo", false, WS_FRESH).decision).toBe(
+      "allow",
+    );
+    expect(decideGate(vcDef, { baselinePath: "/ws/b.png", filePath: WS_EXISTING.canonicalRealPath }, [], "yolo", false, WS_EXISTING).decision).toBe(
       "approve",
     );
     expect(decideGate(vcDef, { baselinePath: "/ws/b.png" }, [], "yolo", false)).toEqual({ decision: "allow" });
 
-    // get_network(responseFilePath) in isolated dir still binds contextHost and does NOT bypass domain gate in yolo
+    // get_network(responseFilePath) binds contextHost + dir/isolated and does NOT bypass domain gate in yolo without grant/whitelist
     const netDef = toolDef("get_network")!;
+    expect(grantKey("s1", netDef, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, "Api.Example.COM", WS_FRESH)).toBe(
+      "s1|inspect:get_network_body:api.example.com:dir:/ws",
+    );
     expect(grantKey("s1", netDef, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, "Api.Example.COM", ISO_FRESH)).toBe(
       "s1|inspect:get_network_body:api.example.com:isolated",
     );
@@ -266,7 +282,7 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     }
   });
 
-  it("enforces dual-lock hideSessionOption, isolated labels, and grantOnAllow=false for save calls", () => {
+  it("enforces dual-lock hideSessionOption, isolated/workspace-dir/cert labels, and grantOnAllow=false for save calls", () => {
     const shotDef = toolDef("take_screenshot")!;
     const isoKey = grantKey("s1", shotDef, { filePath: ISO_FRESH.canonicalRealPath }, undefined, ISO_FRESH);
     const isoPol = buildBrowserApprovalPolicy(shotDef, { filePath: ISO_FRESH.canonicalRealPath }, isoKey, "session", ISO_FRESH);
@@ -274,16 +290,33 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(isoPol.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
     expect(isoPol.grantOnAllow).toBe(false);
 
-    // Workspace save: forcedApproval=true AND memKey=undefined -> dual-lock hides allow_session
-    const wsPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_FRESH.canonicalRealPath }, undefined, "session", WS_FRESH);
+    // Workspace NEW file: directory-scoped grantKey shows allow_session with dir label, grantOnAllow stays false
+    const wsKey = grantKey("s1", shotDef, { filePath: WS_FRESH.canonicalRealPath }, undefined, WS_FRESH);
+    expect(wsKey).toBe("s1|save:take_screenshot:dir:/ws");
+    const wsNewPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_FRESH.canonicalRealPath }, wsKey, "session", WS_FRESH);
+    expect(wsNewPol.hideSessionOption).toBe(false);
+    expect(wsNewPol.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
+    expect(wsNewPol.grantOnAllow).toBe(false);
+
+    // Workspace OVERWRITE: forcedApproval=true AND memKey=undefined -> dual-lock hides allow_session
+    const wsPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_EXISTING.canonicalRealPath }, undefined, "session", WS_EXISTING);
     expect(wsPol.hideSessionOption).toBe(true);
     expect(wsPol.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
 
-    // Even if a caller erroneously passed a non-empty memKey, forcedApproval still locks out allow_session AND clears effectiveMemKey!
-    const forgedPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_FRESH.canonicalRealPath }, "s1|forged", "session", WS_FRESH);
+    // Even if a caller erroneously passed a non-empty memKey, forcedApproval (overwrite) still locks out allow_session AND clears effectiveMemKey!
+    const forgedPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_EXISTING.canonicalRealPath }, "s1|forged", "session", WS_EXISTING);
     expect(forgedPol.hideSessionOption).toBe(true);
     expect(forgedPol.effectiveMemKey).toBeUndefined();
     expect(forgedPol.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+
+    // Certificate fingerprint: shows session-allow option bound to exact origin+fingerprint
+    const navDef = toolDef("navigate_page")!;
+    const certKey = grantKey("s1", navDef, { url: "https://localhost:8443/app", certificateFingerprint: "sha256/ABC" });
+    expect(certKey).toBe("s1|cert:https://localhost:8443|sha256/ABC");
+    const certPol = buildBrowserApprovalPolicy(navDef, { url: "https://localhost:8443/app", certificateFingerprint: "sha256/ABC" }, certKey, "session");
+    expect(certPol.hideSessionOption).toBe(false);
+    expect(certPol.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
+    expect(certPol.options[1]?.name).toMatch(/证书指纹|certificate fingerprint/i);
 
     // Sensitive fill passes memKey=undefined -> hides allow_session even though fill itself is not forcedApproval
     const fillDef = toolDef("fill")!;
@@ -291,15 +324,19 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(sensPol.hideSessionOption).toBe(true);
     expect(sensPol.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
 
-    // Isolated get_network(responseFilePath): allow_session shown with isolated body copy, grantOnAllow stays false
+    // Isolated & workspace-new get_network(responseFilePath): allow_session shown, grantOnAllow stays false
     const netDef = toolDef("get_network")!;
     const netIsoKey = grantKey("s1", netDef, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, "a.example", ISO_FRESH);
     const netIsoPol = buildBrowserApprovalPolicy(netDef, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, netIsoKey, "session", ISO_FRESH);
     expect(netIsoPol.hideSessionOption).toBe(false);
     expect(netIsoPol.grantOnAllow).toBe(false);
+    const netWsKey = grantKey("s1", netDef, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, "a.example", WS_FRESH);
+    const netWsPol = buildBrowserApprovalPolicy(netDef, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, netWsKey, "session", WS_FRESH);
+    expect(netWsPol.hideSessionOption).toBe(false);
+    expect(netWsPol.grantOnAllow).toBe(false);
   });
 
-  it("fail-closes isDevtoolsWhitelisted for get_storage(values=true) and non-isolated/overwrite responseFilePath", () => {
+  it("fail-closes isDevtoolsWhitelisted for get_storage(values=true) and missing/overwrite responseFilePath", () => {
     const netDef = toolDef("get_network")!;
     const stoDef = toolDef("get_storage")!;
     const wl = ["example.com"];
@@ -313,8 +350,9 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(isDevtoolsWhitelisted(stoDef, "example.com", wl, { values: true, keys: ["token"] })).toBe(false);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { includeBody: true })).toBe(true);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: "/ws/a.json" })).toBe(false);
-    expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, WS_FRESH)).toBe(false);
+    expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_EXISTING.canonicalRealPath }, WS_EXISTING)).toBe(false);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: ISO_EXISTING.canonicalRealPath }, ISO_EXISTING)).toBe(false);
+    expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, WS_FRESH)).toBe(true);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, ISO_FRESH)).toBe(true);
   });
 

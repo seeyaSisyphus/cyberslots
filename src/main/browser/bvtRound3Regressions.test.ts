@@ -179,7 +179,7 @@ function createBuiltinService(opts?: {
     contexts: () => [ctx],
     close: async () => undefined,
   };
-  const permRequests: Array<{ requestId: string; browserAction?: { tool?: string; summary?: string }; options: Array<{ optionId: string; name: string }> }> = [];
+  const permRequests: Array<{ requestId: string; title?: string; browserAction?: { tool?: string; summary?: string }; options: Array<{ optionId: string; name: string }> }> = [];
   svc.attach({
     send: (_ch: string, payload: unknown) => {
       const ev = (payload as { event?: (typeof permRequests)[number] & { type?: string } } | null)?.event;
@@ -1031,14 +1031,15 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
     const reqId = parsedShape.entries[0]!.id;
     const outFile = join(wsRoot, "net-body.json");
 
-    // 2) 工作区 responseFilePath 恒 per_call（无 allow_session 选项，allow 放行，第二次仍需审批）
+    // 2) 工作区新建 responseFilePath 首次提供按域+目录的 allow_session（且标题标注 [写入工作区]），选择 allow_session 后同目录新建文件免审批
     const pendingExec = svc.execute("s1", "get_network", {
       requestId: reqId,
       responseFilePath: outFile,
     });
     await vi.waitFor(() => expect(permRequests).toHaveLength(1));
-    expect(permRequests[0]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
-    svc.answerPermission(permRequests[0]!.requestId, "allow");
+    expect(permRequests[0]!.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
+    expect(permRequests[0]!.title).toContain("[写入工作区]");
+    svc.answerPermission(permRequests[0]!.requestId, "allow_session");
 
     const bodyFileRes = await pendingExec;
     expect(bodyFileRes.isError).toBeUndefined();
@@ -1056,16 +1057,26 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
     expect(writtenBody).toContain('"ok":true');
     expect(writtenBody).not.toContain("SECRET_BODY_XYZ");
 
-    // 2b) 第二次写工作区仍需审批（绝不吃记忆）
+    // 2b) 同目录第二个新建工作区文件命中本会话记忆免审批
     const outFile2 = join(wsRoot, "net-body-2.json");
-    const pendingWs2 = svc.execute("s1", "get_network", {
+    const ws2Res = await svc.execute("s1", "get_network", {
       requestId: reqId,
       responseFilePath: outFile2,
     });
+    expect(ws2Res.isError).toBeUndefined();
+    expect(existsSync(outFile2)).toBe(true);
+    expect(permRequests).toHaveLength(1);
+
+    // 2c) 覆写已存在的 outFile 仍恒逐次审批（仅 allow/reject，且标题标注 [覆盖已有文件]）
+    const pendingOverwrite = svc.execute("s1", "get_network", {
+      requestId: reqId,
+      responseFilePath: outFile,
+    });
     await vi.waitFor(() => expect(permRequests).toHaveLength(2));
     expect(permRequests[1]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(permRequests[1]!.title).toContain("[覆盖已有文件]");
     svc.answerPermission(permRequests[1]!.requestId, "allow");
-    expect((await pendingWs2).isError).toBeUndefined();
+    expect((await pendingOverwrite).isError).toBeUndefined();
 
     // 3) 隔离目录 <payloadDir> 非覆写 responseFilePath 首次提供 allow_session，第二次免审批
     const isoFile1 = join(payloadDirOf("s1"), "iso-net-body-1.json");

@@ -238,6 +238,13 @@ export interface BrowserExecuteHost {
     toolName?: string,
     args?: Record<string, unknown>,
   ) => Promise<Page | undefined>;
+  /** 判定目标页签/会话是否已信任该自签证书指纹（同页签或会话已信任时幂等跳过重复审批）。 */
+  isCertificateTrusted?: (
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+    explicitTarget?: ExecutionContext["explicitTarget"],
+  ) => boolean | Promise<boolean>;
   requestApproval: (
     sessionId: string,
     def: BrowserToolDef,
@@ -1017,12 +1024,23 @@ export class ToolPipeline {
         const networkBody =
           def.name === "get_network" &&
           (args.includeBody === true || typeof args.responseFilePath === "string");
+        const certTrustCall =
+          (def.name === "navigate_page" || def.name === "new_page") &&
+          typeof args.certificateFingerprint === "string" &&
+          args.certificateFingerprint.trim().length > 0;
+        const certAlreadyTrusted = Boolean(
+          certTrustCall &&
+            !taintedCall &&
+            h.isCertificateTrusted &&
+            (await h.isCertificateTrusted(sessionId, def, args, execution.explicitTarget)),
+        );
         const sensitive =
           Boolean(execution.preparedSecretFill) ||
           (!taintedCall && (await h.probeActionSensitive(sessionId, def, args)));
         if (
           (devtoolsBypass ||
-            (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
+            certAlreadyTrusted ||
+            (!forcedApproval && ((autoMode && !networkBody && !certTrustCall) || remembered))) &&
           !sensitive
         ) {
           usedDevtoolsBypass = devtoolsBypass;

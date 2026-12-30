@@ -2545,21 +2545,28 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     (svc as unknown as { watchPage: (sid: string, r: unknown, p: FakePage) => void }).watchPage('s1', ref, page);
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
 
-    // 1) screencast_start / stop（工作区落盘即使 yolo 也恒逐次审批且无 allow_session）
+    // 1) screencast_start / stop：YOLO 下新建工作区文件免审批直通，但覆写既有文件仍恒逐次审批且无 allow_session
     const recPath = join(ws, 'replay.html');
-    const startP = svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath });
-    await waitRequests(send, 1);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
-    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
-    expect((await startP).isError).toBeUndefined();
-
-    const stopP = svc.execute('s1', 'screencast_stop', { filePath: recPath });
-    await waitRequests(send, 2);
-    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
-    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
-    const recStop = await stopP;
+    expect((await svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath })).isError).toBeUndefined();
+    const recStop = await svc.execute('s1', 'screencast_stop', { filePath: recPath });
     expect(recStop.isError).toBeUndefined();
     expect(existsSync(recPath)).toBe(true);
+    expect(requests(send).length).toBe(0);
+
+    // 1a) 覆写已存在的 recPath 即使 YOLO 也必须逐次审批（仅 allow/reject，且标题标出 [覆盖已有文件]）
+    const overwriteStartP = svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[0]!.title).toContain('[覆盖已有文件]');
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await overwriteStartP).isError).toBeUndefined();
+
+    const overwriteStopP = svc.execute('s1', 'screencast_stop', { filePath: recPath });
+    await waitRequests(send, 2);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[1]!.title).toContain('[覆盖已有文件]');
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await overwriteStopP).isError).toBeUndefined();
 
     // 1b) 隔离目录 <payloadDir> 非覆写 screencast 在 yolo 下免审批直通
     const stableUserData = mkdtempSync(join(tmpdir(), 'cs-browser-iso-ud-'));

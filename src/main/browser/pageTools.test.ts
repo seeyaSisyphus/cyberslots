@@ -147,15 +147,15 @@ describe("Step 3.2 — new_page(certificateFingerprint)", () => {
     retryUrl: "https://selfsigned.local:8443/app",
   };
 
-  it("参数校验与审批策略：仅允许 https、强制逐次审批且 grantKey===undefined 且披露 origin/fingerprint", () => {
+  it("参数校验与审批策略：仅允许 https、yolo 仍需首次审批、支持按 exact origin+指纹归键且披露 origin/fingerprint", () => {
     expect(validateNewPageArgs({ url: "http://insecure.local", certificateFingerprint: "fp" })).toContain("https");
     expect(validateNewPageArgs({ url: "https://selfsigned.local:8443/app", certificateFingerprint: "   " })).toContain("certificateFingerprint");
     expect(validateNewPageArgs({ url: "https://selfsigned.local:8443/app", certificateFingerprint: "SHA256:GOODFP" })).toBeUndefined();
 
     const def = toolDef("new_page")!;
     const args = { url: "https://selfsigned.local:8443/app", certificateFingerprint: "SHA256:GOODFP" };
-    expect(requiresPerCallApproval(def, args, "yolo", false)).toBe(true);
-    expect(grantKey("s1", def, args)).toBeUndefined();
+    expect(requiresPerCallApproval(def, args, "yolo", false)).toBe(false);
+    expect(grantKey("s1", def, args)).toBe("s1|cert:https://selfsigned.local:8443|SHA256:GOODFP");
     const gate = decideGate(def, args, ["selfsigned.local"], "yolo", false);
     expect(gate.decision).toBe("approve");
     if (gate.decision === "approve") {
@@ -246,12 +246,24 @@ describe("Step 3.2 — evaluate_script saveToFile 3-state & pure-memory reservat
     expect(decideGate(def, { script: "1", saveToFile: true }, [], "auto", false, isoTarget).decision).toBe("allow");
     expect(decideGate(def, { script: "1", saveToFile: true }, [], "yolo", false, isoTarget).decision).toBe("allow");
 
-    // 2. 工作区路径 / 覆写既有文件：即使 auto/yolo 也恒 per_call 且 grantKey === undefined
+    // 2. 工作区新建文件按父目录独立归键（绝不复用 s1|tool:evaluate_script），auto/yolo 直通；覆写既有文件仍恒 per_call
     const wsTarget = await buildSaveTarget(join(wsDir, "out.txt"), isoDir);
     expect(wsTarget.isolated).toBe(false);
-    expect(requiresPerCallApproval(def, { script: "1", saveToFile: join(wsDir, "out.txt") }, "yolo", false, wsTarget)).toBe(true);
-    expect(grantKey("s1", def, { script: "1", saveToFile: join(wsDir, "out.txt") }, undefined, wsTarget)).toBeUndefined();
-    expect(decideGate(def, { script: "1", saveToFile: join(wsDir, "out.txt") }, [], "yolo", false, wsTarget).decision).toBe("approve");
+    expect(wsTarget.exists).toBe(false);
+    expect(requiresPerCallApproval(def, { script: "1", saveToFile: join(wsDir, "out.txt") }, "yolo", false, wsTarget)).toBe(false);
+    const wsKey = grantKey("s1", def, { script: "1", saveToFile: join(wsDir, "out.txt") }, undefined, wsTarget);
+    expect(wsKey).toMatch(/^s1\|save:evaluate_script:dir:/);
+    expect(wsKey).not.toBe("s1|tool:evaluate_script");
+    expect(decideGate(def, { script: "1", saveToFile: join(wsDir, "out.txt") }, [], "default", false, wsTarget).decision).toBe("approve");
+    expect(decideGate(def, { script: "1", saveToFile: join(wsDir, "out.txt") }, [], "yolo", false, wsTarget).decision).toBe("allow");
+
+    const existingWsFile = join(wsDir, "existing.txt");
+    writeFileSync(existingWsFile, "old-ws");
+    const wsExistingTarget = await buildSaveTarget(existingWsFile, isoDir);
+    expect(wsExistingTarget.exists).toBe(true);
+    expect(requiresPerCallApproval(def, { script: "1", saveToFile: existingWsFile }, "yolo", false, wsExistingTarget)).toBe(true);
+    expect(grantKey("s1", def, { script: "1", saveToFile: existingWsFile }, undefined, wsExistingTarget)).toBeUndefined();
+    expect(decideGate(def, { script: "1", saveToFile: existingWsFile }, [], "yolo", false, wsExistingTarget).decision).toBe("approve");
 
     const overwriteTarget = await buildSaveTarget(existingIsoFile, isoDir);
     expect(overwriteTarget.exists).toBe(true);

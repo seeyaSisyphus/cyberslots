@@ -56,8 +56,13 @@ export function summarizeCoreToolArgs(
             `Extract content (selector ${truncate(args.selector, 120, mainLang())})`,
           )
         : L("抽取页面正文", "Extract page content");
-    case "click":
-      return `${formatClickSummaryPrefix("click", args)} ${target}`;
+    case "click": {
+      const repBadge =
+        typeof args.repeat === "number" && args.repeat > 1
+          ? L(` [连点 ×${args.repeat}]`, ` [repeat ×${args.repeat}]`)
+          : "";
+      return `${formatClickSummaryPrefix("click", args)} ${target}${repBadge}`;
+    }
     case "fill": {
       const len = typeof args.value === "string" ? args.value.length : 0;
       return L(`输入 ${target}（${len} 字符）`, `Fill ${target} (${len} chars)`);

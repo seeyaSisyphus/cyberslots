@@ -56,24 +56,34 @@ describe('approvalGate', () => {
     });
     expect(browserGate({ name: 'get_storage', tier: 'inspect' }, { values: true }, [], 'yolo').decision).toBe('approve');
 
-    // Step 1.1: 6-arg saveTarget & createBrowserGrantKey zero-bypass invariants
+    // Step 1.1 + policy UX: 6-arg saveTarget & createBrowserGrantKey invariants
+    // （工作区新建文件按父目录归键、覆写已有文件与缺 saveTarget 恒 fail-closed 禁归键；证书按 origin+指纹归键）
     const wsTarget: SaveTargetLike = { canonicalRealPath: '/ws/out.png', isolated: false, exists: false };
+    const wsExists: SaveTargetLike = { canonicalRealPath: '/ws/out.png', isolated: false, exists: true };
     const isoTarget: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: false };
     const isoExists: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: true };
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsTarget)).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsTarget)).toBe('s1|save:take_screenshot:dir:/ws');
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsExists)).toBeUndefined();
     expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' })).toBeUndefined();
     expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoExists)).toBeUndefined();
     expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoTarget)).toBe('s1|save:take_screenshot:isolated');
+    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: '/ws/b.json' }, 'Api.Example.COM', wsTarget)).toBe(
+      's1|inspect:get_network_body:api.example.com:dir:/ws',
+    );
     expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: '/iso/b.json' }, 'Api.Example.COM', isoTarget)).toBe(
       's1|inspect:get_network_body:api.example.com:isolated',
     );
-    expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'https://a.example', certificateFingerprint: 'AA:BB' })).toBeUndefined();
+    expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'https://A.Example:8443/p', certificateFingerprint: 'sha256/AbCd' })).toBe(
+      's1|cert:https://a.example:8443|sha256/AbCd',
+    );
+    expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'http://a.example/p', certificateFingerprint: 'sha256/AbCd' })).toBeUndefined();
 
     const customGrant = createBrowserGrantKey({
-      requiresPerCallApproval: (_def, _args, _m, _p, st) => !st || !st.isolated || st.exists,
+      requiresPerCallApproval: (_def, _args, _m, _p, st) => !st || st.exists,
       hasSavePathArg: (_def, args) => typeof args.filePath === 'string',
     });
-    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsTarget)).toBeUndefined();
+    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsExists)).toBeUndefined();
+    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsTarget)).toBe('s1|save:visual_compare:dir:/ws');
     expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/iso/d.png' }, undefined, isoTarget)).toBe('s1|save:visual_compare:isolated');
   });
 });

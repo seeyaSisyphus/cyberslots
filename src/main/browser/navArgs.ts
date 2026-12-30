@@ -198,10 +198,16 @@ export function validateNewPageArgs(args: Record<string, unknown>): string | und
   return undefined;
 }
 
+function certTrustSummaryBadge(args: Record<string, unknown>): string {
+  return typeof args.certificateFingerprint === "string" && args.certificateFingerprint.trim()
+    ? L(" [信任自签证书]", " [trust self-signed cert]")
+    : "";
+}
+
 export function summarizeNavigatePageArgs(args: Record<string, unknown>): string {
   const wait = typeof args.waitUntil === "string" ? ` (${args.waitUntil})` : "";
   const target = formatNavTargetSummary(args.url, args.html);
-  return L(`导航 → ${target}${wait}`, `Navigate -> ${target}${wait}`);
+  return `${L(`导航 → ${target}${wait}`, `Navigate -> ${target}${wait}`)}${certTrustSummaryBadge(args)}`;
 }
 
 export function summarizeReloadArgs(args: Record<string, unknown>): string {
@@ -214,9 +220,10 @@ export function summarizeNewPageArgs(args: Record<string, unknown>): string {
   const fg = args.foreground === true ? L("前台", "foreground ") : "";
   const hasUrl = typeof args.url === "string" && args.url.length > 0;
   const hasHtml = typeof args.html === "string" && args.html.trim().length > 0;
+  const certBadge = certTrustSummaryBadge(args);
   if (hasUrl || hasHtml) {
     const target = formatNavTargetSummary(args.url, args.html);
-    return L(`新建${fg}标签页并导航 ${target}`, `Open ${fg}tab and navigate to ${target}`);
+    return `${L(`新建${fg}标签页并导航 ${target}`, `Open ${fg}tab and navigate to ${target}`)}${certBadge}`;
   }
-  return L(`新建${fg}标签页`, `Open ${fg}tab`);
+  return `${L(`新建${fg}标签页`, `Open ${fg}tab`)}${certBadge}`;
 }

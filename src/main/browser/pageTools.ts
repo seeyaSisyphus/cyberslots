@@ -952,8 +952,8 @@ async function runBuiltinNewPage(
                   retryUrl: redactUrlForTool(cert.retryUrl),
                 },
                 trustCertificateHint: L(
-                  "如确认这是你的自签开发站点，可传 certificateFingerprint=certificate.fingerprint 重试 new_page 或 navigate_page（逐次审批、仅当前页签生效）",
-                  "If this is your self-signed dev site, retry new_page or navigate_page with certificateFingerprint=certificate.fingerprint (per-call approval, tab-scoped)",
+                  "如确认这是你的自签开发站点，可传 certificateFingerprint=certificate.fingerprint 重试 new_page 或 navigate_page（审批时可选「本会话允许」跨页签复用该 origin+指纹，信任后同源后续导航无需重复携带）",
+                  "If this is your self-signed dev site, retry new_page or navigate_page with certificateFingerprint=certificate.fingerprint (choose 'Allow for session' to reuse this exact origin+fingerprint across tabs; omit certificateFingerprint after trust succeeds)",
                 ),
               }),
               true,

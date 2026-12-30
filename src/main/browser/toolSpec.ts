@@ -320,7 +320,8 @@ function isAutoApproveModePure(mode: PermissionMode | undefined, planMode?: bool
   return planMode !== true && (mode === "auto" || mode === "yolo");
 }
 
-/** 落盘调用是否需要强制逐次审批（缺 saveTarget 必 fail-closed 为 true；工作区/下载/覆写/heap 恒 true）。 */
+/** 落盘调用是否需要强制逐次审批（缺 saveTarget 必 fail-closed 为 true；覆写既有文件或 heap 恒 true；
+ *  在允许根内新建工作区/隔离文件可按目录或域走「本会话允许」，非 inspect 落盘在 auto/yolo 直通）。 */
 export function requiresPerCallSaveApproval(
   def: Pick<BrowserToolDef, "name">,
   args: Record<string, unknown>,
@@ -329,11 +330,11 @@ export function requiresPerCallSaveApproval(
   if (!hasSavePathArg(def, args)) return false;
   if (def.name === "memory_snapshot" && args.mode === "heap") return true;
   if (!saveTarget) return true;
-  if (!saveTarget.isolated || saveTarget.exists) return true;
+  if (saveTarget.exists) return true;
   return false;
 }
 
-/** 是否触发落盘审批分支（包含隔离目录非覆写写盘，由 gate 再结合 autoMode/grantKey 决定）。 */
+/** 是否触发落盘审批分支（包含新建文件写盘，由 gate 再结合 autoMode/grantKey 决定）。 */
 export function saveApprovalRequiredSpec(
   def: Pick<BrowserToolDef, "name">,
   args: Record<string, unknown>,
@@ -344,10 +345,10 @@ export function saveApprovalRequiredSpec(
 
 /**
  * 「恒逐次审批、不吃会话记忆」工具判定（唯一真源）：
- * - 任何缺省 `saveTarget` / 非隔离目录 / 覆写既有文件的落盘调用（含 `auto`/`yolo`）恒 true；
- * - `navigate_page` / `new_page` 带 `certificateFingerprint` 恒 true；
+ * - 任何缺省 `saveTarget` 或覆写既有文件的落盘调用（含 `auto`/`yolo`）恒 true；
  * - `get_storage(values=true)`、`memory_snapshot(mode='heap')`、`downloads(action='read')`、`click(repeat>1)` 恒 true；
- * - `mock_route` 默认档或含 `fetchReal`/`set-cookie`/`continueHeaders` 恒 true。
+ * - `mock_route` 默认档或含 `fetchReal`/`set-cookie`/`continueHeaders` 恒 true；
+ * - 注：`navigate_page`/`new_page` 带 `certificateFingerprint` 与工作区新建文件均在首次/默认档审批，但支持受控「本会话允许」。
  */
 export function requiresPerCallApprovalSpec(
   def: Pick<BrowserToolDef, "name" | "tier">,
@@ -356,13 +357,6 @@ export function requiresPerCallApprovalSpec(
   planMode?: boolean,
   saveTarget?: ToolSaveTargetLike,
 ): boolean {
-  if (
-    (def.name === "navigate_page" || def.name === "new_page") &&
-    typeof args.certificateFingerprint === "string" &&
-    args.certificateFingerprint.trim()
-  ) {
-    return true;
-  }
   if (def.name === "get_storage" && args.values === true) return true;
   if (def.name === "memory_snapshot" && args.mode === "heap") return true;
   if (def.name === "downloads" && args.action === "read") return true;
@@ -431,32 +425,44 @@ export function perCallApprovalReasonSpec(
   }
   if (hasSavePathArg(def, args)) {
     if (def.name === "get_network") {
-      if (!saveTarget || !saveTarget.isolated || saveTarget.exists) {
+      if (!saveTarget || saveTarget.exists) {
         return saveTarget?.exists
           ? L(
               "将网络响应正文覆盖写入已有文件必须经用户逐次审批",
               "Overwriting an existing file with a network response body requires per-call user approval",
             )
           : L(
-              "将网络响应正文写入工作区/本地文件必须经用户逐次审批",
-              "Writing a network response body to a workspace/local file requires per-call user approval",
+              "将网络响应正文写入本地文件（缺少目标快照）必须经用户逐次审批",
+              "Writing a network response body to a local file (without a target snapshot) requires per-call user approval",
             );
+      }
+      if (!saveTarget.isolated) {
+        return L(
+          "读取该域 network 响应正文并新建工作区/下载目录文件需要用户审批（可按本会话该域+目录授权；覆盖已有文件仍须逐次审批）",
+          "Reading network response bodies for this domain into a new workspace/downloads file requires user approval (can be granted per domain+directory for this session; overwriting existing files still requires per-call approval)",
+        );
       }
       return L(
         "读取该域 network 响应正文并写入隔离目录需要用户审批（可按本会话该域授权）",
         "Reading network response bodies for this domain into the isolated directory requires user approval (can be granted per domain for this session)",
       );
     }
-    if (!saveTarget || !saveTarget.isolated) {
+    if (!saveTarget) {
       return L(
-        "保存文件到工作区/下载目录必须经用户逐次审批（auto/yolo 亦不得绕过）",
-        "Saving a file to the workspace or downloads directory requires per-call user approval (not bypassed by auto/yolo)",
+        "保存文件到本地路径（缺少目标快照）必须经用户逐次审批",
+        "Saving a file to a local path (without a target snapshot) requires per-call user approval",
       );
     }
     if (saveTarget.exists) {
       return L(
-        "覆盖已存在的本地文件必须经用户逐次审批",
-        "Overwriting an existing local file requires per-call user approval",
+        "覆盖已存在的本地文件必须经用户逐次审批（auto/yolo 亦不得绕过）",
+        "Overwriting an existing local file requires per-call user approval (not bypassed by auto/yolo)",
+      );
+    }
+    if (!saveTarget.isolated) {
+      return L(
+        "保存新文件到工作区/下载目录需要用户审批（auto/yolo 放行或可按本会话该目录授权；覆盖已有文件仍须逐次审批）",
+        "Saving a new file to the workspace or downloads directory requires user approval (allowed in auto/yolo or via per-directory session grant; overwriting existing files still requires per-call approval)",
       );
     }
     return L(
@@ -485,7 +491,7 @@ export function navigateApprovalReasonSpec(
     /* 参数校验会在前置出口拒绝 */
   }
   return L(
-    `临时信任 ${origin} 的证书指纹 ${args.certificateFingerprint.trim()} 必须逐次审批；仅当前 agent 标签页与该 origin/指纹生效，不写全局设置`,
-    `Trusting certificate fingerprint ${args.certificateFingerprint.trim()} for ${origin} requires per-call approval; it applies only to this agent tab and exact origin/fingerprint and is not written to global settings`,
+    `临时信任 ${origin} 的自签证书指纹 ${args.certificateFingerprint.trim()} 需要用户审批（本次仅对当前页签生效，选择「本会话允许」可在本会话跨页签复用该 origin+指纹，不写全局设置）`,
+    `Trusting self-signed certificate fingerprint ${args.certificateFingerprint.trim()} for ${origin} requires user approval (Allow once applies to this tab; Allow for session reuses this exact origin+fingerprint across tabs in this session without writing global settings)`,
   );
 }

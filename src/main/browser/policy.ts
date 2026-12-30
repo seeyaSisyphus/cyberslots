@@ -11,6 +11,7 @@ import { cutText, truncate } from "@shared/text";
 import {
   GrantMemory,
   GRANT_MEMORY_MAX,
+  certificateGrantKey,
   hostMatchesWhitelist,
   isAutoApproveMode,
   type SaveTargetLike,
@@ -66,6 +67,7 @@ export {
   GRANT_MEMORY_MAX,
   approvalPageChangedText,
   buildBrowserApprovalPolicy,
+  certificateGrantKey,
   cutText,
   decideGate,
   effectiveTier,
@@ -153,29 +155,41 @@ export function summarizeArgs(
   return summarizeCoreToolArgs(tool, args) ?? tool;
 }
 
-/** 审批面摘要（与 summarizeArgs 同源，唯一差异是 upload_file 多给 basename）。 */
+/** 审批面摘要（与 summarizeArgs 同源，补充 upload_file basename 及落盘位置/覆写触发标注）。 */
 export function approvalSummary(
   tool: string,
   args: Record<string, unknown>,
+  saveTarget?: SaveTargetLike,
 ): string {
-  if (tool !== "upload_file") return summarizeArgs(tool, args);
-  if (args.clear === true) {
+  if (tool === "upload_file") {
+    if (args.clear === true) {
+      return L(
+        `清空上传文件 → ${formatTarget(args)}`,
+        `Clear uploaded files -> ${formatTarget(args)}`,
+      );
+    }
+    if (typeof args.contentBase64 === "string") {
+      const inlineName = typeof args.fileName === "string" && args.fileName ? pathBaseName(args.fileName) : L("(无文件名)", "(no fileName)");
+      return L(
+        `上传内联文件 ${inlineName}（${args.contentBase64.length} base64 字符）→ ${formatTarget(args)}`,
+        `Upload inline file ${inlineName} (${args.contentBase64.length} base64 chars) -> ${formatTarget(args)}`,
+      );
+    }
+    const rawPath = typeof args.path === "string" ? args.path : "";
+    const name = rawPath ? pathBaseName(rawPath) : L("(无路径)", "(no path)");
     return L(
-      `清空上传文件 → ${formatTarget(args)}`,
-      `Clear uploaded files -> ${formatTarget(args)}`,
+      `上传文件 ${name}（${rawPath.length} 字符路径）→ ${formatTarget(args)}`,
+      `Upload file ${name} (${rawPath.length}-char path) -> ${formatTarget(args)}`,
     );
   }
-  if (typeof args.contentBase64 === "string") {
-    const inlineName = typeof args.fileName === "string" && args.fileName ? pathBaseName(args.fileName) : L("(无文件名)", "(no fileName)");
-    return L(
-      `上传内联文件 ${inlineName}（${args.contentBase64.length} base64 字符）→ ${formatTarget(args)}`,
-      `Upload inline file ${inlineName} (${args.contentBase64.length} base64 chars) -> ${formatTarget(args)}`,
-    );
-  }
-  const rawPath = typeof args.path === "string" ? args.path : "";
-  const name = rawPath ? pathBaseName(rawPath) : L("(无路径)", "(no path)");
-  return L(
-    `上传文件 ${name}（${rawPath.length} 字符路径）→ ${formatTarget(args)}`,
-    `Upload file ${name} (${rawPath.length}-char path) -> ${formatTarget(args)}`,
-  );
+  const base = summarizeArgs(tool, args);
+  if (!hasSavePathArg({ name: tool }, args)) return base;
+  const saveBadge = saveTarget?.exists
+    ? L(" [覆盖已有文件]", " [overwrite existing file]")
+    : saveTarget && !saveTarget.isolated
+      ? L(" [写入工作区]", " [write to workspace]")
+      : saveTarget?.isolated
+        ? L(" [写入隔离目录]", " [write to isolated dir]")
+        : L(" [写入本地文件]", " [write to local file]");
+  return `${base}${saveBadge}`;
 }

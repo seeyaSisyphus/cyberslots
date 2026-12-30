@@ -76,4 +76,43 @@ describe('AgentCertificateTrust 会话/origin/指纹隔离', () => {
     expect(httpsOriginOf('http://localhost:9531/a')).toBe('');
     expect(httpsOriginOf('not a url')).toBe('');
   });
+
+  it('会话级证书信任支持同 callerSessionId 跨新页签复用，严格隔离兄弟会话/不同端口/不同指纹/隔离分区，并随 clearSession 清零', () => {
+    const trust = new AgentCertificateTrust();
+    const tab1 = agentTab('s1');
+    tab1.id = 'tab-1';
+    tab1.certError = { host: 'localhost', fingerprint: 'sha256/CaseFP' };
+    const tab2SameSession = agentTab('s1');
+    tab2SameSession.id = 'tab-2';
+    const tabOtherSession = agentTab('s2');
+    tabOtherSession.id = 'tab-3';
+    const tabIsolated = {
+      ...agentTab('s1'),
+      id: 'tab-iso',
+      partitionOverride: 'iso-agent-n:s1:secret',
+    } as WebTab;
+    const g = group([tab1, tab2SameSession, tabOtherSession, tabIsolated]);
+
+    trust.noteError(tab1, 'https://localhost:9531/a', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
+    expect(
+      trust.trust(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tab1), { sessionScope: true }),
+    ).toMatchObject({ ok: true });
+
+    // 同会话新页签自动信任相同 exact origin + 区分大小写指纹
+    expect(trust.isTrusted(tab2SameSession, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(true);
+    expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP')).toBe(true);
+    // 不同指纹大小写、不同端口、兄弟会话、隔离分区全部拒绝
+    expect(trust.isTrusted(tab2SameSession, 'https://localhost:9531/b', 'sha256/casefp')).toBe(false);
+    expect(trust.isTrusted(tab2SameSession, 'https://localhost:9532/b', 'sha256/CaseFP')).toBe(false);
+    expect(trust.isTrusted(tabOtherSession, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
+    expect(trust.isTrusted(tabIsolated, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
+    expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tabIsolated))).toBe(false);
+
+    // 清理会话后会话级信任立即失效（单页签信任不跨 tab2）
+    trust.clearSession('s1');
+    expect(trust.isTrusted(tab2SameSession, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
+    expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP')).toBe(false);
+    // 原 tab1 自身页签级信任仍保留直至关闭
+    expect(trust.isTrusted(tab1, 'https://localhost:9531/a', 'sha256/CaseFP')).toBe(true);
+  });
 });

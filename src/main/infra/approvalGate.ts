@@ -37,6 +37,10 @@ export class GrantMemory {
     this.granted.clear();
   }
 
+  delete(key: string): boolean {
+    return this.granted.delete(key);
+  }
+
   /** 按键前缀删除（会话回收：`${sessionId}|` 前缀的键全部失效）；返回清理条数。 */
   deletePrefix(prefix: string): number {
     let removed = 0;
@@ -153,24 +157,55 @@ function standaloneEffectiveTier(def: BrowserGateToolLike, args: Record<string, 
   return def.tier;
 }
 
+function isCertificateFingerprintCall(def: BrowserGateToolLike, args: Record<string, unknown>): boolean {
+  return (
+    (def.name === 'navigate_page' || def.name === 'new_page') &&
+    typeof args.certificateFingerprint === 'string' &&
+    args.certificateFingerprint.trim().length > 0
+  );
+}
+
+/** 规范化自签 HTTPS 证书会话授权键：严格绑定 sessionId + exact https origin（含端口）+ 指纹。 */
+export function certificateGrantKey(
+  sessionId: string,
+  rawUrl: unknown,
+  rawFingerprint: unknown,
+): string | undefined {
+  if (!sessionId || typeof rawUrl !== 'string' || typeof rawFingerprint !== 'string') return undefined;
+  // Base64 SHA-256 指纹（sha256/...）区分大小写，严禁 toLowerCase；仅对 origin 归一化小写。
+  const fp = rawFingerprint.trim();
+  if (!fp) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || !parsed.origin || parsed.origin === 'null') return undefined;
+    return `${sessionId}|cert:${parsed.origin.toLowerCase()}|${fp}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 规范化落盘目标父目录键（跨 POSIX / Windows 路径分隔符，纯函数守 D17 零外部依赖）。 */
+function parentDirKey(canonicalRealPath: string): string | undefined {
+  const trimmed = canonicalRealPath.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  if (idx < 0) return undefined;
+  const dir = idx === 0 ? '/' : normalized.slice(0, idx);
+  return /^[A-Za-z]:/.test(dir) ? `${dir[0]!.toLowerCase()}${dir.slice(1)}` : dir;
+}
+
 function standaloneRequiresPerCallInYolo(
   def: BrowserGateToolLike,
   args: Record<string, unknown>,
   saveTarget?: SaveTargetLike,
 ): boolean {
-  if (
-    (def.name === 'navigate_page' || def.name === 'new_page') &&
-    typeof args.certificateFingerprint === 'string' &&
-    args.certificateFingerprint.trim()
-  ) {
-    return true;
-  }
   if (def.name === 'get_storage' && args.values === true) return true;
   if (def.name === 'memory_snapshot' && args.mode === 'heap') return true;
   if (def.name === 'downloads' && args.action === 'read') return true;
   if (def.name === 'click' && typeof args.repeat === 'number' && args.repeat > 1) return true;
   if (standaloneHasSavePathArg(def, args)) {
-    if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return true;
+    if (!saveTarget || saveTarget.exists) return true;
   }
   return false;
 }
@@ -228,7 +263,11 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
 
     // 1. 落盘分支必须先于 visual_compare / autoMode 早退（闭合 visual_compare + filePath 在 auto/yolo 旁路）。
     if (hasSave && tier !== 'inspect') {
-      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
+      const writeNavReason = hooks.navigateApprovalReason?.(def, args);
+    if (writeNavReason) {
+      return { decision: 'approve', reason: writeNavReason };
+    }
+    if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
         return {
           decision: 'approve',
           reason:
@@ -323,6 +362,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       };
     }
 
+    const writeNavReason = hooks.navigateApprovalReason?.(def, args);
+    if (writeNavReason) {
+      return { decision: 'approve', reason: writeNavReason };
+    }
     if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
       return {
         decision: 'approve',
@@ -350,16 +393,20 @@ function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
   saveTarget?: SaveTargetLike,
 ): string | undefined {
   if (def.name === 'mock_route') return undefined;
+  // 自签 HTTPS 证书指纹：严格按 (sessionId + exact origin + exact fingerprint) 归键，绝不复用 nav/tool 宽键。
+  if (isCertificateFingerprintCall(def, args)) {
+    return certificateGrantKey(sessionId, args.url, args.certificateFingerprint);
+  }
   // 全局安全不变量：任何在 yolo 档仍强制逐次审批的调用，绝对禁止归键（grantKey === undefined）。
   if (hooks.requiresPerCallApproval(def, args, 'yolo', false, saveTarget)) return undefined;
 
   const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
 
   if (hooks.hasSavePathArg(def, args)) {
-    // 只有明确隔离目录且非覆写文件才可归键；缺 saveTarget 已被上面 requiresPerCallApproval 拦截。
-    if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return undefined;
+    // 缺 saveTarget 或覆写既有文件一律禁止归键；新建文件按隔离目录 / 工作区父目录独立归键。
+    if (!saveTarget || saveTarget.exists) return undefined;
     // visual_compare 携带工作区 baselinePath 时本身为逐次审批（无 filePath 时 grantKey===undefined），
-    // 不得因附加隔离 filePath 换取跨基线图的会话免审（auto/yolo 仍由 decideGate 直通）。
+    // 不得因附加 filePath 换取跨基线图的会话免审（auto/yolo 仍由 decideGate 直通）。
     if (
       def.name === 'visual_compare' &&
       typeof args.baselinePath === 'string' &&
@@ -367,15 +414,27 @@ function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
     ) {
       return undefined;
     }
+    if (saveTarget.isolated) {
+      if (def.name === 'get_network') {
+        const host = (contextHost ?? '').trim().toLowerCase();
+        return host ? `${sessionId}|inspect:get_network_body:${host}:isolated` : undefined;
+      }
+      // 动态提级写动作（如 take_screenshot(dismissOverlays=true)）必须与只读隔离保存键隔离，防止读授权绕过 DOM 写审批。
+      if (tier !== def.tier) {
+        return `${sessionId}|save:${def.name}:${tier}:isolated`;
+      }
+      return `${sessionId}|save:${def.name}:isolated`;
+    }
+    const dirKey = parentDirKey(saveTarget.canonicalRealPath);
+    if (!dirKey) return undefined;
     if (def.name === 'get_network') {
       const host = (contextHost ?? '').trim().toLowerCase();
-      return host ? `${sessionId}|inspect:get_network_body:${host}:isolated` : undefined;
+      return host ? `${sessionId}|inspect:get_network_body:${host}:dir:${dirKey}` : undefined;
     }
-    // 动态提级写动作（如 take_screenshot(dismissOverlays=true)）必须与只读隔离保存键隔离，防止读授权绕过 DOM 写审批。
     if (tier !== def.tier) {
-      return `${sessionId}|save:${def.name}:${tier}:isolated`;
+      return `${sessionId}|save:${def.name}:${tier}:dir:${dirKey}`;
     }
-    return `${sessionId}|save:${def.name}:isolated`;
+    return `${sessionId}|save:${def.name}:dir:${dirKey}`;
   }
 
   if (tier === 'write') return `${sessionId}|tool:${def.name}`;
