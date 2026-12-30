@@ -156,10 +156,12 @@ export function renderSystemdUnits({
 }) {
   const safeBranch = assertSafeRollingBranch(branch);
   const safeInterval = assertValidInterval(interval);
-  const scriptPath = path.join(repoRoot, 'scripts', 'ci-rolling-push.mjs');
+  // systemd unit 恒为 POSIX 路径口径：固定 `path.posix`，否则 Windows runner 上 selftest 会被
+  // win32 反斜杠判红（该单元只在 Linux 生效，见 installTimer 的平台护栏）。
+  const scriptPath = path.posix.join(repoRoot, 'scripts', 'ci-rolling-push.mjs');
   const pathParts = [
-    path.dirname(nodePath),
-    homeDir ? path.join(homeDir, '.local', 'bin') : '',
+    path.posix.dirname(nodePath),
+    homeDir ? path.posix.join(homeDir, '.local', 'bin') : '',
     '/usr/local/bin',
     '/usr/bin',
     '/bin',
