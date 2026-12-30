@@ -202,6 +202,40 @@
 
 ---
 
+## 1.3.4 卡顿反馈定向治理（2026-12-30 · git 探测异步化 / 快照单飞 / 会话回收 / DSH 瞬态重试）
+
+> 依据 2026-12-30 14:22–16:52 的性能日志反馈逐条复核落地，代码提交 `48ff4cc86` / `030042f62` / `2ddcdb977` / `f21dfa977` / `2847e178b` / `d2917a3c2`。
+
+### A. git 探测链路异步化 realpath 与 expected-miss 判定收紧（`48ff4cc86`）
+- `git:session-status` 同链路残留的 `realpathSync.native` 改为 libuv `realpath.native` 异步实现：`pathIdentity` 新增 `canonicalPathOfAsync` / `canonicalPathKeyAsync`，`workspacePaths` 补 `canonicalWorkspaceRootAsync`，解析失败回落输入原路径、空路径原样返回，校验与回落语义与同步版逐项对齐 —— 异步版丢回落会让工作区根校验静默通过或静默失败。
+- `gitShipProbe` 增请求级 workspace 键记忆化并复用 `probeRepoInfo` 返回的 `checkoutTop`，worktree 条目查找保持「命中即停」短路语义，避免一次探测内对同一路径重复 realpath / stat。
+- `gitRunner` 的 expected-miss 判定在 `--` 处截断、补齐 `--namespace` 等带值全局参数并拦截 config 写选项：此前真实失败可被误判成「预期空结果」静默吞掉，回退与变更清单随之丢数据。
+
+### B. 影子 git 快照尾沿单飞与全局并发闸（`030042f62`）
+- `ShadowGit.snapshot` 在快照风暴（`markPrompt` / `onTurnStart` / `scanTurnEnd` 连拍）下无请求级单飞与合并，同一 root 反复 spawn 采集。现按 root 增加尾沿单飞合并器：**1 个在飞 + 至多 1 个排队，后到调用必捕获自身抵达后的树态** —— 复用到达前的旧树会把新改动吞进旧快照，回退基线随之错位。
+- 模块级子进程并发闸（上限 4）包裹全部 shadow git 子进程并置于互斥锁内部：满仓并发 spawn 会顶满 CPU，锁等待反过来放大队列，形成自激。
+
+### C. 会话回收与用量种子缓存按成本与代次收口（`2ddcdb977`）
+- `usageSnapshotFor` 的 `usageSeedCache` 升级为双戳记忆化（`stamp` / `stampB`）：冷态读入驻留与再次驱逐回冷态都命中缓存，切断 `store:sync-load` 与驱逐互踢形成的抖动环。
+- `reclaimIdleAdapters` 真正按 `restartCost` 升序再按最近使用排序，warn 档最小空闲宽限由 15s 改为共享真源 `IDLE_CAP_MIN_GRACE_MS`，避免刚结束的重进程被立即回收再触发冷启动。
+- 内存泄压为 `webBrowser` / `browser` / `computer` 补 `child process bloat` 作用域，低 V8 堆场景不再空转。
+- `getLiveSnippet` 对未驻留会话直接返回 `undefined`，prompt 路径一次快照 `hasNativeRecovery`，消除未驻留会话同步冷载与 `await` 窗口内的切引擎竞态。
+
+### D. DSH 控制面幂等命令瞬态重试（`f21dfa977`，契约 546 三文件同提交面）
+- 裸 `ECONNRESET` / `EPIPE` 在 Node/undici 下以 `read ECONNRESET`、`write EPIPE`、`other side closed`、`terminated` 等形式出现，瞬态判别正则按真实文案锤定补齐，仍排除 HTTP 4xx/5xx 与非信封体。
+- `/permission` 热切（`setMode` / `setPlanMode`）与启动期权限档同步显式开启 `retryOnTransportError`：遇单次瞬态 transport 失败重试一次，仍失败则 fail-closed 上抛，严禁把 4xx 语义失败当瞬态重试。
+
+### E. 性能日志归因与通道预算口径（`2847e178b` / `d2917a3c2`）
+- `scenarioOf` 补 `composer.expand slow`、`quick-zoom-stream-summary`、`searchHighlight-end`、`event loop stall profile`、`managed interval failed`、`managed child cleanup failed` 等已落盘但未归因的签名，避免持续慢事件伪装成通用时间线。
+- `buildIncidents` 把 `child process bloat` 纳入 `process-bloat` 标签，热路径汇总认读 `latencyMs`，渲染层补输入延迟计数与峰值（缺失 / 字符串 / 负值 / 空集边界均有用例）。
+- `title:generate` 显式 `warnMs` 15s 对齐外部 HTTP 端 15s 超时；`session:changes-list` 归入 `long-async` 并注明对齐 `git:session-status` 第二阶段 2s 目标预算。
+
+### F. 定向验证（按契约 417 未跑全量）
+- `npx vitest run src/main/worktree/gitRunner.test.ts src/main/worktree/gitShip.test.ts src/main/util/pathIdentity.test.ts src/main/engine/shadowGit.test.ts src/main/engine/SessionManager.raceContext.test.ts src/main/engine/SessionManager.usageSeed.test.ts src/main/engine/dsh/DshAdapter.permission.test.ts src/main/system/perfLogAnalysis.test.ts src/shared/channelPerfPolicy.test.ts` → **9 文件 / 108 例通过（1 例跳过）**。
+- 六笔提交的 `repo-pii` 与 `lint-guard --staged` 钩子全部通过；`gitRunner.test` 覆盖 `--` 边界、`gitRawWithInput` 与超时路径，`shadowGit.test` 覆盖并发收敛与尾沿捕获最新改动。
+
+---
+
 ## 沉淀契约索引
 
 - **契约 903（`docs/agents/browser-computer.md`）**：内置 MCP 全引擎网关直连租约与凭据隔离契约。
