@@ -1055,6 +1055,39 @@ describe('超大响应自动抓取闸门、agent 预算与内存回收', () => {
     expect(out.get('xhr-2mb')).toEqual({ body: 'body:xhr-2mb', base64Encoded: false });
   });
 
+  it('collectNetworkBodies 按需 CDP 取体必须与自动缓冲同口径脱敏并截断（KM P1-3）', async () => {
+    const t = tab();
+    const secretEntry = entry({ id: 'sec-cdp', type: 'XHR' });
+    const hugeEntry = entry({ id: 'huge-cdp', type: 'XHR' });
+    t.netLog.push(secretEntry, hugeEntry);
+    t.netMime.set('sec-cdp', 'application/json');
+    t.netMime.set('huge-cdp', 'text/plain');
+    t.netFinished.add(finishedKey('sec-cdp', 0));
+    t.netFinished.add(finishedKey('huge-cdp', 0));
+    const hugePayload = 'x'.repeat(70_000);
+    const d = fakeDbg((method, params) => {
+      if (method === 'Network.getResponseBody' && params.requestId === 'sec-cdp') {
+        return { body: '{"token":"SECRET_BODY_XYZ","ok":true}' };
+      }
+      if (method === 'Network.getResponseBody' && params.requestId === 'huge-cdp') {
+        return { body: hugePayload };
+      }
+      return undefined;
+    });
+    attach(t, d);
+
+    const out = await collectNetworkBodies(t, ['sec-cdp', 'huge-cdp']);
+    const secOut = out.get('sec-cdp') as { body: string; base64Encoded: boolean; truncated?: boolean };
+    expect(secOut.body).not.toContain('SECRET_BODY_XYZ');
+    expect(secOut.body).toContain('"ok":true');
+    expect(secOut.base64Encoded).toBe(false);
+    expect(secOut.truncated).toBeUndefined();
+
+    const hugeOut = out.get('huge-cdp') as { body: string; base64Encoded: boolean; truncated?: boolean };
+    expect(hugeOut.body.length).toBeLessThan(hugePayload.length);
+    expect(hugeOut.truncated).toBe(true);
+  });
+
   it('onNetFinished：非 preserve 非录制下，仅严格早于当前文档的旧请求跳过自动取体（待提交与 navId=0 不误伤）', async () => {
     const t = tab({ debugDocumentSeq: 2, debugPreserve: false, recording: false });
     const oldEntry = Object.assign(entry({ id: 'old-doc-req', type: 'XHR' }), { navigationId: 1 });

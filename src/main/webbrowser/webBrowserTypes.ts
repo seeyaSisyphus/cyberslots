@@ -133,6 +133,8 @@ export interface WebTab {
   netAbortedIds?: Set<string>;
   /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
   consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
+  /** 全级别 console 环形缓冲累计淘汰条数（独立于 consoleEvictedSeq，后者仅计 errorEntries）。 */
+  consoleLogEvictedSeq?: number;
   /** console 条目 id 自增器 */
   consoleSeq: number;
   /** CDP Network 捕获环形缓冲（最多 100 条；调试抽屉数据源） */

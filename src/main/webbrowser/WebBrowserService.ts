@@ -2160,6 +2160,12 @@ export class WebBrowserService {
     this.agentCertTrust.clearAll();
   }
 
+  /** 当前会话所属内置浏览器组的证书生命周期令牌（组销毁/重建/全局清零即变化，用于作废在途 new_page 证书审批）。 */
+  agentCertGroupToken(sessionId: string): string {
+    const gid = this.bridge.resolveGroupSessionId(sessionId);
+    return this.agentCertTrust.groupStateToken(gid, this.groups.get(gid));
+  }
+
   /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载（隔离/tainted 页签出生即硬拒写全局信任库）。 */
   trustCert(sessionId: string): void {
     const g = this.groups.get(sessionId);
@@ -2514,6 +2520,7 @@ export class WebBrowserService {
   }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): ReturnType<WebAgentBridgeHost['agentEvidenceProjection']> { return this.bridge.agentEvidenceProjection(sessionId, epoch, tabId); }
+  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string): number | undefined { return this.bridge.agentAdvanceDocumentSeq(sessionId, epoch, tabId); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
   agentNetworkBodies(sessionId: string, tabId: string, ids: string[], opts?: NetBodyFetchOptions): ReturnType<WebAgentBridgeHost['agentNetworkBodies']> { return this.bridge.agentNetworkBodies(sessionId, tabId, ids, opts); }
   agentStorageSnapshot(

@@ -1184,4 +1184,102 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(bgView.setBounds).toHaveBeenCalledWith({ x: 0, y: 0, width: 0, height: 0 });
     expect(g.tabs[1]!.zeroMounted).toBe(true);
   });
+
+  it("WebBrowserService.destroyGroup 接线：清理历史派生 XAgent 会话证书信任并推进 agentCertGroupToken", () => {
+    const svc = new WebBrowserService({
+      get: () => ({
+        language: "zh",
+        themeMode: "dark",
+        browser: { viewportDefault: "adaptive", tabLimit: 8, viewLruLimit: 3, partitionScope: "project", passwordManager: false, devtoolsMode: "right", permissions: {} },
+      }),
+    } as never);
+    const parentId = "parent-destroy-wire";
+    const childId = "child-destroy-wire";
+    const childTab = {
+      id: "tab-child-wire",
+      owner: "agent",
+      sessionId: childId,
+      certError: { host: "localhost", fingerprint: "sha256/WireFP" },
+      pendingUrl: "https://localhost:8443/wire",
+      url: "chrome-error://chromewebdata/",
+      view: null,
+      dead: true,
+      netLog: [],
+      netBodyBytes: 0,
+      consoleLog: [],
+      annotations: [],
+      blankNavIndexes: [],
+    } as unknown as WebTab;
+    const g = {
+      sessionId: parentId,
+      root: "",
+      partition: "persist:test",
+      epoch: 7,
+      tabs: [childTab],
+      activeTabId: childTab.id,
+      tabSeq: 1,
+      dockRect: null,
+      dockCssRect: null,
+      visible: false,
+      narrowViewport: false,
+      viewportPreset: "adaptive",
+      debugWatchWanted: false,
+      popped: false,
+      popup: null,
+      popupOverlayOpen: false,
+      popupGuests: new Set(),
+      permDecisions: new Map(),
+      annotations: [],
+    } as unknown as WebGroup;
+    (svc as unknown as { groups: Map<string, WebGroup> }).groups.set(parentId, g);
+    svc.setAgentGroupResolver((sid) => (sid === childId ? { groupSessionId: parentId, root: "" } : undefined));
+    const anySvc = svc as unknown as {
+      agentCertTrust: { noteError: (t: WebTab, u: string, e: string, f: string) => void };
+      destroyGroup: (grp: WebGroup) => void;
+    };
+    anySvc.agentCertTrust.noteError(childTab, "https://localhost:8443/wire", "ERR_CERT_AUTHORITY_INVALID", "sha256/WireFP");
+    expect(
+      svc.agentTrustCertificate(childId, "https://localhost:8443", "sha256/WireFP", { epoch: 7, tabId: childTab.id }, { sessionScope: true }),
+    ).toMatchObject({ ok: true, scope: "session" });
+    const tokenBefore = svc.agentCertGroupToken(parentId);
+    expect(svc.agentIsCertificateTrusted(childId, "https://localhost:8443", "sha256/WireFP")).toBe(true);
+
+    // 模拟子页签先被关闭，再由 WebBrowserService.destroyGroup 销毁父组
+    g.tabs = [];
+    anySvc.destroyGroup(g);
+    expect(svc.agentCertGroupToken(parentId)).not.toBe(tokenBefore);
+    expect(svc.agentIsCertificateTrusted(childId, "https://localhost:8443", "sha256/WireFP")).toBe(false);
+  });
+
+  it("P2-5 / P3-1：advanceSyntheticDocumentSeq 推进文档代次并隔离旧文档，debugSnapshotEvictionMeta 输出淘汰计数", async () => {
+    const { advanceSyntheticDocumentSeq, debugSnapshotEvictionMeta } = await import("./webSessionPartition");
+    const tab = {
+      id: "tab-syn",
+      owner: "agent",
+      sessionId: "s-syn",
+      debugDocumentSeq: 2,
+      consoleLogEvictedSeq: 12,
+      netEvictedSeq: 5,
+      netLog: [],
+      netBodyBytes: 0,
+      netAgentStreamBytes: 0,
+      netMime: new Map(),
+      netExtra: new Map(),
+      netSessions: new Map(),
+      netDisabledSessions: new Set(),
+      netFinished: new Set(),
+      netHop: new Map(),
+    } as unknown as WebTab;
+    tab.debugDocumentSeq = 2;
+    tab.consoleLogEvictedSeq = 12;
+    tab.netEvictedSeq = 5;
+    expect(advanceSyntheticDocumentSeq(tab)).toBe(3);
+    expect(tab.debugDocumentSeq).toBe(3);
+    expect(debugSnapshotEvictionMeta(tab)).toEqual({
+      consoleLogEvictedSeq: 12,
+      consoleBufferCap: 300,
+      netEvictedSeq: 5,
+      networkBufferCap: 1000,
+    });
+  });
 });
