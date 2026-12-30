@@ -13,6 +13,7 @@ import {
   optionalFiniteRangeArg,
   optionalIntRangeArg,
   optionalNonEmptyStringArg,
+  validatePageIdFormat,
 } from "./argValidation";
 import { BUDGET } from "./budget";
 import { SOURCE_FILTER_VALUES } from "./consoleSourceKind";
@@ -116,12 +117,8 @@ export function validateArgs(
     args.pageId !== undefined &&
     !["select_page", "show_page", "close_page"].includes(def.name)
   ) {
-    if (typeof args.pageId !== "string" || !args.pageId.trim()) {
-      return L(
-        `${def.name} 的 pageId 需为非空字符串`,
-        `${def.name} pageId must be a non-empty string`,
-      );
-    }
+    const pageIdErr = validatePageIdFormat(def.name, args.pageId);
+    if (pageIdErr) return pageIdErr;
   }
   const schemaProps = (def.inputSchema?.properties ?? {}) as Record<string, { type?: unknown }>;
   for (const [key, prop] of Object.entries(schemaProps)) {
@@ -187,7 +184,7 @@ export function validateArgs(
           `${def.name} requires pageId (call list_pages first; index was removed)`,
         );
       }
-      return undefined;
+      return validatePageIdFormat(def.name, pageId);
     }
     case "set_viewport": {
       if (

@@ -34,8 +34,20 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
   const devtoolsEnabled = browserUse.devtoolsReadPolicy !== "off";
   const downloadsAvailable = driver.hasDownloadsCapability();
   const downloadReadAvailable = driver.hasDownloadReadCapability() && devtoolsEnabled;
-  const secretCredentials =
-    input.secretCredentials ?? getSecretCredentialsCapability({ host });
+  const secretCredentials = {
+    ...(input.secretCredentials ?? getSecretCredentialsCapability({ host })),
+    placeholderFormat: "cs-secret://<leaseId>",
+    allowedTarget: "fill.value",
+    requiresIsolatedContext: true,
+    requiresLease: true,
+    note: "Only host-issued one-shot cs-secret://<leaseId> leases are substituted in fill.value on isolatedContext tabs; arbitrary placeholders like $$SECRET$$ are treated as literal text.",
+  };
+  const approvalTimeoutMs = 120_000;
+  const approvalChannelNote = input.approvalChannelAvailable
+    ? "Host UI target attached; unattended requests wait up to approvalTimeoutMs before POLICY_DENIED (timeout)."
+    : "No host UI target attached; gated requests deny immediately with POLICY_DENIED (unavailable).";
+  const approvalPolicyNote =
+    "auto/yolo does NOT bypass per-call approvals (fillSensitiveField, downloadRead, get_storage(values=true), memory_snapshot(mode='heap'), click(repeat>1), file overwrites, mock_route fetchReal/set-cookie/continueHeaders) or session-grantable gates (certificateFingerprint on non-isolated tabs, unwhitelisted readResponseBody). evaluate_script runs arbitrary page JS and is separate from field-level fillSensitiveField.";
   return textResult(JSON.stringify({
     ok: true,
     hostMode: driver.mode,
@@ -43,6 +55,9 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
     permissionMode: input.permissionMode ?? "default",
     planMode: input.planMode === true,
     approvalChannelAvailable: input.approvalChannelAvailable,
+    approvalTimeoutMs,
+    approvalChannelNote,
+    approvalPolicyNote,
     devtoolsReadPolicy: browserUse.devtoolsReadPolicy ?? "ask",
     devtoolsWhitelist: browserUse.devtoolsWhitelist ?? [],
     navWhitelist: browserUse.navWhitelist ?? [],

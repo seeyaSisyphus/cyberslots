@@ -221,4 +221,56 @@ describe("probePage 审批目标与基线", () => {
     });
     await expect(resolveProbePage(emptyHost, "s1", "get_console", {})).resolves.toBeUndefined();
   });
+
+  it("P1-2：press_key 仅对会修改密码/敏感聚焦输入框的按键序列触发审批", async () => {
+    const { probeActionSensitive, probeActiveElementSensitiveState } = await import("./probePage");
+    const makeKeyPage = (payload: unknown) => {
+      const p = new FakePage("k", {
+        url: "https://a.example/",
+        evaluate: () => payload,
+      });
+      return p as unknown as Page;
+    };
+    const bucket = ref();
+    bucket.setActivePage(
+      makeKeyPage({
+        state: "ok",
+        editable: true,
+        attrs: { type: "password", name: "pwd", id: "pwd", autocomplete: "current-password", "aria-label": null, placeholder: null },
+      }),
+    );
+    const h = hostWith(builtinHost([target("t", "agent", true, "https://a.example/")], true));
+    h.pages.set("s1", bucket);
+    const asHost = {
+      ...h,
+      probeSensitive: vi.fn(async () => false),
+    };
+    const def = { name: "press_key", tier: "write", description: "", inputSchema: { type: "object", properties: {} } } as const;
+
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "a" })).resolves.toBe(true);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "KeyA" })).resolves.toBe(true);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Control+KeyV" })).resolves.toBe(true);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Backspace" })).resolves.toBe(true);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Tab" })).resolves.toBe(false);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Escape" })).resolves.toBe(false);
+
+    // 非敏感输入框：普通按键放行，但移焦+编辑混合序列直接走审批（防 Tab 落入密码框绕过）
+    bucket.setActivePage(
+      makeKeyPage({
+        state: "ok",
+        editable: true,
+        attrs: { type: "text", name: "q", id: "search", autocomplete: "off", "aria-label": null, placeholder: null },
+      }),
+    );
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "a" })).resolves.toBe(false);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Tab s e c" })).resolves.toBe(true);
+
+    // 不可编辑按钮（即使 aria-label 含 password）不误报；跨源 iframe / 异常 fail-closed 为 unknown -> true
+    bucket.setActivePage(makeKeyPage({ state: "ok", editable: false }));
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "Space" })).resolves.toBe(false);
+    const unknownPage = makeKeyPage({ state: "unknown" });
+    await expect(probeActiveElementSensitiveState(unknownPage)).resolves.toBe("unknown");
+    bucket.setActivePage(unknownPage);
+    await expect(probeActionSensitive(asHost, "s1", def, { keys: "a" })).resolves.toBe(true);
+  });
 });

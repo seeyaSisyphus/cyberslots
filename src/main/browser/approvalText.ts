@@ -16,8 +16,27 @@ export function approvalDisconnectedText(): string {
   );
 }
 
-export function approvalDeniedText(): string {
-  return L("用户拒绝或审批超时", "User denied or approval timed out");
+export type ApprovalDenialReason = "denied" | "timeout" | "cancelled" | "unavailable";
+
+export function approvalDeniedText(denialReason?: ApprovalDenialReason): string {
+  switch (denialReason) {
+    case "unavailable":
+      return L(
+        "无可用审批通道（未连接 UI 或会话已关闭），已即时拒绝",
+        "Approval channel unavailable (no UI attached or session closed); denied immediately",
+      );
+    case "timeout":
+      return L("审批等待超时未作答", "Approval timed out without a response");
+    case "cancelled":
+      return L(
+        "审批已随页面/会话变化或中断取消",
+        "Approval cancelled due to page/session change or abort",
+      );
+    case "denied":
+      return L("用户拒绝审批", "User denied approval");
+    default:
+      return L("用户拒绝或审批超时", "User denied or approval timed out");
+  }
 }
 
 export function inspectOriginChangedText(): string {
@@ -54,17 +73,29 @@ export interface ApprovalDenial {
   text: string;
 }
 
+export function resolveApprovalDenialAction(
+  toolName: string,
+  networkBody: boolean,
+  sensitive: boolean,
+): string {
+  if (networkBody) return "readResponseBody";
+  if (sensitive) return "fillSensitiveField";
+  return toolName;
+}
+
 export function approvalDenial(
   summary: string,
   connected: boolean,
   hint?: string,
+  denialReason?: ApprovalDenialReason,
 ): ApprovalDenial {
   if (connected) {
+    const errText = approvalDeniedText(denialReason);
     return {
-      error: approvalDeniedText(),
+      error: errText,
       text: L(
-        hint ? `动作被拒绝：${summary}（${hint}）` : `动作被拒绝：${summary}`,
-        hint ? `Action denied: ${summary} (${hint})` : `Action denied: ${summary}`,
+        hint ? `动作被拒绝：${summary}（${errText}；${hint}）` : `动作被拒绝：${summary}（${errText}）`,
+        hint ? `Action denied: ${summary} (${errText}; ${hint})` : `Action denied: ${summary} (${errText})`,
       ),
     };
   }

@@ -55,7 +55,10 @@ import {
   isOutcomeUnknownResult,
   resolveActionReceiptDecision,
 } from "./actionReceipt";
-import { approvalPageChangedText } from "./approvalText";
+import {
+  approvalPageChangedText,
+  resolveApprovalDenialAction,
+} from "./approvalText";
 import {
   admitSavePathAsync,
   cleanupSessionUploads,
@@ -78,7 +81,12 @@ import { resolvePageDriver } from "./pageDriver";
 import { prevalidateInlineUpload } from "./inlineUploadArgs";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import { isMockToolName } from "./mockRouteSpec";
-import { hasCertFingerprintArg, precheckCertificateFingerprintSupport } from "./certApproval";
+import {
+  certGroupChangedResult,
+  extractToolErrorText,
+  hasCertFingerprintArg,
+  precheckCertificateFingerprintSupport,
+} from "./certApproval";
 import type { PageLedger } from "./pageIdentity";
 import type { SessionBucket } from "./sessionBucket";
 import {
@@ -97,7 +105,11 @@ import {
   type SaveTargetLike,
 } from "./policy";
 import type { InspectContextSnapshot } from "./probePage";
-import { buildSaveTarget, refreshSaveTarget } from "./saveTarget";
+import {
+  buildSaveTarget,
+  hasSaveTargetDrifted,
+  refreshSaveTarget,
+} from "./saveTarget";
 import {
   isNonScopeWriteTool,
   isWriteBarrierBlockedError,
@@ -186,14 +198,21 @@ export async function awaitBrokerApprovalWithSignal(
   meta.onSettled?.();
   if (outcome.approved) return { approved: true, optionId: outcome.optionId };
   const cancelled = Boolean(meta.signal?.aborted) || meta.isCancelled();
+  const timedOut = Date.now() - meta.startedAt >= meta.timeoutMs;
+  const denialReason =
+    outcome.optionId === "reject"
+      ? "denied"
+      : cancelled
+        ? "cancelled"
+        : timedOut
+          ? "timeout"
+          : outcome.optionId === undefined
+            ? "cancelled"
+            : "denied";
   return {
     approved: false,
     optionId: outcome.optionId,
-    denialReason: cancelled
-      ? "cancelled"
-      : Date.now() - meta.startedAt >= meta.timeoutMs
-        ? "timeout"
-        : "denied",
+    denialReason,
   };
 }
 export interface ApprovalDenialDetails {
@@ -221,6 +240,7 @@ export interface BrowserExecuteHost {
   getSessionInfo: (sessionId: string) => ReturnType<SessionInfoResolver>;
   setFocusSessionId: (sessionId: string) => void;
   uploadRoots: (sessionId: string) => string[];
+  workspaceRoots?: (sessionId: string) => string[];
   downloadsRoot?: () => string;
   payloadDir: (sessionId: string) => string;
   onChromeGone: () => void;
@@ -253,6 +273,8 @@ export interface BrowserExecuteHost {
     args: Record<string, unknown>,
     explicitTarget?: ExecutionContext["explicitTarget"],
   ) => boolean | Promise<boolean>;
+  /** 采集内置浏览器组证书生命周期令牌（用于作废跨组销毁/重建的在途 new_page 证书审批）。 */
+  captureCertGroupToken?: (sessionId: string) => string | undefined;
   requestApproval: (
     sessionId: string,
     def: BrowserToolDef,
@@ -597,7 +619,12 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
+      saveTarget = await buildSaveTarget(
+        verdict.realPath,
+        sessionPayloadDir,
+        h.downloadsRoot?.(),
+        h.workspaceRoots?.(sessionId),
+      );
       pendingSaveAdmit = { rawPath: args.filePath, deps: admitDeps, isolatedRoot: sessionPayloadDir };
     } else if (
       def.name === "get_network" &&
@@ -632,7 +659,12 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
+      saveTarget = await buildSaveTarget(
+        verdict.realPath,
+        sessionPayloadDir,
+        h.downloadsRoot?.(),
+        h.workspaceRoots?.(sessionId),
+      );
       pendingSaveAdmit = {
         rawPath: args.responseFilePath,
         deps: admitDeps,
@@ -652,7 +684,12 @@ export class ToolPipeline {
       );
       try {
         uploadRealPath = saveReservation.path;
-        saveTarget = await buildSaveTarget(saveReservation.path, sessionPayloadDir, h.downloadsRoot?.());
+        saveTarget = await buildSaveTarget(
+          saveReservation.path,
+          sessionPayloadDir,
+          h.downloadsRoot?.(),
+          h.workspaceRoots?.(sessionId),
+        );
         pendingSaveAdmit = {
           rawPath: saveReservation.path,
           deps: admitDeps,
@@ -696,7 +733,12 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
+      saveTarget = await buildSaveTarget(
+        verdict.realPath,
+        sessionPayloadDir,
+        h.downloadsRoot?.(),
+        h.workspaceRoots?.(sessionId),
+      );
       pendingSaveAdmit = {
         rawPath: args.saveToFile,
         deps: admitDeps,
@@ -849,14 +891,12 @@ export class ToolPipeline {
         beforeTargetBind: true,
       });
       if (certPrecheckErr) {
+        error = extractToolErrorText(certPrecheckErr, "capability unsupported");
         return certPrecheckErr;
       }
       const capabilityError = precheckCapability(h, sessionId, def);
       if (capabilityError) {
-        error =
-          capabilityError.content[0]?.type === "text"
-            ? capabilityError.content[0].text
-            : "capability unsupported";
+        error = extractToolErrorText(capabilityError, "capability unsupported");
         return capabilityError;
       }
       inFlightToken = h.beginInFlightAction?.(
@@ -874,10 +914,7 @@ export class ToolPipeline {
           abortCtl.signal,
         );
         if (targetError) {
-          error =
-            targetError.content[0]?.type === "text"
-              ? targetError.content[0].text
-              : "target page unavailable";
+          error = extractToolErrorText(targetError, "target page unavailable");
           return BrowserToolResponse.fromResult(targetError).finalize();
         }
       }
@@ -891,6 +928,7 @@ export class ToolPipeline {
         explicitPage: execution.explicitTarget?.page,
       });
       if (certTargetErr) {
+        error = extractToolErrorText(certTargetErr, "capability unsupported");
         return certTargetErr;
       }
       secretCtxId = resolveToolSecretContextId(
@@ -1022,6 +1060,7 @@ export class ToolPipeline {
             sessInfo?.planMode,
             saveTarget,
           );
+      let certGroupToken: string | undefined;
       if (gate.decision === "approve") {
         if (tier === "inspect") {
           inspectSnap = h.inspectContextSnapshot
@@ -1111,6 +1150,7 @@ export class ToolPipeline {
             const probe = await h.resolveProbePage(sessionId, def.name, args);
             retryTarget = probe ? await captureRetryTarget(probe) : { kind: "none" };
           }
+          if (certTrustCall) certGroupToken = h.captureCertGroupToken?.(sessionId);
           const approval = await h.requestApproval(
             sessionId,
             def,
@@ -1134,7 +1174,7 @@ export class ToolPipeline {
                   )
                 : undefined,
               {
-                action: networkBody ? "readResponseBody" : def.name,
+                action: resolveApprovalDenialAction(def.name, networkBody, sensitive),
                 denialReason: approval.denialReason,
                 policyReason: gate.reason,
               },
@@ -1151,7 +1191,7 @@ export class ToolPipeline {
       } else if (tier === "write" && autoMode) {
         if (await h.probeActionSensitive(sessionId, def, args)) {
           const probe = await h.resolveProbePage(sessionId, def.name, args);
-          retryTarget = probe ? await captureRetryTarget(probe) : undefined;
+          retryTarget = probe ? await captureRetryTarget(probe) : { kind: "none" };
           const approval = await h.requestApproval(
             sessionId,
             def,
@@ -1278,6 +1318,13 @@ export class ToolPipeline {
                     .finalize(),
                 );
               }
+              const certGroupErr = certGroupChangedResult(
+                certGroupToken,
+                h.captureCertGroupToken?.(sessionId),
+                def.name,
+                args,
+              );
+              if (certGroupErr) return normalizeToolRunOutcome(certGroupErr);
               let liveSaveTarget: SaveTargetLike | undefined;
               if (saveTarget) {
                 if (pendingSaveAdmit) {
@@ -1305,30 +1352,14 @@ export class ToolPipeline {
                       reVerdict.realPath,
                       pendingSaveAdmit.isolatedRoot,
                       h.downloadsRoot?.(),
+                      h.workspaceRoots?.(sessionId),
                     );
                     liveSaveTarget = { ...liveSaveTarget, isolated: checked.isolated, rootKind: checked.rootKind };
                   }
                 } else {
                   liveSaveTarget = await refreshSaveTarget(saveTarget);
                 }
-                const isolatedDrifted = liveSaveTarget.isolated !== saveTarget.isolated;
-                const targetIdentityDrifted = saveTarget.exists
-                  ? !liveSaveTarget.exists ||
-                    (saveTarget.targetDevIno !== undefined &&
-                      liveSaveTarget.targetDevIno !== saveTarget.targetDevIno)
-                  : liveSaveTarget.exists;
-                const parentDrifted =
-                  saveTarget.parentDevIno !== undefined &&
-                  liveSaveTarget.parentDevIno !== saveTarget.parentDevIno;
-                const ancestorDrifted =
-                  saveTarget.ancestorDevIno !== undefined &&
-                  liveSaveTarget.ancestorDevIno !== saveTarget.ancestorDevIno;
-                if (
-                  isolatedDrifted ||
-                  targetIdentityDrifted ||
-                  parentDrifted ||
-                  ancestorDrifted
-                ) {
+                if (hasSaveTargetDrifted(saveTarget, liveSaveTarget)) {
                   return normalizeToolRunOutcome(
                     BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
                       .skipEnvProbe()
@@ -1764,6 +1795,7 @@ export class ToolPipeline {
             return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
           }
           sensitiveApproved = true;
+          execution.explicitlyApproved = true;
           retryTarget = await captureRetryTarget(err.page);
         }
       }

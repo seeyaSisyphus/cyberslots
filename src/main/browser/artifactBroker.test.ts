@@ -304,4 +304,51 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     // 失败后的句柄再次 commit 必须抛出，不可静默成功
     await expect(h.commit()).rejects.toThrow();
   });
+
+  it("buildSaveTarget rootKind 按最长匹配根区分 downloads 与 workspace（含双向嵌套与 symlink 工作区，KM P2-1）", async () => {
+    const base = mkdtempSync(join(tmpdir(), "cs-save-rootkind-"));
+    tempDirs.push(base);
+
+    // 1) 独立 downloads 根 -> downloads
+    const iso = join(base, "iso");
+    const dl = join(base, "downloads", "CyberSlots");
+    const ws = join(base, "ws");
+    mkdirSync(iso, { recursive: true });
+    mkdirSync(dl, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    const dlSnap = await buildSaveTarget(join(dl, "shot.png"), iso, dl, [ws]);
+    expect(dlSnap.isolated).toBe(false);
+    expect(dlSnap.rootKind).toBe("downloads");
+
+    // 2) workspace 嵌套在 downloads 内 -> 更具体的 workspace 胜出
+    const wsInDl = join(dl, "my-project");
+    mkdirSync(wsInDl, { recursive: true });
+    const wsInDlSnap = await buildSaveTarget(join(wsInDl, "out.png"), iso, dl, [wsInDl]);
+    expect(wsInDlSnap.rootKind).toBe("workspace");
+
+    // 3) downloads 嵌套在 workspace 内 -> 更具体的 downloads 胜出
+    const dlInWs = join(ws, "Downloads", "CyberSlots");
+    mkdirSync(dlInWs, { recursive: true });
+    const dlInWsSnap = await buildSaveTarget(join(dlInWs, "out.png"), iso, dlInWs, [ws]);
+    expect(dlInWsSnap.rootKind).toBe("downloads");
+
+    // 4) symlink 工作区指向 downloads 内子目录 -> realpath 后仍按更具体的 workspace 胜出
+    const symWs = join(base, "sym-proj");
+    symlinkSync(wsInDl, symWs);
+    const symSnap = await buildSaveTarget(join(wsInDl, "sym.png"), iso, dl, [symWs]);
+    expect(symSnap.rootKind).toBe("workspace");
+  });
+
+  it("P2-1：prepareSavePathCandidate 拒绝未展开的 %ENV_VAR% 占位符而非在工作区建字面目录", async () => {
+    const { prepareSavePathCandidate } = await import("./artifactBroker");
+    const ws = join(mkdtempSync(join(tmpdir(), "cs-env-save-")), "ws");
+    mkdirSync(ws, { recursive: true });
+    expect(prepareSavePathCandidate("%TEMP%/out.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
+    expect(prepareSavePathCandidate("%USERPROFILE%\\shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
+    expect(prepareSavePathCandidate("%ProgramFiles(x86)%/shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
+    expect(prepareSavePathCandidate("$HOME/shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
+    expect(prepareSavePathCandidate("~/shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
+    expect(prepareSavePathCandidate("100%done%2.png", { roots: [ws] }).ok).toBe(true);
+    expect(prepareSavePathCandidate("nested/ok.png", { roots: [ws] }).ok).toBe(true);
+  });
 });

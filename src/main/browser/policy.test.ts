@@ -970,7 +970,7 @@ describe("可视化测试新原语与参数", () => {
     expect(validateArgs(toolDef("click")!, { uid: 1, includeSnapshot: "true" })).toContain("includeSnapshot");
     expect(validateArgs(toolDef("click")!, { uid: 1, includeSnapshot: "diff" })).toBeUndefined();
     expect(validateArgs(toolDef("click")!, { uid: 1, includeSnapshot: true })).toBeUndefined();
-    expect(validateArgs(toolDef("find")!, { query: "x", pageId: "p1" })).toBeUndefined();
+    expect(validateArgs(toolDef("find")!, { query: "x", pageId: "pdeadbeef-1" })).toBeUndefined();
     expect(validateArgs(toolDef("go_back")!, { initScript: "globalThis.x=1", persistInitScript: true, waitUntil: "commit" })).toBeUndefined();
     expect(validateArgs(toolDef("go_forward")!, { initScript: "x=1", initScriptPath: "/tmp/x.js" })).toContain("不能同时提供");
     expect(validateArgs(toolDef("new_page")!, { url: "https://a.example", html: "<p>x</p>" })).toContain("不能同时提供");
@@ -1084,5 +1084,20 @@ describe('browser policy & approvalGate (English localization)', () => {
     } finally {
       setMainLang('zh');
     }
+  });
+
+  it('PR-15 / P1-2：validateArgs 拒绝序列化数组 pageId 与 shortAlias，approvalDenial 区分 denialReason', async () => {
+    expect(validateArgs(toolDef('snapshot')!, { pageId: '["pabc-1","pabc-2"]' })).toContain('数组');
+    expect(validateArgs(toolDef('select_page')!, { pageId: '["pabc-1","pabc-2"]' })).toContain('数组');
+    expect(validateArgs(toolDef('select_page')!, { pageId: 'p7' })).toContain('shortAlias');
+    expect(validateArgs(toolDef('snapshot')!, { pageId: 'p7' })).toContain('shortAlias');
+    expect(validateArgs(toolDef('snapshot')!, { pageId: '['.repeat(5000) })).toContain('数组');
+    expect(validateArgs(toolDef('snapshot')!, { pageId: 'pdeadbeef-7' })).toBeUndefined();
+
+    const { approvalDenial } = await import('./approvalText');
+    expect(approvalDenial('x', true, undefined, 'unavailable').error).toContain('无可用审批通道');
+    expect(approvalDenial('x', true, undefined, 'timeout').error).toContain('超时');
+    expect(approvalDenial('x', true, undefined, 'cancelled').error).toContain('取消');
+    expect(approvalDenial('x', true, undefined, 'denied').error).toContain('拒绝');
   });
 });

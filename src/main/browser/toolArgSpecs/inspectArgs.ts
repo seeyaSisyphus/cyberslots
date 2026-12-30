@@ -203,15 +203,17 @@ export function validateDownloadsArgs(args: Record<string, unknown>): string | u
       "downloads action must be list, wait, verify, or read",
     );
   }
-  if (action !== "list" && (typeof args.id !== "string" || !args.id.trim())) {
+  if ((action === "verify" || action === "read") && (typeof args.id !== "string" || !args.id.trim())) {
     return L(`downloads ${action} 需要非空 id`, `downloads ${action} requires a non-empty id`);
   }
-  if (action === "read") {
-    const id = String(args.id).trim();
-    if (/[/\\\0:]|\.\./.test(id)) {
+  if (args.id !== undefined) {
+    if (typeof args.id !== "string" || !args.id.trim()) {
+      return L("downloads 的 id 需为非空字符串", "downloads id must be a non-empty string");
+    }
+    if (/[/\\\0:]|\.\./.test(args.id.trim())) {
       return L(
-        "downloads read 仅接受下载记录 id，禁止传入文件路径",
-        "downloads read only accepts a download record id; file paths are forbidden",
+        `downloads ${action} 仅接受下载记录 id，禁止传入文件路径`,
+        `downloads ${action} only accepts a download record id; file paths are forbidden`,
       );
     }
   }

@@ -130,3 +130,51 @@ const ASCII_WS_EDGE_RE = new RegExp(`^${ASCII_WS_CLASS_SRC}|${ASCII_WS_CLASS_SRC
 export function normalizeAsciiWhitespace(text: string): string {
   return text.replace(ASCII_WS_RUN_RE, " ").replace(ASCII_WS_EDGE_RE, "");
 }
+
+const SHORT_ALIAS_RE = /^p\d+$/i;
+const MAX_PAGE_ID_LEN = 128;
+const MAX_PAGE_ID_JSON_PARSE_LEN = 2048;
+
+/**
+ * 校验单页 `pageId` 格式（L0 纯函数）：拦截非字符串/空串、超长字符串、被序列化成字符串的数组以及仅作展示的 `shortAlias`（如 `p7`）。
+ */
+export function validatePageIdFormat(prefix: string, raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return L(
+      `${prefix} 的 pageId 需为非空字符串`,
+      `${prefix} pageId must be a non-empty string`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    if (trimmed.length > MAX_PAGE_ID_JSON_PARSE_LEN) {
+      return L(
+        `${prefix} 的 pageId 不支持数组或批量传参，请按单个权威 pageId 逐页调用`,
+        `${prefix} pageId does not accept arrays or batch targets; call once per authoritative pageId`,
+      );
+    }
+    try {
+      if (Array.isArray(JSON.parse(trimmed))) {
+        return L(
+          `${prefix} 的 pageId 不支持数组或批量传参，请按单个权威 pageId 逐页调用`,
+          `${prefix} pageId does not accept arrays or batch targets; call once per authoritative pageId`,
+        );
+      }
+    } catch {
+      /* 非 JSON 数组则继续走长度与权威账本校验 */
+    }
+  }
+  if (trimmed.length > MAX_PAGE_ID_LEN) {
+    return L(
+      `${prefix} 的 pageId 长度非法，请传入 list_pages 返回的权威 pageId`,
+      `${prefix} pageId exceeds maximum length; pass an authoritative pageId from list_pages`,
+    );
+  }
+  if (SHORT_ALIAS_RE.test(trimmed)) {
+    return L(
+      `${prefix} 不接受 shortAlias（${trimmed}），请传入 list_pages 返回的权威 pageId（p<boot>-<seq>）`,
+      `${prefix} does not accept shortAlias (${trimmed}); pass the authoritative pageId (p<boot>-<seq>) from list_pages`,
+    );
+  }
+  return undefined;
+}

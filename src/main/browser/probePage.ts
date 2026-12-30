@@ -21,7 +21,13 @@ import {
   type BuiltinTargetPlan,
 } from "./builtinTargetPlan";
 import type { BrowserHostLike } from "./hostTypes";
+import {
+  isMixedFocusAndMutateKeySequence,
+  isTextMutatingKeySequence,
+  parseKeySequence,
+} from "./keyAlias";
 import { resolvePageDriver } from "./pageDriver";
+import { invokePageFn } from "./pageEval";
 import type { PageLedger } from "./pageIdentity";
 import type { SessionBucket } from "./sessionBucket";
 import { isSensitiveTarget } from "./policyRedaction";
@@ -305,6 +311,103 @@ export async function probeSensitiveSelector(page: Page, selector: string): Prom
   }
 }
 
+export type ActiveElementSensitiveState = "sensitive" | "not-sensitive" | "unknown";
+
+/**
+ * 三态探测当前聚焦元素（穿透开放 Shadow DOM 与同源 iframe/frame）是否属于敏感输入字段：
+ * - `"sensitive"`：聚焦在可编辑敏感控件（password / 支付 / 验证码等）；
+ * - `"not-sensitive"`：已确认聚焦在非敏感或不可编辑控件；
+ * - `"unknown"`：跨源/不可读 iframe/frame、穿透深度耗尽或探测异常（fail-closed 按敏感处理）。
+ */
+export async function probeActiveElementSensitiveState(
+  page: Page,
+): Promise<ActiveElementSensitiveState> {
+  const probedUrl = (() => {
+    try {
+      return page.url();
+    } catch {
+      return undefined;
+    }
+  })();
+  try {
+    const res = await invokePageFn<{
+      state: "ok" | "unknown";
+      editable?: boolean;
+      attrs?: Record<string, string | null>;
+    } | null>(
+      page,
+      `() => {
+        let el = document.activeElement;
+        let depth = 0;
+        const maxDepth = 16;
+        for (; depth < maxDepth && el; depth++) {
+          if (el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+            continue;
+          }
+          const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+          if (tag === "IFRAME" || tag === "FRAME") {
+            try {
+              const doc = el.contentDocument;
+              if (!doc || !doc.activeElement) return { state: "unknown" };
+              el = doc.activeElement;
+              continue;
+            } catch {
+              return { state: "unknown" };
+            }
+          }
+          break;
+        }
+        if (depth >= maxDepth) return { state: "unknown" };
+        if (!el || typeof el.getAttribute !== "function") return { state: "ok", editable: false };
+        const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+        const role = (el.getAttribute("role") || "").toLowerCase();
+        const editable =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          Boolean(el.isContentEditable) ||
+          role === "textbox" ||
+          role === "searchbox" ||
+          role === "spinbutton";
+        if (!editable) return { state: "ok", editable: false };
+        return {
+          state: "ok",
+          editable: true,
+          attrs: {
+            type: el.getAttribute("type"),
+            name: el.getAttribute("name"),
+            id: el.getAttribute("id"),
+            autocomplete: el.getAttribute("autocomplete"),
+            "aria-label": el.getAttribute("aria-label"),
+            placeholder: el.getAttribute("placeholder"),
+          },
+        };
+      }`,
+    ).catch(() => null);
+    if (!res || res.state === "unknown") return "unknown";
+    if (!res.editable || !res.attrs) return "not-sensitive";
+    return isSensitiveTarget(res.attrs) ? "sensitive" : "not-sensitive";
+  } finally {
+    if (probedUrl !== undefined) {
+      try {
+        const probeKey = Symbol.for("cs_probe_url");
+        Object.defineProperty(page, probeKey, {
+          value: probedUrl,
+          writable: false,
+          configurable: true,
+        });
+      } catch {
+        /* 忽略只读/已关闭页 */
+      }
+    }
+  }
+}
+
+/** 布尔版敏感聚焦探测（fail-closed：`"unknown"` 与 `"sensitive"` 一律返回 `true`）。 */
+export async function probeActiveElementSensitive(page: Page): Promise<boolean> {
+  return (await probeActiveElementSensitiveState(page)) !== "not-sensitive";
+}
+
 /** 审批前敏感目标判定所需的宿主面（实际 selector 探测复用宿主只读解析）。 */
 export interface ActionSensitiveHost extends ProbePageHost {
   probeSensitive(
@@ -313,9 +416,14 @@ export interface ActionSensitiveHost extends ProbePageHost {
     toolName?: string,
     args?: Record<string, unknown>,
   ): Promise<boolean>;
+  probeSensitiveActiveElement?(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<boolean>;
 }
 
-/** fill/fill_form 的审批前敏感目标判定：uid 读现有桶，selector 走只读页面探测。 */
+/** fill/fill_form/press_key 的审批前敏感目标判定：uid 读现有桶，selector/activeElement 走只读页面探测。 */
 export async function probeActionSensitive(
   host: ActionSensitiveHost,
   sessionId: string,
@@ -327,6 +435,19 @@ export async function probeActionSensitive(
   const targetPs = explicit.explicit
     ? (explicit.page ? ref?.sessionFor(explicit.page) : undefined)
     : ref?.activePageSession();
+  if (def.name === "press_key") {
+    const rawKeys = typeof args.keys === "string" ? args.keys : "";
+    const parsed = rawKeys ? parseKeySequence(rawKeys) : undefined;
+    if (!parsed?.ok) return false;
+    // 多键混含移焦键与编辑键时直接走审批，杜绝起点非敏感、Tab 后落入密码框的绕过。
+    if (isMixedFocusAndMutateKeySequence(parsed.keys)) return true;
+    if (!isTextMutatingKeySequence(parsed.keys)) return false;
+    if (host.probeSensitiveActiveElement) {
+      return host.probeSensitiveActiveElement(sessionId, def.name, args);
+    }
+    const probePage = explicit.explicit ? explicit.page : ref?.activePage();
+    return probePage && !probePage.isClosed() ? probeActiveElementSensitive(probePage) : true;
+  }
   if (def.name === "fill") {
     if (typeof args.uid === "number" && targetPs?.sensitiveUids.has(args.uid))
       return true;

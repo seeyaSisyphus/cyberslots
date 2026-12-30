@@ -24,7 +24,13 @@ import {
   normalizeClickOptions,
   runRepeatedClick,
 } from "./inputClickOptions";
-import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
+import {
+  isMixedFocusAndMutateKeySequence,
+  isTextMutatingKeySequence,
+  parseKeySequence,
+  unsupportedKeyEnvelope,
+} from "./keyAlias";
+import { probeActiveElementSensitive, SensitiveWriteApprovalRequired } from "./probePage";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
 import type { ExecutionContext } from "./sessionGate";
@@ -566,6 +572,7 @@ export async function runPressKeyTool(
   page: Page,
   args: Record<string, unknown>,
   execution: ExecutionContext,
+  sensitiveApproved = false,
 ): Promise<PageToolResult> {
   const rawKeys = String(args.keys ?? "");
   if (!rawKeys) {
@@ -582,6 +589,19 @@ export async function runPressKeyTool(
   const parsed = parseKeySequence(rawKeys);
   if (!parsed.ok) {
     return unsupportedKeyEnvelope(parsed, h.pageIdOf?.(page));
+  }
+  if (
+    !sensitiveApproved &&
+    (isMixedFocusAndMutateKeySequence(parsed.keys) ||
+      (isTextMutatingKeySequence(parsed.keys) && (await probeActiveElementSensitive(page))))
+  ) {
+    let curUrl = "";
+    try {
+      curUrl = page.url();
+    } catch {
+      curUrl = "";
+    }
+    throw new SensitiveWriteApprovalRequired(page, curUrl);
   }
   const scope = h.beginActionScope(
     sessionId,

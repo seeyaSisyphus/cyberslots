@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { realpathResolved } from "../fs/guard";
-import { isPathWithin } from "../util/pathFlavor";
+import { isPathWithin, pathKeyOf } from "../util/pathFlavor";
 
 async function targetIdentityAsync(
   targetPath: string,
@@ -64,11 +64,12 @@ async function nearestExistingAncestorAsync(targetPath: string): Promise<{
   return {};
 }
 
-/** 基于已准入的规范化路径与会话隔离载荷目录构造 `SaveTargetLike` 快照。 */
+/** 基于已准入的规范化路径与会话隔离载荷目录构造 `SaveTargetLike` 快照（隔离优先；非隔离按最长匹配根区分 workspace/downloads）。 */
 export async function buildSaveTarget(
   canonicalRealPath: string,
   isolatedRoot: string,
   downloadsRoot?: string,
+  workspaceRoots?: readonly string[],
 ): Promise<SaveTargetLike> {
   let isolated = false;
   if (isolatedRoot && isolatedRoot.trim()) {
@@ -84,7 +85,22 @@ export async function buildSaveTarget(
     try {
       const realDownloads = realpathResolved(downloadsRoot);
       if (isPathWithin(canonicalRealPath, realDownloads)) {
-        rootKind = "downloads";
+        const downloadsLen = pathKeyOf(realDownloads).length;
+        let bestWorkspaceLen = -1;
+        for (const wsRoot of workspaceRoots ?? []) {
+          if (!wsRoot || !wsRoot.trim()) continue;
+          try {
+            const realWs = realpathResolved(wsRoot);
+            if (isPathWithin(canonicalRealPath, realWs)) {
+              bestWorkspaceLen = Math.max(bestWorkspaceLen, pathKeyOf(realWs).length);
+            }
+          } catch {
+            /* 工作区根不存在或无法解析时跳过 */
+          }
+        }
+        if (downloadsLen > bestWorkspaceLen) {
+          rootKind = "downloads";
+        }
       }
     } catch {
       /* 下载目录尚未创建或无法解析时按 workspace 口径处理 */
@@ -104,6 +120,30 @@ export async function buildSaveTarget(
     ...(ancestor.ancestorPath ? { ancestorPath: ancestor.ancestorPath } : {}),
     ...(ancestor.ancestorDevIno ? { ancestorDevIno: ancestor.ancestorDevIno } : {}),
   };
+}
+
+/** 判断锁内重验后的目标快照是否相较审批时刻发生任意安全属性漂移（含 isolated 与 rootKind）。 */
+export function hasSaveTargetDrifted(
+  expected: SaveTargetLike,
+  live: SaveTargetLike,
+): boolean {
+  if (live.isolated !== expected.isolated) return true;
+  if (live.rootKind !== expected.rootKind) return true;
+  if (expected.exists) {
+    if (!live.exists) return true;
+    if (expected.targetDevIno !== undefined && expected.targetDevIno !== live.targetDevIno) {
+      return true;
+    }
+  } else if (live.exists) {
+    return true;
+  }
+  if (expected.parentDevIno !== undefined && expected.parentDevIno !== live.parentDevIno) {
+    return true;
+  }
+  if (expected.ancestorDevIno !== undefined && expected.ancestorDevIno !== live.ancestorDevIno) {
+    return true;
+  }
+  return false;
 }
 
 /** 锁内二次复核：重验目标文件存在性与身份、父目录及最近现存祖先目录身份，防止审批至执行间隙漂移或 A→B 替换。 */

@@ -222,6 +222,14 @@ function validRoots(roots: readonly string[]): string[] {
   return out;
 }
 
+/** 检测路径中是否包含未展开的环境变量/家目录占位符（避免在工作区建字面目录或误伤正常含 `%` 文件名）。 */
+function hasUnexpandedEnvPlaceholder(rawPath: string): boolean {
+  const segments = rawPath.split(/[\\/]+/);
+  if (segments.some((seg) => /^%[A-Za-z_][A-Za-z0-9_().-]*%$/.test(seg))) return true;
+  const first = segments[0] ?? "";
+  return first === "~" || /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(first);
+}
+
 /** 共享纯参数与根目录预检（供 `admitSavePathAsync` 与 `screenshotTool.admitSavePath` 单一真源复用）。 */
 export function prepareSavePathCandidate(
   rawPath: string,
@@ -229,7 +237,12 @@ export function prepareSavePathCandidate(
 ): { ok: true; candidate: string; roots: string[] } | { ok: false; reason: SaveDenyReason } {
   if (!rawPath || typeof rawPath !== "string") return { ok: false, reason: "invalid" };
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || /^(?:file|https?):/i.test(trimmed)) {
+  if (
+    !trimmed ||
+    trimmed.includes("\0") ||
+    /^(?:file|https?):/i.test(trimmed) ||
+    hasUnexpandedEnvPlaceholder(trimmed)
+  ) {
     return { ok: false, reason: "invalid" };
   }
 

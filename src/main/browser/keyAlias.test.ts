@@ -90,4 +90,45 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     expect(validateArgs(def, { selector: "#ok", timeoutMs: Number.NaN })).toContain("timeoutMs");
     expect(validateArgs(def, { selector: "#ok", timeoutMs: "500" })).toContain("timeoutMs");
   });
+
+  it("P1-1 / P1-2：isTextMutatingKeySequence 拦截 Key*/Digit*/Numpad*/标点/左右修饰/Shift++，isMixedFocusAndMutateKeySequence 拦移焦+编辑序列", async () => {
+    const { isMixedFocusAndMutateKeySequence, isTextMutatingKeySequence } = await import("./keyAlias");
+    for (const mut of [
+      "a",
+      "KeyA",
+      "Digit1",
+      "Numpad0",
+      "NumpadAdd",
+      "Minus",
+      "Period",
+      "Space",
+      "Backspace",
+      "Delete",
+      "Control+KeyV",
+      "ControlLeft+v",
+      "MetaRight+KeyX",
+      "ShiftLeft+Insert",
+      "Shift+Delete",
+      "Control+Backspace",
+      "Control+Delete",
+      "Shift+plus",
+      "Shift+Space",
+      "Control+z",
+    ]) {
+      const parsed = parseKeySequence(mut);
+      expect(parsed.ok, mut).toBe(true);
+      if (parsed.ok) expect(isTextMutatingKeySequence(parsed.keys), mut).toBe(true);
+    }
+    for (const safe of ["Tab", "Shift+Tab", "Escape", "ArrowDown", "F5", "Control+a", "Control+c", "Control+KeyC", "Meta+KeyA"]) {
+      const parsed = parseKeySequence(safe);
+      expect(parsed.ok, safe).toBe(true);
+      if (parsed.ok) expect(isTextMutatingKeySequence(parsed.keys), safe).toBe(false);
+    }
+    const mixed = parseKeySequence("Tab s e c r e t");
+    expect(mixed.ok && isMixedFocusAndMutateKeySequence(mixed.keys)).toBe(true);
+    const mixedPaste = parseKeySequence("Tab Control+KeyV");
+    expect(mixedPaste.ok && isMixedFocusAndMutateKeySequence(mixedPaste.keys)).toBe(true);
+    const navOnly = parseKeySequence("Tab ArrowDown Enter");
+    expect(navOnly.ok && isMixedFocusAndMutateKeySequence(navOnly.keys)).toBe(false);
+  });
 });

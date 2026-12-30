@@ -250,6 +250,130 @@ export function parseKeySequence(rawKeys: string): KeyParseResult {
   return { ok: true, keys };
 }
 
+const NON_MUTATING_NAV_LEAVES = new Set([
+  "escape",
+  "tab",
+  "enter",
+  "numpadenter",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+  "home",
+  "end",
+  "pageup",
+  "pagedown",
+  "capslock",
+  "numlock",
+  "scrolllock",
+  "pause",
+  "printscreen",
+  "contextmenu",
+  "control",
+  "controlleft",
+  "controlright",
+  "shift",
+  "shiftleft",
+  "shiftright",
+  "alt",
+  "altleft",
+  "altright",
+  "altgraph",
+  "meta",
+  "metaleft",
+  "metaright",
+  "controlormeta",
+  "mediaplaypause",
+  "mediatracknext",
+  "mediatrackprevious",
+  "audiovolumeup",
+  "audiovolumedown",
+  "audiovolumemute",
+]);
+
+const FOCUS_MOVING_LEAVES = new Set([
+  "tab",
+  "enter",
+  "numpadenter",
+  "escape",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+  "home",
+  "end",
+  "pageup",
+  "pagedown",
+  "f6",
+]);
+
+/** 解析已归一化组合键为规范修饰集合与叶键（正确处理 `Shift++` 与 Left/Right 变体）。 */
+function splitNormalizedChord(raw: string): { mods: Set<string>; leaf: string } {
+  let remaining = raw;
+  let leaf = "";
+  if (remaining === "+") {
+    return { mods: new Set(), leaf: "+" };
+  }
+  if (remaining.endsWith("++")) {
+    leaf = "+";
+    remaining = remaining.slice(0, -2);
+  } else {
+    const idx = remaining.lastIndexOf("+");
+    if (idx === -1) return { mods: new Set(), leaf: remaining };
+    leaf = remaining.slice(idx + 1);
+    remaining = remaining.slice(0, idx);
+  }
+  const mods = new Set<string>();
+  for (const part of remaining.split("+")) {
+    const low = part.toLowerCase();
+    if (!low) continue;
+    if (low.startsWith("controlleft") || low.startsWith("controlright")) mods.add("control");
+    else if (low.startsWith("shift")) mods.add("shift");
+    else if (low.startsWith("metaleft") || low.startsWith("metaright")) mods.add("meta");
+    else if (low.startsWith("altleft") || low.startsWith("altright")) mods.add("alt");
+    else mods.add(low);
+  }
+  return { mods, leaf };
+}
+
+/** 判定单个归一化按键是否会向聚焦输入控件写入/删除/粘贴/撤销文本（保守白名单口径，防键码/左右修饰键绕过）。 */
+function isSingleKeyTextMutating(raw: string): boolean {
+  if (!raw) return false;
+  const { mods, leaf } = splitNormalizedChord(raw);
+  const lowLeaf = leaf.toLowerCase();
+  // Pure navigation / function / lock / media keys never type text (even with Shift/Ctrl).
+  if (FUNCTION_KEY_RE.test(leaf)) return false;
+  if (lowLeaf === "insert") return mods.has("shift");
+  if (lowLeaf === "delete" || lowLeaf === "backspace" || lowLeaf === "space") return true;
+  if (NON_MUTATING_NAV_LEAVES.has(lowLeaf)) return false;
+  // Physical KeyA..KeyZ -> extract single letter for shortcut check.
+  const keyCodeMatch = KEY_CODE_RE.exec(leaf);
+  const effectiveChar = keyCodeMatch ? keyCodeMatch[1]!.toLowerCase() : (leaf.length === 1 ? leaf.toLowerCase() : "");
+  const hasPrimaryMod = mods.has("control") || mods.has("meta") || mods.has("controlormeta");
+  const hasAltLike = mods.has("alt") || mods.has("altgraph");
+  // Exempt only strictly non-mutating select-all / copy chords (Control/Meta + a/c without Alt/AltGraph).
+  if (hasPrimaryMod && !hasAltLike && (effectiveChar === "a" || effectiveChar === "c")) {
+    return false;
+  }
+  // Everything else (literal printable chars, Key*, Digit*, Numpad*, punctuation codes, Ctrl+V/X/Z/Y, AltGr chars) fails closed as mutating.
+  return true;
+}
+
+/** 判定已解析按键序列是否会向当前聚焦输入框写入/删除/粘贴文本（用于敏感字段审批护栏）。 */
+export function isTextMutatingKeySequence(keys: readonly string[]): boolean {
+  return keys.some((k) => isSingleKeyTextMutating(k));
+}
+
+/** 判定已解析按键序列是否包含可能切换焦点的按键（Tab/Enter/Escape/方向键/F6 等）。 */
+export function isFocusMovingKeySequence(keys: readonly string[]): boolean {
+  return keys.some((k) => FOCUS_MOVING_LEAVES.has(splitNormalizedChord(k).leaf.toLowerCase()));
+}
+
+/** 判定多键序列是否混含「移焦键 + 文本变更键」（防止起点输入框非敏感、Tab 后落入密码框绕过审批）。 */
+export function isMixedFocusAndMutateKeySequence(keys: readonly string[]): boolean {
+  return keys.length > 1 && isFocusMovingKeySequence(keys) && isTextMutatingKeySequence(keys);
+}
+
 /** 构造前置按键校验失败的统一 ErrorEnvelope（category: "arg"，跳过盲挂 [env]）。 */
 export function unsupportedKeyEnvelope(
   failure: Extract<KeyParseResult, { ok: false }>,

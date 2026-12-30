@@ -236,7 +236,9 @@ export function summarizeCoreToolArgs(
         return L(`校验下载文件（id=${id || "?"}）`, `Verify downloaded file (id=${id || "?"})`);
       }
       if (action === "wait") {
-        return L(`等待下载完成（id=${id || "?"}）`, `Wait for download (id=${id || "?"})`);
+        return id
+          ? L(`等待下载完成（id=${id}）`, `Wait for download (id=${id})`)
+          : L("等待下一次下载完成（next）", "Wait for next download (next)");
       }
       return L("列出下载记录", "List downloads");
     }
