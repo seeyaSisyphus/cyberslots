@@ -487,9 +487,13 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
         onCommentChange={vi.fn()}
       />,
     );
-    expect(preEl.textContent).not.toContain('采纳 A');
-    expect(preEl.textContent).toContain('采纳 B');
-    expect(preEl.textContent).toContain('采纳 C');
+    const strategyTrigger = preEl.querySelector('button[aria-label="预置采纳策略"]') as HTMLButtonElement;
+    expect(strategyTrigger).not.toBeNull();
+    act(() => strategyTrigger.click());
+    const optTexts = Array.from(document.body.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim() ?? '');
+    expect(optTexts).not.toContain('采纳 A');
+    expect(optTexts).toContain('采纳 B');
+    expect(optTexts).toContain('采纳 C');
 
     const delivered = makeVm({ id: 'r-deliv', stage: 'done', outcome: 'delivered', delivered: true, prompt: 'Delivered race' });
     const overridden = makeVm({ id: 'r-over', stage: 'done', outcome: 'overridden', delivered: true, auditOverridden: true, prompt: 'Overridden race' });

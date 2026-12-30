@@ -224,9 +224,21 @@ describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
         onCommentChange={vi.fn()}
       />,
     );
-    expect(elPreElim.textContent).not.toContain('采纳 A');
-    expect(elPreElim.textContent).toContain('采纳 B');
-    expect(elPreElim.textContent).toContain('采纳 C');
+    const selectTrigger = Array.from(elPreElim.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('采纳 B'),
+    )!;
+    act(() => {
+      selectTrigger.click();
+    });
+    const sheetButtons = Array.from(document.body.querySelectorAll('button'))
+      .filter((b) => !elPreElim.contains(b) && !elPre.contains(b))
+      .map((b) => b.textContent?.trim() ?? '');
+    const sheetText = document.body.textContent ?? '';
+    expect(sheetButtons).not.toContain('采纳 A');
+    expect(sheetButtons).toContain('采纳 B');
+    expect(sheetButtons).toContain('采纳 C');
+    expect(sheetText).toContain('融合采纳');
+    expect(sheetText).toContain('直接采纳');
 
     const deliveredVm = makeTestRaceViewModel({ id: 'm-d', prompt: 'D', stage: 'done', outcome: 'delivered', delivered: true }, {}, { includeBodies: false });
     const overriddenVm = makeTestRaceViewModel({ id: 'm-o', prompt: 'O', stage: 'done', outcome: 'overridden', delivered: true, auditOverridden: true }, {}, { includeBodies: false });
