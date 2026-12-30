@@ -36,6 +36,7 @@ import {
   makeTestSessionMeta,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { flushLogsAsync } from '../log/logger';
 import { SessionManager } from './SessionManager';
 import type { LiveSession } from './session/sessionTypes';
 
@@ -208,6 +209,8 @@ describe('SessionManager.prompt 投递期中止（幽灵提问根治）', () => 
 
     // 日志经 logger 落盘；这里只断言「不再只有 sessionId」——
     // 直接读当日 jsonl（tmp userData）。日键用**本地时区**（与 logger 的 dayKey 同口径）。
+    // 该条是 `log.info`（主进程 info 走异步微批缓冲），断言前必须先排空待写批。
+    await flushLogsAsync();
     const { readFileSync, existsSync } = await import('node:fs');
     const d = new Date();
     const p = (n: number): string => String(n).padStart(2, '0');

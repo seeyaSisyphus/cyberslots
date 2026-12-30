@@ -1,7 +1,7 @@
 /**
  * systemPromptSeed 纯函数测试：引擎系统提示词的合并与 contextSeed 降级组装。
  * 覆盖三档行为：真注入引擎（claude/omp/codex）不入 contextSeed；无注入面引擎
- * （kimi/opencode）降级前缀。多根工作区认知由每发工作区事实块承载（一次性 seed
+ * （kimi/opencode/dsh/acp）降级前缀。多根工作区认知由每发工作区事实块承载（一次性 seed
  * 会失忆），本文件不再断言 seed 内的多根提示。
  */
 
@@ -48,8 +48,8 @@ describe('buildInitialContextSeed（无注入面引擎系统提示词降级）',
 });
 
 describe('CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 集合', () => {
-  it('仅 kimi / opencode / dsh（真注入面引擎不在）', () => {
-    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['dsh', 'kimi', 'opencode']);
+  it('仅 kimi / opencode / dsh / acp（真注入面引擎不在）', () => {
+    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['acp', 'dsh', 'kimi', 'opencode']);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('claude')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('omp')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('codex')).toBe(false);

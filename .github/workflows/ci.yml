@@ -188,6 +188,35 @@ jobs:
         shell: bash
         run: node -e "require('electron')" || node node_modules/electron/install.js
 
+      # ------------------------------------------------------------ 临时诊断（非门禁）
+      # 背景：CI shard 4/4 曾出现「KapServerHost.test.ts 连一条完成行都没有、静默 30+ 分钟，
+      # 最后被 job 的 45 分钟超时杀掉」；同一文件在本机 Linux 63 例 1.4s 全绿，故按 Windows 专有排查。
+      # 默认 reporter 只在**整个文件收尾**才打印，挂死点因此完全不可见。这里单独重跑该文件并换
+      # verbose 逐例打印：日志里最后一条 ✓ 的**下一条**（按文件声明顺序）就是挂死用例。
+      # 同时把单例超时压到 10s，让「await 永不返回」从 60s 提前暴露；同步死循环（事件循环被饿死、
+      # 定时器不触发）压不了，改由步骤 timeout-minutes 兜住 —— 所以这一步必须排在行为门禁**之前**，
+      # 否则一旦挂死，45 分钟 job 超时会先杀掉作业，诊断数据一条都留不下来。
+      # 只跑 4/4（该文件的归属分片）；健康时成本约 2s。诊断出根因后整段删除。
+      - name: Diagnose Kimi host hang (Windows · shard 4/4 only)
+        if: matrix.shard == '4/4'
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          NO_COLOR: '1'
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'kimi-host-diag.log'
+          npm test -- src/main/engine/kimi/KapServerHost.test.ts --reporter=verbose --testTimeout=10000 --hookTimeout=10000 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "kimi host diag exit=$code"
+          if ($code -ne 0) {
+            # 注解可匿名读取（job 原始日志的 Actions logs API 对未登录请求返回 403），
+            # 故把 verbose 末尾 40 行抬成 warning：末条 ✓ 的下一条用例即挂死点。
+            $tail = ((Get-Content $log -Tail 40) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::warning::kimi host diag exit=$code（verbose 末条 ✓ 的下一条用例即挂死点）%0A$tail"
+          }
+          exit 0
+
       - name: Behavior gates (ci-behavior · shard ${{ matrix.shard }})
         shell: pwsh
         env:

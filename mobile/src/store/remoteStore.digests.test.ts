@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionDigest, SessionSummary } from '../rpc/protocol';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
+import { resetRefreshGate } from './remoteRefreshGate';
 import { client, useRemoteStore } from './remoteStore';
 import {
   handleXAgentRemoteEvent,
@@ -53,6 +54,8 @@ function readBgRunningIds(): string[] {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  // 刷新闸（单飞 + 2s 冷却）是模块级状态：用例间必须归零，否则后续用例拿不到真实 RPC。
+  resetRefreshGate();
   resetMobileXAgentStore();
   useRemoteStore.setState({
     sessions: [],
@@ -92,8 +95,11 @@ describe('remoteStore.refreshDigests · 代次守卫与 XAgent 快照对账', ()
       () => new Promise((resolve) => resolvers.push(resolve as (v: SessionDigest[]) => void)) as never,
     );
 
-    const reqOld = useRemoteStore.getState().refreshDigests();
-    const reqNew = useRemoteStore.getState().refreshDigests();
+    // 常态刷新是单飞（第二个调用复用第一个在途 Promise），要造「两个并发回包」必须 force。
+    const reqOld = useRemoteStore.getState().refreshDigests(true);
+    const reqNew = useRemoteStore.getState().refreshDigests(true);
+    // 刷新闸把 run 推迟到微任务执行，先让两发 RPC 真正出队，resolver 才存在。
+    await Promise.resolve();
 
     // 后发先回：已彻底完成（xagentActive: false，无 bgActive）
     resolvers[1]!([{ id: 's1', xagentActive: false, xagentAt: 5000 }]);
@@ -134,7 +140,8 @@ describe('remoteStore.refreshDigests · 代次守卫与 XAgent 快照对账', ()
     vi.spyOn(client, 'call').mockImplementation(
       () => new Promise((resolve) => { resolveRpc = resolve as (v: SessionDigest[]) => void; }) as never,
     );
-    const inflight = useRemoteStore.getState().refreshDigests();
+    const inflight = useRemoteStore.getState().refreshDigests(true);
+    await Promise.resolve(); // 让刷新闸的微任务把 RPC 发出去
 
     // RPC 仍在途，实时推送到达宣布终态
     handleXAgentRemoteEvent('xagent.tasksChanged', {
@@ -175,7 +182,8 @@ describe('remoteStore.refreshDigests · 代次守卫与 XAgent 快照对账', ()
     vi.spyOn(client, 'call').mockImplementation(
       () => new Promise((resolve) => { resolveRpc = resolve as (v: SessionDigest[]) => void; }) as never,
     );
-    const inflight = useRemoteStore.getState().refreshDigests();
+    const inflight = useRemoteStore.getState().refreshDigests(true);
+    await Promise.resolve(); // 让刷新闸的微任务把 RPC 发出去
 
     handleXAgentRemoteEvent('xagent.tasksChanged', {
       parentSessionId: 's1',
@@ -220,7 +228,7 @@ describe('remoteStore.refreshDigests · 代次守卫与 XAgent 快照对账', ()
       ],
     });
     vi.spyOn(client, 'call').mockResolvedValue({} as never);
-    await useRemoteStore.getState().refreshDigests();
+    await useRemoteStore.getState().refreshDigests(true);
     expect(useRemoteStore.getState().digests.s1).toEqual({ id: 's1', activity: 'kept' });
     expect(useMobileXAgentStore.getState().parentSignals.s1?.active).toBe(true);
   });
@@ -270,7 +278,8 @@ describe('remoteStore.refreshDigests · 代次守卫与 XAgent 快照对账', ()
       }
       return Promise.resolve(undefined as never);
     });
-    const staleReq = useRemoteStore.getState().refreshDigests();
+    const staleReq = useRemoteStore.getState().refreshDigests(true);
+    await Promise.resolve(); // 让刷新闸的微任务把 RPC 发出去
     useRemoteStore.getState().unpair();
     resolveStale([{ id: 's-ghost', bgActive: true, xagentActive: true, xagentAt: 9999 }]);
     await staleReq;
