@@ -34,10 +34,15 @@ const mockChat = vi.hoisted(() => ({
   undoing: {},
 }));
 
+/** 未声明字段回落到**稳定**空对象引用：`useLayoutWake()` 把 `rightPanels` /
+ *  `dockFocusBySession` 等 store 字段放进 effect 依赖，若 mock 每次读取都新建 `{}`，
+ *  依赖每帧都变 → `setTick` → 重渲染 → 依赖再变，直接刷成
+ *  「Maximum update depth exceeded」日志风暴。 */
+const EMPTY_STORE_SLICE: Record<string, unknown> = Object.freeze({});
 const mockChatState = new Proxy(mockChat, {
   get(target, prop) {
     if (prop in target) return Reflect.get(target, prop);
-    return {};
+    return EMPTY_STORE_SLICE;
   },
 });
 

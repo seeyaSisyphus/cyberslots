@@ -25,10 +25,13 @@ const mockChat = vi.hoisted(() => ({
   ui: {},
 }));
 
+// 未声明字段回落到稳定空对象：`useLayoutWake()` 等把 store 字段放进 effect 依赖，
+// 每次读取新建 `{}` 会让依赖每帧都变 → setTick → 重渲染的死循环。
+const EMPTY_STORE_SLICE: Record<string, unknown> = Object.freeze({});
 const mockChatState = new Proxy(mockChat, {
   get(target, prop) {
     if (prop in target) return Reflect.get(target, prop);
-    return {};
+    return EMPTY_STORE_SLICE;
   },
 });
 
