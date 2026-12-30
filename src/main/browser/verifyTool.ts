@@ -124,37 +124,61 @@ function matchUrlPattern(rawUrl: string, pattern: string): boolean {
   return false;
 }
 
+type RuntimeErrorsCountResult =
+  | { unavailable: false; consoleErrors: number; networkErrors: number }
+  | { unavailable: true; reason: string };
+
 async function readRuntimeErrorsCount(
   host: VerifyToolHost,
   sessionId: string,
   ref: PageRuntimeSession,
   page: Page,
-): Promise<{ consoleErrors: number; networkErrors: number }> {
+): Promise<RuntimeErrorsCountResult> {
   try {
     const wb = host.builtinWebBrowser();
     const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
     if (wb && tabId) {
-      const snap = await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null);
-      if (snap) {
+      const snap = await wb.agentDebugSnapshot(sessionId, tabId);
+      if (!snap) {
         return {
-          consoleErrors: countCurrentDocumentErrors(snap.consoleErrorEntries, snap.consoleErrors, snap.navigationId),
-          networkErrors: countCurrentDocumentErrors(snap.netErrorEntries, snap.netErrors, snap.navigationId),
+          unavailable: true,
+          reason: L("调试快照不可用（页签可能已回收或受保护）", "Debug snapshot unavailable (tab may be recycled or tainted)"),
         };
       }
-    } else if (!wb && host.pwDebug) {
-      const [conSnap, netSnap] = await Promise.all([
-        host.pwDebug.consoleSnapshot(page).catch(() => null),
-        host.pwDebug.networkSnapshot(page).catch(() => null),
-      ]);
       return {
-        consoleErrors: conSnap ? countCurrentDocumentErrors(conSnap.consoleErrorEntries, conSnap.consoleErrors, conSnap.navigationId) : 0,
-        networkErrors: netSnap ? countCurrentDocumentErrors(netSnap.netErrorEntries, netSnap.netErrors, netSnap.navigationId) : 0,
+        unavailable: false,
+        consoleErrors: countCurrentDocumentErrors(snap.consoleErrorEntries, snap.consoleErrors, snap.navigationId),
+        networkErrors: countCurrentDocumentErrors(snap.netErrorEntries, snap.netErrors, snap.navigationId),
       };
     }
-  } catch {
-    // 采集读取失败时视为 0 并交由 DOM 断言独立判定。
+    if (!wb && host.pwDebug) {
+      const [conSnap, netSnap] = await Promise.all([
+        host.pwDebug.consoleSnapshot(page),
+        host.pwDebug.networkSnapshot(page),
+      ]);
+      if (!conSnap || !netSnap) {
+        return {
+          unavailable: true,
+          reason: L("调试快照不可用（页面采集器未就绪或已关闭）", "Debug snapshot unavailable (collector not ready or page closed)"),
+        };
+      }
+      return {
+        unavailable: false,
+        consoleErrors: countCurrentDocumentErrors(conSnap.consoleErrorEntries, conSnap.consoleErrors, conSnap.navigationId),
+        networkErrors: countCurrentDocumentErrors(netSnap.netErrorEntries, netSnap.netErrors, netSnap.navigationId),
+      };
+    }
+    return {
+      unavailable: true,
+      reason: L("当前宿主未提供运行时错误采集器", "No runtime error collector is available for this host"),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      unavailable: true,
+      reason: L(`读取运行时错误证据失败：${msg}`, `Failed to read runtime error evidence: ${msg}`),
+    };
   }
-  return { consoleErrors: 0, networkErrors: 0 };
 }
 
 interface DomCheckEvalResult {
@@ -265,30 +289,67 @@ async function evaluateSelectorCheckBatch(
       page,
       `({ batch, msgs }) => {
       msgs = msgs || {};
+      // Single-pass root collector: visits each element and open shadowRoot ONCE (O(N)),
+      // avoiding O(N*depth) repeated querySelectorAll on every ancestor.
+      // Semantics: main document + open shadow roots (does not pierce iframe documents).
+      const collectDeepRoots = (root) => {
+        const roots = [];
+        const stack = [root];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (!cur) continue;
+          roots.push(cur);
+          const all = cur.querySelectorAll ? cur.querySelectorAll("*") : [];
+          for (let i = 0; i < all.length; i++) {
+            const el = all[i];
+            if (el && el.shadowRoot) stack.push(el.shadowRoot);
+          }
+        }
+        return roots;
+      };
+
+      const parseSelectorError = (err) => ({
+        __csInvalidSelector: true,
+        message: err && err.message ? String(err.message) : String(err),
+      });
+
       const findAllDeep = (root, query, limit = 200) => {
         const hits = [];
         const seen = new Set();
-        const collect = (nodeRoot) => {
+        const roots = collectDeepRoots(root);
+        for (let r = 0; r < roots.length && hits.length < limit; r++) {
+          let list;
           try {
-            nodeRoot.querySelectorAll(query).forEach((el) => {
-              if (!seen.has(el) && hits.length < limit) {
-                seen.add(el);
-                hits.push(el);
-              }
-            });
-          } catch {
-            return;
+            list = roots[r].querySelectorAll(query);
+          } catch (err) {
+            throw parseSelectorError(err);
           }
-          const children = nodeRoot.children;
-          if (!children) return;
-          for (let i = 0; i < children.length && hits.length < limit; i++) {
-            const child = children[i];
-            if (child && child.shadowRoot) collect(child.shadowRoot);
-            if (child) collect(child);
+          for (let i = 0; i < list.length && hits.length < limit; i++) {
+            const el = list[i];
+            if (!seen.has(el)) {
+              seen.add(el);
+              hits.push(el);
+            }
           }
-        };
-        collect(root);
+        }
         return hits;
+      };
+
+      const countAllDeep = (root, query) => {
+        const seen = new Set();
+        const roots = collectDeepRoots(root);
+        for (let r = 0; r < roots.length; r++) {
+          let list;
+          try {
+            list = roots[r].querySelectorAll(query);
+          } catch (err) {
+            throw parseSelectorError(err);
+          }
+          for (let i = 0; i < list.length; i++) {
+            seen.add(list[i]);
+          }
+        }
+        return seen.size;
       };
 
       const isVisible = (el) => {
@@ -315,12 +376,12 @@ async function evaluateSelectorCheckBatch(
           }
 
           if (spec.kind === "count_equals") {
-            const matches = spec.selector ? findAllDeep(document, spec.selector, 500) : [];
+            const actualCount = spec.selector ? countAllDeep(document, spec.selector) : 0;
             return {
               index,
-              passed: matches.length === spec.count,
+              passed: actualCount === spec.count,
               expected: spec.count,
-              actual: matches.length,
+              actual: actualCount,
             };
           }
 
@@ -394,6 +455,13 @@ async function evaluateSelectorCheckBatch(
           }
           return { index, passed: false, reason: (msgs.unknownKind || "Unknown assertion kind: ") + spec.kind };
         } catch (err) {
+          if (err && typeof err === "object" && err.__csInvalidSelector) {
+            return {
+              index,
+              passed: false,
+              reason: "invalid_selector: " + (err.message || "Invalid CSS selector"),
+            };
+          }
           return { index, passed: false, reason: err instanceof Error ? err.message : String(err) };
         }
       });
@@ -452,41 +520,65 @@ async function runSingleAssertionPass(
         ...(spec.message ? { message: spec.message } : {}),
       };
     } else if (spec.kind === "console_clean") {
-      const count = errorCounts?.consoleErrors ?? 0;
-      outcomes[i] = {
-        index: i,
-        kind: spec.kind,
-        passed: count === 0,
-        expected: 0,
-        actual: count,
-        ...(count > 0
-          ? {
-              reason: L(
-                `当前文档存在 ${count} 条 console 错误`,
-                `Current document has ${count} console error(s)`,
-              ),
-            }
-          : {}),
-        ...(spec.message ? { message: spec.message } : {}),
-      };
+      if (errorCounts?.unavailable) {
+        outcomes[i] = {
+          index: i,
+          kind: spec.kind,
+          passed: false,
+          expected: 0,
+          actual: "evidence_unavailable",
+          reason: `evidence_unavailable: ${errorCounts.reason}`,
+          ...(spec.message ? { message: spec.message } : {}),
+        };
+      } else {
+        const count = errorCounts?.consoleErrors ?? 0;
+        outcomes[i] = {
+          index: i,
+          kind: spec.kind,
+          passed: count === 0,
+          expected: 0,
+          actual: count,
+          ...(count > 0
+            ? {
+                reason: L(
+                  `当前文档存在 ${count} 条 console 错误`,
+                  `Current document has ${count} console error(s)`,
+                ),
+              }
+            : {}),
+          ...(spec.message ? { message: spec.message } : {}),
+        };
+      }
     } else if (spec.kind === "network_clean") {
-      const count = errorCounts?.networkErrors ?? 0;
-      outcomes[i] = {
-        index: i,
-        kind: spec.kind,
-        passed: count === 0,
-        expected: 0,
-        actual: count,
-        ...(count > 0
-          ? {
-              reason: L(
-                `当前文档存在 ${count} 条 4xx/5xx/失败网络请求`,
-                `Current document has ${count} 4xx/5xx/failed network request(s)`,
-              ),
-            }
-          : {}),
-        ...(spec.message ? { message: spec.message } : {}),
-      };
+      if (errorCounts?.unavailable) {
+        outcomes[i] = {
+          index: i,
+          kind: spec.kind,
+          passed: false,
+          expected: 0,
+          actual: "evidence_unavailable",
+          reason: `evidence_unavailable: ${errorCounts.reason}`,
+          ...(spec.message ? { message: spec.message } : {}),
+        };
+      } else {
+        const count = errorCounts?.networkErrors ?? 0;
+        outcomes[i] = {
+          index: i,
+          kind: spec.kind,
+          passed: count === 0,
+          expected: 0,
+          actual: count,
+          ...(count > 0
+            ? {
+                reason: L(
+                  `当前文档存在 ${count} 条 4xx/5xx/失败网络请求`,
+                  `Current document has ${count} 4xx/5xx/failed network request(s)`,
+                ),
+              }
+            : {}),
+          ...(spec.message ? { message: spec.message } : {}),
+        };
+      }
     } else if (typeof spec.uid === "number") {
       uidItems.push({ index: i, spec });
     } else {

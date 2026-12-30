@@ -71,6 +71,8 @@ export interface ConsoleBufferSnapshot {
   title: string;
   navigationId?: number;
   console: readonly WebConsoleEntry[];
+  consoleLogEvictedSeq?: number;
+  consoleBufferCap?: number;
 }
 
 /** 单条网络请求的分阶段耗时与协议/优先级摘要（与 shared WebNetworkEntry 解耦）。 */
@@ -93,6 +95,10 @@ export interface NetworkBufferSnapshot {
   navigationId?: number;
   network: readonly WebNetworkEntry[];
   timings?: Record<string, NetworkRequestTiming>;
+  netEvictedSeq?: number;
+  networkBufferCap?: number;
+  /** 跨域过滤前原始缓冲首条 ID（避免过滤后误标 earliestRetainedId）。 */
+  bufferEarliestId?: string;
 }
 
 /** `agentStorageSnapshot` 的最小结构（entries = [key, value, chars]）。 */
@@ -118,6 +124,7 @@ export type NetworkBodyOutcome =
   | {
       body: string;
       base64Encoded: boolean;
+      truncated?: boolean;
       wsFrameCount?: number;
       wsCapturedFrameCount?: number;
       wsTruncated?: boolean;
@@ -479,15 +486,34 @@ export function formatConsoleResult(
         url: redactUrlForTool(snap.url),
         title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
-        ...(previousDocumentOmittedCount > 0
+        ...(previousDocumentOmittedCount > 0 || (snap.consoleLogEvictedSeq ?? 0) > 0
           ? {
               evidenceWarnings: [
-                L(
-                  `已隐藏 ${previousDocumentOmittedCount} 条上一文档日志；includePreviousDocument=true 可回看历史证据。`,
-                  `Hid ${previousDocumentOmittedCount} log entry/entries from previous document; pass includePreviousDocument=true to inspect prior evidence.`,
-                ),
+                ...(previousDocumentOmittedCount > 0
+                  ? [
+                      L(
+                        `已隐藏 ${previousDocumentOmittedCount} 条上一文档日志；includePreviousDocument=true 可回看历史证据。`,
+                        `Hid ${previousDocumentOmittedCount} log entry/entries from previous document; pass includePreviousDocument=true to inspect prior evidence.`,
+                      ),
+                    ]
+                  : []),
+                ...((snap.consoleLogEvictedSeq ?? 0) > 0
+                  ? [
+                      L(
+                        `console 环形缓冲已达上限（${snap.consoleBufferCap ?? 300} 条），已淘汰最早的 ${snap.consoleLogEvictedSeq} 条日志。`,
+                        `Console ring buffer reached cap (${snap.consoleBufferCap ?? 300}); dropped ${snap.consoleLogEvictedSeq} oldest entries.`,
+                      ),
+                    ]
+                  : []),
               ],
-              previousDocumentOmittedCount,
+              ...(previousDocumentOmittedCount > 0 ? { previousDocumentOmittedCount } : {}),
+            }
+          : {}),
+        ...((snap.consoleLogEvictedSeq ?? 0) > 0
+          ? {
+              bufferCap: snap.consoleBufferCap ?? 300,
+              droppedCount: snap.consoleLogEvictedSeq,
+              ...(snap.console[0]?.id !== undefined ? { earliestRetainedId: snap.console[0].id } : {}),
             }
           : {}),
         count: entries.length,
@@ -747,11 +773,13 @@ export function formatNetworkResult(
           byteTruncated ||
           text.length > BUDGET.networkBodyMaxChars ||
           e.bodyTruncated === true ||
+          outcome.truncated === true ||
           outcome.wsTruncated === true;
         if (meta?.includeShape) {
           const reqShape = shapeOf(e.postData);
           if (reqShape) entry.reqShape = reqShape;
-          const resShape = text.length > 512 * 1024 ? "(unparsed)" : shapeOf(text);
+          const resShape =
+            entry.bodyTruncated || text.length > 512 * 1024 ? "(unparsed)" : shapeOf(text);
           if (resShape) entry.resShape = resShape;
         }
         if (e.type.toLowerCase() === "websocket") {
@@ -783,7 +811,9 @@ export function formatNetworkResult(
         const text = outcome.base64Encoded
           ? Buffer.from(outcome.body, "base64").toString("utf8")
           : outcome.body;
-        const resShape = text.length > 512 * 1024 ? "(unparsed)" : shapeOf(text);
+        const truncated = outcome.truncated === true || e.bodyTruncated === true;
+        if (truncated) entry.bodyTruncated = true;
+        const resShape = truncated || text.length > 512 * 1024 ? "(unparsed)" : shapeOf(text);
         if (resShape) entry.resShape = resShape;
       } else if (outcome && "unavailable" in outcome) {
         entry.resShapeUnavailable = redactErrorEntry(outcome.unavailable);
@@ -852,7 +882,30 @@ export function formatNetworkResult(
         ...(meta?.pageId ? { pageId: meta.pageId } : {}),
         url: redactUrlForTool(snap.url),
         title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
-        ...(evidenceWarnings.length > 0 ? { evidenceWarnings } : {}),
+        ...(evidenceWarnings.length > 0 || (snap.netEvictedSeq ?? 0) > 0
+          ? {
+              evidenceWarnings: [
+                ...evidenceWarnings,
+                ...((snap.netEvictedSeq ?? 0) > 0
+                  ? [
+                      L(
+                        `network 环形缓冲已达上限（${snap.networkBufferCap ?? 1000} 条），已淘汰最早的 ${snap.netEvictedSeq} 条请求。`,
+                        `Network ring buffer reached cap (${snap.networkBufferCap ?? 1000}); dropped ${snap.netEvictedSeq} oldest entries.`,
+                      ),
+                    ]
+                  : []),
+              ],
+            }
+          : {}),
+        ...((snap.netEvictedSeq ?? 0) > 0
+          ? {
+              bufferCap: snap.networkBufferCap ?? 1000,
+              droppedCount: snap.netEvictedSeq,
+              ...((snap.bufferEarliestId ?? snap.network[0]?.id) !== undefined
+                ? { earliestRetainedId: snap.bufferEarliestId ?? snap.network[0]?.id }
+                : {}),
+            }
+          : {}),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0 ? { previousDocumentOmittedCount } : {}),
         ...(meta?.mocksLost?.length ? { mocksLost: meta.mocksLost } : {}),

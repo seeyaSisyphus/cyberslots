@@ -899,4 +899,57 @@ describe("导航证据与跨源过滤可信度", () => {
     expect(parsed.entries[0]?.reqShape).toBe("{customer: string, qty: number}");
     expect(parsed.entries[0]?.resShape).toBe("{orderId: string}");
   });
+
+  it("P3-1：console 与 network 发生环形缓冲淘汰时回报 bufferCap、droppedCount 与 earliestRetainedId", () => {
+    const conOut = formatConsoleResult(
+      {
+        url: "https://a.example/",
+        title: "t",
+        console: [{ id: 101, level: "log", text: "BUFLOG-100", ts: 1 }],
+        consoleLogEvictedSeq: 100,
+        consoleBufferCap: 300,
+      },
+      10,
+    );
+    expect(JSON.parse(conOut.text)).toMatchObject({
+      bufferCap: 300,
+      droppedCount: 100,
+      earliestRetainedId: 101,
+      evidenceWarnings: [expect.stringContaining("100")],
+    });
+
+    const netOut = formatNetworkResult(
+      {
+        url: "https://a.example/",
+        title: "t",
+        network: [netEntry({ id: "req-1050" })],
+        bufferEarliestId: "req-1001",
+        netEvictedSeq: 50,
+        networkBufferCap: 1000,
+      },
+      10,
+      false,
+    );
+    expect(JSON.parse(netOut.text)).toMatchObject({
+      bufferCap: 1000,
+      droppedCount: 50,
+      earliestRetainedId: "req-1001",
+      evidenceWarnings: [expect.stringContaining("50")],
+    });
+
+    // P2-8：outcome.truncated=true 时必须回传 bodyTruncated=true 且抑制 resShape 解析
+    const truncOut = formatNetworkResult(
+      { url: "https://a.example/", title: "t", network: [netEntry({ id: "req-tr" })] },
+      10,
+      false,
+      new Map([["req-tr", { body: '{"a":1}', base64Encoded: false, truncated: true } satisfies NetworkBodyOutcome]]),
+      undefined,
+      undefined,
+      { includeShape: true },
+    );
+    expect(JSON.parse(truncOut.text).entries[0]).toMatchObject({
+      bodyTruncated: true,
+      resShape: "(unparsed)",
+    });
+  });
 });

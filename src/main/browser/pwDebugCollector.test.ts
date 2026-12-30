@@ -729,4 +729,32 @@ describe("PwDebugCollector 文档代次", () => {
     expect(bodies.get(oldEntry.id)).toMatchObject({ code: "body-dropped" });
     expect(bodies.get(currEntry.id)).toMatchObject({ body: expect.stringContaining("curr-frame") });
   });
+
+  it("P2-5 / P3-1：advanceSyntheticDocumentSeq 推进 navigationId，且 console 超过 300 条记录 consoleLogEvictedSeq", async () => {
+    const page = new FakePage("syn-doc", { url: "https://a.example/" });
+    const collector = new PwDebugCollector();
+    collector.ensureAttached(page as unknown as Page);
+    const seq1 = collector.currentNavigationId(page as unknown as Page);
+    const seq2 = collector.advanceSyntheticDocumentSeq(page as unknown as Page);
+    expect(seq2).toBe((seq1 ?? 0) + 1);
+
+    for (let i = 0; i < 310; i++) {
+      page.emitTestEvent("console", {
+        type: () => "log",
+        text: () => `BUFLOG-${i}`,
+        location: () => ({ url: "https://a.example/", lineNumber: 0, columnNumber: 0 }),
+      });
+    }
+    const snap = await collector.consoleSnapshot(page as unknown as Page);
+    expect(snap!.console).toHaveLength(300);
+    expect(snap!.consoleLogEvictedSeq).toBe(10);
+    expect(snap!.consoleBufferCap).toBe(300);
+    expect(snap!.console[0]?.text).toBe("BUFLOG-10");
+
+    // P2-2：全量 clear 后 consoleLogEvictedSeq 复位，不再报陈旧淘汰计数
+    collector.clear(page as unknown as Page, "console");
+    const afterClear = await collector.consoleSnapshot(page as unknown as Page);
+    expect(afterClear!.console).toHaveLength(0);
+    expect(afterClear!.consoleLogEvictedSeq).toBeUndefined();
+  });
 });

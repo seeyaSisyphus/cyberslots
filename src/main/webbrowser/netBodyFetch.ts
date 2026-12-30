@@ -103,13 +103,20 @@ export function autoBodyMaxBytesForType(type: string): number {
   return 0;
 }
 
-/** 文本类 mime 判据（与 onNetFinished 既有口径同源：json/text/html/xml/js/css…）。 */
-const TEXT_MIME_RE = /(json|text|html|xml|javascript|ecmascript|css|csv|graphql|yaml|x-www-form-urlencoded)/i;
-
-/** 文本类 mime 谓词（导出为单一真源：onNetFinished/collect 的二进制判定同源）。 */
-export function isTextMime(mime: string): boolean {
-  return TEXT_MIME_RE.test(mime);
-}
+import {
+  decodeStrictUtf8Text,
+  decodeUnknownBase64Text,
+  effectiveResponseMime,
+  isTextMime,
+  normalizeBareMime,
+} from '../util/responseBodyText';
+export {
+  decodeStrictUtf8Text,
+  decodeUnknownBase64Text,
+  effectiveResponseMime,
+  isTextMime,
+  normalizeBareMime,
+};
 
 /**
  * 「loadingFinished 后是否自动取体」的准入判据（单一真源，`onNetFinished` 只调它）。
@@ -207,6 +214,7 @@ export interface NetBodyPlanItem {
   id: string;
   source: NetBodyPlanSource;
   body?: string;
+  truncated?: boolean;
   failure?: NetBodyFailure;
 }
 
@@ -228,7 +236,12 @@ export function planNetBodyFetch<T extends NetBodyCandidate>(
   const viaCdp: T[] = [];
   for (const entry of present) {
     if (entry.body !== undefined) {
-      items.push({ id: entry.id, source: 'buffer', body: entry.body });
+      items.push({
+        id: entry.id,
+        source: 'buffer',
+        body: entry.body,
+        ...(entry.bodyTruncated ? { truncated: true } : {}),
+      });
       continue;
     }
     const failure = classifyNetBodyFailure(entry, ctx);
@@ -245,6 +258,7 @@ export function planNetBodyFetch<T extends NetBodyCandidate>(
 /** 单条 CDP 取体结果（`Network.getResponseBody` 的正文面）。 */
 export interface NetBodyFetchResult {
   body: string;
+  truncated?: boolean;
   base64Encoded?: boolean;
   /** CDP 返回 base64 且 mime 非文本：按二进制拒绝，绝不 UTF-8 解码。 */
   binary?: boolean;
@@ -343,6 +357,7 @@ export async function runNetBodyFetch<T extends NetBodyCandidate>(
         if (!out) continue;
         out.source = 'cdp';
         out.body = res.body;
+        if (res.truncated) out.truncated = true;
         out.failure = undefined;
       } catch (err) {
         if (err === deadline) {

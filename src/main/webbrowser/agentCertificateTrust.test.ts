@@ -138,14 +138,77 @@ describe('AgentCertificateTrust 会话/origin/指纹隔离', () => {
     trust.noteError(parentTab, 'https://localhost:9531/p', 'cert', 'sha256/ParentFP');
     trust.noteError(childTab, 'https://localhost:9531/c', 'cert', 'sha256/ChildFP');
     expect(trust.trust(g2, 'parent', 'https://localhost:9531', 'sha256/ParentFP', identity(parentTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
+    trust.noteError(childTab, 'https://localhost:9531/c', 'cert', 'sha256/ChildFP');
     expect(trust.trust(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP', identity(childTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
     trust.clearGroup(g2);
     expect(trust.isTrustedForCaller(g2, 'parent', 'https://localhost:9531', 'sha256/ParentFP')).toBe(false);
     expect(trust.isTrustedForCaller(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP')).toBe(false);
 
-    // clearAll 清空全部会话级信任
+    // clearAll 清空全部会话级信任与存活 WebTab 弱引用信任（AG P1-A：stop() 后存活 tab 不得继续免审批）
+    const survivingTab = agentTab('surviving');
+    survivingTab.certError = { host: 'localhost', fingerprint: 'sha256/SurviveFP' };
+    const gSurvive = group([survivingTab]);
+    trust.noteError(survivingTab, 'https://localhost:9531/s', 'cert', 'sha256/SurviveFP');
+    expect(trust.trust(gSurvive, 'surviving', 'https://localhost:9531', 'sha256/SurviveFP', identity(survivingTab), { sessionScope: false })).toMatchObject({ ok: true, scope: 'tab' });
+    expect(trust.isTrusted(survivingTab, 'https://localhost:9531/s', 'sha256/SurviveFP')).toBe(true);
+    expect(trust.isTrustedForCaller(gSurvive, 'surviving', 'https://localhost:9531', 'sha256/SurviveFP', identity(survivingTab))).toBe(true);
+    trust.noteError(childTab, 'https://localhost:9531/c', 'cert', 'sha256/ChildFP');
     expect(trust.trust(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP', identity(childTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
+    const tokenBeforeClearAll = trust.groupStateToken(g2.sessionId, g2);
     trust.clearAll();
     expect(trust.isTrustedForCaller(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP')).toBe(false);
+    expect(trust.isTrusted(survivingTab, 'https://localhost:9531/s', 'sha256/SurviveFP')).toBe(false);
+    expect(trust.isTrustedForCaller(gSurvive, 'surviving', 'https://localhost:9531', 'sha256/SurviveFP', identity(survivingTab))).toBe(false);
+    expect(trust.groupStateToken(g2.sessionId, g2)).not.toBe(tokenBeforeClearAll);
+
+    // clearAll 后旧 certError 已失效，在同一存活 tab 重新上报错误后新代次可正常授权
+    expect(trust.trust(gSurvive, 'surviving', 'https://localhost:9531', 'sha256/SurviveFP', identity(survivingTab), { sessionScope: false })).toMatchObject({ ok: false, reason: 'not-found' });
+    trust.noteError(survivingTab, 'https://localhost:9531/s', 'cert', 'sha256/SurviveFP');
+    expect(trust.trust(gSurvive, 'surviving', 'https://localhost:9531', 'sha256/SurviveFP', identity(survivingTab), { sessionScope: false })).toMatchObject({ ok: true, scope: 'tab' });
+    expect(trust.isTrusted(survivingTab, 'https://localhost:9531/s', 'sha256/SurviveFP')).toBe(true);
+
+    // clearGroup 清理已提前关闭页签的历史派生调用方会话（KM P1-1）并删除现存 tab 弱引用与错误
+    const closedChildTab = agentTab('child-closed-first');
+    closedChildTab.certError = { host: 'localhost', fingerprint: 'sha256/ClosedFP' };
+    const gHistory = { sessionId: 'parent-hist', epoch: 10, tabs: [closedChildTab] } as WebGroup;
+    trust.noteError(closedChildTab, 'https://localhost:9531/h', 'cert', 'sha256/ClosedFP');
+    expect(
+      trust.trust(gHistory, 'child-closed-first', 'https://localhost:9531', 'sha256/ClosedFP', { epoch: 10, tabId: closedChildTab.id }, { sessionScope: true }),
+    ).toMatchObject({ ok: true, scope: 'session' });
+    expect(trust.isTrustedForCaller(gHistory, 'child-closed-first', 'https://localhost:9531', 'sha256/ClosedFP')).toBe(true);
+    // 模拟 child 页签先全部关闭，之后才销毁父组
+    const tokenAbsentBefore = trust.groupStateToken('parent-hist');
+    gHistory.tabs = [];
+    trust.clearGroup(gHistory);
+    // 即使组销毁前后都不存在（例如创建又销毁），groupStateToken 仍必发生变化（KM P1-2）
+    expect(trust.groupStateToken('parent-hist')).not.toBe(tokenAbsentBefore);
+    const rebuiltChildTab = agentTab('child-closed-first');
+    const gRebuilt = { sessionId: 'parent-hist', epoch: 11, tabs: [rebuiltChildTab] } as WebGroup;
+    expect(trust.isTrusted(rebuiltChildTab, 'https://localhost:9531/h', 'sha256/ClosedFP')).toBe(false);
+    expect(trust.isTrustedForCaller(gRebuilt, 'child-closed-first', 'https://localhost:9531', 'sha256/ClosedFP')).toBe(false);
+    // clearGroup 对当时仍在组内的页签也立即删除 WeakMap 单页签信任与错误记录
+    const liveTab = agentTab('live-in-group');
+    liveTab.certError = { host: 'localhost', fingerprint: 'sha256/LiveFP' };
+    const gLive = { sessionId: 'parent-live', epoch: 20, tabs: [liveTab] } as WebGroup;
+    trust.noteError(liveTab, 'https://localhost:9531/l', 'cert', 'sha256/LiveFP');
+    expect(trust.trust(gLive, 'live-in-group', 'https://localhost:9531', 'sha256/LiveFP', { epoch: 20, tabId: liveTab.id }, { sessionScope: false })).toMatchObject({ ok: true, scope: 'tab' });
+    trust.clearGroup(gLive);
+    expect(trust.isTrusted(liveTab, 'https://localhost:9531/l', 'sha256/LiveFP')).toBe(false);
+    expect(trust.errorFor(gLive, 'live-in-group', 'https://localhost:9531', { epoch: 20, tabId: liveTab.id })).toBeUndefined();
+
+    // P2：clearAll() 须作废存量 errors（阻断在途 trust() 竞态复活），且 groupClearSeq 有界淘汰后令牌仍单调变化
+    const raceTab = agentTab('race-caller');
+    raceTab.certError = { host: 'localhost', fingerprint: 'sha256/RaceFP' };
+    const gRace = { sessionId: 'race-group', epoch: 30, tabs: [raceTab] } as WebGroup;
+    trust.noteError(raceTab, 'https://localhost:9531/r', 'cert', 'sha256/RaceFP');
+    trust.clearAll();
+    expect(trust.errorFor(gRace, 'race-caller', 'https://localhost:9531', { epoch: 30, tabId: raceTab.id })).toBeUndefined();
+    expect(trust.trust(gRace, 'race-caller', 'https://localhost:9531', 'sha256/RaceFP', { epoch: 30, tabId: raceTab.id })).toMatchObject({ ok: false, reason: 'not-found' });
+
+    const beforeMany = trust.groupStateToken('ephemeral-0');
+    for (let i = 0; i < 160; i++) {
+      trust.clearGroup({ sessionId: `ephemeral-${i}`, tabs: [] });
+    }
+    expect(trust.groupStateToken('ephemeral-0')).not.toBe(beforeMany);
   });
 });

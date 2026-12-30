@@ -20,6 +20,7 @@ import { cutDetachedText, cutTail, cutText, detachDisplayText } from "@shared/te
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
 
 import type { NetBodyFailure } from "../webbrowser/netBodyFetch";
+import { decodeStrictUtf8Text, effectiveResponseMime } from "../util/responseBodyText";
 import {
   hashEvidenceUrl,
   makeConsoleErrorFingerprint,
@@ -121,6 +122,8 @@ export interface PwDebugCollectorLike {
   clear(page: Page, target: "console" | "network" | "all", upToTs?: number): boolean;
   /** 同步读取当前已提交主帧文档代次（供异步取体 / SourceMap 等待后的同源跨导航复核）。 */
   currentNavigationId?(page: Page): number | undefined;
+  /** 静态 HTML 注入（Page.setDocumentContent）成功后显式推进文档代次。 */
+  advanceSyntheticDocumentSeq?(page: Page): number | undefined;
 }
 
 interface PwWsFrameRecord {
@@ -142,6 +145,7 @@ interface PageDebugBucket {
   pendingDocumentSeq?: number;
   pendingDocumentRequest?: Request;
   consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
+  consoleLogEvictedSeq?: number;
   consoleSeq: number;
   consoleErrorSeq: number;
   consoleClearVersion?: number;
@@ -442,7 +446,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             )
           : undefined;
         const ts = Date.now();
-        pushBounded(
+        const logEvicted = pushBounded(
           bucket.consoleLog,
           {
             id: ++bucket.consoleSeq,
@@ -454,6 +458,9 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           } as WebConsoleEntry & { navigationId?: number },
           CONSOLE_LOG_CAP,
         );
+        if (logEvicted > 0) {
+          bucket.consoleLogEvictedSeq = (bucket.consoleLogEvictedSeq ?? 0) + logEvicted;
+        }
         if (level === "error") {
           const errText = cutDetachedText(text, ERROR_TEXT_MAX_CHARS);
           pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
@@ -484,11 +491,14 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         const text = redactAndCutDetached(raw, CONSOLE_TEXT_MAX_CHARS, "full").text;
         const errText = redactAndCutDetached(raw, ERROR_TEXT_MAX_CHARS, "error").text;
         const ts = Date.now();
-        pushBounded(
+        const logEvicted = pushBounded(
           bucket.consoleLog,
           { id: ++bucket.consoleSeq, level: "error", text, source: "pageerror", ts, navigationId: eventDocumentSeq(bucket) } as WebConsoleEntry & { navigationId?: number },
           CONSOLE_LOG_CAP,
         );
+        if (logEvicted > 0) {
+          bucket.consoleLogEvictedSeq = (bucket.consoleLogEvictedSeq ?? 0) + logEvicted;
+        }
         pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
         const evicted = pushBounded(
           bucket.consoleErrorEntries,
@@ -784,6 +794,26 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     for (const page of [...this.activePages]) this.detach(page);
   }
 
+  /** 静态 HTML 注入（Page.setDocumentContent）不发 document 请求：显式推进文档代次并清理旧文档响应引用。 */
+  advanceSyntheticDocumentSeq(page: Page): number | undefined {
+    if (!page || (typeof page.isClosed === "function" && page.isClosed())) return undefined;
+    this.ensureAttached(page);
+    const b = this.buckets.get(page);
+    if (!b) return undefined;
+    reclassifyPendingDocument(b);
+    b.pendingDocumentRequest = undefined;
+    b.pendingDocumentSeq = undefined;
+    b.documentSeq += 1;
+    const byId = new Map(b.netLog.map((e) => [e.id, e]));
+    for (const id of [...b.responses.keys()]) {
+      const entry = byId.get(id);
+      if (!entry || (entry.navigationId !== undefined && entry.navigationId !== b.documentSeq)) {
+        b.responses.delete(id);
+      }
+    }
+    return b.documentSeq;
+  }
+
   async consoleSnapshot(page: Page): Promise<PwConsoleSnapshot | null> {
     if (!page || (typeof page.isClosed === "function" && page.isClosed())) return null;
     this.ensureAttached(page);
@@ -795,6 +825,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       title,
       navigationId: b.documentSeq,
       console: [...b.consoleLog],
+      ...(b.consoleLogEvictedSeq ? { consoleLogEvictedSeq: b.consoleLogEvictedSeq, consoleBufferCap: CONSOLE_LOG_CAP } : {}),
       consoleErrors: [...b.consoleErrors],
       consoleErrorEntries: [...b.consoleErrorEntries],
     };
@@ -816,6 +847,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       title,
       navigationId: b.documentSeq,
       network: b.netLog.map((e) => ({ ...e })),
+      ...(b.netEvictedSeq ? { netEvictedSeq: b.netEvictedSeq, networkBufferCap: NET_LOG_CAP } : {}),
       netErrors: [...b.netErrors],
       netErrorEntries: [...b.netErrorEntries],
       ...(Object.keys(timings).length > 0 ? { timings } : {}),
@@ -957,11 +989,20 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             });
             continue;
           }
-          const str = buf.toString("utf8");
-          if (!mime && /\x00/.test(str.slice(0, 512))) {
-            out.set(id, { code: "binary", unavailable: bodyFailureText({ code: "binary", detail: "application/octet-stream" }) });
+          const cleanMime = effectiveResponseMime(mime);
+          if (!cleanMime) {
+            const decoded = decodeStrictUtf8Text(buf, false);
+            if (decoded === null) {
+              out.set(id, { code: "binary", unavailable: bodyFailureText({ code: "binary", detail: "application/octet-stream" }) });
+              continue;
+            }
+            out.set(id, {
+              body: redactAndCutDetached(decoded, BUDGET.networkBodyMaxChars * 4, "full").text,
+              base64Encoded: false,
+            });
             continue;
           }
+          const str = buf.toString("utf8");
           // 先有界预截断并脱敏再切片剥离父串，避免长响应切掉闭合引号后漏出秘密前缀或钉住父串（B2）
           out.set(id, {
             body: redactAndCutDetached(str, BUDGET.networkBodyMaxChars * 4, "full").text,
@@ -1000,6 +1041,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       } else {
         b.consoleLastPartialClearCutoff = undefined;
         b.consoleLog = [];
+        b.consoleLogEvictedSeq = 0;
         b.consoleErrors = [];
         b.consoleErrorEntries = [];
       }
@@ -1027,6 +1069,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       } else {
         b.networkLastPartialClearCutoff = undefined;
         b.netLog = [];
+        b.netEvictedSeq = 0;
         b.liveNet.clear();
         b.netErrors = [];
         b.netErrorEntries = [];
@@ -1137,7 +1180,9 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         }
       }
       if (severe && bucket.consoleLog.length > SEVERE_CONSOLE_KEEP) {
-        bucket.consoleLog.splice(0, bucket.consoleLog.length - SEVERE_CONSOLE_KEEP);
+        const dropCount = bucket.consoleLog.length - SEVERE_CONSOLE_KEEP;
+        bucket.consoleLog.splice(0, dropCount);
+        bucket.consoleLogEvictedSeq = (bucket.consoleLogEvictedSeq ?? 0) + dropCount;
         touched = true;
       }
       if (touched) pagesTouched++;

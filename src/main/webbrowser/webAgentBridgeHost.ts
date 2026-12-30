@@ -55,9 +55,11 @@ import { ExecutionContextCache } from './executionContextCache';
 import { OopifTargetTracker, type OopifBridgeEvent } from './oopifTargetTracker';
 import {
   computeAgentTabQuota,
+  debugSnapshotEvictionMeta,
   handleConsoleMessage,
   noteAgentTabFailure,
   recordFrameCdpConsole,
+  resolveAndAdvanceSyntheticDocSeq,
   type AgentNewTabFailure,
   type AgentTabQuotaInfo,
 } from './webSessionPartition';
@@ -1070,6 +1072,7 @@ export class WebAgentBridgeHost {
         tab.consoleErrors = [];
         tab.consoleErrorEntries = [];
         tab.consoleLog = [];
+        tab.consoleLogEvictedSeq = 0;
       }
       tab.recentConsoleFingerprints?.clear();
       tab.debugPending.console = [];
@@ -1122,6 +1125,10 @@ export class WebAgentBridgeHost {
     netErrorEntries: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string; navigationId?: number }>;
     console: WebConsoleEntry[];
     network: WebNetworkEntry[];
+    consoleLogEvictedSeq?: number;
+    consoleBufferCap?: number;
+    netEvictedSeq?: number;
+    networkBufferCap?: number;
     timings?: Record<string, {
       dnsMs?: number;
       tcpMs?: number;
@@ -1182,6 +1189,7 @@ export class WebAgentBridgeHost {
       netErrorEntries: [...(tab.netErrorEntries ?? [])],
       console: [...tab.consoleLog],
       network: agentNetworkEntries(tab.netLog),
+      ...debugSnapshotEvictionMeta(tab),
       ...(Object.keys(timings).length > 0 ? { timings } : {}),
     };
   }
@@ -1324,6 +1332,15 @@ export class WebAgentBridgeHost {
     const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
     return tab && !isTabTainted(tab, this.registry()) ? buildBuiltinEvidenceProjection(tab) : undefined;
+  }
+
+  /** 静态 HTML 注入（Page.setDocumentContent）显式推进文档代次（避免跨用例日志串味）。 */
+  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string): number | undefined {
+    return resolveAndAdvanceSyntheticDocSeq(
+      this.env.groups.get(this.resolveGroupSessionId(sessionId)),
+      epoch,
+      tabId,
+    );
   }
 
   debugClear(sessionId: string): WebWriteAck {

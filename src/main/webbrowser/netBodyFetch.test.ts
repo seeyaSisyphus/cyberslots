@@ -444,4 +444,22 @@ describe('bodyFailureText · 可行动文案', () => {
     );
     expect(bodyFailureText({ code: 'unknown' as never })).toBe('Response body unavailable');
   });
+
+  it('P2-7：effectiveResponseMime 回退 content-type 头，decodeUnknownBase64Text 仅放行无 NUL 合法 UTF-8', async () => {
+    const { decodeUnknownBase64Text, effectiveResponseMime } = await import('./netBodyFetch');
+    expect(effectiveResponseMime('', { 'Content-Type': 'application/json; charset=utf-8' })).toBe('application/json');
+    expect(effectiveResponseMime('text/plain', { 'content-type': 'application/json' })).toBe('text/plain');
+    expect(effectiveResponseMime(undefined, {})).toBe('');
+
+    const jsonB64 = Buffer.from('{"mocked":true}', 'utf8').toString('base64');
+    expect(decodeUnknownBase64Text(jsonB64, false)).toBe('{"mocked":true}');
+    const binB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0a]).toString('base64');
+    expect(decodeUnknownBase64Text(binB64, false)).toBeNull();
+    // P2-7 / P3-1：无 NUL 的 ASCII PDF/PEM 同样 fail-closed 拒解；直报 MIME 带参数亦剥离归一化
+    const pdfB64 = Buffer.from('%PDF-1.4\n1 0 obj\n%%EOF', 'latin1').toString('base64');
+    expect(decodeUnknownBase64Text(pdfB64, false)).toBeNull();
+    const pemB64 = Buffer.from('-----BEGIN CERTIFICATE-----\nAAAA', 'latin1').toString('base64');
+    expect(decodeUnknownBase64Text(pemB64, false)).toBeNull();
+    expect(effectiveResponseMime('application/octet-stream; note=text/plain', {})).toBe('application/octet-stream');
+  });
 });

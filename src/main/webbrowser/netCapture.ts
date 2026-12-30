@@ -32,14 +32,15 @@ import { CDP_NET_ENABLE_PARAMS } from './captureDebugger';
 import {
   AGENT_NET_BODY_BUDGET, BoundedStreamRing, ByteWatermarkGate, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET,
   NET_BODY_BUDGET, NET_LOG_CAP, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody,
-  dropNetBodiesWhere, redactAndCapPostData, trimNetBuffer, trimUtf8TailSafe,
+  dropNetBodiesWhere, redactAndCapPostData, redactAndCapText, trimNetBuffer, trimUtf8TailSafe,
   type NetBodyDropMetadata,
 } from './netBuffer';
 import type { NetAgentStreamDir, NetAgentStreamFrame, NetAgentStreamState } from './webBrowserTypes';
 export type { NetAgentStreamDir, NetAgentStreamFrame, NetAgentStreamState };
 import { cdpRefOf, entryScope } from './netEntryId';
 import {
-  bodyFailureText, droppedNetBodyFailure, isTextMime, planNetBodyFetch, runNetBodyFetch, shouldAutoFetchBody,
+  bodyFailureText, decodeStrictUtf8Text, decodeUnknownBase64Text, droppedNetBodyFailure, effectiveResponseMime, isTextMime,
+  planNetBodyFetch, runNetBodyFetch, shouldAutoFetchBody,
   type NetBodyFailureCode, type NetBodyFetchOptions, type NetBodyPlanItem,
 } from './netBodyFetch';
 import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
@@ -83,6 +84,7 @@ export type NetBodyOutcome =
   | {
       body: string;
       base64Encoded: boolean;
+      truncated?: boolean;
       wsFrameCount?: number;
       wsCapturedFrameCount?: number;
       wsTruncated?: boolean;
@@ -309,6 +311,7 @@ export function clearNetBuffers(tab: NetCaptureTab): void {
   for (const id of tab.netMime.keys()) markNetTombstone(tab, id);
   tab.netLog = [];
   tab.netBodyBytes = 0;
+  tab.netEvictedSeq = 0;
   tab.networkClearVersion = (tab.networkClearVersion ?? 0) + 1;
   tab.networkLastPartialClearCutoff = undefined;
   tab.netMime.clear();
@@ -718,7 +721,8 @@ export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown
   // 本跳 response 已到：记下来，供 loadingFinished 兜底判断「status 是不是真响应状态」。
   extraRecord(tab, id).resSeenHop = hop;
   if (p.type) e.type = p.type;
-  if (typeof p.response.mimeType === 'string') tab.netMime.set(id, p.response.mimeType);
+  const resolvedMime = effectiveResponseMime(p.response.mimeType, e.resHeaders);
+  if (resolvedMime) tab.netMime.set(id, resolvedMime);
   recordCdpTimingFromResponse(
     tab,
     id,
@@ -826,7 +830,8 @@ export async function onNetFinished(
     return;
   }
   // 不删 netMime：取体分类（binary / 文本）还要用；交 trimNetLog / clearNetBuffers 统一回收。
-  const mime = tab.netMime.get(id) ?? '';
+  const mime = effectiveResponseMime(tab.netMime.get(id), e.resHeaders);
+  if (mime && !tab.netMime.get(id)) tab.netMime.set(id, mime);
   // 自动取体准入是 netBodyFetch.shouldAutoFetchBody 的单一真源：类型不在取体面、
   // 或**mime 已知非文本**、或已知原始体积超过自动抓取上限时，一条 getResponseBody 都不发；
   // 只有缺 mime 的 XHR/Fetch 才探取。
@@ -846,10 +851,28 @@ export async function onNetFinished(
     // 所有后续正文都被误判超预算丢掉。所以触摸字节计数前必须先确认条目还在缓冲里。
     // base64 只在**文本 mime** 时解码；缺失 mime + base64 视为二进制，绝不按 UTF-8
     // 解码（与 netBodyFetch.classify 的判据同源）。
-    if (res.base64Encoded && !isTextMime(mime)) return;
     const base64PreTruncated = Boolean(res.base64Encoded && res.body.length > RESPONSE_BODY_MAX * 2);
     const encoded = res.base64Encoded ? res.body.slice(0, RESPONSE_BODY_MAX * 2) : res.body;
-    const text = res.base64Encoded ? Buffer.from(encoded, 'base64').toString('utf8') : encoded;
+    let text: string;
+    if (res.base64Encoded) {
+      if (isTextMime(mime)) {
+        text = Buffer.from(encoded, 'base64').toString('utf8');
+      } else if (!mime) {
+        const decoded = decodeUnknownBase64Text(encoded, base64PreTruncated);
+        if (decoded === null) return;
+        text = decoded;
+      } else {
+        return;
+      }
+    } else {
+      if (!mime) {
+        const verified = decodeStrictUtf8Text(Buffer.from(encoded, 'utf8'), false);
+        if (verified === null) return;
+        text = verified;
+      } else {
+        text = encoded;
+      }
+    }
     // 守卫内建在 applyResponseBody 里（stillBuffered=false 时一个字节都不动）。
     tab.netBodyBytes = applyResponseBody(e, text, tab.netBodyBytes, RESPONSE_BODY_MAX, tab.netLog.includes(e));
     if (!tab.netLog.includes(e)) return; // 条目已消失：不推事件（快照口径里它已经不该存在）
@@ -1094,7 +1117,11 @@ const evictedOutcome = (): NetBodyOutcome => ({
 function outcomeOf(item: NetBodyPlanItem): NetBodyOutcome {
   return item.failure
     ? { unavailable: bodyFailureText(item.failure), code: item.failure.code }
-    : { body: item.body ?? '', base64Encoded: false };
+    : {
+        body: item.body ?? '',
+        base64Encoded: false,
+        ...(item.truncated ? { truncated: true } : {}),
+      };
 }
 
 /**
@@ -1176,7 +1203,11 @@ export async function collectNetworkBodies(
     const plan = planNetBodyFetch(present, {
       liveSessions: new Set(tab.netSessions.keys()),
       disabledSessions: tab.netDisabledSessions,
-      mimeOf: (e) => tab.netMime.get(e.id),
+      mimeOf: (e) =>
+        effectiveResponseMime(
+          tab.netMime.get(e.id),
+          (e as { resHeaders?: Record<string, string> }).resHeaders,
+        ),
       // 结束判据按 (id, hop)：续跳后的新 hop 不继承上一跳的结束标记。
       isFinished: (e) => isFinished(tab, e.id, hopOf(tab, e.id)),
       captureReady: tab.captureReady,
@@ -1197,14 +1228,30 @@ export async function collectNetworkBodies(
           // 类型化 still-loading（而不是 cdp-error / 把上一跳正文回传给 agent）。
           if (hopOf(tab, entry.id) !== hop) return { body: '', failure: { code: 'still-loading' } };
           if (typeof res?.body !== 'string') return undefined;
-          const mime = tab.netMime.get(entry.id) ?? '';
-          // CDP 返回后再次分类：base64 且 mime 非文本（含缺失）= 二进制，绝不 UTF-8 解码。
-          if (res.base64Encoded && !isTextMime(mime))
-            return { body: '', binary: true, mime };
-          // 文本 mime 的 base64 是编码而非二进制（classify 已按 mime 放行）：就地解码，
-          // 否则回执会把 base64 文本当正文吐给 agent。
+          const mime = effectiveResponseMime(tab.netMime.get(entry.id), entry.resHeaders);
+          if (mime && !tab.netMime.get(entry.id)) tab.netMime.set(entry.id, mime);
+          // CDP 返回后再次分类：已知非文本 mime 直接按二进制拒绝；完全缺 mime 时仅严格无 NUL UTF-8 放行。
+          const base64PreTruncated = Boolean(res.base64Encoded && res.body.length > RESPONSE_BODY_MAX * 2);
           const encoded = res.base64Encoded ? res.body.slice(0, RESPONSE_BODY_MAX * 2) : res.body;
-          return { body: res.base64Encoded ? Buffer.from(encoded, 'base64').toString('utf8') : encoded };
+          let decoded: string;
+          if (res.base64Encoded) {
+            if (isTextMime(mime)) {
+              decoded = Buffer.from(encoded, 'base64').toString('utf8');
+            } else if (!mime) {
+              const maybeText = decodeUnknownBase64Text(encoded, base64PreTruncated);
+              if (maybeText === null) return { body: '', binary: true, mime };
+              decoded = maybeText;
+            } else {
+              return { body: '', binary: true, mime };
+            }
+          } else {
+            decoded = encoded;
+          }
+          const capped = redactAndCapText(decoded, RESPONSE_BODY_MAX);
+          return {
+            body: capped.text,
+            ...(base64PreTruncated || capped.truncated ? { truncated: true } : {}),
+          };
         }, opts);
       } else {
         // 采集未就绪 / dbg 已 detach：不发命令（不 ensure），全部给确定性失败码。
@@ -1363,6 +1410,7 @@ export type WebMemoryReclaimResult = {
 
 export type MemoryReclaimableTab = NetCaptureTab & {
   consoleLog?: unknown[];
+  consoleLogEvictedSeq?: number;
   recentConsoleFingerprints?: Map<string, number[]>;
   debugWatch?: boolean;
   debugPending?: { console: unknown[]; network: unknown[] };
@@ -1417,7 +1465,8 @@ export function reclaimWebGroupsMemory(
       if (severe && tab.consoleLog && tab.consoleLog.length > SEVERE_CONSOLE_KEEP) {
         const dropCount = tab.consoleLog.length - SEVERE_CONSOLE_KEEP;
         tab.consoleLog.splice(0, dropCount);
-        // 与 pwDebugCollector.reclaimMemory 口径一致：consoleEvictedSeq 仅跟踪 consoleErrorEntries 淘汰。
+        // consoleEvictedSeq 仅跟踪 consoleErrorEntries 淘汰；全量 console 淘汰记入独立的 consoleLogEvictedSeq。
+        tab.consoleLogEvictedSeq = (tab.consoleLogEvictedSeq ?? 0) + dropCount;
         trimmedConsoleEntries += dropCount;
         touchedTabs.add(tab);
       }

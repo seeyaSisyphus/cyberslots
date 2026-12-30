@@ -18,6 +18,7 @@ import { L } from '../i18n';
 import { redactAndCutDetached, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { harnessEnabled, harnessOffline, isHarnessWebUrlAllowed } from '../devHarness/isolationPolicy';
 import { dropPreviousDocumentNetBodies } from './netCapture';
+import { CONSOLE_LOG_CAP, NET_LOG_CAP } from './netBuffer';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
@@ -695,6 +696,42 @@ export function handleDidNavigate(
   }
 }
 
+/** 静态 HTML 注入（Page.setDocumentContent）不触发 did-navigate：显式推进文档代次并清理旧文档正文，隔离跨用例证据。 */
+export function advanceSyntheticDocumentSeq(tab: WebTab): number {
+  reclassifyPendingDocument(tab);
+  tab.debugPendingDocumentSeq = undefined;
+  const current = (tab.debugDocumentSeq ?? 0) + 1;
+  tab.debugDocumentSeq = current;
+  tab.recentConsoleFingerprints?.clear();
+  if (!tab.debugPreserve && !tab.recording) {
+    dropPreviousDocumentNetBodies(tab, current);
+  }
+  return current;
+}
+
+/** 按 `(epoch, tabId)` 解析目标页签并显式推进文档代次（避免 `webAgentBridgeHost.ts` 增加分支）。 */
+export function resolveAndAdvanceSyntheticDocSeq(
+  g: WebGroup | undefined,
+  epoch: number,
+  tabId: string,
+): number | undefined {
+  const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
+  return tab ? advanceSyntheticDocumentSeq(tab) : undefined;
+}
+
+/** 调试快照的缓冲淘汰元数据（保持 `webAgentBridgeHost.ts` 零新增分支）。 */
+export function debugSnapshotEvictionMeta(tab: WebTab): {
+  consoleLogEvictedSeq?: number;
+  consoleBufferCap?: number;
+  netEvictedSeq?: number;
+  networkBufferCap?: number;
+} {
+  return {
+    ...(tab.consoleLogEvictedSeq ? { consoleLogEvictedSeq: tab.consoleLogEvictedSeq, consoleBufferCap: CONSOLE_LOG_CAP } : {}),
+    ...(tab.netEvictedSeq ? { netEvictedSeq: tab.netEvictedSeq, networkBufferCap: NET_LOG_CAP } : {}),
+  };
+}
+
 export function handleDidFailNavigation(tab: WebTab, isMainFrame: boolean): void {
   if (!isMainFrame || tab.debugPendingDocumentSeq === undefined) return;
   reclassifyPendingDocument(tab);
@@ -863,7 +900,10 @@ export function handleConsoleMessage(params: {
     navigationId: eventNavigationId(params.tab),
   };
   params.tab.consoleLog.push(entry);
-  if (params.tab.consoleLog.length > 300) params.tab.consoleLog.shift();
+  if (params.tab.consoleLog.length > CONSOLE_LOG_CAP) {
+    params.tab.consoleLog.shift();
+    params.tab.consoleLogEvictedSeq = (params.tab.consoleLogEvictedSeq ?? 0) + 1;
+  }
   params.debugPush(params.g, params.tab, 'console', entry);
   if (level !== 'error') return;
   const errMsgMasked = redactAndCutDetached(rawMsg, 500, 'error').text;

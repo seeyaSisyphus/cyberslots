@@ -194,7 +194,10 @@ export async function runNetworkTool(
     scopedNetwork = kept;
     crossOriginFilteredHosts = [...filteredHosts].slice(0, 10);
   }
-  const scopedSnap = crossOriginFilteredCount > 0 ? { ...snap, network: scopedNetwork } : snap;
+  const scopedSnap =
+    crossOriginFilteredCount > 0
+      ? { ...snap, network: scopedNetwork, bufferEarliestId: snap.network[0]?.id }
+      : snap;
   const filteredEntries = filter ? filterNetworkEntries(scopedNetwork, filter) : scopedNetwork;
   const preSlice = sliceDebugWindow(filteredEntries, {
     limit,

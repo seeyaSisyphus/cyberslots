@@ -523,4 +523,67 @@ describe("verifyTool (English localization)", () => {
     expect(matrixText).toContain("FORBIDDEN_USER_TAB_MATRIX");
     expect(matrixText).toContain("is forbidden on user tabs (owner=user)");
   });
+
+  it("P1-1：count_equals 在 >500 行列表上严格计数，不再在 500 截断导致假通过", async () => {
+    const rows = Array.from({ length: 600 }, (_, i) => `<li class="row">${i}</li>`).join("");
+    const { page } = makeDomBackedPage(`<ul>${rows}</ul>`);
+    const ref = makeRef(page);
+    const host: VerifyToolHost = {
+      cdpSession: vi.fn(async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession)),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+      pwDebug: {
+        consoleSnapshot: async () => ({ consoleErrors: 0, consoleErrorEntries: [], consoleMessages: [], navigationId: 1 }),
+        networkSnapshot: async () => ({ netErrors: 0, netErrorEntries: [], requests: [], navigationId: 1 }),
+      } as unknown as VerifyToolHost["pwDebug"],
+      setPageViewport: vi.fn(async () => undefined),
+    };
+    const res = await runVerifyPageTool(host, "s1", ref, page, {
+      timeoutMs: 0,
+      checks: [
+        { kind: "count_equals", selector: "li.row", count: 500 },
+        { kind: "count_equals", selector: "li.row", count: 600 },
+      ],
+    });
+    const payload = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}") as {
+      passed: boolean;
+      results: Array<{ passed: boolean; expected: number; actual: number }>;
+    };
+    expect(payload.passed).toBe(false);
+    expect(payload.results[0]).toMatchObject({ passed: false, expected: 500, actual: 600 });
+    expect(payload.results[1]).toMatchObject({ passed: true, expected: 600, actual: 600 });
+  });
+
+  it("P1-5：非法选择器与不可用运行时证据一律 fail-closed 失败，不假通过", async () => {
+    const { page } = makeDomBackedPage(`<div>ok</div>`);
+    const ref = makeRef(page);
+    const host: VerifyToolHost = {
+      cdpSession: vi.fn(async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession)),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+      pwDebug: {
+        consoleSnapshot: async () => { throw new Error("collector down"); },
+        networkSnapshot: async () => null,
+      } as unknown as VerifyToolHost["pwDebug"],
+      setPageViewport: vi.fn(async () => undefined),
+    };
+    const res = await runVerifyPageTool(host, "s1", ref, page, {
+      timeoutMs: 0,
+      checks: [
+        { kind: "count_equals", selector: "[", count: 0 },
+        { kind: "element_hidden", selector: "[" },
+        { kind: "console_clean" },
+        { kind: "network_clean" },
+      ],
+    });
+    const payload = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}") as {
+      passed: boolean;
+      results: Array<{ passed: boolean; reason?: string }>;
+    };
+    expect(payload.passed).toBe(false);
+    expect(payload.results[0]?.reason).toContain("invalid_selector");
+    expect(payload.results[1]?.reason).toContain("invalid_selector");
+    expect(payload.results[2]?.reason).toContain("evidence_unavailable");
+    expect(payload.results[3]?.reason).toContain("evidence_unavailable");
+  });
 });

@@ -18,11 +18,20 @@ function isIsolatedTab(tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'
   return Boolean(tab.partitionOverride || tab.secretContextId);
 }
 
+const MAX_GROUP_CLEAR_SEQ_ENTRIES = 128;
+
 export class AgentCertificateTrust {
-  private readonly errors = new WeakMap<WebTab, AgentCertificateError>();
-  private readonly trusted = new WeakMap<WebTab, Set<string>>();
+  private readonly errors = new WeakMap<WebTab, { epoch: number; record: AgentCertificateError }>();
+  private readonly trusted = new WeakMap<WebTab, { epoch: number; keys: Set<string> }>();
   /** 按调用方 callerSessionId 隔离的会话级临时证书信任（纯内存，严禁持久化，隔离页签不继承）。 */
   private readonly sessionTrusted = new Map<string, Set<string>>();
+  /** 会话级证书信任所属的根组 sessionId（确保衍生 XAgent 页签先关闭后再销毁父组仍能完整清零）。 */
+  private readonly sessionGroup = new Map<string, string>();
+  /** 单页签信任代次：clearAll() 时自增，O(1) 作废 BrowserService.stop() 后仍存活的 WebTab 弱引用条目。 */
+  private tabTrustEpoch = 0;
+  /** 全局清零代次与按根组 sessionId 计数的销毁代次（用于在途 new_page 证书审批跨组销毁失效）。 */
+  private globalClearEpoch = 0;
+  private readonly groupClearSeq = new Map<string, number>();
 
   noteError(tab: WebTab, rawUrl: string, error: string, fingerprint: string): void {
     if (tab.owner !== 'agent') return;
@@ -31,11 +40,14 @@ export class AgentCertificateTrust {
     let host = '';
     try { host = new URL(rawUrl).hostname; } catch { /* origin already proved URL valid */ }
     this.errors.set(tab, {
-      origin,
-      host,
-      fingerprint,
-      error,
-      retryUrl: tab.pendingUrl || rawUrl,
+      epoch: this.globalClearEpoch,
+      record: {
+        origin,
+        host,
+        fingerprint,
+        error,
+        retryUrl: tab.pendingUrl || rawUrl,
+      },
     });
   }
 
@@ -46,20 +58,57 @@ export class AgentCertificateTrust {
   clearSession(sessionId: string): void {
     if (!sessionId) return;
     this.sessionTrusted.delete(sessionId);
+    this.sessionGroup.delete(sessionId);
   }
 
-  /** 组销毁清理：一并清空根组会话及组内全部派生调用方 tab.sessionId 的会话级证书信任。 */
+  /** 组销毁清理：清空根组会话、组内现存与历史派生调用方会话级信任，并移除现存页签弱引用条目。 */
   clearGroup(g: Pick<WebGroup, 'sessionId' | 'tabs'>): void {
     const ids = new Set<string>();
-    if (g.sessionId) ids.add(g.sessionId);
+    if (g.sessionId) {
+      ids.add(g.sessionId);
+      const nextSeq = (this.groupClearSeq.get(g.sessionId) ?? 0) + 1;
+      this.groupClearSeq.delete(g.sessionId);
+      this.groupClearSeq.set(g.sessionId, nextSeq);
+      // 有界淘汰防长驻进程 Map 无限增长；淘汰时同步自增 globalClearEpoch 确保在途令牌单调失效。
+      if (this.groupClearSeq.size > MAX_GROUP_CLEAR_SEQ_ENTRIES) {
+        const oldest = this.groupClearSeq.keys().next().value;
+        if (oldest !== undefined) {
+          this.groupClearSeq.delete(oldest);
+          this.globalClearEpoch++;
+        }
+      }
+      for (const [callerId, groupId] of this.sessionGroup) {
+        if (groupId === g.sessionId) ids.add(callerId);
+      }
+    }
     for (const tab of g.tabs) {
       if (tab.sessionId) ids.add(tab.sessionId);
+      this.trusted.delete(tab);
+      this.errors.delete(tab);
     }
-    for (const id of ids) this.sessionTrusted.delete(id);
+    for (const id of ids) {
+      this.sessionTrusted.delete(id);
+      this.sessionGroup.delete(id);
+    }
   }
 
   clearAll(): void {
     this.sessionTrusted.clear();
+    this.sessionGroup.clear();
+    this.tabTrustEpoch++;
+    this.globalClearEpoch++;
+  }
+
+  /** 当前根组的证书生命周期令牌：任意 clearGroup(g)、组重建（epoch 变化）或 clearAll() 都会使其变化。 */
+  groupStateToken(groupSessionId: string, group?: Pick<WebGroup, 'epoch'>): string {
+    const clearSeq = groupSessionId ? (this.groupClearSeq.get(groupSessionId) ?? 0) : 0;
+    const epochPart = group ? String(group.epoch) : 'none';
+    return `${this.globalClearEpoch}:${clearSeq}:${epochPart}`;
+  }
+
+  private hasTabKey(tab: WebTab, key: string): boolean {
+    const entry = this.trusted.get(tab);
+    return entry?.epoch === this.tabTrustEpoch && entry.keys.has(key);
   }
 
   isTrusted(tab: WebTab, rawUrl: string, fingerprint: string): boolean {
@@ -67,7 +116,7 @@ export class AgentCertificateTrust {
     const origin = httpsOriginOf(rawUrl);
     if (!origin || !fingerprint.trim()) return false;
     const key = certificateKey(origin, fingerprint);
-    if (this.trusted.get(tab)?.has(key) === true) return true;
+    if (this.hasTabKey(tab, key)) return true;
     return Boolean(tab.sessionId && this.sessionTrusted.get(tab.sessionId)?.has(key) === true);
   }
 
@@ -91,7 +140,7 @@ export class AgentCertificateTrust {
           && canCallerAccessTab(g, candidate, callerSessionId),
       );
       if (!tab || isIsolatedTab(tab)) return false;
-      if (this.trusted.get(tab)?.has(key) === true) return true;
+      if (this.hasTabKey(tab, key)) return true;
     }
     return this.sessionTrusted.get(callerSessionId)?.has(key) === true;
   }
@@ -105,7 +154,8 @@ export class AgentCertificateTrust {
     if (!g || g.epoch !== identity.epoch) return undefined;
     for (const tab of g.tabs) {
       if (tab.id !== identity.tabId || tab.owner !== 'agent' || !canCallerAccessTab(g, tab, callerSessionId)) continue;
-      const record = this.errors.get(tab);
+      const entry = this.errors.get(tab);
+      const record = entry?.epoch === this.globalClearEpoch ? entry.record : undefined;
       if (record?.origin === origin && tab.certError?.fingerprint === record.fingerprint) return { ...record };
     }
     return undefined;
@@ -126,20 +176,27 @@ export class AgentCertificateTrust {
       candidate.id === identity.tabId
       && candidate.owner === 'agent'
       && canCallerAccessTab(g!, candidate, callerSessionId)
-      && this.errors.get(candidate)?.origin === origin
+      && (() => {
+        const entry = this.errors.get(candidate);
+        return entry?.epoch === this.globalClearEpoch && entry.record.origin === origin;
+      })()
       && candidate.certError?.fingerprint === fingerprint,
     );
     if (!tab) return { ok: false, reason: 'not-found' };
     if (isIsolatedTab(tab)) return { ok: false, reason: 'isolated-tab' };
     const key = certificateKey(origin, fingerprint);
-    const set = this.trusted.get(tab) ?? new Set<string>();
-    set.add(key);
-    this.trusted.set(tab, set);
+    const existing = this.trusted.get(tab);
+    const entry = existing?.epoch === this.tabTrustEpoch
+      ? existing
+      : { epoch: this.tabTrustEpoch, keys: new Set<string>() };
+    entry.keys.add(key);
+    this.trusted.set(tab, entry);
     const scope: 'tab' | 'session' = opts?.sessionScope === true && callerSessionId ? 'session' : 'tab';
     if (scope === 'session') {
       const sessSet = this.sessionTrusted.get(callerSessionId) ?? new Set<string>();
       sessSet.add(key);
       this.sessionTrusted.set(callerSessionId, sessSet);
+      if (g!.sessionId) this.sessionGroup.set(callerSessionId, g!.sessionId);
     }
     return { ok: true, certificate: record, scope };
   }

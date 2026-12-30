@@ -15,6 +15,8 @@
 import { cutTail, detachDisplayText } from '../../shared/text';
 import { redactAndCutDetached } from '../util/urlRedact';
 
+/** 全级别 console 环形缓冲上限（与 `pwDebugCollector.CONSOLE_LOG_CAP` 对齐）。 */
+export const CONSOLE_LOG_CAP = 300;
 /** 网络条目上限（原 100 条）。 */
 export const NET_LOG_CAP = 1000;
 /** 网络正文（响应体 / WS 帧 / SSE 事件）总预算。 */
