@@ -9,8 +9,14 @@ import type { AntigravityAcpClientHandlers, AntigravityAcpProcess, AntigravityAc
 import {
   acquireAntigravityProcess,
   AntigravityAcpStandbyPool,
+  defaultAntigravityStandbyPool,
+  disposeDefaultAntigravityStandbyPool,
 } from './antigravityAcpStandbyPool';
 import { AntigravityAdapter } from './AntigravityAdapter';
+import {
+  clearAntigravityCliPresenceCache,
+  invalidateAntigravityCliPresence,
+} from './resolveAntigravity';
 
 interface FakeProcessRecord {
   pid: number;
@@ -813,5 +819,19 @@ describe('AntigravityAcpStandbyPool', () => {
     expect(rec.tap).toBe(tapB);
 
     await pool.disposeAll();
+  });
+
+  it('clearAntigravityCliPresenceCache 不递增默认温备池代际，真实 invalidateAntigravityCliPresence 才会中止并发旧规格启动', async () => {
+    const pool = defaultAntigravityStandbyPool();
+    try {
+      const token0 = pool.captureGenerationToken(1);
+      clearAntigravityCliPresenceCache();
+      expect(pool.isTokenCurrent(token0, 1)).toBe(true);
+
+      invalidateAntigravityCliPresence('settings-cli-path-changed');
+      expect(pool.isTokenCurrent(token0, 1)).toBe(false);
+    } finally {
+      await disposeDefaultAntigravityStandbyPool();
+    }
   });
 });

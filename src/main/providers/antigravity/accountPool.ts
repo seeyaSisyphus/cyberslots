@@ -82,7 +82,9 @@ import {
   antigravityCliMissing,
   antigravityCliMissingMessage,
   cachedAntigravityVersion,
+  clearAntigravityCliPresenceCache,
   invalidateAntigravityCliPresence,
+  normalizeAntigravityCliPath,
 } from '../../engine/antigravity/resolveAntigravity';
 import type {
   AntigravityBalancedSlotOptions,
@@ -216,7 +218,10 @@ export class AntigravityAccountPool {
   private readonly quotaListeners = new Set<(slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void>();
 
   constructor(options: AntigravityAccountPoolOptions) {
-    this.options = options;
+    this.options = {
+      ...options,
+      cliPath: normalizeAntigravityCliPath(options.cliPath),
+    };
     configureAntigravityCatalogCache(options.rootDir);
     this.load();
     this.loadQuotaCache();
@@ -273,9 +278,17 @@ export class AntigravityAccountPool {
   }
 
   configure(options: { rootDir: string; cliPath?: string; isolatedCredentialsSupported?: boolean }): void {
-    if (this.options.cliPath !== options.cliPath) invalidateAntigravityCliPresence();
+    const prevCliPath = this.options.cliPath;
+    const nextCliPath = normalizeAntigravityCliPath(options.cliPath);
+    if (prevCliPath !== nextCliPath) {
+      log.info('engine.antigravity', 'account pool cliPath changed; invalidating CLI presence', {
+        hasPrev: prevCliPath !== undefined,
+        hasNext: nextCliPath !== undefined,
+      });
+      invalidateAntigravityCliPresence('pool-cli-path-changed');
+    }
     if (this.options.rootDir === options.rootDir) {
-      this.options.cliPath = options.cliPath;
+      this.options.cliPath = nextCliPath;
       if (options.isolatedCredentialsSupported !== undefined) {
         this.options.isolatedCredentialsSupported = options.isolatedCredentialsSupported;
       }
@@ -294,6 +307,7 @@ export class AntigravityAccountPool {
     this.inFlight.clear();
     this.options = {
       ...options,
+      cliPath: nextCliPath,
       isolatedCredentialsSupported: options.isolatedCredentialsSupported ?? this.options.isolatedCredentialsSupported,
       now: this.options.now,
       queryUsage: this.options.queryUsage,
@@ -1516,7 +1530,7 @@ export class AntigravityAccountPool {
     if (this.disposed || !isAntigravityAccountSlot(slot) || !this.managedSlots.includes(slot)) {
       return this.snapshot();
     }
-    invalidateAntigravityCliPresence();
+    clearAntigravityCliPresenceCache();
     if (!this.shouldQuery(slot) || this.logins.has(slot)) {
       return this.snapshot();
     }
@@ -1550,7 +1564,7 @@ export class AntigravityAccountPool {
     wait = force,
     options?: { prioritySlot?: AntigravityAccountSlotId },
   ): Promise<AntigravityAccountPoolSnapshot> {
-    if (force) invalidateAntigravityCliPresence();
+    if (force) clearAntigravityCliPresenceCache();
     const prioritySlot = options?.prioritySlot;
     if (!force && this.allInFlight) {
       if (prioritySlot !== undefined) this.promotePendingSlot(prioritySlot, false);

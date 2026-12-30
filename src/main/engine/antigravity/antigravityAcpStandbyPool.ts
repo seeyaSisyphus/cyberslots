@@ -570,7 +570,14 @@ export class AntigravityAcpStandbyPool {
 
   /** 指定账号槽登出/移除/重登换号时立即作废并销毁该槽全部温备进程。 */
   async invalidateSlot(slot: AntigravityAccountSlotId): Promise<void> {
-    this.slotGenerations.set(slot, (this.slotGenerations.get(slot) ?? 0) + 1);
+    const nextSlotGen = (this.slotGenerations.get(slot) ?? 0) + 1;
+    this.slotGenerations.set(slot, nextSlotGen);
+    log.info('engine.antigravity', 'ACP standby slot invalidated', {
+      slot,
+      slotGeneration: nextSlotGen,
+      ready: this.ready.size,
+      inflight: this.inflight.size,
+    });
     const disposals: Promise<void>[] = [];
     for (const [key, timerEntry] of [...this.replenishTimers.entries()]) {
       if (timerEntry.slot === slot) {
@@ -619,8 +626,14 @@ export class AntigravityAcpStandbyPool {
   }
 
   /** CLI 路径变更/更新时清空并销毁全部温备进程（池仍可用）。 */
-  async invalidateAll(): Promise<void> {
+  async invalidateAll(reason?: string): Promise<void> {
     this.generation += 1;
+    log.info('engine.antigravity', 'ACP standby pool invalidated', {
+      reason: reason ?? 'unspecified',
+      generation: this.generation,
+      ready: this.ready.size,
+      inflight: this.inflight.size,
+    });
     for (const timerEntry of this.replenishTimers.values()) clearTimeout(timerEntry.timer);
     this.replenishTimers.clear();
     const disposals: Promise<void>[] = [];
@@ -642,7 +655,7 @@ export class AntigravityAcpStandbyPool {
   /** 应用退出：永久关闭并销毁全部温备进程。 */
   async disposeAll(): Promise<void> {
     this.disposed = true;
-    await this.invalidateAll();
+    await this.invalidateAll('dispose');
   }
 }
 
@@ -652,8 +665,8 @@ let unsubPresenceInvalidator: (() => void) | undefined;
 export function defaultAntigravityStandbyPool(): AntigravityAcpStandbyPool {
   if (!defaultPool) {
     defaultPool = new AntigravityAcpStandbyPool();
-    unsubPresenceInvalidator = onAntigravityCliPresenceInvalidated(() => {
-      void defaultPool?.invalidateAll();
+    unsubPresenceInvalidator = onAntigravityCliPresenceInvalidated((reason) => {
+      void defaultPool?.invalidateAll(reason ?? 'cli-presence-invalidated');
     });
   }
   return defaultPool;
@@ -733,6 +746,14 @@ export async function acquireAntigravityProcess(
       preToken &&
       !input.standbyPool.isTokenCurrent(preToken, input.accountSlot)
     ) {
+      const currentToken = input.standbyPool.captureGenerationToken(input.accountSlot);
+      log.warn('engine.antigravity', 'aborted stale ACP launch due to standby generation drift', {
+        slot: input.accountSlot ?? 1,
+        preGeneration: preToken.generation,
+        currentGeneration: currentToken.generation,
+        preSlotGeneration: preToken.slotGeneration,
+        currentSlotGeneration: currentToken.slotGeneration,
+      });
       throw new Error(
         L(
           'Antigravity 配置或账号状态在启动期间已变更，已中止旧规格启动',

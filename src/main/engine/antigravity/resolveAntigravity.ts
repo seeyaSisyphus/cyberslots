@@ -3,6 +3,7 @@ import { posix, win32 } from 'node:path';
 
 import { harnessControlEnv, harnessEnabled, harnessEngineEnv, harnessProfileDirOf } from '../../devHarness';
 import { L } from '../../i18n';
+import { log } from '../../log/logger';
 import { isPathWithinPhysical } from '../../util/pathIdentity';
 import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 import {
@@ -116,20 +117,31 @@ export function antigravityCliMissing(explicitPath?: string): boolean {
   return missing;
 }
 
-const cliPresenceInvalidators = new Set<() => void>();
+const cliPresenceInvalidators = new Set<(reason?: string) => void>();
 
 /** 注册 CLI 路径/安装状态作废钩子（供温备池等在 CLI 变更时立即销毁旧进程，零环依赖）。 */
-export function onAntigravityCliPresenceInvalidated(listener: () => void): () => void {
+export function onAntigravityCliPresenceInvalidated(listener: (reason?: string) => void): () => void {
   cliPresenceInvalidators.add(listener);
   return () => cliPresenceInvalidators.delete(listener);
 }
 
-/** 作废定位缓存（设置/路径变更、诊断与单测用）。 */
-export function invalidateAntigravityCliPresence(): void {
+/** 仅清空 CLI 存在性定位缓存（供额度刷新重探新装 `agy` 用），不作废温备池代际也不打断并发启动。 */
+export function clearAntigravityCliPresenceCache(): void {
   presenceCache = undefined;
+}
+
+/** 作废定位缓存并通知订阅方销毁旧 CLI 温备进程（仅用于设置/路径变更、CLI 升级、环境水合与单测）。 */
+export function invalidateAntigravityCliPresence(reason?: string): void {
+  presenceCache = undefined;
+  if (cliPresenceInvalidators.size > 0) {
+    log.info('engine.antigravity', 'CLI presence invalidated', {
+      reason: reason ?? 'unspecified',
+      listeners: cliPresenceInvalidators.size,
+    });
+  }
   for (const listener of cliPresenceInvalidators) {
     try {
-      listener();
+      listener(reason);
     } catch {
       /* ignore invalidator failure */
     }
@@ -285,6 +297,11 @@ export function antigravityVersionAtLeast(version: string | undefined, minimum: 
     if (a !== b) return a > b;
   }
   return true;
+}
+
+export function normalizeAntigravityCliPath(cliPath?: string): string | undefined {
+  const trimmed = cliPath?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export function antigravityCliIdentity(explicitPath?: string): string {

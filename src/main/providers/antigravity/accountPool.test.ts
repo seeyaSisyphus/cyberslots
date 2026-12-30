@@ -33,7 +33,10 @@ import {
 } from '../../engine/antigravity/antigravityCatalog';
 import { resolveSessionAccountSlot } from './accountPoolSnapshot';
 import { AntigravityUsageError } from './antigravityQuota';
-import { invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
+import {
+  invalidateAntigravityCliPresence,
+  onAntigravityCliPresenceInvalidated,
+} from '../../engine/antigravity/resolveAntigravity';
 import { createFakeLoginCli, type FakeLoginCli } from './fixtures/fakeLoginCli';
 
 type QueryUsage = NonNullable<AntigravityAccountPoolOptions['queryUsage']>;
@@ -4980,5 +4983,91 @@ describe('AntigravityAccountPool (English localization)', () => {
     await waitFor(() => poolRelogin.snapshot().accounts.find((a) => a.slot === 2)?.status === 'ready');
     expect(poolRelogin.isAutoSwitchExcluded(2)).toBe(false);
     expect(readState(rootRelogin).accounts?.['2']?.skipAutoSwitch).toBeUndefined();
+  });
+});
+
+describe('accountPool · cliPath 归一化与存在性缓存边界', () => {
+  it('configure 在空串 / 空白 / undefined 间切换时不触发全局作废；真实路径变更仍触发', () => {
+    const root = makeRoot();
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath: '',
+      isolatedCredentialsSupported: true,
+      queryUsage: async () => quota(GEMINI_READY, Date.now()),
+    });
+    pools.push(pool);
+    const reasons: Array<string | undefined> = [];
+    const unsub = onAntigravityCliPresenceInvalidated((reason) => reasons.push(reason));
+    try {
+      pool.configure({ rootDir: root, cliPath: undefined });
+      pool.configure({ rootDir: root, cliPath: '' });
+      pool.configure({ rootDir: root, cliPath: '   ' });
+      pool.configure({ rootDir: root, cliPath: undefined });
+      expect(reasons).toEqual([]);
+
+      pool.configure({ rootDir: root, cliPath: '/custom/agy' });
+      pool.configure({ rootDir: root, cliPath: ' /custom/agy ' });
+      expect(reasons).toEqual(['pool-cli-path-changed']);
+
+      pool.configure({ rootDir: root, cliPath: '/other/agy' });
+      pool.configure({ rootDir: root, cliPath: '' });
+      expect(reasons).toEqual(['pool-cli-path-changed', 'pool-cli-path-changed', 'pool-cli-path-changed']);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('refreshSlot 与 queryAll(true) 清存在性缓存以重探新装 agy，但不触发全局作废监听器', async () => {
+    const root = makeRoot();
+    const envKeys = ['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'] as const;
+    const saved = new Map(envKeys.map((key) => [key, process.env[key]]));
+    const sandbox = mkdtempSync(join(tmpdir(), 'agy-pool-refresh-presence-'));
+    const listener = vi.fn();
+    const unsub = onAntigravityCliPresenceInvalidated(listener);
+    try {
+      for (const key of envKeys) process.env[key] = sandbox;
+      invalidateAntigravityCliPresence();
+      listener.mockClear();
+
+      const queried: number[] = [];
+      const pool = new AntigravityAccountPool({
+        rootDir: root,
+        now: () => Date.now(),
+        queryUsage: async (acc) => {
+          queried.push(acc.slot);
+          return quota(GEMINI_READY, Date.now());
+        },
+        isolatedCredentialsSupported: true,
+      });
+      pools.push(pool);
+      expect(pool.snapshot().cliMissing).toBe(true);
+
+      // 模拟用户安装 agy 后分别触发 queryAll(true) 与 refreshSlot(1)。
+      const binDir = join(sandbox, '.local', 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const binPath = join(binDir, process.platform === 'win32' ? 'agy.exe' : 'agy');
+      writeFileSync(binPath, 'fixture');
+      chmodSync(binPath, 0o755);
+
+      await pool.queryAll(true);
+      expect(pool.snapshot().cliMissing).toBeUndefined();
+      expect(queried).toEqual([1]);
+
+      rmSync(binPath, { force: true });
+      // 仍在 TTL 内命中缓存（未失效前仍认为存在）。
+      expect(pool.snapshot().cliMissing).toBeUndefined();
+
+      const afterRefresh = await pool.refreshSlot(1);
+      expect(afterRefresh.cliMissing).toBe(true);
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      unsub();
+      for (const key of envKeys) {
+        const prev = saved.get(key);
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+      }
+      invalidateAntigravityCliPresence();
+    }
   });
 });

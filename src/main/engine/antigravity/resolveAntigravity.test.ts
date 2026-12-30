@@ -12,8 +12,10 @@ import {
   antigravityCliMissingMessage,
   antigravitySpawnEnv,
   antigravityVersionAtLeast,
+  clearAntigravityCliPresenceCache,
   findAntigravityBinary,
   invalidateAntigravityCliPresence,
+  onAntigravityCliPresenceInvalidated,
   resolveAntigravityCli,
 } from './resolveAntigravity';
 
@@ -314,6 +316,36 @@ describe('resolveAntigravity · 未安装（Windows spawn EINVAL 事故面）', 
       expect(spec.shell).toBeUndefined();
     } finally {
       platform.mockRestore();
+    }
+  });
+
+  it('clearAntigravityCliPresenceCache 重探安装态但不触发全局作废监听器', () => {
+    isolateLocations();
+    const listener = vi.fn();
+    const unsub = onAntigravityCliPresenceInvalidated(listener);
+    try {
+      expect(antigravityCliMissing()).toBe(true);
+      const binDir = join(process.env.HOME!, '.local', 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const binName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+      const binPath = join(binDir, binName);
+      writeFileSync(binPath, 'fixture');
+      chmodSync(binPath, 0o755);
+
+      // 仍在 TTL 内命中旧缓存。
+      expect(antigravityCliMissing()).toBe(true);
+
+      // 仅清存在性缓存：立刻看到新装 agy，且绝不触发温备池作废监听器。
+      clearAntigravityCliPresenceCache();
+      expect(antigravityCliMissing()).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+
+      // 显式全局作废：清空缓存并透传 reason 给监听器。
+      invalidateAntigravityCliPresence('settings-cli-path-changed');
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledWith('settings-cli-path-changed');
+    } finally {
+      unsub();
     }
   });
 
