@@ -52,7 +52,18 @@ vi.mock('../../platform/linuxChildIsolation', () => ({
   isolateLinuxChildProcess: isolation.isolate,
 }));
 vi.mock('../../platform/parentWatchdog', () => ({ spawnParentWatchdog: wdState.spawn }));
-vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
+vi.mock('../killTree', () => ({
+  killEngineTree: vi.fn(),
+  // spawnProbe 超时兜底要等树退出（探针在本文件里拿不到真实子进程事件）；
+  // 缺这个导出会让超时路径抛 TypeError 而不结算，整个 ensure() 挂到用例超时。
+  awaitEngineTreeExit: vi.fn(async () => undefined),
+}));
+// 本文件把 node:child_process 整体换成假 spawn，系统 Node 的真实探测必然等不到
+// 'close' 而耗尽 2.5s 预算；预热只为避开 spawnSync 阻塞，这里直接短路。
+vi.mock('../systemNode', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../systemNode')>();
+  return { ...actual, resolveSystemNodeAsync: vi.fn(async () => undefined) };
+});
 vi.mock('../npmGlobal', () => ({ newestNpmPackage: () => undefined }));
 vi.mock('../../log/logger', () => ({ log: logState }));
 vi.mock('./resolveKimi', () => ({
