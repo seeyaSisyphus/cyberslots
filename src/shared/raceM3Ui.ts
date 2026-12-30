@@ -22,6 +22,7 @@ import {
   sameCwdWriteConflicts,
   sanitizeRaceMaxRepairRounds,
   strategyTargetRacer,
+  tuneRolePhase,
   validateDesignateStrategy,
   type DesignateStrategyValidationContext,
   type DesignateStrategyValidationResult,
@@ -38,6 +39,7 @@ import {
   type RaceWorkflowMode,
   type AuditorRole,
 } from './race';
+import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { RaceViewBodies, RaceViewModel } from './raceViewModel';
 
 export {
@@ -326,4 +328,87 @@ export function orderRolesForBatchSave(
 
 export function isStageEligibleForBuilderSwap(stage: RaceStage, canReopen: boolean): boolean {
   return stage === 'building' || stage === 'repairing' || canReopen;
+}
+
+export type RaceTuneSaveToastKind =
+  | 'saved'
+  | 'saved_effort_hot'
+  | 'saved_effort_hot_partial'
+  | 'saved_effort_next_turn';
+
+export interface RaceTuneRoleConfigLike {
+  engine: string;
+  modelId?: string;
+  effort?: string;
+  agentPreset?: string;
+}
+
+export interface RaceTuneRoleChange {
+  role: RaceRole;
+  prev?: RaceTuneRoleConfigLike;
+  next: RaceTuneRoleConfigLike;
+  bindingChanged?: boolean;
+}
+
+/**
+ * 判定「调整角色」保存成功后的提示口径（双端 RoleTuneDialog / RaceTuneSheet 共用）：
+ * 仅当全部变更都是「只改思考深度」、没有其它会触发重跑/切换/退避唤醒的改动，且至少有一名
+ * 已有会话的在飞角色实际下发了 `setEffort` 时，按真实回执分流：
+ *   - 全部 `'hot'` 且无其余非在飞角色改动 → `'saved_effort_hot'`
+ *   - 全部 `'hot'` 且同时改了后续/已过角色 → `'saved_effort_hot_partial'`（「运行中角色已热切，其余已保存」）
+ *   - 其余 → `'saved_effort_next_turn'`（不打断当回合、下一回合生效）
+ */
+export function resolveRaceTuneSaveToast(
+  race: Pick<RaceViewModel<string>, 'stage' | 'roleViews'>,
+  changes: readonly RaceTuneRoleChange[],
+  opts: {
+    isReopenMode?: boolean;
+    preJudgeDirty?: boolean;
+    rosterChanged?: boolean;
+    revertBuilderChanges?: boolean;
+    effortEffects?: Partial<Record<RaceRole, EffortSwitchEffect>>;
+    effortRerunRoles?: readonly RaceRole[];
+    effortPendingStartRoles?: readonly RaceRole[];
+  } = {},
+): RaceTuneSaveToastKind {
+  if (opts.isReopenMode || opts.preJudgeDirty || opts.rosterChanged || opts.revertBuilderChanges) {
+    return 'saved';
+  }
+  if (changes.length === 0) return 'saved';
+  const rerunSet = opts.effortRerunRoles?.length ? new Set(opts.effortRerunRoles) : null;
+  const pendingStartSet = opts.effortPendingStartRoles?.length ? new Set(opts.effortPendingStartRoles) : null;
+  const inFlightEffects: Array<EffortSwitchEffect | undefined> = [];
+  let hasNonInFlightEffortOnly = false;
+  for (const c of changes) {
+    const prev = c.prev;
+    if (!prev || c.bindingChanged || rerunSet?.has(c.role)) return 'saved';
+    const engineChanged = c.next.engine !== prev.engine;
+    const modelChanged = (c.next.modelId?.trim() ?? '') !== (prev.modelId?.trim() ?? '');
+    const presetChanged =
+      c.role === 'builder' &&
+      (c.next.agentPreset || undefined) !== (prev.agentPreset || undefined);
+    const effortChanged = (c.next.effort || undefined) !== (prev.effort || undefined);
+    if (engineChanged || modelChanged || presetChanged) return 'saved';
+    if (!effortChanged) continue;
+    if (pendingStartSet?.has(c.role)) {
+      hasNonInFlightEffortOnly = true;
+      continue;
+    }
+    const rv = race.roleViews[c.role];
+    const inFlight = Boolean(
+      rv && (rv.memberStatus === 'running' || rv.backgroundPending || rv.preparing),
+    );
+    if (inFlight) {
+      inFlightEffects.push(opts.effortEffects?.[c.role]);
+    } else if (tuneRolePhase(c.role, race.stage) === 'current') {
+      return 'saved';
+    } else {
+      hasNonInFlightEffortOnly = true;
+    }
+  }
+  if (inFlightEffects.length === 0) return 'saved';
+  if (inFlightEffects.every((e) => e === 'hot')) {
+    return hasNonInFlightEffortOnly ? 'saved_effort_hot_partial' : 'saved_effort_hot';
+  }
+  return 'saved_effort_next_turn';
 }

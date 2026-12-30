@@ -37,9 +37,12 @@ import { Tip } from '../Tip';
 export const RACE_ROLE_GRID = 'grid-cols-[116px_1fr_1.4fr_96px]';
 /** 静谧排版行（发令 / 设置共用）：单行等高、零外框、引擎列留足常见全称宽度、思考深度靠右紧凑贴边。 */
 export const RACE_ROLE_SPEC_GRID = 'grid-cols-[122px_130px_minmax(0,1fr)_72px]';
+/** 静谧排版行（总控调参带环节归属徽标）：首列加宽，避免「逻辑与方案 ⌄ 待执行」互相挤压。 */
+const RACE_ROLE_SPEC_PHASE_GRID = 'grid-cols-[148px_124px_minmax(0,1fr)_68px]';
 /** DSH 模式附翼栅格：左列留空，控件左缘与上方「引擎」列同轴（契约 261）。 */
 const PRESET_GRID = 'grid-cols-[116px_1fr]';
 const SPEC_PRESET_GRID = 'grid-cols-[122px_1fr]';
+const SPEC_PHASE_PRESET_GRID = 'grid-cols-[148px_1fr]';
 
 export interface RaceRoleRowValue {
   engine: EngineId;
@@ -104,6 +107,8 @@ export interface RaceRoleRowsProps {
   rowDataAttr?: 'data-race-role' | 'data-tune-role';
   /** `spec` = 静谧纯排版（发令 / 设置），`card` = 调整角色独立卡，`plain` = 传统表格行。 */
   variant?: 'plain' | 'card' | 'spec';
+  /** 保存中冻结全部角色选择控件，防止提交期间的新修改被成功关闭静默丢弃。 */
+  disabled?: boolean;
   /** 角色字段变更：调用方自行补默认值 / 脏值比较 / 落库。 */
   onChange: (role: RaceRole, patch: Partial<RaceRoleRowValue>) => void;
 }
@@ -123,6 +128,7 @@ export function RaceRoleRows({
   roleInline,
   rowDataAttr = 'data-race-role',
   variant = 'plain',
+  disabled = false,
   onChange,
 }: RaceRoleRowsProps): JSX.Element {
   const t = useT();
@@ -157,8 +163,12 @@ export function RaceRoleRows({
         const presetSelectCls = isSpec
           ? 'min-w-0 rounded-md px-1.5 py-0.5 text-[11.5px] font-normal text-ink-soft outline-none transition-colors hover:bg-bg-hover/80 hover:text-ink focus-visible:ring-1 focus-visible:ring-accent/40'
           : 'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent';
-        const gridCls = isSpec ? RACE_ROLE_SPEC_GRID : RACE_ROLE_GRID;
-        const presetGridCls = isSpec ? SPEC_PRESET_GRID : PRESET_GRID;
+        const gridCls = isSpec
+          ? (meta && Object.keys(meta).length > 0 ? RACE_ROLE_SPEC_PHASE_GRID : RACE_ROLE_SPEC_GRID)
+          : RACE_ROLE_GRID;
+        const presetGridCls = isSpec
+          ? (meta && Object.keys(meta).length > 0 ? SPEC_PHASE_PRESET_GRID : SPEC_PRESET_GRID)
+          : PRESET_GRID;
         const inlineNode = roleInline?.[role];
         const currentModelOpt: ModelOption | undefined = modelItems.find((m) => m.value === effectiveModelId);
         // 静谧表内统一按「模型项携带 provider 分组即展示柔和前缀」收口，避免跨引擎同表时部分行有前缀、部分行缺失。
@@ -225,7 +235,10 @@ export function RaceRoleRows({
               <Select
                 value={d.engine}
                 quiet={isSpec}
-                onChange={(v) => onChange(role, { engine: v as EngineId })}
+                disabled={disabled}
+                onChange={(v) => {
+                  if (!disabled) onChange(role, { engine: v as EngineId });
+                }}
                 triggerContent={
                   isSpec ? (
                     <span className={engineUnavailable ? 'truncate text-ink-faint' : 'truncate'}>
@@ -245,9 +258,11 @@ export function RaceRoleRows({
               <Select
                 value={effectiveModelId}
                 quiet={isSpec}
-                onChange={(v) => onChange(role, { modelId: v })}
+                onChange={(v) => {
+                  if (!disabled) onChange(role, { modelId: v });
+                }}
                 items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
-                disabled={modelItems.length === 0}
+                disabled={disabled || modelItems.length === 0}
                 searchPlaceholder={t('ocSearchModel')}
                 emptyText={t('ocNoMatch')}
                 triggerContent={
@@ -278,8 +293,10 @@ export function RaceRoleRows({
                   value={effectiveEffort}
                   quiet={isSpec}
                   alignRight={isSpec}
-                  onChange={(v) => onChange(role, { effort: v })}
-                  disabled={effOpts.length === 0}
+                  onChange={(v) => {
+                    if (!disabled) onChange(role, { effort: v });
+                  }}
+                  disabled={disabled || effOpts.length === 0}
                   className={effortSelectCls}
                 >
                   {effectiveEffort && !effOpts.includes(effectiveEffort) && (
@@ -307,7 +324,10 @@ export function RaceRoleRows({
                   <Select
                     value={d.agentPreset ?? 'standard'}
                     quiet={isSpec}
-                    onChange={(v) => onChange(role, { agentPreset: v })}
+                    disabled={disabled}
+                    onChange={(v) => {
+                      if (!disabled) onChange(role, { agentPreset: v });
+                    }}
                     className={presetSelectCls}
                   >
                     <option value="standard">{t('agentPresetStandard')}</option>

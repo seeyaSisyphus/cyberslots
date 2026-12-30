@@ -12,6 +12,7 @@
  * can import it without pulling in Electron/engine code.
  */
 
+import type { EffortSwitchEffect } from './effortSwitchEffect';
 import { engineManifest } from './engines';
 import { fmtCost } from './format';
 import type { EngineId, PermissionMode } from './types';
@@ -236,6 +237,15 @@ export interface RaceUpdateRoleOptions {
   deferResume?: boolean;
   /** 仅审计槽位有意义：同时更新冻结的审计角色人设绑定（变更时按 respawn 退役旧会话重跑该路）。 */
   auditRoleBinding?: RaceAuditRoleBinding;
+}
+
+export interface RaceUpdateRoleResult {
+  /** 在飞角色仅改思考深度时，实际下发给会话的生效时机（hot / next-turn）。 */
+  effortEffect?: EffortSwitchEffect;
+  /** 本次保存唤醒并中止了选手退避重试（wokeRetryWait），实际已触发重跑而非不打断。 */
+  effortRerun?: boolean;
+  /** 目标角色尚处于 spawn/preparing 窗口（无会话可热切），新档位将在本回合发出时直接生效。 */
+  effortPendingStart?: boolean;
 }
 
 export interface RaceReopenOptions {

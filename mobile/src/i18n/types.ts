@@ -1520,6 +1520,9 @@ export interface MobileOnlyTranslations {
     raceTuneSave: string;
     raceTuneSaving: string;
     raceTuneSaved: string;
+    raceTuneSavedEffortHot: string;
+    raceTuneSavedEffortHotPartial: string;
+    raceTuneSavedEffortNextTurn: string;
     raceTuneHintRespawn: string;
     raceTuneHintOverall: string;
     raceTuneAdjustGlobal: string;

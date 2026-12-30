@@ -5,15 +5,17 @@
  *    引擎/模型/思考深度草稿；
  *  - 保存时仅对发生变更的角色走 race.updateRole：引擎/模型变更由编排器弃用旧会话
  *    并作废该选手当前阶段产物，阶段链停摆（错误态）时保存即自动重跑；裁判/执行者/
- *    审计在对应环节进行中保存即按新配置自动重跑该步；思考档变更下次 prompt 自然生效。
+ *    审计在对应环节进行中保存即按新配置自动重跑该步；进行中仅改思考档不打断
+ *    当前回合（支持热切的引擎下一次调用生效，其余下一回合生效）。
  *  - 编辑类抽屉：遮罩点击不关闭（防误触丢失草稿），仅 ✕ / 系统返回关闭。
  * 无草稿：每次打开都从当前赛马配置重新初始化，关闭即丢弃。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { useI18nStore, useT } from '../i18n';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import {
   DEFAULT_REOPEN_ADD_ROUNDS,
   clampReopenRounds,
@@ -46,6 +48,7 @@ import {
   availableDesignateStrategies,
   orderRolesForBatchSave,
   resolveBuilderSwapRollbackState,
+  resolveRaceTuneSaveToast,
   type BuilderHandoverMode,
 } from '@shared/raceM3Ui';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -134,6 +137,15 @@ export default function RaceTuneSheet({
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy>('adoptA');
   const [designateComment, setDesignateComment] = useState('');
   const [conflictOpen, setConflictOpen] = useState(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const activeRaceIdRef = useRef(race.id);
+  activeRaceIdRef.current = race.id;
+  const savingRef = useRef(false);
+  const openCycleRef = useRef(0);
+  const saveReqRef = useRef(0);
+  /** 保留打开瞬间未物化的原始持久化值：仅改思考深度时不把目录默认模型误物化进 RPC 载荷触发假重建。 */
+  const rawOrigRef = useRef<Partial<Record<TuneRole, RoleDraft>>>({});
 
   const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
   const canEditPreJudge = Boolean(overall && surface.stageBody.canSetPreJudgeMode);
@@ -191,8 +203,16 @@ export default function RaceTuneSheet({
     [canEditAuditorRoster, tuneRoles],
   );
 
+  // 仅在抽屉开关、切换赛马、切换聚焦/模式时推进请求代次；stage 推进不作废同一场次正在收口的回执。
+  useEffect(() => {
+    saveReqRef.current += 1;
+  }, [open, race.id, focusRole, overall, initialReopenRounds]);
+
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
+    openCycleRef.current += 1;
+    savingRef.current = false;
+    setSaving(false);
     if (!open) return;
     const initMode = race.preJudgeMode ?? 'off';
     const roles = resolveTuneDialogRoles(
@@ -221,6 +241,7 @@ export default function RaceTuneSheet({
         agentPreset: jc.agentPreset,
       };
     }
+    rawOrigRef.current = init;
     setDrafts(init);
     setOrig(init);
     setReopenRounds(clampReopenRounds(initialReopenRounds ?? DEFAULT_REOPEN_ADD_ROUNDS));
@@ -341,136 +362,251 @@ export default function RaceTuneSheet({
   const canSave = dirty || isReopenMode || preJudgeDirty || revertBuilderChanges || rosterDirty;
 
   const save = async (forceConcurrentWrite = false): Promise<void> => {
-    if (saving || loading || catalogLoading) return;
+    if (savingRef.current || saving || loading || catalogLoading) return;
     if (!canSave) {
       onClose();
       return;
     }
+    const cycle = openCycleRef.current;
+    const reqId = ++saveReqRef.current;
+    const targetRaceId = race.id;
+    const snapshotRace = race;
+    const snapshotStage = race.stage;
+    const snapshotDrafts = drafts;
+    const snapshotOrig = orig;
+    const snapshotRawOrig = rawOrigRef.current;
+    const snapshotChangedRoles = changedRoles;
+    const snapshotPreJudgeDirty = preJudgeDirty;
+    const snapshotPreJudgeMode = preJudgeMode;
+    const snapshotDesignateStrategy = designateStrategy;
+    const snapshotDesignateComment = designateComment;
+    const snapshotRosterDirty = rosterDirty;
+    const snapshotCanEditAuditorRoster = canEditAuditorRoster;
+    const snapshotSlots = auditorCtrl.slots;
+    const snapshotRevertBuilderChanges = revertBuilderChanges;
+    const isSameRaceOpen = (): boolean =>
+      openRef.current &&
+      saveReqRef.current === reqId &&
+      activeRaceIdRef.current === targetRaceId;
+    const isCurrent = (): boolean => isSameRaceOpen() && openCycleRef.current === cycle;
+
+    const toPayloadCfg = (role: TuneRole, d: RoleDraft) => {
+      const o = snapshotOrig[role];
+      const raw = snapshotRawOrig[role];
+      const sameEngineAndModel = Boolean(o && raw && d.engine === o.engine && d.modelId === o.modelId);
+      const sameEffort = Boolean(sameEngineAndModel && o && d.effort === o.effort);
+      const modelId = sameEngineAndModel ? raw!.modelId : d.modelId.trim();
+      const effort = sameEffort ? raw!.effort || undefined : d.effort || undefined;
+      return {
+        engine: d.engine,
+        modelId,
+        effort,
+        // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留。
+        ...(role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
+          ? { agentPreset: d.agentPreset }
+          : {}),
+      };
+    };
+
+    savingRef.current = true;
     setSaving(true);
-    let ok = true;
-    if (isReopenMode) {
-      const bd = drafts.builder;
-      const builderCfg = bd
-        ? {
-            engine: bd.engine,
-            modelId: bd.modelId,
-            effort: bd.effort || undefined,
-            ...(bd.agentPreset && engineSupportsAgentPreset(bd.engine) ? { agentPreset: bd.agentPreset } : {}),
+    try {
+      let ok = true;
+      if (isReopenMode) {
+        const bd = snapshotDrafts.builder;
+        const builderCfg = bd ? toPayloadCfg('builder', bd) : undefined;
+        ok = await reopenRace(targetRaceId, {
+          addRounds: reopenRounds,
+          ...(snapshotChangedRoles.includes('builder') && builderCfg ? { builderConfig: builderCfg } : {}),
+          ...(snapshotRevertBuilderChanges ? { revertBuilderChanges: true } : {}),
+          ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+        });
+        if (!isSameRaceOpen()) return;
+        if (ok) {
+          setConflictOpen(false);
+          haptics.notification('success');
+          showToast(t('raceTuneSaved'));
+          onClose();
+        } else {
+          const conflict = useRemoteStore.getState().raceLastCwdConflict;
+          if (conflict?.raceId === targetRaceId && conflict.action === 'reopen') {
+            setConflictOpen(true);
+          } else {
+            haptics.notification('error');
+            showToast(t('raceReopenError'));
           }
-        : undefined;
-      ok = await reopenRace(race.id, {
-        addRounds: reopenRounds,
-        ...(changedRoles.includes('builder') && builderCfg ? { builderConfig: builderCfg } : {}),
-        ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
-        ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-      });
-      setSaving(false);
+        }
+        return;
+      }
+      const atomicPreJudge = snapshotPreJudgeDirty && preJudgeModeHasRole(snapshotPreJudgeMode);
+      const rolesWithoutPreJudge = snapshotPreJudgeDirty
+        ? snapshotChangedRoles.filter((r) => r !== 'preJudge')
+        : snapshotChangedRoles;
+      const rolesWithoutRoster = snapshotRosterDirty
+        ? rolesWithoutPreJudge.filter((r) => !isAuditorRole(r))
+        : rolesWithoutPreJudge;
+      // P1-6：前次换执行者回退失败（sessions.builder 已清但仍有未回滚改动）时，同配置选择回退也必须外发 updateRaceRole('builder', ..., { revertBuilderChanges: true })。
+      const rolesToSave =
+        snapshotRevertBuilderChanges && snapshotDrafts.builder && !rolesWithoutRoster.includes('builder')
+          ? [...rolesWithoutRoster, 'builder' as TuneRole]
+          : rolesWithoutRoster;
+      const savedChanges = rolesToSave
+        .filter((role) => Boolean(snapshotDrafts[role]))
+        .map((role) => {
+          const d = snapshotDrafts[role]!;
+          const nextCfg = toPayloadCfg(role, d);
+          const bindingChanged =
+            isAuditorRole(role) && !snapshotCanEditAuditorRoster
+              ? (() => {
+                  const slot = snapshotSlots.find((s) => s.role === role);
+                  const origPresetId =
+                    snapshotRace.auditRoleBindings?.[role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+                  return Boolean(slot && slot.presetId !== origPresetId);
+                })()
+              : false;
+          return {
+            role,
+            prev:
+              snapshotRawOrig[role] ??
+              snapshotRace.roles[role] ??
+              (role === 'preJudge' ? snapshotRace.roles.judge : undefined),
+            next: {
+              engine: nextCfg.engine,
+              modelId: nextCfg.modelId,
+              effort: nextCfg.effort,
+              ...(role === 'builder' ? { agentPreset: d.agentPreset || undefined } : {}),
+            },
+            bindingChanged,
+          };
+        });
+
+      const effortEffects: Partial<Record<RaceRole, EffortSwitchEffect>> = {};
+      const effortRerunRoles: RaceRole[] = [];
+      const effortPendingStartRoles: RaceRole[] = [];
+      const completedRoles = new Set<RaceRole>();
+      const saveChangedRoles = async (): Promise<boolean> => {
+        const plan = orderRolesForBatchSave(rolesToSave, {
+          stage: snapshotStage,
+          revertBuilderChanges: snapshotRevertBuilderChanges,
+        });
+        const ordinals = assignAuditPresetOrdinals(snapshotSlots.map((s) => s.presetId));
+        for (const step of plan) {
+          if (!isCurrent()) return true;
+          const d = snapshotDrafts[step.role]!;
+          let auditRoleBinding: import('@shared/raceAuditRoles').RaceAuditRoleBinding | undefined;
+          if (isAuditorRole(step.role) && !snapshotCanEditAuditorRoster) {
+            const slotIdx = snapshotSlots.findIndex((s) => s.role === step.role);
+            const slot = slotIdx >= 0 ? snapshotSlots[slotIdx] : undefined;
+            const origPresetId =
+              snapshotRace.auditRoleBindings?.[step.role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+            if (slot && slot.presetId !== origPresetId) {
+              auditRoleBinding = buildAuditRoleBinding(slot.presetId, rawAuditPresets, locale, ordinals[slotIdx]);
+            }
+          }
+          const res = await updateRaceRole(
+            targetRaceId,
+            step.role,
+            toPayloadCfg(step.role, d),
+            {
+              ...(step.opts ?? {}),
+              ...(auditRoleBinding ? { auditRoleBinding } : {}),
+            },
+          );
+          if (!isSameRaceOpen()) return false;
+          if (!res) return false;
+          completedRoles.add(step.role);
+          if (res.effortEffect) effortEffects[step.role] = res.effortEffect;
+          if (res.effortRerun) effortRerunRoles.push(step.role);
+          if (res.effortPendingStart) effortPendingStartRoles.push(step.role);
+          if (!isCurrent()) return true;
+        }
+        return true;
+      };
+      const preJudgeDraft = snapshotDrafts.preJudge;
+      const toggledIntoPreJudge = !preJudgeModeHasRole(snapshotRace.preJudgeMode);
+      const includePreJudgeConfig =
+        atomicPreJudge &&
+        Boolean(preJudgeDraft) &&
+        (snapshotChangedRoles.includes('preJudge') ||
+          toggledIntoPreJudge ||
+          (!snapshotRace.roles.preJudge && snapshotChangedRoles.includes('judge')));
+      const preJudgeConfig =
+        includePreJudgeConfig && preJudgeDraft
+          ? (() => {
+              const cfg = toPayloadCfg('preJudge', preJudgeDraft);
+              return {
+                engine: cfg.engine,
+                modelId: cfg.modelId,
+                ...(cfg.effort ? { effort: cfg.effort } : {}),
+              };
+            })()
+          : undefined;
+
+      let preJudgeCompleted = false;
+      let rosterCompleted = false;
+      if (snapshotPreJudgeDirty) {
+        ok = await setRacePreJudgeMode(targetRaceId, {
+          mode: snapshotPreJudgeMode,
+          ...(preJudgeConfig ? { preJudgeConfig } : {}),
+          ...(snapshotPreJudgeMode === 'designate'
+            ? {
+                designateStrategy: snapshotDesignateStrategy,
+                ...(snapshotDesignateComment.trim()
+                  ? { designateComment: snapshotDesignateComment.trim() }
+                  : {}),
+              }
+            : {}),
+        });
+        if (!isSameRaceOpen()) return;
+        if (ok) preJudgeCompleted = true;
+      }
+      if (ok && snapshotRosterDirty && isCurrent()) {
+        const rosterPayload = buildAuditorRosterPayload(snapshotSlots, rawAuditPresets, locale);
+        ok = await setRaceAuditorRoster(targetRaceId, rosterPayload);
+        if (!isSameRaceOpen()) return;
+        if (ok) rosterCompleted = true;
+      }
+      if (ok && isCurrent()) {
+        ok = await saveChangedRoles();
+      }
+      if (!isSameRaceOpen()) return;
       if (ok) {
-        setConflictOpen(false);
-        haptics.notification('success');
-        showToast(t('raceTuneSaved'));
+        const effectiveChanges = savedChanges.filter(
+          (c) =>
+            (preJudgeCompleted && c.role === 'preJudge') ||
+            (rosterCompleted && isAuditorRole(c.role)) ||
+            completedRoles.has(c.role),
+        );
+        if (preJudgeCompleted || rosterCompleted || completedRoles.size > 0) {
+          haptics.notification('success');
+          const saveToastKind = resolveRaceTuneSaveToast(snapshotRace, effectiveChanges, {
+            preJudgeDirty: preJudgeCompleted,
+            rosterChanged: rosterCompleted,
+            revertBuilderChanges: snapshotRevertBuilderChanges,
+            effortEffects,
+            effortRerunRoles,
+            effortPendingStartRoles,
+          });
+          if (saveToastKind === 'saved_effort_hot') {
+            showToast(t('raceTuneSavedEffortHot'), { duration: 4000 });
+          } else if (saveToastKind === 'saved_effort_hot_partial') {
+            showToast(t('raceTuneSavedEffortHotPartial'), { duration: 4000 });
+          } else if (saveToastKind === 'saved_effort_next_turn') {
+            showToast(t('raceTuneSavedEffortNextTurn'), { duration: 4000 });
+          } else {
+            showToast(t('raceTuneSaved'));
+          }
+        }
         onClose();
       } else {
-        const conflict = useRemoteStore.getState().raceLastCwdConflict;
-        if (conflict?.raceId === race.id && conflict.action === 'reopen') {
-          setConflictOpen(true);
-        } else {
-          haptics.notification('error');
-          showToast(t('raceReopenError'));
-        }
+        haptics.notification('error');
+        showToast(t('raceDecisionError'));
       }
-      return;
-    }
-    const atomicPreJudge = preJudgeDirty && preJudgeModeHasRole(preJudgeMode);
-    const rolesWithoutPreJudge = preJudgeDirty ? changedRoles.filter((r) => r !== 'preJudge') : changedRoles;
-    const rolesWithoutRoster = rosterDirty
-      ? rolesWithoutPreJudge.filter((r) => !isAuditorRole(r))
-      : rolesWithoutPreJudge;
-    // P1-6：前次换执行者回退失败（sessions.builder 已清但仍有未回滚改动）时，同配置选择回退也必须外发 updateRaceRole('builder', ..., { revertBuilderChanges: true })。
-    const rolesToSave =
-      revertBuilderChanges && drafts.builder && !rolesWithoutRoster.includes('builder')
-        ? [...rolesWithoutRoster, 'builder' as TuneRole]
-        : rolesWithoutRoster;
-
-    const saveChangedRoles = async (): Promise<boolean> => {
-      const plan = orderRolesForBatchSave(rolesToSave, { stage: race.stage, revertBuilderChanges });
-      const ordinals = assignAuditPresetOrdinals(auditorCtrl.slots.map((s) => s.presetId));
-      for (const step of plan) {
-        const d = drafts[step.role]!;
-        let auditRoleBinding: import('@shared/raceAuditRoles').RaceAuditRoleBinding | undefined;
-        if (isAuditorRole(step.role) && !canEditAuditorRoster) {
-          const slotIdx = auditorCtrl.slots.findIndex((s) => s.role === step.role);
-          const slot = slotIdx >= 0 ? auditorCtrl.slots[slotIdx] : undefined;
-          const origPresetId = race.auditRoleBindings?.[step.role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
-          if (slot && slot.presetId !== origPresetId) {
-            auditRoleBinding = buildAuditRoleBinding(slot.presetId, rawAuditPresets, locale, ordinals[slotIdx]);
-          }
-        }
-        const res = await updateRaceRole(
-          race.id,
-          step.role,
-          {
-            engine: d.engine,
-            modelId: d.modelId,
-            effort: d.effort || undefined,
-            // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留。
-            ...(step.role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
-              ? { agentPreset: d.agentPreset }
-              : {}),
-          },
-          {
-            ...(step.opts ?? {}),
-            ...(auditRoleBinding ? { auditRoleBinding } : {}),
-          },
-        );
-        if (!res) return false;
+    } finally {
+      if (isSameRaceOpen()) {
+        savingRef.current = false;
+        setSaving(false);
       }
-      return true;
-    };
-    const preJudgeDraft = drafts.preJudge;
-    const toggledIntoPreJudge = !preJudgeModeHasRole(race.preJudgeMode);
-    const includePreJudgeConfig =
-      atomicPreJudge &&
-      Boolean(preJudgeDraft) &&
-      (changedRoles.includes('preJudge') ||
-        toggledIntoPreJudge ||
-        (!race.roles.preJudge && changedRoles.includes('judge')));
-    const preJudgeConfig =
-      includePreJudgeConfig && preJudgeDraft
-        ? {
-            engine: preJudgeDraft.engine,
-            modelId: preJudgeDraft.modelId,
-            ...(preJudgeDraft.effort ? { effort: preJudgeDraft.effort } : {}),
-          }
-        : undefined;
-
-    if (preJudgeDirty) {
-      ok = await setRacePreJudgeMode(race.id, {
-        mode: preJudgeMode,
-        ...(preJudgeConfig ? { preJudgeConfig } : {}),
-        ...(preJudgeMode === 'designate'
-          ? {
-              designateStrategy,
-              ...(designateComment.trim() ? { designateComment: designateComment.trim() } : {}),
-            }
-          : {}),
-      });
-    }
-    if (ok && rosterDirty) {
-      const rosterPayload = buildAuditorRosterPayload(auditorCtrl.slots, rawAuditPresets, locale);
-      ok = await setRaceAuditorRoster(race.id, rosterPayload);
-    }
-    if (ok) {
-      ok = await saveChangedRoles();
-    }
-    setSaving(false);
-    if (ok) {
-      haptics.notification('success');
-      showToast(t('raceTuneSaved'));
-      onClose();
-    } else {
-      haptics.notification('error');
-      showToast(t('raceDecisionError'));
     }
   };
 
@@ -520,6 +656,7 @@ export default function RaceTuneSheet({
           description: p.description,
         })),
         onChange: (nextPresetId) => {
+          if (savingRef.current) return;
           auditorCtrl.setPreset(slot.role, nextPresetId);
           if (!canEditAuditorRoster && !slot.configDirty) {
             const nextPreset = resolvedAuditPresets.find((p) => p.id === nextPresetId);
@@ -607,7 +744,9 @@ export default function RaceTuneSheet({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              if (!savingRef.current && !saving) onClose();
+            }}
             disabled={saving}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
             aria-label={t('close')}
@@ -622,115 +761,241 @@ export default function RaceTuneSheet({
               <BrandHero size={36} />
               <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('loading')}</span>
             </div>
-          ) : (
-            <>
-              {canEditPreJudge && (
-                <MobileMidRacePreJudgeBar
-                  mode={preJudgeMode}
-                  designateStrategy={designateStrategy}
-                  designateComment={designateComment}
-                  hasRacerC={Boolean(race.roles.racerC)}
-                  hasSourcePlan={race.hasSourcePlan}
-                  eliminated={race.eliminated}
-                  onModeChange={(nextMode) => {
-                    setPreJudgeMode(nextMode);
-                    if (nextMode === 'designate' && !validStrategies.includes(designateStrategy)) {
-                      setDesignateStrategy(validStrategies[0] ?? 'adoptA');
-                    }
-                  }}
-                  onStrategyChange={setDesignateStrategy}
-                  onCommentChange={setDesignateComment}
-                />
-              )}
-
-              {canEditAuditorRoster && (
-                <div className="mb-2.5">
-                  <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
-                    <span className="text-[11.5px] font-medium text-ink-soft">
-                      {t('raceAuditorCountLabel')}
-                    </span>
-                    <span className="text-[10.5px] text-ink-faint">
-                      {t('raceAuditRoleRosterPreAuditOnly')}
-                    </span>
+          ) : (() => {
+            const plannerRoles = visibleRolesForList.filter(
+              (r) => r === 'racerA' || r === 'racerB' || r === 'racerC',
+            );
+            const hasPreJudgeRole = visibleRolesForList.includes('preJudge');
+            const hasJudgeRole = visibleRolesForList.includes('judge');
+            const builderRoles = visibleRolesForList.filter((r) => r === 'builder');
+            const auditorRoles = visibleRolesForList.filter(isAuditorRole);
+            const showPlanGroup = plannerRoles.length > 0;
+            const showJudgeGroup = canEditPreJudge || hasPreJudgeRole || hasJudgeRole;
+            const showBuildAuditGroup = canEditAuditorRoster || builderRoles.length > 0 || auditorRoles.length > 0;
+            const groupCount = Number(showPlanGroup) + Number(showJudgeGroup) + Number(showBuildAuditGroup);
+            const showStageHeaders = overall || groupCount > 1;
+            const builderPresetEditable = !(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder));
+            const handleListRoleChange = (role: RaceRole, patch: Partial<RaceRoleValue>): void => {
+              if (savingRef.current) return;
+              if (isAuditorRole(role) && canEditAuditorPersona) {
+                const slot = auditorCtrl.slots.find((s) => s.role === role);
+                if (slot) {
+                  const nextEngine = (patch.engine ?? slot.engine) as SharedEngineId;
+                  const nextModelId =
+                    patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
+                  const nextEffort =
+                    patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
+                  auditorCtrl.patchConfig(role, {
+                    engine: nextEngine,
+                    modelId: nextModelId,
+                    effort: nextEffort,
+                  });
+                }
+                if (canEditAuditorRoster) return;
+              }
+              setDrafts((prev) =>
+                prev[role] ? { ...prev, [role]: { ...prev[role]!, ...(patch as Partial<RoleDraft>) } } : prev,
+              );
+            };
+            const listDividerStyle = { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } as const;
+            return (
+              <>
+                {showPlanGroup && (
+                  <div>
+                    {showStageHeaders && (
+                      <div className="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-ink-faint">
+                        {t('raceStagePlanGroup')}
+                      </div>
+                    )}
+                    <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+                      <RaceRoleConfigList
+                        embedded
+                        noDividers
+                        disabled={saving}
+                        roles={plannerRoles}
+                        values={mergedListValues}
+                        engines={engines}
+                        catalog={catalog}
+                        engineDefaults={engineDefaults}
+                        allowEmptyDefault={false}
+                        showAgentPreset
+                        builderPresetEditable={builderPresetEditable}
+                        hideRoleName={!!singleRole}
+                        roleMeta={roleMeta}
+                        rowDataAttr="data-tune-role"
+                        active={open}
+                        onChangeRole={handleListRoleChange}
+                      />
+                    </div>
                   </div>
-                  <Segmented
-                    fullWidth
-                    className="w-full"
-                    value={String(auditorCtrl.count)}
-                    options={[1, 2, 3].map((n) => ({
-                      id: String(n),
-                      label: t('raceAuditorCountOption', { n }),
-                    }))}
-                    onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
-                  />
-                </div>
-              )}
+                )}
 
-              {visibleRolesForList.length > 0 && (
-                <RaceRoleConfigList
-                  roles={visibleRolesForList}
-                  values={mergedListValues}
-                  engines={engines}
-                  catalog={catalog}
-                  engineDefaults={engineDefaults}
-                  allowEmptyDefault={false}
-                  showAgentPreset
-                  builderPresetEditable={!(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder))}
-                  hideRoleName={!!singleRole}
-                  roleMeta={roleMeta}
-                  roleLabelOverrides={canEditAuditorPersona ? auditorLabelOverrides : undefined}
-                  auditRolePicker={canEditAuditorPersona ? auditRolePickers : undefined}
-                  rowDataAttr="data-tune-role"
-                  active={open}
-                  onChangeRole={(role, patch) => {
-                    if (isAuditorRole(role) && canEditAuditorPersona) {
-                      const slot = auditorCtrl.slots.find((s) => s.role === role);
-                      if (slot) {
-                        const nextEngine = (patch.engine ?? slot.engine) as SharedEngineId;
-                        const nextModelId =
-                          patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
-                        const nextEffort =
-                          patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
-                        auditorCtrl.patchConfig(role, {
-                          engine: nextEngine,
-                          modelId: nextModelId,
-                          effort: nextEffort,
-                        });
-                      }
-                      if (canEditAuditorRoster) return;
-                    }
-                    setDrafts((prev) =>
-                      prev[role] ? { ...prev, [role]: { ...prev[role]!, ...(patch as Partial<RoleDraft>) } } : prev,
-                    );
+                {showJudgeGroup && (
+                  <div className={showPlanGroup ? 'mt-3.5' : ''}>
+                    {showStageHeaders && (
+                      <div className="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-ink-faint">
+                        {t('raceStageJudgeGroup')}
+                      </div>
+                    )}
+                    <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+                      {canEditPreJudge && (
+                        <MobileMidRacePreJudgeBar
+                          embedded
+                          disabled={saving}
+                          mode={preJudgeMode}
+                          designateStrategy={designateStrategy}
+                          designateComment={designateComment}
+                          hasRacerC={Boolean(race.roles.racerC)}
+                          hasSourcePlan={race.hasSourcePlan}
+                          eliminated={race.eliminated}
+                          onModeChange={(nextMode) => {
+                            if (savingRef.current) return;
+                            setPreJudgeMode(nextMode);
+                            if (nextMode === 'designate' && !validStrategies.includes(designateStrategy)) {
+                              setDesignateStrategy(validStrategies[0] ?? 'adoptA');
+                            }
+                          }}
+                          onStrategyChange={(next) => {
+                            if (!savingRef.current) setDesignateStrategy(next);
+                          }}
+                          onCommentChange={(next) => {
+                            if (!savingRef.current) setDesignateComment(next);
+                          }}
+                        />
+                      )}
+                      {hasPreJudgeRole && (
+                        <RaceRoleConfigList
+                          embedded
+                          noDividers
+                          disabled={saving}
+                          roles={['preJudge']}
+                          values={mergedListValues}
+                          engines={engines}
+                          catalog={catalog}
+                          engineDefaults={engineDefaults}
+                          allowEmptyDefault={false}
+                          showAgentPreset
+                          builderPresetEditable={builderPresetEditable}
+                          hideRoleName={!!singleRole}
+                          roleMeta={roleMeta}
+                          rowDataAttr="data-tune-role"
+                          active={open}
+                          onChangeRole={handleListRoleChange}
+                        />
+                      )}
+                      {hasJudgeRole && (
+                        <div style={canEditPreJudge || hasPreJudgeRole ? listDividerStyle : undefined}>
+                          <RaceRoleConfigList
+                            embedded
+                            noDividers
+                            disabled={saving}
+                            roles={['judge']}
+                            values={mergedListValues}
+                            engines={engines}
+                            catalog={catalog}
+                            engineDefaults={engineDefaults}
+                            allowEmptyDefault={false}
+                            showAgentPreset
+                            builderPresetEditable={builderPresetEditable}
+                            hideRoleName={!!singleRole}
+                            roleMeta={roleMeta}
+                            rowDataAttr="data-tune-role"
+                            active={open}
+                            onChangeRole={handleListRoleChange}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {showBuildAuditGroup && (
+                  <div className={showPlanGroup || showJudgeGroup ? 'mt-3.5' : ''}>
+                    {(showStageHeaders || canEditAuditorRoster) && (
+                      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                        <span className="text-[11px] font-semibold tracking-wide text-ink-faint">
+                          {showStageHeaders ? t('raceStageBuildAuditGroup') : ''}
+                        </span>
+                        {canEditAuditorRoster && (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="text-[11px] text-ink-faint">{t('raceAuditorGroupShort')}</span>
+                            <Segmented
+                              size="sm"
+                              disabled={saving}
+                              value={String(auditorCtrl.count)}
+                              options={[1, 2, 3].map((n) => ({
+                                id: String(n),
+                                label: t('raceAuditorCountOption', { n }),
+                              }))}
+                              onChange={(id) => {
+                                if (!savingRef.current) auditorCtrl.setCount(Number(id) as 1 | 2 | 3);
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {(builderRoles.length > 0 || auditorRoles.length > 0) && (
+                      <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+                        <RaceRoleConfigList
+                          embedded
+                          noDividers
+                          inlineAuditRole
+                          disabled={saving}
+                          roles={[...builderRoles, ...auditorRoles]}
+                          values={mergedListValues}
+                          engines={engines}
+                          catalog={catalog}
+                          engineDefaults={engineDefaults}
+                          allowEmptyDefault={false}
+                          showAgentPreset
+                          builderPresetEditable={builderPresetEditable}
+                          hideRoleName={Boolean(singleRole && !isAuditorRole(singleRole))}
+                          roleMeta={roleMeta}
+                          roleLabelOverrides={canEditAuditorPersona ? auditorLabelOverrides : undefined}
+                          auditRolePicker={canEditAuditorPersona ? auditRolePickers : undefined}
+                          rowDataAttr="data-tune-role"
+                          active={open}
+                          onChangeRole={handleListRoleChange}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <MobileBuilderHandoverBar
+                  state={swapRollback}
+                  mode={handoverMode}
+                  disabled={saving}
+                  onModeChange={(next) => {
+                    if (!savingRef.current) setHandoverMode(next);
                   }}
                 />
-              )}
 
-              <MobileBuilderHandoverBar state={swapRollback} mode={handoverMode} onModeChange={setHandoverMode} />
+                {isReopenMode && (
+                  <div
+                    className="mt-3 flex items-center justify-between rounded-2xl px-3 py-2 text-[11.5px]"
+                    style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                  >
+                    <span>{t('raceReopenStepperLabel')}</span>
+                    <MobileReopenRoundStepper rounds={reopenRounds} onChange={setReopenRounds} disabled={saving} />
+                  </div>
+                )}
 
-              {isReopenMode && (
-                <div
-                  className="mt-3 flex items-center justify-between rounded-xl px-3 py-2 text-[11.5px]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
-                >
-                  <span>{t('raceReopenStepperLabel')}</span>
-                  <MobileReopenRoundStepper rounds={reopenRounds} onChange={setReopenRounds} disabled={saving} />
-                </div>
-              )}
+                {conflictOpen && (
+                  <MobileCwdConflictNotice
+                    busy={saving}
+                    onWait={() => setConflictOpen(false)}
+                    onProceed={() => void save(true)}
+                  />
+                )}
 
-              {conflictOpen && (
-                <MobileCwdConflictNotice
-                  busy={saving}
-                  onWait={() => setConflictOpen(false)}
-                  onProceed={() => void save(true)}
-                />
-              )}
-
-              <p className="mt-2.5 px-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-                {t(isReopenMode ? 'raceReopenTitle' : overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
-              </p>
-            </>
-          )}
+                <p className="mt-2.5 px-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                  {t(isReopenMode ? 'raceReopenTitle' : overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
+                </p>
+              </>
+            );
+          })()}
         </div>
 
         {/* 底部保存钮：未改动时保持柔和中性底色（防金色 40% 透明度发脏），有改动点亮强调色 */}

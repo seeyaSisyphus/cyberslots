@@ -19,6 +19,7 @@ export interface RaceAdoptStrategySelectProps {
   strategies: readonly RaceAdoptStrategy[];
   onChange: (strategy: RaceAdoptStrategy) => void;
   ariaLabel?: string;
+  disabled?: boolean;
 }
 
 export function RaceAdoptStrategySelect({
@@ -26,6 +27,7 @@ export function RaceAdoptStrategySelect({
   strategies,
   onChange,
   ariaLabel,
+  disabled = false,
 }: RaceAdoptStrategySelectProps): JSX.Element {
   const t = useT();
 
@@ -57,6 +59,7 @@ export function RaceAdoptStrategySelect({
       items={items}
       searchable={false}
       showGroupCounts={false}
+      disabled={disabled}
       aria-label={ariaLabel ?? t('raceDesignateStrategyLabel')}
       onChange={(next) => {
         if (next) onChange(next as RaceAdoptStrategy);

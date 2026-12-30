@@ -333,4 +333,26 @@ describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传
     );
     expect(cDone.textContent).toContain('已冲线 🏁');
   });
+
+  it('带触发审计报告时左右并列（lg:flex-row + full 高只读审计卡），无触发报告时保持单列', async () => {
+    const cWithTrigger = await mount(
+      <RepairRoundView race={race({ repairRound: 1, repairHistory: [round1] })} round={1} onPickRound={() => undefined} />,
+    );
+    const split = cWithTrigger.querySelector('[data-race-split="repair-round"]') as HTMLElement | null;
+    expect(split).not.toBeNull();
+    expect(split!.className).toContain('lg:flex-row');
+    expect((cWithTrigger.firstElementChild as HTMLElement).className).toContain('max-w-[1320px]');
+    const panes = Array.from(split!.children) as HTMLElement[];
+    expect(panes).toHaveLength(2);
+    expect(panes[0]!.textContent).toContain('执行者');
+    expect(panes[1]!.textContent).toContain('独立审计');
+    expect((panes[1]!.firstElementChild as HTMLElement).className).toContain('flex-1');
+    expect((panes[1]!.firstElementChild as HTMLElement).className).not.toContain('max-h-[50%]');
+
+    const cNoTrigger = await mount(
+      <RepairRoundView race={race({ repairRound: 1, repairHistory: [], audit: undefined })} round={1} onPickRound={() => undefined} />,
+    );
+    expect(cNoTrigger.querySelector('[data-race-split="repair-round"]')).toBeNull();
+    expect((cNoTrigger.firstElementChild as HTMLElement).className).toContain('max-w-3xl');
+  });
 });

@@ -145,4 +145,56 @@ describe('race.updateRole · 角色白名单', () => {
     const { raceUpdateRole } = makeHandler('done');
     expect(() => raceUpdateRole({ raceId: 'race-1', role: 'auditor', cfg })).toThrow(/invalid_state/);
   });
+
+  it('同步与异步 updateRoleWithReceipt 透传 effortEffect / effortRerun / effortPendingStart；await 期间赛马被删抛 4004', async () => {
+    let alive = true;
+    let mode: 'sync-rerun' | 'sync-pending' | 'async-hot' | 'async-deleted' = 'sync-rerun';
+    const group = {
+      id: 'race-1',
+      prompt: 'p',
+      cwd: '',
+      roles: ROLES,
+      stage: 'planning',
+      sessions: { racerA: 's-a' },
+      finalPlanVersion: 1,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const deps = {
+      sessions: { list: () => [], getMessages: () => [] },
+      settings: { get: () => ({ language: 'zh' }) },
+      race: {
+        get: (id: string) => (alive && id === 'race-1' ? group : null),
+        updateRole: vi.fn(),
+        updateRoleWithReceipt: () => {
+          if (mode === 'sync-rerun') return { effortRerun: true };
+          if (mode === 'sync-pending') return { effortPendingStart: true };
+          if (mode === 'async-hot') return Promise.resolve({ effortEffect: 'hot' as const });
+          return Promise.resolve({ effortEffect: 'hot' as const }).then((r) => {
+            alive = false;
+            return r;
+          });
+        },
+      },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const handler = new RpcHandler(deps) as unknown as {
+      raceUpdateRole(p: Record<string, unknown>): unknown;
+    };
+
+    expect(handler.raceUpdateRole({ raceId: 'race-1', role: 'racerA', cfg })).toMatchObject({ effortRerun: true });
+    mode = 'sync-pending';
+    expect(handler.raceUpdateRole({ raceId: 'race-1', role: 'racerA', cfg })).toMatchObject({ effortPendingStart: true });
+    mode = 'async-hot';
+    await expect(handler.raceUpdateRole({ raceId: 'race-1', role: 'racerA', cfg })).resolves.toMatchObject({
+      effortEffect: 'hot',
+    });
+    mode = 'async-deleted';
+    await expect(handler.raceUpdateRole({ raceId: 'race-1', role: 'racerA', cfg })).rejects.toMatchObject({
+      code: 4004,
+      message: 'race_not_found',
+    });
+  });
 });

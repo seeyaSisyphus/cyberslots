@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEventEnvelope, EngineId, SessionStatus, SteerCancelResult, UsageInfo } from '@shared/types';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import { capabilityOf } from '@shared/engineCapabilities';
 import { engineManifest, isCustomAcpEngine } from '@shared/engines';
 import type {
@@ -37,6 +38,7 @@ import type {
   RaceSteerableRole,
   RaceSteeringDelivery,
   RaceUpdateRoleOptions,
+  RaceUpdateRoleResult,
 } from '@shared/race';
 import {
   isTerminalStage,
@@ -584,6 +586,23 @@ export class RaceManager implements RaceSessionHost {
     this.runSynchronizedCommand(raceId, () => this.orchestrator.updateRole(raceId, role, cfg, opts));
   }
 
+  /** 同步提交角色配置变更；若触发在飞角色仅改思考深度，返回包含真实回执或重跑/待启动标记的结果。 */
+  updateRoleWithReceipt(
+    raceId: string,
+    role: RaceRole,
+    cfg: RaceRoleConfig,
+    opts?: RaceUpdateRoleOptions,
+  ): RaceUpdateRoleResult | Promise<RaceUpdateRoleResult> {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'updateRole', role })) return {};
+    const receipt = this.runSynchronizedCommand(raceId, () =>
+      this.orchestrator.updateRoleWithReceipt(raceId, role, cfg, opts),
+    );
+    if (receipt.effortRerun) return { effortRerun: true };
+    if (receipt.effortPendingStart) return { effortPendingStart: true };
+    if (!receipt.effortEffectPromise) return {};
+    return receipt.effortEffectPromise.then((effortEffect) => ({ effortEffect }));
+  }
+
   /** 单选手重试：只补跑该选手当前阶段回合。 */
   retryRacer(raceId: string, role: RaceRole): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'retryRacer', role })) return;
@@ -829,6 +848,17 @@ export class RaceManager implements RaceSessionHost {
   /** Adapter boundary: SessionManager handles the user echo after an accepted steer. */
   steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     return this.sessions.steer(sessionId, text, attachments, messageId);
+  }
+
+  setEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect> {
+    if (typeof this.sessions.setEffort !== 'function') return Promise.resolve('next-turn');
+    return this.sessions.setEffort(sessionId, effort);
+  }
+
+  sessionEffortOf(sessionId: string): { known: boolean; effort?: string } | undefined {
+    const meta = this.sessions.metaOf(sessionId);
+    if (!meta) return undefined;
+    return { known: true, effort: meta.effort };
   }
 
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {

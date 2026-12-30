@@ -11,6 +11,7 @@ import type { CancelSessionResult, OutboxMutationResult, SessionCreateRequest, S
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult, RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 import type {
@@ -184,6 +185,7 @@ export interface SessionCommandPort {
   setRaceWriteLockResolver?(resolver: (sessionId: string) => string | undefined): void;
   rename(sessionId: string, title: string): void;
   setModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined>;
+  setEffort?(sessionId: string, effort: string | null): Promise<EffortSwitchEffect>;
   switchProvider?(
     req: import('@shared/codexProvider').SwitchProviderRequest,
   ): Promise<import('@shared/codexProvider').SwitchProviderResult>;

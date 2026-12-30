@@ -632,18 +632,27 @@ export class RoleTurnRunner {
       );
       active.offTurnEnded = off;
 
+      // 每次派发前重读同引擎同模型下的最新 effort，避免瞬时重试 / queued_after_turn 把已热切档位覆盖回旧值。
+      const latestRoleCfg = role === 'preJudge' ? (g.roles.preJudge ?? g.roles.judge) : g.roles[role];
+      const effectiveEffort =
+        latestRoleCfg &&
+        latestRoleCfg.engine === cfg.engine &&
+        (latestRoleCfg.modelId ?? '') === (cfg.modelId ?? '')
+          ? latestRoleCfg.effort
+          : cfg.effort;
+
       log.info('race', 'role turn dispatched', {
         raceId: g.id,
         role,
         sessionId,
         engine: cfg.engine,
         modelId: cfg.modelId || 'engine-default',
-        effort: cfg.effort || 'engine-current',
+        effort: effectiveEffort || 'engine-current',
         attemptId: causal.attemptId,
         commandId: causal.commandId,
       });
       try {
-        this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId, causal.commandId).then(
+        this.host.prompt(sessionId, text, effectiveEffort, attachments, echoMessageId, causal.commandId).then(
           () => {
             if (!active.settled) markDispatched();
           },

@@ -33,6 +33,8 @@ import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './HomeCreateSheets';
 import { RaceHorse } from './RaceHorse';
+import { Segmented } from './Segmented';
+import { MobileSelect, type SelectOption } from './SelectSheet';
 
 const MOBILE_PRE_JUDGE_KEY: Record<RacePreJudgeMode, 'raceFirePreJudgeOff' | 'raceFirePreJudgeSuggest' | 'raceFirePreJudgeAuto' | 'raceFirePreJudgeDesignate'> = {
   off: 'raceFirePreJudgeOff',
@@ -126,8 +128,8 @@ export function MobileReopenRoundStepper({
   const t = useT();
   return (
     <div
-      className="inline-flex shrink-0 items-center gap-1 rounded-xl px-1.5 py-0.5"
-      style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+      className="inline-flex shrink-0 items-center gap-1 rounded-xl px-1 py-0.5"
+      style={{ background: 'var(--bg-input)' }}
     >
       <button
         type="button"
@@ -167,10 +169,12 @@ export function MobileBuilderHandoverBar({
   state,
   mode,
   onModeChange,
+  disabled = false,
 }: {
   state: RaceBuilderSwapRollbackState;
   mode: BuilderHandoverMode;
   onModeChange: (mode: BuilderHandoverMode) => void;
+  disabled?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const [filesOpen, setFilesOpen] = useState(false);
@@ -180,39 +184,40 @@ export function MobileBuilderHandoverBar({
   return (
     <div
       data-testid="mobile-race-builder-handover"
-      className="mt-3 rounded-xl px-3 py-2.5 text-[11.5px]"
-      style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}
+      className="mt-3 rounded-2xl bg-bg-panel/75 px-3 py-2.5 text-[11.5px]"
     >
-      <div className="font-semibold text-ink">{t('raceSwapHandoverTitle', { n: state.fileCount })}</div>
+      <div className="font-medium text-ink">{t('raceSwapHandoverTitle', { n: state.fileCount })}</div>
       <div className="mt-2 grid grid-cols-2 gap-1.5">
         <button
           type="button"
+          disabled={disabled}
           onClick={() => {
+            if (disabled) return;
             haptics.impact('light');
             onModeChange('keep');
           }}
-          className="rounded-lg px-2 py-1.5 text-left text-[11px] transition active:scale-[0.98]"
+          className="rounded-xl px-2 py-1.5 text-left text-[11px] transition active:scale-[0.98] disabled:opacity-45"
           style={
             mode === 'keep'
-              ? { border: '1px solid var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600 }
-              : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
+              ? { background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600 }
+              : { background: 'var(--bg-input)', color: 'var(--ink-soft)' }
           }
         >
           {t('raceSwapKeepChanges')}
         </button>
         <button
           type="button"
-          disabled={!state.canRollback}
+          disabled={disabled || !state.canRollback}
           onClick={() => {
-            if (!state.canRollback) return;
+            if (disabled || !state.canRollback) return;
             haptics.impact('light');
             onModeChange('revert');
           }}
-          className="rounded-lg px-2 py-1.5 text-left text-[11px] transition active:scale-[0.98] disabled:opacity-45"
+          className="rounded-xl px-2 py-1.5 text-left text-[11px] transition active:scale-[0.98] disabled:opacity-45"
           style={
             mode === 'revert'
-              ? { border: '1px solid var(--warn)', background: 'color-mix(in srgb, var(--warn) 12%, var(--bg-panel))', color: 'var(--warn)', fontWeight: 600 }
-              : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
+              ? { background: 'color-mix(in srgb, var(--warn) 14%, var(--bg-panel))', color: 'var(--warn)', fontWeight: 600 }
+              : { background: 'var(--bg-input)', color: 'var(--ink-soft)' }
           }
         >
           {t('raceSwapRevertChanges')}
@@ -254,6 +259,8 @@ export function MobileMidRacePreJudgeBar({
   hasRacerC,
   hasSourcePlan,
   eliminated,
+  embedded = false,
+  disabled = false,
   onModeChange,
   onStrategyChange,
   onCommentChange,
@@ -264,70 +271,87 @@ export function MobileMidRacePreJudgeBar({
   hasRacerC: boolean;
   hasSourcePlan?: boolean;
   eliminated?: readonly RaceRole[];
+  embedded?: boolean;
+  disabled?: boolean;
   onModeChange: (mode: RacePreJudgeMode) => void;
   onStrategyChange: (strategy: RaceAdoptStrategy) => void;
   onCommentChange: (comment: string) => void;
 }): JSX.Element {
   const t = useT();
   const allowedStrategies = availableDesignateStrategies(hasRacerC, eliminated, hasSourcePlan);
+  const strategyOptions: SelectOption<RaceAdoptStrategy>[] = [
+    ...allowedStrategies
+      .filter((st) => st.startsWith('prefer'))
+      .map((st) => ({
+        value: st,
+        label: t(MOBILE_ADOPT_KEY[st]),
+        group: t('raceAdoptGroupMerge'),
+      })),
+    ...allowedStrategies
+      .filter((st) => !st.startsWith('prefer'))
+      .map((st) => ({
+        value: st,
+        label: t(MOBILE_ADOPT_KEY[st]),
+        group: t('raceAdoptGroupDirect'),
+      })),
+  ];
+  const selectedStrategy =
+    designateStrategy && allowedStrategies.includes(designateStrategy)
+      ? designateStrategy
+      : (allowedStrategies[0] ?? 'adoptA');
   return (
     <div
       data-testid="mobile-race-mid-prejudge"
-      className="mb-3 rounded-xl px-3 py-2.5 text-[11.5px]"
-      style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}
+      className={
+        embedded
+          ? 'space-y-2 px-3 py-2.5 text-[11.5px]'
+          : 'mb-3 space-y-2 rounded-2xl bg-bg-panel/75 px-3 py-2.5 text-[11.5px]'
+      }
     >
-      <div className="mb-1.5 font-medium" style={{ color: 'var(--ink-soft)' }}>
-        {t('raceMidPreJudgeLabel')}
-      </div>
-      <div className="grid grid-cols-4 gap-1 rounded-lg p-0.5" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>
-        {RACE_PRE_JUDGE_MODES.map((m) => (
-          <button
-            key={m}
-            type="button"
-            onClick={() => {
-              haptics.impact('light');
-              onModeChange(m);
-            }}
-            className="rounded-md px-1.5 py-1 text-[11px] transition"
-            style={
-              mode === m
-                ? { background: 'var(--accent)', color: '#fff', fontWeight: 600 }
-                : { color: 'var(--ink-soft)' }
-            }
-          >
-            {t(MOBILE_PRE_JUDGE_KEY[m])}
-          </button>
-        ))}
+      <div className="flex items-center justify-between gap-2">
+        <span className="shrink-0 text-[12px] text-ink-soft">
+          {t('raceMidPreJudgeLabel')}
+        </span>
+        <Segmented
+          size="sm"
+          disabled={disabled}
+          value={mode}
+          options={RACE_PRE_JUDGE_MODES.map((m) => ({
+            id: m,
+            label: t(MOBILE_PRE_JUDGE_KEY[m]),
+          }))}
+          onChange={(id) => {
+            if (disabled) return;
+            haptics.impact('light');
+            onModeChange(id as RacePreJudgeMode);
+          }}
+        />
       </div>
       {mode === 'designate' && (
-        <div className="mt-2 space-y-1.5">
-          <div className="flex flex-wrap gap-1">
-            {allowedStrategies.map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => {
-                  haptics.impact('light');
-                  onStrategyChange(st);
-                }}
-                className="rounded-lg px-2 py-1 text-[10.5px] transition"
-                style={
-                  designateStrategy === st
-                    ? { border: '1px solid var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)', fontWeight: 600 }
-                    : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
-                }
-              >
-                {t(MOBILE_ADOPT_KEY[st])}
-              </button>
-            ))}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2 py-0.5">
+            <span className="shrink-0 text-[12px] text-ink-soft">{t('raceFireDesignateStrategy')}</span>
+            <MobileSelect<RaceAdoptStrategy>
+              title={t('raceFireDesignateStrategy')}
+              disabled={disabled}
+              value={selectedStrategy}
+              options={strategyOptions}
+              onChange={(next) => {
+                if (disabled) return;
+                haptics.impact('light');
+                onStrategyChange(next);
+              }}
+              textOverflow="fade"
+              className="max-w-[200px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-normal text-ink"
+            />
           </div>
           <input
             type="text"
+            disabled={disabled}
             value={designateComment}
             onChange={(e) => onCommentChange(e.target.value)}
             placeholder={t('raceFireDesignateCommentPlaceholder')}
-            className="w-full rounded-lg px-2.5 py-1.5 text-[11.5px] outline-none"
-            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            className="w-full rounded-xl bg-bg-input/65 px-3 py-2 text-[12px] text-ink outline-none transition placeholder:text-ink-faint focus:ring-1 focus:ring-accent/40 disabled:opacity-50"
           />
         </div>
       )}

@@ -26,6 +26,7 @@ import {
   type RaceRole,
   type RaceRoleConfig,
   type RaceSteeringDelivery,
+  type RaceUpdateRoleResult,
   type RaceWorkflowMode,
   type RacerRole,
 } from '@shared/race';
@@ -777,7 +778,10 @@ function parseRpcRoleConfig(
   return { engine, modelId, effort, ...(preset ? { agentPreset: preset } : {}) };
 }
 
-export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
+export function raceUpdateRole(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): RemoteRaceGroup | Promise<RemoteRaceGroup & RaceUpdateRoleResult> {
   const { group } = requireRace(host, params.raceId);
   const role = params.role;
   if (typeof role !== 'string' || !(RACE_RUNTIME_ROLES as readonly string[]).includes(role)) {
@@ -793,7 +797,7 @@ export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown
     if (!parsedBinding) throw new RemoteError(-32602, 'invalid_params: auditRoleBinding');
     auditRoleBinding = parsedBinding;
   }
-  wrapAppRpcSync(() =>
+  const res = wrapAppRpcSync(() =>
     host.apps.raceControl.updateRole(group.id, role as RaceRole, cfg, {
       checkAllowed: true,
       ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
@@ -801,7 +805,27 @@ export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown
       ...(auditRoleBinding ? { auditRoleBinding } : {}),
     }),
   );
-  return projectRace(host, group);
+  if (res && typeof (res as PromiseLike<RaceUpdateRoleResult>).then === 'function') {
+    return wrapAppRpc(() =>
+      Promise.resolve(res as PromiseLike<RaceUpdateRoleResult>).then((resolved) => {
+        const latest = host.deps.race?.get(group.id);
+        if (!latest) throw new RemoteError(4004, 'race_not_found');
+        return {
+          ...projectRace(host, latest),
+          ...(resolved?.effortEffect ? { effortEffect: resolved.effortEffect } : {}),
+          ...(resolved?.effortRerun ? { effortRerun: true } : {}),
+          ...(resolved?.effortPendingStart ? { effortPendingStart: true } : {}),
+        };
+      }),
+    );
+  }
+  const syncResult = res as RaceUpdateRoleResult | undefined;
+  return {
+    ...projectRace(host, group),
+    ...(syncResult?.effortEffect ? { effortEffect: syncResult.effortEffect } : {}),
+    ...(syncResult?.effortRerun ? { effortRerun: true } : {}),
+    ...(syncResult?.effortPendingStart ? { effortPendingStart: true } : {}),
+  };
 }
 
 export function raceStopRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {

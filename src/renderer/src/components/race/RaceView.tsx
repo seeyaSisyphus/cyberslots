@@ -774,8 +774,51 @@ export function RepairRoundView({
       }),
     ),
   );
+  const showBuilderLane =
+    Boolean(race.sessions.builder) || RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].entryStage !== 'auditing';
+  const builderLane = (
+    <RaceLane
+      title={t('raceRoleBuilder')}
+      badge="🔨"
+      subtitle={subtitle}
+      sessionId={race.sessions.builder}
+      tone="neutral"
+      running={false}
+      finished
+      finishedLabel={repairFinishedLabel}
+      fill
+      panelShell={Boolean(trigger && showBuilderLane)}
+      anchorMessageId={entry?.builderMessageId}
+      onZoom={() => setZoomed(true)}
+    />
+  );
+  const triggerAuditCard = trigger ? (
+    <AuditCard
+      race={
+        entry?.trigger
+          ? {
+              ...race,
+              audit: {
+                passed: entry.trigger.passed,
+                issues: entry.trigger.issues,
+                ...(entry.trigger.issuesTruncated ? { issuesTruncated: true } : {}),
+                hasBody: hasAuditBody(entry.trigger.body),
+              },
+              bodies: {
+                ...race.bodies,
+                auditBody: hasAuditBody(entry.trigger.body) ? entry.trigger.body : undefined,
+              },
+            }
+          : race
+      }
+      review
+      layout="full"
+    />
+  ) : null;
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
+    <div
+      className={`mx-auto flex min-h-0 w-full ${triggerAuditCard ? 'max-w-[1320px]' : 'max-w-3xl'} flex-1 flex-col gap-3`}
+    >
       {/* 轮次选择条：只有一轮时退化为一行说明，不摆无意义的 pager */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 text-[12px] text-ink-soft">
         <span className="font-semibold text-ink">⟲ {t('raceRepairLoopStage')}</span>
@@ -805,46 +848,21 @@ export function RepairRoundView({
       {!entry && history.length === 0 && (
         <div className="shrink-0 text-[12px] text-ink-faint">{t('raceRepairNoHistory')}</div>
       )}
-      {/* 该轮执行者泳道（只读、非运行态 → 头部显示已冲线而非进行中）。
-          anchorMessageId 切出本轮修复的消息区间；台账缺锚点则整条泳道。 */}
-      <div className="flex min-h-0 flex-1">
-        <RaceLane
-          title={t('raceRoleBuilder')}
-          badge="🔨"
-          subtitle={subtitle}
-          sessionId={race.sessions.builder}
-          tone="neutral"
-          running={false}
-          finished
-          finishedLabel={repairFinishedLabel}
-          fill
-          anchorMessageId={entry?.builderMessageId}
-          onZoom={() => setZoomed(true)}
-        />
-      </div>
-      {/* 触发本轮的审计报告（只读全文；无台账时兜底 race.audit） */}
-      {trigger && (
-        <AuditCard
-          race={
-            entry?.trigger
-              ? {
-                  ...race,
-                  audit: {
-                    passed: entry.trigger.passed,
-                    issues: entry.trigger.issues,
-                    ...(entry.trigger.issuesTruncated ? { issuesTruncated: true } : {}),
-                    hasBody: hasAuditBody(entry.trigger.body),
-                  },
-                  bodies: {
-                    ...race.bodies,
-                    auditBody: hasAuditBody(entry.trigger.body) ? entry.trigger.body : undefined,
-                  },
-                }
-              : race
-          }
-          review
-          layout="dock"
-        />
+      {/* 触发报告存在且有执行者时左右并列（宽屏），各占满整高独立滚动；窄屏审计限高 50% 不挤压执行者。 */}
+      {triggerAuditCard && showBuilderLane ? (
+        <div
+          data-race-split="repair-round"
+          className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row lg:gap-6"
+        >
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">{builderLane}</div>
+          <div className="flex min-h-0 min-w-0 flex-col max-lg:flex-none max-lg:max-h-[50%] lg:flex-1">
+            {triggerAuditCard}
+          </div>
+        </div>
+      ) : triggerAuditCard ? (
+        <div className="flex min-h-0 flex-1 flex-col">{triggerAuditCard}</div>
+      ) : (
+        <div className="flex min-h-0 flex-1">{builderLane}</div>
       )}
       <LaneZoom
         open={zoomed}
@@ -1082,7 +1100,7 @@ export function AuditCard({
       data-race-awaiting-target={isUndeliveredTarget ? 'undelivered' : undefined}
       className={`${shell}${isUndeliveredTarget && awaitingHighlight ? ' race-awaiting-flash' : ''}`}
     >
-      <div className="mb-2 flex shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
+      <div className="mb-2 flex h-6 shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
         <span className="shrink-0">🛡 {t('raceStageAuditing')}</span>
         {singleRoleName && (
           <span className="shrink-0 rounded bg-bg-input px-1.5 py-0.5 text-[10.5px] font-medium text-ink-soft">
@@ -1419,10 +1437,9 @@ export function AuditCard({
   );
 }
 
-/** Builder 执行 + 独立审计 + 完成页。现场锁滞布局：执行泳道占满弹性高度
- *  内滚，审计卡固定下部内滚。完成页同样锁滞、无页面滚动条：泳道与审计卡
- *  平分剩余高度（审计通过退化为单行，泳道独占），横幅/统计贴底完整可见，
- *  审计长文走卡内滚动或 ⤢ 放大弹窗。
+/** Builder 执行 + 独立审计 + 完成页。现场同屏出现执行泳道与审计卡（修复回环 / 单路审计）时，
+ *  宽屏左右并列（各占满整高独立滚动，与双泳道 / 多路审计同构），窄屏自动上下平分。
+ *  完成页保持锁滞、无页面滚动条：泳道与审计卡上下排列（审计通过退化为单行），横幅/统计贴底。
  *  review=回看只读：泳道不当作运行中，不重复展示完成横幅/统计；
  *  hideAudit=回看执行/修复阶段时只看泳道。 */
 export function BuilderSection({
@@ -1501,6 +1518,9 @@ export function BuilderSection({
       </button>
     </Tip>
   ) : undefined;
+  const showBuilderLane =
+    Boolean(race.sessions.builder) || RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].entryStage !== 'auditing';
+  const showAudit = !hideAudit && Boolean(race.audit || race.stage === 'auditing');
   const lane = (
     <RaceLane
       title={t('raceRoleBuilder')}
@@ -1514,6 +1534,7 @@ export function BuilderSection({
       runningLabel={builderRunningLabel}
       finishedLabel={builderFinishedLabel}
       fill
+      panelShell={Boolean(showAudit && showBuilderLane && (review || race.stage !== 'done'))}
       headerExtra={openBuilderHeaderBtn}
       stopBusy={builderStopping}
       onStop={race.sessions.builder ? () => void stopRole('builder') : undefined}
@@ -1550,8 +1571,6 @@ export function BuilderSection({
   }
 
   if (race.stage === 'done' && !review) {
-    const showBuilderLane =
-      Boolean(race.sessions.builder) || RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].entryStage !== 'auditing';
     // 完成页锁滞：无页面级滚动条 —— 泳道/审计平分剩余高度，横幅/统计贴底。
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
@@ -1578,14 +1597,33 @@ export function BuilderSection({
     );
   }
 
+  if (showAudit) {
+    if (!showBuilderLane) {
+      return (
+        <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
+          <AuditCard race={race} review={review} layout="full" />
+        </div>
+      );
+    }
+    return (
+      <>
+        <div
+          data-race-split="builder-audit"
+          className="mx-auto flex min-h-0 w-full max-w-[1320px] flex-1 flex-col gap-4 lg:flex-row lg:gap-6"
+        >
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">{lane}</div>
+          <div className="flex min-h-0 min-w-0 flex-col max-lg:flex-none max-lg:max-h-[50%] lg:flex-1">
+            <AuditCard race={race} review={review} layout="full" />
+          </div>
+        </div>
+        {laneZoom}
+      </>
+    );
+  }
+
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-      {/* 执行者泳道**保底高度**：`min-h-[45%]` 保证它永远拿得到可观的可视区。
-          审计卡那条 dock 外壳是 `max-h-[50%] shrink`，两者合起来恒 ≤100% ——
-          此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
-          容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
-      <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
-      {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">{lane}</div>
       {laneZoom}
     </div>
   );

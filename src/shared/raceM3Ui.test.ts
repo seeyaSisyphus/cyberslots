@@ -16,6 +16,7 @@ import {
   resolveBuilderSwapRollbackState,
   resolveEffectiveHostRaceLock,
   resolveRaceHistoryOutcomeKey,
+  resolveRaceTuneSaveToast,
   stepReopenRounds,
 } from './raceM3Ui';
 import type { RaceRoleViewModel, RaceViewModel } from './raceViewModel';
@@ -322,5 +323,191 @@ describe('raceM3Ui shared derivations', () => {
       isRaceInvalidStateError(new Error("Error invoking remote method 'race:update-role': Error: race_invalid_state")),
     ).toBe(true);
     expect(isRaceInvalidStateError(new Error('race_cwd_write_conflict'))).toBe(false);
+  });
+
+  it('resolveRaceTuneSaveToast 仅在纯思考深度且目标在飞（且无会触发重跑的同批改动）时提示下一回合生效', () => {
+    const runningPlanning = stubVm({
+      stage: 'planning',
+      roleViews: {
+        racerA: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'racerA', memberStatus: 'running' },
+        racerB: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'racerB', memberStatus: 'finished' },
+        builder: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'builder', memberStatus: 'waiting' },
+        auditor: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'auditor', memberStatus: 'waiting' },
+      },
+    });
+    const prevA = { engine: 'codex' as const, modelId: 'gpt-5', effort: 'high' };
+    const nextA = { engine: 'codex' as const, modelId: 'gpt-5', effort: 'xhigh' };
+
+    // 在飞选手仅改思考深度 -> 默认/next-turn 回执保守提示 saved_effort_next_turn
+    expect(resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }])).toBe(
+      'saved_effort_next_turn',
+    );
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], {
+        effortEffects: { racerA: 'next-turn' },
+      }),
+    ).toBe('saved_effort_next_turn');
+    // 在飞选手热切回执为 hot -> saved_effort_hot
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], {
+        effortEffects: { racerA: 'hot' },
+      }),
+    ).toBe('saved_effort_hot');
+    // 在飞选手 hot + 未来环节执行者仅改思考深度 -> saved_effort_hot_partial
+    expect(
+      resolveRaceTuneSaveToast(
+        runningPlanning,
+        [
+          { role: 'racerA', prev: prevA, next: nextA },
+          { role: 'builder', prev: prevA, next: { ...prevA, effort: 'low' } },
+        ],
+        { effortEffects: { racerA: 'hot' } },
+      ),
+    ).toBe('saved_effort_hot_partial');
+    // 在飞选手 hot + 未启动 effortPendingStartRoles -> saved_effort_hot_partial
+    expect(
+      resolveRaceTuneSaveToast(
+        runningPlanning,
+        [
+          { role: 'racerA', prev: prevA, next: nextA },
+          { role: 'racerB', prev: { engine: 'kimi', modelId: 'k3', effort: 'high' }, next: { engine: 'kimi', modelId: 'k3', effort: 'low' } },
+        ],
+        { effortEffects: { racerA: 'hot' }, effortPendingStartRoles: ['racerB'] },
+      ),
+    ).toBe('saved_effort_hot_partial');
+    // 仅 effortPendingStartRoles（尚未开跑）-> saved
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], {
+        effortPendingStartRoles: ['racerA'],
+      }),
+    ).toBe('saved');
+    // 触发了重跑（effortRerunRoles）-> saved
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], {
+        effortRerunRoles: ['racerA'],
+      }),
+    ).toBe('saved');
+    // 清除思考深度 high -> undefined（在飞 + hot）-> saved_effort_hot
+    expect(
+      resolveRaceTuneSaveToast(
+        runningPlanning,
+        [{ role: 'racerA', prev: prevA, next: { engine: 'codex', modelId: 'gpt-5', effort: undefined } }],
+        { effortEffects: { racerA: 'hot' } },
+      ),
+    ).toBe('saved_effort_hot');
+    // 多路审计：auditor2 hot + auditor3 缺失回执 -> 保守回落 saved_effort_next_turn
+    expect(
+      resolveRaceTuneSaveToast(
+        stubVm({
+          stage: 'auditing',
+          roleViews: {
+            auditor2: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'auditor2', memberStatus: 'running' },
+            auditor3: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'auditor3', memberStatus: 'running' },
+          },
+        }),
+        [
+          { role: 'auditor2', prev: prevA, next: nextA },
+          { role: 'auditor3', prev: prevA, next: { ...prevA, effort: 'low' } },
+        ],
+        { effortEffects: { auditor2: 'hot' } },
+      ),
+    ).toBe('saved_effort_next_turn');
+    // 改审计职责绑定并同时改思考深度 -> saved
+    expect(
+      resolveRaceTuneSaveToast(
+        stubVm({
+          stage: 'auditing',
+          roleViews: {
+            auditor: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'auditor', memberStatus: 'running' },
+          },
+        }),
+        [{ role: 'auditor', prev: prevA, next: nextA, bindingChanged: true }],
+        { effortEffects: { auditor: 'hot' } },
+      ),
+    ).toBe('saved');
+    // preJudge 无独立 roles.preJudge 时以 judge 配置为 prev -> 在飞 hot 仍识别为纯思考深度
+    expect(
+      resolveRaceTuneSaveToast(
+        stubVm({
+          stage: 'judging',
+          roleViews: {
+            preJudge: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'preJudge', memberStatus: 'running' },
+          },
+        }),
+        [{ role: 'preJudge', prev: prevA, next: nextA }],
+        { effortEffects: { preJudge: 'hot' } },
+      ),
+    ).toBe('saved_effort_hot');
+    // 两位在飞选手：一 hot 一 next-turn -> 保守回落 saved_effort_next_turn
+    expect(
+      resolveRaceTuneSaveToast(
+        stubVm({
+          stage: 'planning',
+          roleViews: {
+            racerA: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'racerA', memberStatus: 'running' },
+            racerB: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), role: 'racerB', memberStatus: 'running' },
+          },
+        }),
+        [
+          { role: 'racerA', prev: prevA, next: nextA },
+          { role: 'racerB', prev: { engine: 'kimi', modelId: 'k3', effort: 'high' }, next: { engine: 'kimi', modelId: 'k3', effort: 'low' } },
+        ],
+        { effortEffects: { racerA: 'hot', racerB: 'next-turn' } },
+      ),
+    ).toBe('saved_effort_next_turn');
+    // 在飞选手仅改思考深度 + 未来环节执行者仅改思考深度（无 hot 回执） -> 仍不打断
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [
+        { role: 'racerA', prev: prevA, next: nextA },
+        { role: 'builder', prev: prevA, next: { ...prevA, effort: 'low' } },
+      ]),
+    ).toBe('saved_effort_next_turn');
+    // 在飞选手 + 已完成队友（当前环节非在飞，保存会重跑）-> saved
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [
+        { role: 'racerA', prev: prevA, next: nextA },
+        { role: 'racerB', prev: { engine: 'kimi', modelId: 'k3', effort: 'high' }, next: { engine: 'kimi', modelId: 'k3', effort: 'low' } },
+      ]),
+    ).toBe('saved');
+    // 已完成/停止选手或未来环节单独改思考深度 -> saved
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [
+        { role: 'racerB', prev: { engine: 'kimi', modelId: 'k3', effort: 'high' }, next: { engine: 'kimi', modelId: 'k3', effort: 'low' } },
+      ]),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'builder', prev: prevA, next: nextA }]),
+    ).toBe('saved');
+    // 改模型 / 改引擎 / 改 preset / 改审计绑定 / reopen / preJudge / roster / revert -> saved
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: { ...nextA, modelId: 'gpt-6' } }]),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: { ...nextA, engine: 'kimi' } }]),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(
+        stubVm({
+          stage: 'building',
+          roleViews: { builder: { ...stubBuilderRoleView({ fileCount: 0, canRollback: false }), memberStatus: 'running' } },
+        }),
+        [{ role: 'builder', prev: { ...prevA, agentPreset: 'standard' }, next: { ...nextA, agentPreset: 'minimal' } }],
+      ),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'auditor', prev: prevA, next: nextA, bindingChanged: true }]),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], { isReopenMode: true }),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], { preJudgeDirty: true }),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], { rosterChanged: true }),
+    ).toBe('saved');
+    expect(
+      resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], { revertBuilderChanges: true }),
+    ).toBe('saved');
   });
 });

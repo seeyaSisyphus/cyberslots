@@ -6,6 +6,7 @@ import type {
   RaceReopenOptions,
   RaceSetPreJudgeModeOptions,
   RaceUpdateRoleOptions,
+  RaceUpdateRoleResult,
 } from '@shared/race';
 import { RACE_OVERRIDE_BLOCKED_BY_REPAIR } from '@shared/raceMachine';
 import { isRaceCwdConflictError } from '@shared/raceM3Ui';
@@ -88,13 +89,21 @@ export async function callRaceUpdateRoleAction(
   role: RemoteRaceRole,
   cfg: RemoteRaceRoleConfig,
   opts?: RaceUpdateRoleOptions,
-): Promise<RemoteRaceGroup | null> {
+): Promise<({ race: RemoteRaceGroup } & RaceUpdateRoleResult) | null> {
   try {
     const payload: Record<string, unknown> = { raceId, role, cfg };
     if (opts?.revertBuilderChanges) payload.revertBuilderChanges = true;
     if (opts?.deferResume) payload.deferResume = true;
     if (opts?.auditRoleBinding) payload.auditRoleBinding = opts.auditRoleBinding;
-    return await client.call<RemoteRaceGroup>('race.updateRole', payload, 15_000);
+    const raw = await client.call<RemoteRaceGroup & RaceUpdateRoleResult>('race.updateRole', payload, 15_000);
+    if (!raw) return null;
+    const { effortEffect, effortRerun, effortPendingStart, ...race } = raw;
+    return {
+      race,
+      ...(effortEffect ? { effortEffect } : {}),
+      ...(effortRerun ? { effortRerun: true } : {}),
+      ...(effortPendingStart ? { effortPendingStart: true } : {}),
+    };
   } catch {
     return null;
   }

@@ -29,7 +29,7 @@ vi.mock('../../hooks/useEngineCatalogs', () => ({
     dshCatalog: null,
     modelOptions: () => [],
     defaultModel: () => '',
-    effortOptions: () => [],
+    effortOptions: (_e: string, modelId?: string) => (modelId === 'm-effort' ? ['low', 'high', 'xhigh'] : []),
   }),
 }));
 
@@ -128,7 +128,8 @@ const hasRoleRow = (container: HTMLDivElement, label: string): boolean =>
 describe('RoleTuneDialog 按环节可调角色', () => {
   it('独立审计 → 只列审计员（报障现场：审计角色必须可调）', async () => {
     const c = await mount(race('auditing'));
-    expect(hasRoleRow(c, '审计')).toBe(true);
+    expect(c.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
+    expect(hasRoleRow(c, '综合审计')).toBe(true);
     expect(hasRoleRow(c, '选手 A')).toBe(false);
     expect(hasRoleRow(c, '裁判')).toBe(false);
     expect(hasRoleRow(c, '执行者')).toBe(false);
@@ -144,7 +145,8 @@ describe('RoleTuneDialog 按环节可调角色', () => {
   it('修复回环 → 执行者 + 审计', async () => {
     const c = await mount(race('repairing'));
     expect(hasRoleRow(c, '执行者')).toBe(true);
-    expect(hasRoleRow(c, '审计')).toBe(true);
+    expect(c.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
+    expect(hasRoleRow(c, '综合审计')).toBe(true);
     expect(hasRoleRow(c, '选手 A')).toBe(false);
   });
 
@@ -174,9 +176,10 @@ describe('RoleTuneDialog 按环节可调角色', () => {
 describe('RoleTuneDialog 整场总控档', () => {
   it('双规划阶段总控 → 列出全部角色（含后续执行者/审计）', async () => {
     const c = await mount(race('planning'), true);
-    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '审计']) {
+    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '综合审计']) {
       expect(hasRoleRow(c, label), label).toBe(true);
     }
+    expect(c.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
     // 环节归属徽标：选手=当前环节，执行者/审计=待执行
     const phaseOf = (role: string): string | null =>
       c.querySelector(`[data-tune-role="${role}"] [data-tune-phase]`)?.getAttribute('data-tune-phase') ?? null;
@@ -725,9 +728,9 @@ describe('RoleTuneDialog P0-1 / P1-6 / P2-7 回归', () => {
       revertBtn.click();
     });
 
-    // 2. 同时改 auditor 引擎为 codex（取最新打开下拉层的选项，避免命中前一个下拉的离场动画节点）
+    // 2. 同时改 auditor 引擎为 codex（inlineRole 开启后首列第 0 个 combobox 是职责预设，第 1 个才是引擎）
     const auditorRow = document.querySelector('[data-tune-role="auditor"]')!;
-    const auditorCombo = auditorRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    const auditorCombo = auditorRow.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[1]!;
     await act(async () => {
       auditorCombo.click();
     });
@@ -881,5 +884,241 @@ describe('RoleTuneDialog P0-1 / P1-6 / P2-7 回归', () => {
     });
     expect(updateIpc).toHaveBeenCalledTimes(1);
     expect(updateIpc.mock.calls.some((call) => call[0] === 'r2')).toBe(false);
+  });
+
+  it('进行中选手仅改思考深度保存 → 按 hot/next-turn 回执分流提示；改引擎保存 → 提示配置已保存', async () => {
+    useToastStore.getState().dismiss();
+    const updateIpc = vi.fn(async () => ({ effortEffect: 'next-turn' as const }));
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceGet: async () => null,
+    };
+
+    const vm = race('planning', {
+      roles: { ...ROLES, racerA: { engine: 'codex', modelId: 'm-effort', effort: 'high' } },
+      sessions: { racerA: 's-a', racerB: 's-b' },
+    });
+    vm.roleViews.racerA = { ...vm.roleViews.racerA!, memberStatus: 'running' };
+    useRaceStore.setState({ tuneFocusRole: 'racerA' });
+    const c = await mount(vm, false);
+
+    // 1. 仅改思考深度 high -> xhigh（next-turn 回执）
+    const row = c.querySelector('[data-tune-role="racerA"]')!;
+    const effortCombo = row.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[2]!;
+    await act(async () => {
+      effortCombo.click();
+    });
+    const xhighOpt = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (el) => el.getAttribute('data-value') === 'xhigh',
+    ) as HTMLElement;
+    expect(xhighOpt).toBeDefined();
+    await act(async () => {
+      xhighOpt.click();
+    });
+
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(updateIpc).toHaveBeenCalledWith(
+      'r-tune',
+      'racerA',
+      { engine: 'codex', modelId: 'm-effort', effort: 'xhigh' },
+      {},
+    );
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'success',
+      duration: 4000,
+      message: '思考深度已保存，当前回合不打断，下一回合生效',
+    });
+
+    // 2. 仅改思考深度（hot 回执）-> 提示下一次调用生效
+    useToastStore.getState().dismiss();
+    const updateHotIpc = vi.fn(async () => ({ effortEffect: 'hot' as const }));
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateHotIpc,
+      raceGet: async () => null,
+    };
+    useRaceStore.setState({ tuneFocusRole: 'racerA' });
+    const cHot = await mount(vm, false);
+    const effortComboHot = cHot.querySelector('[data-tune-role="racerA"]')!.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[2]!;
+    await act(async () => {
+      effortComboHot.click();
+    });
+    const lowOpt = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (el) => el.getAttribute('data-value') === 'low',
+    ) as HTMLElement;
+    await act(async () => {
+      lowOpt.click();
+    });
+    const saveHotBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveHotBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'success',
+      duration: 4000,
+      message: '已热切思考深度，下一次调用生效',
+    });
+
+    // 3. 改引擎触发重跑 -> 常规「配置已保存」提示
+    useToastStore.getState().dismiss();
+    updateIpc.mockClear();
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceGet: async () => null,
+    };
+    useRaceStore.setState({ tuneFocusRole: 'racerA' });
+    const c2 = await mount(vm, false);
+    const row2 = c2.querySelector('[data-tune-role="racerA"]')!;
+    const engineCombo = row2.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[0]!;
+    await act(async () => {
+      engineCombo.click();
+    });
+    const kimiOpts = Array.from(document.querySelectorAll('[role="option"][data-value="kimi"]')) as HTMLElement[];
+    await act(async () => {
+      kimiOpts[kimiOpts.length - 1]!.click();
+    });
+    const saveBtn2 = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn2.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(updateIpc).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'success',
+      message: '配置已保存',
+    });
+  });
+
+  it('混合保存（运行中热切 + 待执行仅改思考深度）→ 弹「运行中角色已热切，其余已保存」；保存中冻结全部控件；stage 推进仍弹 Toast 并关闭', async () => {
+    useToastStore.getState().dismiss();
+    let resolveFirst!: (val: { effortEffect: 'hot' }) => void;
+    const updateIpc = vi.fn(
+      (_raceId: string, role: string) =>
+        role === 'racerA'
+          ? new Promise<{ effortEffect: 'hot' }>((res) => {
+              resolveFirst = res;
+            })
+          : Promise.resolve({}),
+    );
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceGet: async () => null,
+    };
+
+    const vm = race('planning', {
+      roles: {
+        ...ROLES,
+        racerA: { engine: 'codex', modelId: 'm-effort', effort: 'high' },
+        builder: { engine: 'codex', modelId: 'm-effort', effort: 'high' },
+      },
+      sessions: { racerA: 's-a', racerB: 's-b' },
+    });
+    vm.roleViews.racerA = { ...vm.roleViews.racerA!, memberStatus: 'running' };
+    vm.roleViews.builder = { ...vm.roleViews.builder!, memberStatus: 'waiting' };
+    const c = await mount(vm, true);
+
+    const pickEffort = async (role: string, target: string): Promise<void> => {
+      const row = c.querySelector(`[data-tune-role="${role}"]`)!;
+      const effortCombo = row.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[2]!;
+      await act(async () => {
+        effortCombo.click();
+      });
+      const opt = Array.from(document.querySelectorAll(`[role="option"][data-value="${target}"]`)).pop() as HTMLElement;
+      expect(opt).toBeDefined();
+      await act(async () => {
+        opt.click();
+      });
+    };
+
+    await pickEffort('racerA', 'xhigh');
+    await pickEffort('builder', 'low');
+
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+
+    // 保存中：角色选择框与初审分段钮均被禁用
+    const racerACombos = Array.from(
+      c.querySelector('[data-tune-role="racerA"]')!.querySelectorAll<HTMLButtonElement>('button[role="combobox"]'),
+    );
+    expect(racerACombos.every((b) => b.disabled)).toBe(true);
+    const preJudgeBtns = Array.from(
+      c.querySelectorAll<HTMLButtonElement>('[data-testid="race-mid-prejudge-bar"] button'),
+    );
+    expect(preJudgeBtns.length).toBeGreaterThan(0);
+    expect(preJudgeBtns.every((b) => b.disabled)).toBe(true);
+
+    // 首个 IPC 返回，第二个 IPC 完成 -> 混合文案 Toast
+    await act(async () => {
+      resolveFirst({ effortEffect: 'hot' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(updateIpc).toHaveBeenCalledTimes(2);
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'success',
+      duration: 4000,
+      message: '运行中角色已热切，其余已保存',
+    });
+    expect(useRaceStore.getState().tuneOpen).toBe(false);
+
+    // stage 在 setEffort pending 期间推进（planning -> judging）-> 仍弹 Toast 并关闭弹窗
+    useToastStore.getState().dismiss();
+    let resolveMidStage!: (val: { effortEffect: 'hot' }) => void;
+    const midStageIpc = vi.fn(
+      () =>
+        new Promise<{ effortEffect: 'hot' }>((res) => {
+          resolveMidStage = res;
+        }),
+    );
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: midStageIpc,
+      raceGet: async () => null,
+    };
+    useRaceStore.setState({ tuneFocusRole: 'racerA' });
+    const c2 = await mount(vm, false);
+    const effortCombo2 = c2
+      .querySelector('[data-tune-role="racerA"]')!
+      .querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[2]!;
+    await act(async () => {
+      effortCombo2.click();
+    });
+    const lowOpt2 = Array.from(document.querySelectorAll('[role="option"][data-value="low"]')).pop() as HTMLElement;
+    await act(async () => {
+      lowOpt2.click();
+    });
+    const saveBtn2 = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn2.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      useRaceStore.setState({ races: { ...useRaceStore.getState().races, [vm.id]: { ...vm, stage: 'judging' } } });
+    });
+    await act(async () => {
+      resolveMidStage({ effortEffect: 'hot' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'success',
+      duration: 4000,
+      message: '已热切思考深度，下一次调用生效',
+    });
+    expect(useRaceStore.getState().tuneOpen).toBe(false);
   });
 });

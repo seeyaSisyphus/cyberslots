@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { EngineEventEnvelope, EngineId, PermissionMode, SessionStatus, SteerCancelResult, UnifiedMessage, UsageInfo } from '@shared/types';
 import type {
   AuditorRole,
@@ -78,11 +79,13 @@ import {
   applyRaceSendSteering,
   applyRaceStopRole,
   applyRaceUpdateRole,
+  applyRaceUpdateRoleWithReceipt,
   handleRaceChainFailure,
   normalizeRaceCreateRoles,
   partitionResumeBusyRoles,
   roleSessionLostError,
   type RaceRoleSupportHost,
+  type RaceUpdateRoleReceipt,
 } from './raceRoleSupport';
 import {
   continuePrompt,
@@ -173,6 +176,10 @@ export interface RaceSessionHost {
   cancelTurnWait?(sessionId: string): Promise<void>;
   /** Inject into a role's active turn. False means the adapter did not accept the steer. */
   steer?(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
+  /** 可选运行期思考深度切换：在飞角色仅改 effort 时尝试调用引擎 setEffort（返回 hot / next-turn）。 */
+  setEffort?(sessionId: string, effort: string | null): Promise<EffortSwitchEffect>;
+  /** 可选查询会话已生效的思考深度（用于 setEffort clamp 回写对账，区分未知与空值）。 */
+  sessionEffortOf?(sessionId: string): { known: boolean; effort?: string } | undefined;
   /** 撤回一条已受理但尚未被引擎消费的 steer。 */
   cancelSteer?(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   /** 查询会话 steer 确认/撤回能力（confirmable / cancellable）。 */
@@ -813,6 +820,16 @@ export class RaceOrchestrator {
    *  弃用旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts: RaceUpdateRoleOptions = {}): void {
     applyRaceUpdateRole(this.roleHost, raceId, role, cfg, opts);
+  }
+
+  /** 与 updateRole 同源，额外返回在飞角色仅改思考深度时的会话 setEffort 热切回执 Promise。 */
+  updateRoleWithReceipt(
+    raceId: string,
+    role: RaceRole,
+    cfg: RaceRoleConfig,
+    opts: RaceUpdateRoleOptions = {},
+  ): RaceUpdateRoleReceipt {
+    return applyRaceUpdateRoleWithReceipt(this.roleHost, raceId, role, cfg, opts);
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧产物/进行中回合不受

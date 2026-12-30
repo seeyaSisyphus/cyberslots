@@ -104,6 +104,8 @@ export interface RaceRoleConfigListProps {
   rowDataAttr?: 'data-race-role' | 'data-tune-role';
   /** 父容器打开态；父抽屉关闭时自动复位内部展开状态。 */
   active?: boolean;
+  /** 保存中冻结全部角色入口并收起二级选择器，防止新修改被成功关闭静默丢弃。 */
+  disabled?: boolean;
   /** 子选择器弹层开关变化通知（供父级 Sheet 控制遮罩 dismissable 互斥）。 */
   onPickerOpenChange?: (open: boolean) => void;
   /** 角色字段增量变更统一回调。 */
@@ -134,6 +136,7 @@ export function RaceRoleConfigList({
   embedded = false,
   rowDataAttr = 'data-race-role',
   active = true,
+  disabled = false,
   onPickerOpenChange,
   onChangeRole,
 }: RaceRoleConfigListProps): JSX.Element {
@@ -143,11 +146,11 @@ export function RaceRoleConfigList({
   const [presetWhyRole, setPresetWhyRole] = useState<RemoteRaceRole | null>(null);
 
   useEffect(() => {
-    if (!active) {
+    if (!active || disabled) {
       setPicker(null);
       setPresetWhyRole(null);
     }
-  }, [active]);
+  }, [active, disabled]);
 
   useEffect(() => {
     onPickerOpenChange?.(picker !== null);
@@ -182,6 +185,7 @@ export function RaceRoleConfigList({
   const activePresetPicker = activeRole ? auditRolePicker?.[activeRole] : undefined;
 
   const openFieldPicker = (role: RemoteRaceRole, field: RoleField): void => {
+    if (disabled) return;
     haptics.impact('light');
     setPicker({ role, field });
   };
@@ -284,9 +288,10 @@ export function RaceRoleConfigList({
                   </div>
                   <button
                     type="button"
+                    disabled={disabled}
                     data-audit-role-trigger={role}
                     onClick={() => openFieldPicker(role, 'preset')}
-                    className="inline-flex min-h-[30px] max-w-[60%] shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-ink-soft transition active:scale-[0.98] active:bg-bg-hover active:text-ink"
+                    className="inline-flex min-h-[30px] max-w-[60%] shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-ink-soft transition active:scale-[0.98] active:bg-bg-hover active:text-ink disabled:opacity-45"
                   >
                     <span className="truncate">{presetPicker.label}</span>
                     <ChevronDown size={12} className="shrink-0 opacity-65" />
@@ -307,10 +312,11 @@ export function RaceRoleConfigList({
                         >
                           <button
                             type="button"
+                            disabled={disabled}
                             data-audit-role-trigger={role}
                             aria-label={`${roleName} · ${presetPicker.label}`}
                             onClick={() => openFieldPicker(role, 'preset')}
-                            className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover"
+                            className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
                           >
                             <span className="min-w-0 truncate">{presetPicker.label}</span>
                             <ChevronDown size={11} className="shrink-0 text-ink-faint" />
@@ -319,10 +325,11 @@ export function RaceRoleConfigList({
                       ) : (
                         <button
                           type="button"
+                          disabled={disabled}
                           data-audit-role-trigger={role}
                           aria-label={`${roleName} · ${presetPicker.label}`}
                           onClick={() => openFieldPicker(role, 'preset')}
-                          className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover"
+                          className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
                         >
                           <span className="min-w-0 truncate">{presetPicker.label}</span>
                           <ChevronDown size={11} className="shrink-0 text-ink-faint" />
@@ -387,10 +394,11 @@ export function RaceRoleConfigList({
                 <div className={`grid min-w-0 flex-1 ${gridColsCls} items-center gap-1`}>
                   <button
                     type="button"
+                    disabled={disabled}
                     data-role-field="engine"
                     aria-label={`${roleName} · ${t('engine')}`}
                     onClick={() => openFieldPicker(role, 'engine')}
-                    className="min-w-0 rounded-lg px-1 py-1.5 text-left text-[11.5px] font-normal text-ink-soft transition hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover"
+                    className="min-w-0 rounded-lg px-1 py-1.5 text-left text-[11.5px] font-normal text-ink-soft transition hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover disabled:opacity-45"
                   >
                     <span className="block overflow-hidden whitespace-nowrap fade-text-right">
                       {state.engineShortText}
@@ -399,10 +407,11 @@ export function RaceRoleConfigList({
 
                   <button
                     type="button"
+                    disabled={disabled}
                     data-role-field="model"
                     aria-label={`${roleName} · ${t('model')}`}
                     onClick={() => openFieldPicker(role, 'model')}
-                    className={`min-w-0 rounded-lg px-1 py-1.5 text-left text-[11.5px] font-normal transition ${
+                    className={`min-w-0 rounded-lg px-1 py-1.5 text-left text-[11.5px] font-normal transition disabled:opacity-45 ${
                       modelMuted ? 'text-ink-faint' : 'text-ink-soft'
                     } hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover`}
                   >
@@ -426,13 +435,13 @@ export function RaceRoleConfigList({
                   <button
                     type="button"
                     data-role-field="effort"
-                    disabled={state.effortDisabled}
+                    disabled={disabled || state.effortDisabled}
                     aria-label={`${roleName} · ${t('thinking')}`}
-                    onClick={() => !state.effortDisabled && openFieldPicker(role, 'effort')}
+                    onClick={() => !disabled && !state.effortDisabled && openFieldPicker(role, 'effort')}
                     className={`shrink-0 whitespace-nowrap rounded-lg py-1.5 pl-1 pr-0.5 text-right font-normal tabular-nums text-ink-soft transition ${
                       isLongEffort ? 'text-[10.5px] tracking-[-0.02em]' : 'text-[11.5px]'
                     } ${
-                      state.effortDisabled
+                      disabled || state.effortDisabled
                         ? 'cursor-not-allowed opacity-40'
                         : 'hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover'
                     }`}
@@ -458,12 +467,15 @@ export function RaceRoleConfigList({
                   )}
                   <Segmented
                     size="sm"
+                    disabled={disabled}
                     value={state.effectivePreset}
                     options={[
                       { id: 'standard', label: t('agentPresetStandard') },
                       { id: 'minimal', label: t('agentPresetMinimal') },
                     ]}
-                    onChange={(preset) => onChangeRole(role, { agentPreset: preset })}
+                    onChange={(preset) => {
+                      if (!disabled) onChangeRole(role, { agentPreset: preset });
+                    }}
                     className="shrink-0"
                   />
                 </div>

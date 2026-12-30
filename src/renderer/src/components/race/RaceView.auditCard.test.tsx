@@ -1106,4 +1106,69 @@ describe('AuditCard · 审计走针口径', () => {
       useRaceStore.setState({ activeRaceId: origActiveId, races: origRaces, overrideRejectNotice: origReject });
     }
   });
+
+  it('修复回环与单路审计同屏时左右并列（lg:flex-row + full 高审计卡），纯执行保持单列居中', async () => {
+    const repairVm = makeTestRaceViewModel(
+      {
+        id: 'r-split-repair',
+        stage: 'repairing',
+        repairRound: 1,
+        audit: failedAudit,
+        sessions: { builder: 'b-1', auditor: 'a-1' },
+      },
+      { bodies: { auditBody: '## 审计详情\n- 问题 1' } },
+    );
+    const repairEl = await mount(<BuilderSection race={repairVm} />);
+    const split = repairEl.querySelector('[data-race-split="builder-audit"]') as HTMLElement | null;
+    expect(split).not.toBeNull();
+    expect(split!.className).toContain('max-w-[1320px]');
+    expect(split!.className).toContain('lg:flex-row');
+    const panes = Array.from(split!.children).filter((el) => el.tagName === 'DIV');
+    expect(panes.length).toBeGreaterThanOrEqual(2);
+    expect(panes[0]!.textContent).toContain('执行者');
+    expect(panes[1]!.textContent).toContain('独立审计');
+    expect((panes[0]!.firstElementChild as HTMLElement).className).toContain('rounded-2xl border border-line bg-bg-panel p-4');
+    expect(panes[1]!.className).toContain('max-lg:max-h-[50%]');
+    const auditCardEl = panes[1]!.firstElementChild as HTMLElement;
+    expect(auditCardEl.className).toContain('flex-1');
+    expect(auditCardEl.className).not.toContain('max-h-[50%]');
+
+    const buildingVm = makeTestRaceViewModel({
+      id: 'r-single-build',
+      stage: 'building',
+      sessions: { builder: 'b-1' },
+    });
+    const buildEl = await mount(<BuilderSection race={buildingVm} />);
+    expect(buildEl.querySelector('[data-race-split="builder-audit"]')).toBeNull();
+    expect((buildEl.firstElementChild as HTMLElement).className).toContain('max-w-3xl');
+  });
+
+  it('audit_repair 首轮审计无执行者会话时仅渲染单列 AuditCard，不出现空执行者左栏与已停止', async () => {
+    const auditOnlyVm: RaceViewModel = {
+      ...makeTestRaceViewModel({
+        id: 'r-audit-only-round0',
+        mode: 'audit_repair',
+        stage: 'auditing',
+        repairRound: 0,
+        sessions: { auditor: 'a-only-1' },
+      }),
+      mode: 'audit_repair',
+    };
+    const el = await mount(<BuilderSection race={auditOnlyVm} />);
+    expect(el.querySelector('[data-race-split="builder-audit"]')).toBeNull();
+    expect((el.firstElementChild as HTMLElement).className).toContain('max-w-3xl');
+    expect(el.textContent).toContain('独立审计');
+    expect(el.textContent).not.toContain('执行者');
+    expect(el.textContent).not.toContain('已停止');
+
+    // 标准全流程 auditing 且存在执行者会话时保留左右分栏
+    const standardAuditVm = makeTestRaceViewModel({
+      id: 'r-standard-audit',
+      mode: 'full',
+      stage: 'auditing',
+      sessions: { builder: 'b-1', auditor: 'a-1' },
+    });
+    const splitEl = await mount(<BuilderSection race={standardAuditVm} />);
+    expect(splitEl.querySelector('[data-race-split="builder-audit"]')).not.toBeNull();
+  });
 });

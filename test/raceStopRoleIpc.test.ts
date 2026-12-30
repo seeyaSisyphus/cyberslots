@@ -127,4 +127,41 @@ describe('IPC.raceStopRole · 注册与委托', () => {
     ).rejects.toThrow('race_invalid_state');
     expect(updateRoleMock).not.toHaveBeenCalled();
   });
+
+  it('IPC.raceUpdateRole 透传 auditRoleBinding 到 updateRoleWithReceipt 并回传异步回执', async () => {
+    captured.handlers.clear();
+    const binding = {
+      presetId: 'security',
+      nameSnapshot: '安全审计',
+      promptSnapshot: 'check security',
+    };
+    const updateRoleWithReceipt = vi.fn().mockResolvedValueOnce({ effortEffect: 'hot' });
+    const raceMock = {
+      get: () => sampleGroup({ stage: 'auditing', sessions: { auditor: 's-a' } }),
+      updateRole: vi.fn(),
+      updateRoleWithReceipt,
+    };
+    const raceControl = new RaceControlAppService({ race: raceMock as never });
+    registerRaceIpc({
+      race: raceMock as never,
+      apps: { raceControl } as never,
+    } as never);
+
+    const updateRoleHandler = captured.handlers.get(IPC.raceUpdateRole)!;
+    await expect(
+      updateRoleHandler(
+        {},
+        'r-1',
+        'auditor',
+        { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+        { auditRoleBinding: binding },
+      ),
+    ).resolves.toEqual({ effortEffect: 'hot' });
+    expect(updateRoleWithReceipt).toHaveBeenCalledWith(
+      'r-1',
+      'auditor',
+      { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+      { auditRoleBinding: binding },
+    );
+  });
 });

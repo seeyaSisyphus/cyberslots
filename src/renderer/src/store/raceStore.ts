@@ -30,6 +30,7 @@ import type {
   RaceSetPreJudgeModeOptions,
   RaceStage,
   RaceUpdateRoleOptions,
+  RaceUpdateRoleResult,
   RaceWorkflowMode,
 } from '@shared/race';
 import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
@@ -145,7 +146,7 @@ interface RaceState {
   openTuneOverall(): void;
   closeTune(): void;
   dismissError(): void;
-  updateRole(role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions, targetRaceId?: string): Promise<void>;
+  updateRole(role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions, targetRaceId?: string): Promise<RaceUpdateRoleResult>;
   retryRacer(role: RaceRole): Promise<void>;
   eliminateRacer(role: RaceRole): Promise<void>;
   setAuditorRoster(
@@ -635,8 +636,8 @@ export const useRaceStore = create<RaceState>((set, get) => ({
 
   async updateRole(role, cfg, opts, targetRaceId) {
     const raceId = targetRaceId ?? get().activeRaceId;
-    if (!raceId) return;
-    await window.cyberslots.raceUpdateRole(raceId, role, cfg, opts);
+    if (!raceId) return {};
+    return (await window.cyberslots.raceUpdateRole(raceId, role, cfg, opts)) ?? {};
   },
 
   async revokeAdopt() {

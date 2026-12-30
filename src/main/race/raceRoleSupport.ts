@@ -1,3 +1,4 @@
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import { isCustomAcpEngine } from '@shared/engines';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, type SteerCancelResult } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
@@ -171,27 +172,161 @@ export function resolveUpdatedRaceRoleConfig(
   return { ...normalized, agentPreset: mergedPreset };
 }
 
-/** 重试前调整角色配置（选手 A/B/C、初审、裁判、执行者、审计）。 */
-export function applyRaceUpdateRole(
+const LIVE_EFFORT_SYNC_TIMEOUT_MS = 5000;
+
+export interface RaceUpdateRoleReceipt {
+  effortEffectPromise?: Promise<EffortSwitchEffect>;
+  effortRerun?: boolean;
+  effortPendingStart?: boolean;
+}
+
+type LiveEffortOutcome = Promise<EffortSwitchEffect> | 'pending-start' | void;
+
+function toRoleReceipt(res: LiveEffortOutcome): RaceUpdateRoleReceipt {
+  if (res === 'pending-start') return { effortPendingStart: true };
+  return res ? { effortEffectPromise: res } : {};
+}
+
+function syncCommittedRoleEffort(
+  ctx: RaceRoleSupportHost,
+  g: RaceGroup,
+  role: RaceRole,
+  sessionId: string,
+  expectedCfg: RaceRoleConfig,
+): void {
+  if (!ctx.host.sessionEffortOf || g.stage === 'done' || g.sessions[role] !== sessionId) return;
+  const cur = raceRoleConfigOf(g.roles, role);
+  if (
+    !cur ||
+    cur.engine !== expectedCfg.engine ||
+    (cur.modelId ?? '') !== (expectedCfg.modelId ?? '') ||
+    (cur.effort || undefined) !== (expectedCfg.effort || undefined)
+  ) {
+    return;
+  }
+  const actual = ctx.host.sessionEffortOf(sessionId);
+  if (!actual?.known) return;
+  const nextEffort = actual.effort?.trim() ? actual.effort.trim() : undefined;
+  if ((cur.effort || undefined) === nextEffort) return;
+  // 会话适配器（如 pi / acp / antigravity clamp）落定值与请求值不同时，同步回写 g.roles，
+  // 防止展示漂移以及用户重选被 clamp 掉的档位时被 prev.effort === cfg.effort 静默跳过。
+  log.info('race', 'in-flight role effort reconciled to session committed value', {
+    raceId: g.id,
+    role,
+    sessionId,
+    requested: cur.effort || 'engine-current',
+    committed: nextEffort || 'engine-current',
+  });
+  ctx.commitTransition(g, {
+    type: 'role.updateConfig',
+    role,
+    config: { ...cur, effort: nextEffort },
+    skipGenerationBump: true,
+  });
+}
+
+function syncLiveRoleEffort(
+  ctx: RaceRoleSupportHost,
+  g: RaceGroup,
+  role: RaceRole,
+  sessionId: string | undefined,
+  requestedCfg: RaceRoleConfig,
+): Promise<EffortSwitchEffect> | 'pending-start' | undefined {
+  if (!sessionId) return 'pending-start';
+  if (!ctx.host.setEffort) return undefined;
+  const effort = requestedCfg.effort;
+  let setPromise: Promise<EffortSwitchEffect>;
+  try {
+    setPromise = ctx.host.setEffort(sessionId, effort ?? null);
+  } catch (err) {
+    log.warn(
+      'race',
+      'in-flight role effort hot-switch threw synchronously (next turn will carry it)',
+      {
+        raceId: g.id,
+        role,
+        sessionId,
+        effort: effort || 'engine-current',
+      },
+      err,
+    );
+    return Promise.resolve('next-turn');
+  }
+  const tracked = setPromise.then(
+    (effect) => {
+      syncCommittedRoleEffort(ctx, g, role, sessionId, requestedCfg);
+      log.info('race', 'in-flight role effort synced', {
+        raceId: g.id,
+        role,
+        sessionId,
+        effort: effort || 'engine-current',
+        effect,
+      });
+      return effect;
+    },
+    (err) => {
+      // 瞬时拒绝/失败时 session.meta.effort 已由协调器回滚；保留 g.roles[role].effort 供下一回合继续携带。
+      log.warn(
+        'race',
+        'in-flight role effort hot-switch failed (next turn will carry it)',
+        {
+          raceId: g.id,
+          role,
+          sessionId,
+          effort: effort || 'engine-current',
+        },
+        err,
+      );
+      return 'next-turn' as const;
+    },
+  );
+  // 限超时（低于移动端 15s RPC 超时，也避免桌面端写链/启动等待永久锁死弹窗）：
+  // 超时后先返回 'next-turn'，后台 setEffort 收口后仍会记录日志并按需对账 committedEffort。
+  return new Promise<EffortSwitchEffect>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      log.warn('race', 'in-flight role effort hot-switch timed out (falling back to next-turn)', {
+        raceId: g.id,
+        role,
+        sessionId,
+        effort: effort || 'engine-current',
+        timeoutMs: LIVE_EFFORT_SYNC_TIMEOUT_MS,
+      });
+      resolve('next-turn');
+    }, LIVE_EFFORT_SYNC_TIMEOUT_MS);
+    (timer as { unref?: () => void }).unref?.();
+    void tracked.then((effect) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve(effect);
+    });
+  });
+}
+
+/** 重试前调整角色配置（选手 A/B/C、初审、裁判、执行者、审计），并同步返回在飞仅改思考深度时的回执/重跑/待启动标记。 */
+export function applyRaceUpdateRoleWithReceipt(
   ctx: RaceRoleSupportHost,
   raceId: string,
   role: RaceRole,
   cfg: RaceRoleConfig,
   opts?: RaceUpdateRoleOptions,
-): void {
+): RaceUpdateRoleReceipt {
   const g = ctx.groups.get(raceId);
-  if (!g || !raceCommandAllowed(g, { type: 'updateRole', role }).ok) return;
+  if (!g || !raceCommandAllowed(g, { type: 'updateRole', role }).ok) return {};
   const prevCfg = raceRoleConfigOf(g.roles, role);
   cfg = resolveUpdatedRaceRoleConfig(role, cfg, prevCfg, role === 'builder' && Boolean(g.sessions.builder));
-  if (role === 'preJudge') return applyRaceUpdatePreJudge(ctx, g, cfg);
-  if (role === 'judge') return applyRaceUpdateJudge(ctx, g, cfg);
-  if (role === 'builder') return applyRaceUpdateBuilder(ctx, g, cfg, opts);
-  if (isAuditorRole(role)) return applyRaceUpdateAuditor(ctx, g, role, cfg, opts);
-  if (!(RACER_ROLES as readonly string[]).includes(role)) return;
+  if (role === 'preJudge') return toRoleReceipt(applyRaceUpdatePreJudge(ctx, g, cfg));
+  if (role === 'judge') return toRoleReceipt(applyRaceUpdateJudge(ctx, g, cfg));
+  if (role === 'builder') return toRoleReceipt(applyRaceUpdateBuilder(ctx, g, cfg, opts));
+  if (isAuditorRole(role)) return toRoleReceipt(applyRaceUpdateAuditor(ctx, g, role, cfg, opts));
+  if (!(RACER_ROLES as readonly string[]).includes(role)) return {};
   const racer = role as RacerRole;
   const prev = g.roles[racer];
-  if (!prev || g.eliminated?.includes(racer)) return;
-  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+  if (!prev || g.eliminated?.includes(racer)) return {};
+  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return {};
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
   const prevSession = g.sessions[racer];
   const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
@@ -205,11 +340,32 @@ export function applyRaceUpdateRole(
     invalidateStageArtifacts: racerStage && (respawn || !wasRunning || wokeRetryWait),
     retireSession: respawn && !racerStage,
   });
-  if (!respawn && wasRunning && !wokeRetryWait) return;
-  if (racerStage) applyRaceRetryRacer(ctx, raceId, racer, { forceSupersede: respawn || wokeRetryWait });
+  if (!respawn && wasRunning && !wokeRetryWait) {
+    return racerStage ? toRoleReceipt(syncLiveRoleEffort(ctx, g, racer, prevSession, cfg)) : {};
+  }
+  if (racerStage) {
+    applyRaceRetryRacer(ctx, raceId, racer, { forceSupersede: respawn || wokeRetryWait });
+    if (wokeRetryWait) return { effortRerun: true };
+  }
+  return {};
 }
 
-function applyRaceUpdatePreJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+/** 重试前调整角色配置（同步忽略热切回执的兼容入口）。 */
+export function applyRaceUpdateRole(
+  ctx: RaceRoleSupportHost,
+  raceId: string,
+  role: RaceRole,
+  cfg: RaceRoleConfig,
+  opts?: RaceUpdateRoleOptions,
+): void {
+  void applyRaceUpdateRoleWithReceipt(ctx, raceId, role, cfg, opts);
+}
+
+function applyRaceUpdatePreJudge(
+  ctx: RaceRoleSupportHost,
+  g: RaceGroup,
+  cfg: RaceRoleConfig,
+): LiveEffortOutcome {
   const prev = raceRoleConfigOf(g.roles, 'preJudge');
   if (prev && prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
   const respawn = !prev || prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
@@ -230,12 +386,16 @@ function applyRaceUpdatePreJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Ra
     retireSession: respawn,
   });
   if (!inPreJudgeWindow) return;
-  if (!respawn && running) return;
+  if (!respawn && running) return syncLiveRoleEffort(ctx, g, 'preJudge', preJudgeId, cfg);
   ctx.clearInterrupted(g, true);
   void ctx.safe(g.id, () => ctx.runPreJudge(g));
 }
 
-function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+function applyRaceUpdateJudge(
+  ctx: RaceRoleSupportHost,
+  g: RaceGroup,
+  cfg: RaceRoleConfig,
+): LiveEffortOutcome {
   const prev = g.roles.judge;
   if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
@@ -246,7 +406,7 @@ function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceR
   }
   ctx.commitTransition(g, { type: 'role.updateConfig', role: 'judge', config: cfg, retireSession: respawn });
   if (g.stage !== 'judging') return;
-  if (!respawn && running) return;
+  if (!respawn && running) return syncLiveRoleEffort(ctx, g, 'judge', judgeId, cfg);
   if (g.adopt && !g.finalPlan) {
     ctx.clearInterrupted(g, true);
     void ctx.safe(g.id, () => ctx.runFuse(g));
@@ -304,7 +464,7 @@ function applyRaceUpdateBuilder(
   g: RaceGroup,
   cfg: RaceRoleConfig,
   opts?: RaceUpdateRoleOptions,
-): void {
+): LiveEffortOutcome {
   const prev = g.roles.builder;
   const presetChanged = (prev.agentPreset ?? undefined) !== (cfg.agentPreset ?? undefined);
   const unchanged =
@@ -429,7 +589,7 @@ function applyRaceUpdateBuilder(
     }
     return;
   }
-  if (!respawn && running) return;
+  if (!respawn && running) return syncLiveRoleEffort(ctx, g, 'builder', builderId, cfg);
   // 仅避让同闭环配对角色（auditor），不被前序历史角色残留态误伤。
   if (auditorBusy) {
     if (respawn && !sessionBusy && builderId) {
@@ -454,7 +614,7 @@ function applyRaceUpdateAuditor(
   role: AuditorRole,
   cfg: RaceRoleConfig,
   opts?: RaceUpdateRoleOptions,
-): void {
+): LiveEffortOutcome {
   const prev = g.roles[role];
   if (!prev) return;
   const nextBinding = opts?.auditRoleBinding;
@@ -484,7 +644,7 @@ function applyRaceUpdateAuditor(
     }
     return;
   }
-  if (!respawn && running) return;
+  if (!respawn && running) return syncLiveRoleEffort(ctx, g, role, auditorId, cfg);
   // 仅避让同闭环配对角色（builder，含其预检建会话窗口）。
   if (ctx.isRoleSessionBusy(g.sessions.builder) || Boolean(g.preparingRoles?.includes('builder'))) {
     if (respawn && !sessionBusy && auditorId) {

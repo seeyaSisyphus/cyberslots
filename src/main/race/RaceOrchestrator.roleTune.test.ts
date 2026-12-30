@@ -221,6 +221,70 @@ describe('赛马按环节调整角色（roleTune）', () => {
     await inFlight.catch(() => undefined);
   }, 60000);
 
+  it('T5b 在飞角色仅改思考深度 → 透传 host.setEffort 并返回 hot/next-turn 回执；失败/抛错降级 next-turn 且不中断回合', async () => {
+    const { host, spawns, prompts, cancels } = makeHarness({ 'role-racerA-old': ['__HANG__'], 'role-builder-old': ['__HANG__'] });
+    const setEffort = vi.fn(async (sid: string, effort: string | null) => {
+      if (sid === 'role-racerA-old' && effort === 'xhigh') return 'hot' as const;
+      if (sid === 'role-racerA-old' && effort === 'low') throw new Error('adapter busy');
+      if (sid === 'role-builder-old' && effort === 'max') {
+        throw new Error('sync boom');
+      }
+      return 'next-turn' as const;
+    });
+    host.setEffort = (sid, effort) => {
+      if (sid === 'role-builder-old' && effort === 'max') {
+        throw new Error('sync boom');
+      }
+      return setEffort(sid, effort);
+    };
+
+    const gPlan = makeGroup({
+      id: 'race-effort-plan',
+      stage: 'planning',
+      sessions: { racerA: 'role-racerA-old', racerB: 'role-racerB-old' },
+      artifacts: {},
+    });
+    const orch = new RaceOrchestrator(host, [gPlan]);
+    const inFlightA = (orch as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(gPlan, 'role-racerA-old', 'plan', ROLES.racerA);
+    inFlightA.catch(() => undefined);
+    prompts.length = 0;
+
+    // 1. hot 回执
+    const rHot = orch.updateRoleWithReceipt(gPlan.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'xhigh' });
+    await expect(rHot.effortEffectPromise).resolves.toBe('hot');
+    expect(setEffort).toHaveBeenCalledWith('role-racerA-old', 'xhigh');
+    expect(gPlan.roles.racerA.effort).toBe('xhigh');
+    expect(spawns).toHaveLength(0);
+    expect(cancels).toHaveLength(0);
+
+    // 2. 异步 reject 降级为 next-turn，配置仍保留、回合不中断
+    const rReject = orch.updateRoleWithReceipt(gPlan.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'low' });
+    await expect(rReject.effortEffectPromise).resolves.toBe('next-turn');
+    expect(gPlan.roles.racerA.effort).toBe('low');
+    expect(cancels).toHaveLength(0);
+    orch.cancel(gPlan.id);
+    await inFlightA.catch(() => undefined);
+
+    // 3. builder 同步 throw 也降级为 next-turn，不打断保存
+    const gBuild = makeGroup({
+      id: 'race-effort-build',
+      stage: 'building',
+      sessions: { builder: 'role-builder-old' },
+    });
+    const orchBuild = new RaceOrchestrator(host, [gBuild]);
+    const inFlightB = (orchBuild as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(gBuild, 'role-builder-old', 'build', ROLES.builder);
+    inFlightB.catch(() => undefined);
+    const rSyncThrow = orchBuild.updateRoleWithReceipt(gBuild.id, 'builder', { engine: 'codex', modelId: 'm', effort: 'max' });
+    await expect(rSyncThrow.effortEffectPromise).resolves.toBe('next-turn');
+    expect(gBuild.roles.builder.effort).toBe('max');
+    orchBuild.cancel(gBuild.id);
+    await inFlightB.catch(() => undefined);
+  }, 60000);
+
   it('T7 执行者会话未创建时改 dsh 模式：只落配置，不 spawn、不误重跑', async () => {
     const { host, spawns, prompts } = makeHarness({});
     const g = makeGroup({
@@ -2452,6 +2516,183 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
       await flush();
       expect(g.roles.builder.engine).toBe('codex');
       expect(g.roles.builder.agentPreset).toBeUndefined();
+    }
+  }, 60000);
+
+  it('T5c 五类角色热切/回执边界：judge/preJudge/auditor2/清空传 null/deferResume/eliminated/preparing/wokeRetryWait/超时/clamp 对账', async () => {
+    // 1. judge / preJudge / auditor / auditor2 在飞仅改 effort → 调 setEffort 并返回 hot；清空传 null；deferResume/eliminated 不发回执
+    {
+      const { host, cancels } = makeHarness({
+        'role-judge-1': ['__HANG__'],
+        'role-prejudge-1': ['__HANG__'],
+        'role-auditor-1': ['__HANG__'],
+        'role-auditor2-1': ['__HANG__'],
+      });
+      const setEffort = vi.fn(async () => 'hot' as const);
+      host.setEffort = setEffort;
+
+      const gJudge = makeGroup({
+        id: 'r-judge-eff',
+        stage: 'judging',
+        preJudgeMode: 'suggest',
+        roles: { ...ROLES, preJudge: { engine: 'codex', modelId: 'm', effort: 'high' } },
+        sessions: { judge: 'role-judge-1', preJudge: 'role-prejudge-1' },
+      });
+      const orchJudge = new RaceOrchestrator(host, [gJudge]);
+      const tJ = (orchJudge as unknown as {
+        runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+      }).runTurn(gJudge, 'role-judge-1', 'judge', ROLES.judge);
+      const tPJ = (orchJudge as unknown as {
+        runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+      }).runTurn(gJudge, 'role-prejudge-1', 'preJudge', gJudge.roles.preJudge!);
+      tJ.catch(() => undefined);
+      tPJ.catch(() => undefined);
+
+      const rJ = orchJudge.updateRoleWithReceipt(gJudge.id, 'judge', { engine: 'codex', modelId: 'm', effort: 'xhigh' });
+      await expect(rJ.effortEffectPromise).resolves.toBe('hot');
+      const rPJ = orchJudge.updateRoleWithReceipt(gJudge.id, 'preJudge', { engine: 'codex', modelId: 'm' });
+      await expect(rPJ.effortEffectPromise).resolves.toBe('hot');
+      expect(setEffort).toHaveBeenCalledWith('role-judge-1', 'xhigh');
+      expect(setEffort).toHaveBeenCalledWith('role-prejudge-1', null);
+      expect(cancels).toHaveLength(0);
+      orchJudge.cancel(gJudge.id);
+      await Promise.allSettled([tJ, tPJ]);
+
+      const gAud = makeGroup({
+        id: 'r-aud-eff',
+        stage: 'auditing',
+        roles: {
+          ...ROLES,
+          auditor: { engine: 'codex', modelId: 'm', effort: 'high' },
+          auditor2: { engine: 'codex', modelId: 'm', effort: 'high' },
+        },
+        sessions: { auditor: 'role-auditor-1', auditor2: 'role-auditor2-1' },
+      });
+      const orchAud = new RaceOrchestrator(host, [gAud]);
+      const tA1 = (orchAud as unknown as {
+        runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+      }).runTurn(gAud, 'role-auditor-1', 'audit', gAud.roles.auditor);
+      const tA2 = (orchAud as unknown as {
+        runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+      }).runTurn(gAud, 'role-auditor2-1', 'audit2', gAud.roles.auditor2!);
+      tA1.catch(() => undefined);
+      tA2.catch(() => undefined);
+
+      setEffort.mockClear();
+      const rA2 = orchAud.updateRoleWithReceipt(gAud.id, 'auditor2', { engine: 'codex', modelId: 'm', effort: 'low' });
+      await expect(rA2.effortEffectPromise).resolves.toBe('hot');
+      expect(setEffort).toHaveBeenCalledWith('role-auditor2-1', 'low');
+
+      // repairing + deferResume 不调用 setEffort
+      setEffort.mockClear();
+      gAud.stage = 'repairing';
+      const rDefer = orchAud.updateRoleWithReceipt(
+        gAud.id,
+        'auditor',
+        { engine: 'codex', modelId: 'm', effort: 'max' },
+        { deferResume: true },
+      );
+      expect(rDefer.effortEffectPromise).toBeUndefined();
+      expect(setEffort).not.toHaveBeenCalled();
+
+      // eliminated 选手不调用 setEffort
+      const gElim = makeGroup({
+        id: 'r-elim-eff',
+        stage: 'planning',
+        eliminated: ['racerB'],
+        sessions: { racerA: 'role-racerA-1', racerB: 'role-racerB-1' },
+      });
+      const orchElim = new RaceOrchestrator(host, [gElim]);
+      const rElim = orchElim.updateRoleWithReceipt(gElim.id, 'racerB', { engine: 'codex', modelId: 'm', effort: 'max' });
+      expect(rElim.effortEffectPromise).toBeUndefined();
+      expect(setEffort).not.toHaveBeenCalled();
+
+      orchAud.cancel(gAud.id);
+      await Promise.allSettled([tA1, tA2]);
+    }
+
+    // 2. preparing 且无 session → effortPendingStart: true；retry-wait 唤醒 → effortRerun: true
+    {
+      const { host } = makeHarness({});
+      const gPrep = makeGroup({
+        id: 'r-prep-eff',
+        stage: 'building',
+        sessions: {},
+      });
+      const orchPrep = new RaceOrchestrator(host, [gPrep]);
+      // 模拟运行期刚进入预检准备态（构造期会清掉持久化的陈旧 preparingRoles）
+      gPrep.preparingRoles = ['builder'];
+      const rPending = orchPrep.updateRoleWithReceipt(gPrep.id, 'builder', { engine: 'codex', modelId: 'm', effort: 'max' });
+      expect(rPending).toEqual({ effortPendingStart: true });
+
+      const gRetry = makeGroup({
+        id: 'r-retry-eff',
+        stage: 'planning',
+        sessions: { racerA: 'role-racerA-1' },
+      });
+      const orchRetry = new RaceOrchestrator(host, [gRetry]);
+      const runner = (orchRetry as unknown as {
+        roleRunner: { wakeRetryWait: (raceId: string, role: string) => boolean };
+      }).roleRunner;
+      vi.spyOn(runner, 'wakeRetryWait').mockReturnValueOnce(true);
+      const rRerun = orchRetry.updateRoleWithReceipt(gRetry.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'max' });
+      expect(rRerun).toEqual({ effortRerun: true });
+    }
+
+    // 3. setEffort 返回 clamp 后值（sessionEffortOf）→ 自动回写 g.roles[role].effort
+    {
+      const { host } = makeHarness({ 'role-racerA-clamp': ['__HANG__'] });
+      let committed: string | undefined = 'high';
+      host.setEffort = vi.fn(async () => {
+        committed = 'high';
+        return 'hot' as const;
+      });
+      host.sessionEffortOf = () => ({ known: true, effort: committed });
+      const gClamp = makeGroup({
+        id: 'r-clamp-eff',
+        stage: 'planning',
+        roles: { ...ROLES, racerA: { engine: 'codex', modelId: 'm', effort: 'medium' } },
+        sessions: { racerA: 'role-racerA-clamp' },
+      });
+      const orchClamp = new RaceOrchestrator(host, [gClamp]);
+      const inFlight = (orchClamp as unknown as {
+        runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+      }).runTurn(gClamp, 'role-racerA-clamp', 'plan', gClamp.roles.racerA);
+      inFlight.catch(() => undefined);
+
+      const res = orchClamp.updateRoleWithReceipt(gClamp.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'max' });
+      await expect(res.effortEffectPromise).resolves.toBe('hot');
+      await flush();
+      expect(gClamp.roles.racerA.effort).toBe('high');
+      orchClamp.cancel(gClamp.id);
+      await inFlight.catch(() => undefined);
+    }
+
+    // 4. setEffort 超时 5000ms → 回落 'next-turn' 且不抛错
+    {
+      vi.useFakeTimers();
+      try {
+        const { host } = makeHarness({ 'role-racerA-to': ['__HANG__'] });
+        host.setEffort = vi.fn(() => new Promise<'hot'>(() => undefined));
+        const gTo = makeGroup({
+          id: 'r-to-eff',
+          stage: 'planning',
+          sessions: { racerA: 'role-racerA-to' },
+        });
+        const orchTo = new RaceOrchestrator(host, [gTo]);
+        const inFlight = (orchTo as unknown as {
+          runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+        }).runTurn(gTo, 'role-racerA-to', 'plan', ROLES.racerA);
+        inFlight.catch(() => undefined);
+
+        const res = orchTo.updateRoleWithReceipt(gTo.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'xhigh' });
+        await vi.advanceTimersByTimeAsync(5000);
+        await expect(res.effortEffectPromise).resolves.toBe('next-turn');
+        orchTo.cancel(gTo.id);
+        await inFlight.catch(() => undefined);
+      } finally {
+        vi.useRealTimers();
+      }
     }
   }, 60000);
 });

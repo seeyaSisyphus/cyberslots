@@ -24,7 +24,7 @@ import type { RaceRole, RaceStage } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { makeTestRaceViewModel, type TestRaceGroupOverrides, type TestRaceRoleOverrides } from '@test/raceViewModelFixture';
 import RaceTuneSheet from './RaceTuneSheet';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
 const ROLES: TestRaceRoleOverrides = {
@@ -120,7 +120,8 @@ describe('RaceTuneSheet 按环节可调角色', () => {
 
   it('独立审计 → 只列审计员（报障现场：审计角色必须可调）', async () => {
     await mount(race('auditing'));
-    expect(hasRoleRow('审计')).toBe(true);
+    expect(host.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
+    expect(hasRoleRow('综合审计')).toBe(true);
     expect(hasRoleRow('选手 A')).toBe(false);
     expect(hasRoleRow('裁判')).toBe(false);
     expect(hasRoleRow('执行者')).toBe(false);
@@ -136,7 +137,8 @@ describe('RaceTuneSheet 按环节可调角色', () => {
   it('修复回环 → 执行者 + 审计', async () => {
     await mount(race('repairing'));
     expect(hasRoleRow('执行者')).toBe(true);
-    expect(hasRoleRow('审计')).toBe(true);
+    expect(host.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
+    expect(hasRoleRow('综合审计')).toBe(true);
     expect(hasRoleRow('选手 A')).toBe(false);
   });
 
@@ -233,9 +235,10 @@ describe('RaceTuneSheet 按环节可调角色', () => {
    */
   it('总控档：双规划阶段列出全部角色（可提前配执行者/审计）', async () => {
     await mount(race('planning'), undefined, true);
-    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '审计']) {
+    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '综合审计']) {
       expect(hasRoleRow(label), label).toBe(true);
     }
+    expect(host.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
   });
 
   it('总控档：环节归属徽标（规划时选手=当前、执行者/审计=待执行）', async () => {
@@ -709,5 +712,263 @@ describe('RaceTuneSheet 按环节可调角色', () => {
         revertBuilderChanges: true,
       }),
     );
+  });
+
+  it('进行中选手仅改思考深度保存 → 按 hot/next-turn 回执分流提示', async () => {
+    const toastSpy = vi.spyOn(useRemoteStore.getState(), 'showToast').mockImplementation(() => undefined);
+    let nextEffortEffect: 'hot' | 'next-turn' | undefined = 'next-turn';
+    vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return [
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi Code', available: true },
+          { id: 'claude', label: 'Claude Code', available: true },
+        ];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: {
+            models: [{ value: 'm', label: 'm', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high', provider: 'openai', providerLabel: 'OpenAI' }],
+          },
+          kimi: { models: [{ value: 'k3', label: 'k3', efforts: [] }] },
+          claude: { models: [{ value: 'opus', label: 'opus', efforts: [] }] },
+        };
+      }
+      if (method === 'race.updateRole') {
+        return nextEffortEffect ? { effortEffect: nextEffortEffect } : {};
+      }
+      return {};
+    });
+
+    const runningPlanning = race('planning', {
+      roles: { ...ROLES, racerA: { engine: 'codex', modelId: 'm', effort: 'high' } },
+      sessions: { racerA: 's-a', racerB: 's-b' },
+    });
+    runningPlanning.roleViews.racerA = { ...runningPlanning.roleViews.racerA!, memberStatus: 'running' };
+    await mount(runningPlanning, 'racerA');
+
+    const effortBtn = host.querySelector(
+      '[data-tune-role="racerA"] button[data-role-field="effort"]',
+    ) as HTMLButtonElement;
+    expect(effortBtn).not.toBeNull();
+    await act(async () => {
+      effortBtn.click();
+    });
+    const xhighBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase().includes('extra high'),
+    );
+    expect(xhighBtn).toBeDefined();
+    await act(async () => {
+      xhighBtn!.click();
+    });
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(toastSpy).toHaveBeenCalledWith('思考深度已保存，当前回合不打断，下一回合生效', { duration: 4000 });
+
+    // hot 回执 -> 提示下一次调用生效
+    toastSpy.mockClear();
+    nextEffortEffect = 'hot';
+    await act(async () => {
+      effortBtn.click();
+    });
+    const lowBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase() === 'low',
+    );
+    expect(lowBtn).toBeDefined();
+    await act(async () => {
+      lowBtn!.click();
+    });
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(toastSpy).toHaveBeenCalledWith('已热切思考深度，下一次调用生效', { duration: 4000 });
+  });
+
+  it('空 modelId 角色被目录默认物化后仅改思考深度 → RPC 保持 modelId 为空（不误触发重建）', async () => {
+    const rpcSpy = vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return [{ id: 'codex', label: 'Codex', available: true }];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: {
+            models: [{ value: 'm', label: 'm', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high', provider: 'openai', providerLabel: 'OpenAI' }],
+          },
+        };
+      }
+      if (method === 'race.updateRole') return { effortEffect: 'hot' };
+      return {};
+    });
+    rpcSpy.mockClear();
+
+    const emptyModelRace = race('planning', {
+      roles: { ...ROLES, racerA: { engine: 'codex', modelId: '', effort: 'high' } },
+      sessions: { racerA: 's-a', racerB: 's-b' },
+    });
+    emptyModelRace.roleViews.racerA = { ...emptyModelRace.roleViews.racerA!, memberStatus: 'running' };
+    await mount(emptyModelRace, 'racerA');
+
+    const effortBtn = host.querySelector(
+      '[data-tune-role="racerA"] button[data-role-field="effort"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      effortBtn.click();
+    });
+    const xhighBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase().includes('extra high'),
+    )!;
+    await act(async () => {
+      xhighBtn.click();
+    });
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const updateCalls = rpcSpy.mock.calls.filter((c) => c[0] === 'race.updateRole');
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]![1]).toEqual(
+      expect.objectContaining({
+        raceId: 'r-tune',
+        role: 'racerA',
+        cfg: { engine: 'codex', modelId: '', effort: 'xhigh' },
+      }),
+    );
+  });
+
+  it('混合保存弹「运行中角色已热切，其余已保存」；保存中冻结全部控件；切到另一场赛马后忽略旧回包', async () => {
+    const toastSpy = vi.spyOn(useRemoteStore.getState(), 'showToast').mockImplementation(() => undefined);
+    const onClose = vi.fn();
+    let resolveFirst!: (val: unknown) => void;
+    const rpcSpy = vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return [{ id: 'codex', label: 'Codex', available: true }];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: {
+            models: [{ value: 'm', label: 'm', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high', provider: 'openai', providerLabel: 'OpenAI' }],
+          },
+        };
+      }
+      if (method === 'race.updateRole') {
+        const p = params as { role?: string };
+        if (p?.role === 'racerA') {
+          return new Promise((res) => {
+            resolveFirst = res;
+          });
+        }
+        return {};
+      }
+      return {};
+    });
+
+    const r1 = race('planning', {
+      id: 'r1',
+      roles: {
+        ...ROLES,
+        racerA: { engine: 'codex', modelId: 'm', effort: 'high' },
+        builder: { engine: 'codex', modelId: 'm', effort: 'high' },
+      },
+      sessions: { racerA: 's-a', racerB: 's-b' },
+    });
+    r1.roleViews.racerA = { ...r1.roleViews.racerA!, memberStatus: 'running' };
+    r1.roleViews.builder = { ...r1.roleViews.builder!, memberStatus: 'waiting' };
+
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceTuneSheet race={r1} open overall onClose={onClose} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const pickEffort = async (role: string, textIncludes: string): Promise<void> => {
+      const btn = host.querySelector(`[data-tune-role="${role}"] button[data-role-field="effort"]`) as HTMLButtonElement;
+      await act(async () => {
+        btn.click();
+      });
+      const matches = Array.from(document.body.querySelectorAll('button')).filter(
+        (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase().includes(textIncludes),
+      );
+      const opt = matches[matches.length - 1]!;
+      expect(opt).toBeDefined();
+      await act(async () => {
+        opt.click();
+      });
+    };
+
+    await pickEffort('racerA', 'extra high');
+    await pickEffort('builder', 'low');
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+
+    // 保存中：角色字段、审计人数分段钮、初审控件全部冻结
+    const roleBtns = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[data-tune-role="racerA"] button[data-role-field]'),
+    );
+    expect(roleBtns.every((b) => b.disabled)).toBe(true);
+    const preJudgeBtns = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-race-mid-prejudge"] button'),
+    );
+    expect(preJudgeBtns.length).toBeGreaterThan(0);
+    expect(preJudgeBtns.every((b) => b.disabled)).toBe(true);
+
+    // 正常完成：弹混合文案并关闭
+    await act(async () => {
+      resolveFirst({ effortEffect: 'hot' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(toastSpy).toHaveBeenCalledWith('运行中角色已热切，其余已保存', { duration: 4000 });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 代次守卫：切换 race.id 后旧回包不得继续发 builder、不得弹 Toast、不得关闭新抽屉
+    toastSpy.mockClear();
+    onClose.mockClear();
+    rpcSpy.mockClear();
+    await act(async () => {
+      root!.render(<RaceTuneSheet race={{ ...r1, id: 'r1b' }} open overall onClose={onClose} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await pickEffort('racerA', 'extra high');
+    await pickEffort('builder', 'low');
+    const saveBtn2 = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    )!;
+    await act(async () => {
+      saveBtn2.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      root!.render(<RaceTuneSheet race={{ ...r1, id: 'r2' }} open overall onClose={onClose} />);
+    });
+    await act(async () => {
+      resolveFirst({ effortEffect: 'hot' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const staleUpdateCalls = rpcSpy.mock.calls.filter((c) => c[0] === 'race.updateRole');
+    expect(staleUpdateCalls).toHaveLength(1);
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

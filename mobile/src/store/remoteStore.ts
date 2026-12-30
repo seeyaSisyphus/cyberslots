@@ -495,8 +495,13 @@ export interface RemoteStore extends PersistedState {
   acceptPreJudge: (raceId: string) => Promise<boolean>;
   /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
   dismissPreJudge: (raceId: string) => Promise<boolean>;
-  /** 改选手/裁判的引擎/模型/思考档（race.updateRole；引擎/模型变更由编排器弃用旧会话并按需自动重跑）。 */
-  updateRaceRole: (raceId: string, role: RemoteRaceRole, cfg: RemoteRaceRoleConfig, opts?: RaceUpdateRoleOptions) => Promise<boolean>;
+  /** 改选手/裁判的引擎/模型/思考档（race.updateRole；引擎/模型变更由编排器弃用旧会话并按需自动重跑；在飞仅改思考深度返回 hot / next-turn 回执）。 */
+  updateRaceRole: (
+    raceId: string,
+    role: RemoteRaceRole,
+    cfg: RemoteRaceRoleConfig,
+    opts?: RaceUpdateRoleOptions,
+  ) => Promise<import('@shared/race').RaceUpdateRoleResult | null>;
   /** 对方案不满意，清空方案与反驳重跑规划（race.restartPlanning）。 */
   restartRacePlanning: (raceId: string) => Promise<boolean>;
   /** 按既定策略让裁判重新出方案（race.rerunJudge；新版本 v+1 覆盖）。 */
@@ -1508,10 +1513,14 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       updateRaceRole: async (raceId, role, cfg, opts) => {
-        const race = await callRaceUpdateRoleAction(client, raceId, role, cfg, opts);
-        if (!race) return false;
-        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
-        return true;
+        const res = await callRaceUpdateRoleAction(client, raceId, role, cfg, opts);
+        if (!res) return null;
+        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, res.race));
+        return {
+          ...(res.effortEffect ? { effortEffect: res.effortEffect } : {}),
+          ...(res.effortRerun ? { effortRerun: true } : {}),
+          ...(res.effortPendingStart ? { effortPendingStart: true } : {}),
+        };
       },
 
       restartRacePlanning: async (raceId) => {

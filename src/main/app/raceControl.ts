@@ -22,6 +22,7 @@ import type {
   RaceSteerableRole,
   RaceSteeringDelivery,
   RaceUpdateRoleOptions,
+  RaceUpdateRoleResult,
 } from '@shared/race';
 import { isRaceWorkflowMode, participatingRoles } from '@shared/race';
 import { isCustomAcpEngine } from '@shared/engines';
@@ -111,6 +112,7 @@ export interface RaceControlTrustPort {
 export interface RaceControlAppDeps {
   race?: RaceControlPort & {
     prepareStagedCreate?: (preparedId: string, req: RaceCreateRequest) => Promise<PreparedRaceCreateRequest>;
+    updateRoleWithReceipt?: RaceManager['updateRoleWithReceipt'];
   };
   trust?: RaceControlTrustPort;
   /** V1 分阶段需求预处理与宿主存活校验端口（只读可选子集，兼容既有单测 fake）。 */
@@ -197,7 +199,7 @@ export class RaceControlAppService {
 
   constructor(private readonly deps: RaceControlAppDeps) {}
 
-  private requireRace(): RaceControlPort {
+  private requireRace(): NonNullable<RaceControlAppDeps['race']> {
     if (!this.deps.race) {
       throw new AppCodedError('internal', 'race_unavailable');
     }
@@ -581,32 +583,40 @@ export class RaceControlAppService {
     return race.stopRole(raceId, role);
   }
 
+  /** 校验并同步落配置；若触发在飞角色思考深度热切则返回包含 `effortEffect` 真实回执的 Promise。 */
   updateRole(
     raceId: string,
     role: RaceRole,
     cfg: RaceRoleConfig,
     opts?: RaceUpdateRoleOptions & { checkAllowed?: boolean },
-  ): void {
+  ): RaceUpdateRoleResult | Promise<RaceUpdateRoleResult> {
     const race = this.requireRace();
     const forward: RaceUpdateRoleOptions | undefined =
-      opts?.revertBuilderChanges || opts?.deferResume
+      opts?.revertBuilderChanges || opts?.deferResume || opts?.auditRoleBinding
         ? {
             ...(opts?.revertBuilderChanges ? { revertBuilderChanges: true } : {}),
             ...(opts?.deferResume ? { deferResume: true } : {}),
+            ...(opts?.auditRoleBinding ? { auditRoleBinding: opts.auditRoleBinding } : {}),
           }
         : undefined;
+    const invoke = (id: string): RaceUpdateRoleResult | Promise<RaceUpdateRoleResult> => {
+      if (typeof race.updateRoleWithReceipt === 'function') {
+        return race.updateRoleWithReceipt(id, role, cfg, forward);
+      }
+      race.updateRole(id, role, cfg, forward);
+      return {};
+    };
     if (opts?.checkAllowed) {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'updateRole', role });
       try {
-        race.updateRole(group.id, role, cfg, forward);
+        return invoke(group.id);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new AppCodedError('race-invalid-state', msg);
       }
-      return;
     }
-    race.updateRole(raceId, role, cfg, forward);
+    return invoke(raceId);
   }
 
   acceptPreJudge(raceId: string, opts?: { checkAllowed?: boolean }): void {

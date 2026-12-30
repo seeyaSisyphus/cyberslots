@@ -35,8 +35,9 @@ import {
 import { BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
 import { DropdownItem } from '../composer/ComposerBars';
+import { RaceAdoptStrategySelect } from './RaceAdoptStrategySelect';
 import { Tip } from '../Tip';
-import { adoptStrategyLabel, raceStageKey, useT } from '../../i18n';
+import { raceStageKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 
@@ -95,19 +96,19 @@ export function ReopenRoundStepper({
 }): JSX.Element {
   const t = useT();
   return (
-    <div className="inline-flex items-center gap-1 rounded-lg border border-line bg-bg-input px-1.5 py-0.5">
+    <div className="inline-flex items-center gap-1 rounded-lg bg-bg-input/80 px-1 py-0.5">
       <button
         type="button"
         disabled={disabled || rounds <= REOPEN_MIN_ROUNDS}
         aria-label={`${t('raceReopenStepperLabel')} -`}
         onClick={() => onChange(stepReopenRounds(rounds, -1))}
-        className="flex h-5 w-5 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+        className="flex h-5 w-5 items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
       >
         <Minus size={11} />
       </button>
       <span
         data-testid="race-reopen-rounds-value"
-        className="min-w-5 text-center font-mono text-[11.5px] font-semibold text-ink"
+        className="min-w-5 text-center font-mono text-[11.5px] font-medium tabular-nums text-ink"
       >
         {rounds}
       </span>
@@ -116,7 +117,7 @@ export function ReopenRoundStepper({
         disabled={disabled || rounds >= REOPEN_MAX_ROUNDS}
         aria-label={`${t('raceReopenStepperLabel')} +`}
         onClick={() => onChange(stepReopenRounds(rounds, 1))}
-        className="flex h-5 w-5 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+        className="flex h-5 w-5 items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
       >
         <Plus size={11} />
       </button>
@@ -198,10 +199,12 @@ export function BuilderHandoverBar({
   state,
   mode,
   onModeChange,
+  disabled = false,
 }: {
   state: RaceBuilderSwapRollbackState;
   mode: BuilderHandoverMode;
   onModeChange: (mode: BuilderHandoverMode) => void;
+  disabled?: boolean;
 }): JSX.Element | null {
   const t = useT();
   if (!state.visible) return null;
@@ -210,30 +213,31 @@ export function BuilderHandoverBar({
   return (
     <div
       data-testid="race-builder-handover-bar"
-      className="mt-3 rounded-xl border border-line bg-bg-panel/70 px-3 py-2.5 text-[12px]"
+      className="mt-3 rounded-xl bg-bg-panel/55 px-3.5 py-2.5 text-[12px]"
     >
-      <div className="font-semibold text-ink">{t('raceSwapHandoverTitle', { n: state.fileCount })}</div>
+      <div className="text-[11.5px] font-medium text-ink">{t('raceSwapHandoverTitle', { n: state.fileCount })}</div>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <button
           type="button"
+          disabled={disabled}
           onClick={() => onModeChange('keep')}
-          className={`rounded-lg border px-2.5 py-1.5 text-left text-[11.5px] transition ${
+          className={`rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition disabled:cursor-not-allowed disabled:opacity-45 ${
             mode === 'keep'
-              ? 'border-accent bg-accent-soft font-semibold text-accent'
-              : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+              ? 'bg-accent-soft font-semibold text-accent'
+              : 'bg-bg-input/70 text-ink-soft hover:bg-bg-hover hover:text-ink'
           }`}
         >
           {t('raceSwapKeepChanges')}
         </button>
         <button
           type="button"
-          disabled={!state.canRollback}
+          disabled={disabled || !state.canRollback}
           title={!state.canRollback ? state.unavailableReason : t('raceSwapRevertHint')}
           onClick={() => onModeChange('revert')}
-          className={`rounded-lg border px-2.5 py-1.5 text-left text-[11.5px] transition disabled:cursor-not-allowed disabled:opacity-45 ${
+          className={`rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition disabled:cursor-not-allowed disabled:opacity-45 ${
             mode === 'revert'
-              ? 'border-warn bg-warn/10 font-semibold text-warn'
-              : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+              ? 'bg-warn/15 font-semibold text-warn'
+              : 'bg-bg-input/70 text-ink-soft hover:bg-bg-hover hover:text-ink'
           }`}
         >
           {t('raceSwapRevertChanges')}
@@ -245,7 +249,7 @@ export function BuilderHandoverBar({
       {shownFiles.length > 0 && (
         <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[10.5px] text-ink-soft">
           {shownFiles.map((f) => (
-            <span key={f} className="rounded bg-bg-input px-1.5 py-0.5">
+            <span key={f} className="rounded bg-bg-input/80 px-1.5 py-0.5">
               {f}
             </span>
           ))}
@@ -263,6 +267,8 @@ export function MidRacePreJudgeBar({
   hasRacerC,
   hasSourcePlan,
   eliminated,
+  embedded = false,
+  disabled = false,
   onModeChange,
   onStrategyChange,
   onCommentChange,
@@ -273,6 +279,8 @@ export function MidRacePreJudgeBar({
   hasRacerC: boolean;
   hasSourcePlan?: boolean;
   eliminated?: readonly RaceRole[];
+  embedded?: boolean;
+  disabled?: boolean;
   onModeChange: (mode: RacePreJudgeMode) => void;
   onStrategyChange: (strategy: RaceAdoptStrategy) => void;
   onCommentChange: (comment: string) => void;
@@ -282,49 +290,55 @@ export function MidRacePreJudgeBar({
   return (
     <div
       data-testid="race-mid-prejudge-bar"
-      className="mb-3 rounded-xl border border-line bg-bg-panel/60 px-3 py-2.5 text-[12px]"
+      className={
+        embedded
+          ? 'space-y-1.5 px-1.5 pb-1.5 text-[12px]'
+          : 'mb-3 space-y-1.5 rounded-xl bg-bg-panel/50 px-3 py-2.5 text-[12px]'
+      }
     >
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span className="text-[11.5px] font-medium text-ink-soft">{t('raceMidPreJudgeLabel')}</span>
-        <div className="flex rounded-lg border border-line bg-bg-input p-0.5">
-          {RACE_PRE_JUDGE_MODES.map((m) => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => onModeChange(m)}
-              className={`rounded-md px-2 py-0.5 text-[11px] transition ${
-                mode === m ? 'bg-accent font-semibold text-white' : 'text-ink-soft hover:text-ink'
-              }`}
-            >
-              {t(`racePreJudgeMode_${m}`)}
-            </button>
-          ))}
+      <div className="flex flex-wrap items-center justify-between gap-2 py-0.5">
+        <span className="text-[11.5px] text-ink-soft">{t('raceMidPreJudgeLabel')}</span>
+        <div
+          data-surface-role="segmented"
+          className="seg-track inline-flex items-center gap-0.5 rounded-[9px] border border-line/60 p-0.5"
+        >
+          {RACE_PRE_JUDGE_MODES.map((m) => {
+            const active = mode === m;
+            return (
+              <button
+                key={m}
+                type="button"
+                disabled={disabled}
+                data-active={active}
+                onClick={() => onModeChange(m)}
+                className={`whitespace-nowrap rounded-[6.5px] px-2.5 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                  active ? 'seg-pill font-semibold text-ink' : 'text-ink-soft hover:text-ink'
+                }`}
+              >
+                {t(`racePreJudgeMode_${m}`)}
+              </button>
+            );
+          })}
         </div>
       </div>
       {mode === 'designate' && (
-        <div className="mt-2 space-y-1.5 border-t border-line/60 pt-2">
-          <div className="flex flex-wrap gap-1.5">
-            {allowedStrategies.map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => onStrategyChange(st)}
-                className={`rounded-lg border px-2 py-1 text-[11px] transition ${
-                  designateStrategy === st
-                    ? 'border-accent bg-accent-soft font-semibold text-accent'
-                    : 'border-line bg-bg-input text-ink-soft hover:text-ink'
-                }`}
-              >
-                {adoptStrategyLabel(t, st)}
-              </button>
-            ))}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 py-0.5">
+            <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceDesignateStrategyLabel')}</span>
+            <RaceAdoptStrategySelect
+              value={designateStrategy}
+              strategies={allowedStrategies}
+              disabled={disabled}
+              onChange={onStrategyChange}
+            />
           </div>
           <input
             type="text"
+            disabled={disabled}
             value={designateComment}
             onChange={(e) => onCommentChange(e.target.value)}
             placeholder={t('raceDesignateCommentPlaceholder')}
-            className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 text-[11.5px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+            className="w-full rounded-lg bg-bg-input/65 px-2.5 py-1.5 text-[11.5px] text-ink outline-none transition placeholder:text-ink-faint/80 focus:bg-bg-input focus:ring-1 focus:ring-accent/35 disabled:cursor-not-allowed disabled:opacity-50"
           />
         </div>
       )}

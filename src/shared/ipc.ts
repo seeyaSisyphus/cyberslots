@@ -163,6 +163,7 @@ import type {
   RaceSteerableRole,
   RaceSteeringDelivery,
   RaceUpdateRoleOptions,
+  RaceUpdateRoleResult,
 } from './race';
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
@@ -3055,8 +3056,8 @@ export interface CyberSlotsApi {
   raceReopen(raceId: string, opts?: RaceReopenOptions): Promise<void>;
   /** 赛中切换 AI 初审模式（planning / rebuttal / 未采纳 judging 允许）。 */
   raceSetPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions): Promise<void>;
-  /** 重试前调整选手配置（仅 racerA/racerB；引擎/模型变更后重跑时重建会话）。 */
-  raceUpdateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions): Promise<void>;
+  /** 重试前调整角色配置（引擎/模型变更后重跑时重建会话；在飞仅改思考深度时尝试热切并返回生效时机）。 */
+  raceUpdateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions): Promise<RaceUpdateRoleResult>;
   /** 单角色停止：仅中止指定角色当前在飞回合，不影响其余并行泳道。 */
   raceStopRole(raceId: string, role: RaceRole): Promise<boolean>;
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧不受影响）。 */

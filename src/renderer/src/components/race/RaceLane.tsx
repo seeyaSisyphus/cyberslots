@@ -315,6 +315,7 @@ export default function RaceLane({
   anchorMessageId,
   hideHeader = false,
   borderless = false,
+  panelShell = false,
   headerTag,
   headerExtra,
 }: {
@@ -385,6 +386,8 @@ export default function RaceLane({
   hideHeader?: boolean;
   /** 无边框与无独立底衬（直接融入宿主卡片面板背景，避免嵌套框与内边距叠加）。 */
   borderless?: boolean;
+  /** 与 AuditCard 并排分栏时共用同一面板壳、h-6 头行盒与内联副标题（A3/A5 轴对齐 + D2 去套娃框）。 */
+  panelShell?: boolean;
   /** 泳道头标题右侧轻量标签（如裁判采纳策略胶囊）；传入时由该槽位承担窄屏截断收缩。 */
   headerTag?: ReactNode;
   /** 右侧控制簇内的附加动作按钮位（无视忙碌与否均可达，如「重新选择策略」）。 */
@@ -625,12 +628,19 @@ export default function RaceLane({
   const { scrollRef, contentRef } = stick;
 
   const isSkipped = terminalState === 'skipped';
+  const useBorderlessBody = borderless || panelShell;
 
   return (
-    <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''} ${isSkipped ? 'opacity-60' : ''}`}>
+    <div
+      className={
+        panelShell
+          ? `flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel p-4 ${fill ? 'min-h-0' : ''} ${isSkipped ? 'opacity-60' : ''}`
+          : `flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''} ${isSkipped ? 'opacity-60' : ''}`
+      }
+    >
       {!hideHeader && (
-        <div className="flex shrink-0 flex-col gap-0.5 px-1 py-2">
-          <div className="flex items-center gap-2">
+        <div className={panelShell ? 'mb-2 flex h-6 shrink-0 flex-col justify-center' : 'flex shrink-0 flex-col gap-0.5 px-1 py-2'}>
+          <div className={`flex items-center gap-2 ${panelShell ? 'h-6' : ''}`}>
             <span
               className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
             >
@@ -640,6 +650,15 @@ export default function RaceLane({
               <>
                 <div className="shrink-0 text-[13px] font-semibold text-ink">{title}</div>
                 <div className="min-w-0 flex-1 truncate">{headerTag}</div>
+              </>
+            ) : panelShell && subtitle ? (
+              <>
+                <div className="shrink-0 text-[13px] font-semibold text-ink">{title}</div>
+                <Tip content={subtitle}>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] font-normal text-ink-faint">
+                    {subtitle}
+                  </span>
+                </Tip>
               </>
             ) : (
               <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
@@ -733,7 +752,7 @@ export default function RaceLane({
             )}
           </div>
           </div>
-          {subtitle && (
+          {subtitle && !panelShell && (
             <Tip content={subtitle} side="bottom" align="start" onlyOverflow>
               <div className="w-fit max-w-full truncate pl-8 font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
             </Tip>
@@ -810,7 +829,7 @@ export default function RaceLane({
                 )}
               </div>
             ) : (
-              <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
+              <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${useBorderlessBody ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
                 {handover && <HandoverHint handover={handover} />}
                 <MessageList key={sessionId} sessionId={sessionId} messages={visible} />
               </div>
@@ -819,7 +838,7 @@ export default function RaceLane({
         );
         const rail = (
           <RaceSteerRail
-            borderless={borderless}
+            borderless={useBorderlessBody}
             pendingSteers={pendingSteers}
             sendingSteers={sendingSteers}
             onCancel={onCancelSteering}
@@ -846,12 +865,12 @@ export default function RaceLane({
             onAddFiles={draftAtts.addFiles}
             onRemoveAttachment={draftAtts.removeAttachment}
             sending={intervention.sending}
-            borderless={borderless}
+            borderless={useBorderlessBody}
             onKeyDown={onSteeringKeyDown}
             onSubmit={() => void intervention.submit()}
           />
         ) : null;
-        if (borderless) {
+        if (useBorderlessBody) {
           return (
             <>
               <div

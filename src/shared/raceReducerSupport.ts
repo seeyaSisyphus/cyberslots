@@ -420,10 +420,13 @@ export function reduceRoleUpdateConfig(
     nextGen !== runtime.generation ||
     runtimeNext.revertingBuilder !== runtime.revertingBuilder ||
     runtimeNext.revertingBuilderGeneration !== runtime.revertingBuilderGeneration;
+  // 兜底补发 race.sync 让纯 reducer 消费者自洽；生产链路上 RaceManager.runSynchronizedCommand 经 lastRevisionSent 去重不会双发。
+  const outEvents = [...events, ...steerRes.events];
+  if (outEvents.length === 0) outEvents.push({ type: 'race.sync' });
   return {
     record: nextRec,
     runtime: runtimeNext,
-    events: [...events, ...steerRes.events],
+    events: outEvents,
     changed: true,
     runtimeChanged: rtChanged,
   };

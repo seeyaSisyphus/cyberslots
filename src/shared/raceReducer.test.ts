@@ -886,6 +886,19 @@ describe('raceReducer · NEW-P0-1 / NEW-P1-1 / NEW-P1-2 / NEW-P2-3 回归', () =
     expect(futureTune.runtime.generation).toBe(3);
     expect(futureTune.runtime.resuming).toBe(true);
     expect(futureTune.runtime.resumingGeneration).toBe(3);
+    // 无产物失效/会话退役时也必须发 race.sync，确保桌面与远端投影即刻刷新最新配置。
+    expect(futureTune.events).toEqual([{ type: 'race.sync' }]);
+
+    // 仅改在飞角色思考深度（不失效产物、不退役会话）同样发 race.sync。
+    const effortOnlyTune = applyRaceTransition(
+      makeGroup({ stage: 'planning', roles: { ...makeGroup().roles, racerA: { engine: 'codex', modelId: 'm', effort: 'high' } } }),
+      createInitialRaceRuntimeState(makeGroup({ stage: 'planning' })),
+      { type: 'role.updateConfig', role: 'racerA', config: { engine: 'codex', modelId: 'm', effort: 'xhigh' } },
+      { now: 10_106 },
+    );
+    expect(effortOnlyTune.changed).toBe(true);
+    expect(effortOnlyTune.record.roles.racerA.effort).toBe('xhigh');
+    expect(effortOnlyTune.events).toEqual([{ type: 'race.sync' }]);
 
     // 若人工构造出跨代滞留的 resuming（resumingGeneration !== generation），resume.begin 必须放行而非误拦
     const staleResumingBegin = applyRaceTransition(
