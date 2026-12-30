@@ -140,7 +140,9 @@ describe('approvalGate', () => {
       hasSavePathArg: (_def, args) => typeof args.filePath === 'string',
     });
     expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsExists)).toBeUndefined();
-    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsTarget)).toBe('s1|save:visual_compare:dir:/ws');
+    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsTarget)).toBe(
+      `s1|save:visual_compare:dir:${wsDirKey}`,
+    );
     expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/iso/d.png' }, undefined, isoTarget)).toBe('s1|save:visual_compare:isolated');
   });
 });
