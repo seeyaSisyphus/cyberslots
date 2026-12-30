@@ -1013,6 +1013,19 @@ describe("可视化测试新原语与参数", () => {
         exists: false,
       }),
     ).toContain("[写入隔离目录]");
+    expect(
+      approvalSummary("take_screenshot", { filePath: "/dl/CyberSlots/a.png" }, {
+        canonicalRealPath: "/dl/CyberSlots/a.png",
+        isolated: false,
+        exists: false,
+        rootKind: "downloads",
+      }),
+    ).toContain("[写入下载目录]");
+    expect(
+      approvalSummary("evaluate_script", { script: "1+1", saveToFile: true }),
+    ).toContain("[写入本地文件]");
+    expect(approvalSummary("take_screenshot", {})).not.toMatch(/\[写入|\[覆盖/);
+    expect(approvalSummary("take_screenshot", { filePath: "   " })).not.toMatch(/\[写入|\[覆盖/);
   });
 
   it("verify_page 校验断言规范、matrix 边界与安全摘要", () => {

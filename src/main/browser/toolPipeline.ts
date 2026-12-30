@@ -24,7 +24,7 @@ import type {
 
 import type { SettingsStore } from "../config/settings";
 import { L } from "../i18n";
-import type { ApprovalRequest } from "../infra/approvalBroker";
+import type { ApprovalOutcome, ApprovalRequest } from "../infra/approvalBroker";
 import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import { log } from "../log/logger";
 import type { RecordActionTaintOptions } from "./actionHistory";
@@ -78,6 +78,7 @@ import { resolvePageDriver } from "./pageDriver";
 import { prevalidateInlineUpload } from "./inlineUploadArgs";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import { isMockToolName } from "./mockRouteSpec";
+import { hasCertFingerprintArg, precheckCertificateFingerprintSupport } from "./certApproval";
 import type { PageLedger } from "./pageIdentity";
 import type { SessionBucket } from "./sessionBucket";
 import {
@@ -85,6 +86,7 @@ import {
   decideGate,
   effectiveTier,
   grantKey,
+  hasSavePathArg,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
   requiresPerCallApproval,
@@ -145,6 +147,7 @@ export type SessionInfoResolver = (
 export type ApprovalDenialReason = "denied" | "timeout" | "cancelled" | "unavailable";
 export interface BrowserApprovalResult {
   approved: boolean;
+  optionId?: string;
   denialReason?: ApprovalDenialReason;
 }
 
@@ -152,6 +155,7 @@ export interface BrowserApprovalResult {
 export async function awaitBrokerApprovalWithSignal(
   broker: {
     request(o: ApprovalRequest): Promise<boolean>;
+    requestWithOutcome?(o: ApprovalRequest): Promise<ApprovalOutcome>;
     answer(requestId: string, optionId?: string): boolean;
   },
   request: ApprovalRequest,
@@ -171,17 +175,20 @@ export async function awaitBrokerApprovalWithSignal(
     broker.answer(requestId, undefined);
   };
   meta.signal?.addEventListener("abort", onAbort, { once: true });
-  let approved = false;
+  let outcome: ApprovalOutcome = { approved: false };
   try {
-    approved = await broker.request(request);
+    outcome = broker.requestWithOutcome
+      ? await broker.requestWithOutcome(request)
+      : { approved: await broker.request(request) };
   } finally {
     meta.signal?.removeEventListener("abort", onAbort);
   }
   meta.onSettled?.();
-  if (approved) return { approved: true };
+  if (outcome.approved) return { approved: true, optionId: outcome.optionId };
   const cancelled = Boolean(meta.signal?.aborted) || meta.isCancelled();
   return {
     approved: false,
+    optionId: outcome.optionId,
     denialReason: cancelled
       ? "cancelled"
       : Date.now() - meta.startedAt >= meta.timeoutMs
@@ -214,6 +221,7 @@ export interface BrowserExecuteHost {
   getSessionInfo: (sessionId: string) => ReturnType<SessionInfoResolver>;
   setFocusSessionId: (sessionId: string) => void;
   uploadRoots: (sessionId: string) => string[];
+  downloadsRoot?: () => string;
   payloadDir: (sessionId: string) => string;
   onChromeGone: () => void;
   ensure: () => Promise<BrowserPanelState>;
@@ -589,7 +597,7 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
       pendingSaveAdmit = { rawPath: args.filePath, deps: admitDeps, isolatedRoot: sessionPayloadDir };
     } else if (
       def.name === "get_network" &&
@@ -624,7 +632,7 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
       pendingSaveAdmit = {
         rawPath: args.responseFilePath,
         deps: admitDeps,
@@ -644,7 +652,7 @@ export class ToolPipeline {
       );
       try {
         uploadRealPath = saveReservation.path;
-        saveTarget = await buildSaveTarget(saveReservation.path, sessionPayloadDir);
+        saveTarget = await buildSaveTarget(saveReservation.path, sessionPayloadDir, h.downloadsRoot?.());
         pendingSaveAdmit = {
           rawPath: saveReservation.path,
           deps: admitDeps,
@@ -688,7 +696,7 @@ export class ToolPipeline {
           .finalize();
       }
       uploadRealPath = verdict.realPath;
-      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir, h.downloadsRoot?.());
       pendingSaveAdmit = {
         rawPath: args.saveToFile,
         deps: admitDeps,
@@ -831,6 +839,18 @@ export class ToolPipeline {
         );
         return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
       }
+      const certPrecheckErr = precheckCertificateFingerprintSupport({
+        host: h.host,
+        pages: h.pages,
+        ledger: h.ledger,
+        sessionId,
+        def,
+        args,
+        beforeTargetBind: true,
+      });
+      if (certPrecheckErr) {
+        return certPrecheckErr;
+      }
       const capabilityError = precheckCapability(h, sessionId, def);
       if (capabilityError) {
         error =
@@ -860,6 +880,18 @@ export class ToolPipeline {
               : "target page unavailable";
           return BrowserToolResponse.fromResult(targetError).finalize();
         }
+      }
+      const certTargetErr = precheckCertificateFingerprintSupport({
+        host: h.host,
+        pages: h.pages,
+        ledger: h.ledger,
+        sessionId,
+        def,
+        args,
+        explicitPage: execution.explicitTarget?.page,
+      });
+      if (certTargetErr) {
+        return certTargetErr;
       }
       secretCtxId = resolveToolSecretContextId(
         h.host,
@@ -1011,7 +1043,9 @@ export class ToolPipeline {
         const memKey = taintedCall
           ? undefined
           : grantKey(sessionId, def, args, contextHost, saveTarget);
-        const remembered = !!memKey && h.grants.has(memKey);
+        const certTrustCall = hasCertFingerprintArg(def.name, args);
+        // 自签证书信任以 AgentCertificateTrust 为单一真源，严禁从共享 GrantMemory 旁路或复活已销毁组授权。
+        const remembered = !certTrustCall && !!memKey && h.grants.has(memKey);
         const forcedApproval =
           Boolean(execution.preparedSecretFill) ||
           requiresPerCallApproval(
@@ -1021,13 +1055,9 @@ export class ToolPipeline {
             sessInfo?.planMode,
             saveTarget,
           );
+        const hasNetResponseFile = def.name === "get_network" && hasSavePathArg(def, args);
         const networkBody =
-          def.name === "get_network" &&
-          (args.includeBody === true || typeof args.responseFilePath === "string");
-        const certTrustCall =
-          (def.name === "navigate_page" || def.name === "new_page") &&
-          typeof args.certificateFingerprint === "string" &&
-          args.certificateFingerprint.trim().length > 0;
+          def.name === "get_network" && (args.includeBody === true || hasNetResponseFile);
         const certAlreadyTrusted = Boolean(
           certTrustCall &&
             !taintedCall &&
@@ -1046,7 +1076,8 @@ export class ToolPipeline {
           usedDevtoolsBypass = devtoolsBypass;
           const usedHostScopedBypass =
             devtoolsBypass || ((!autoMode || networkBody) && remembered);
-          if (def.name === "get_network" && usedHostScopedBypass && !isYoloMode) {
+          // 落盘导出（responseFilePath）命中按域+目录授权时，即使 YOLO 亦须强制域过滤，严禁跨域名外带正文。
+          if (def.name === "get_network" && usedHostScopedBypass && (!isYoloMode || hasNetResponseFile)) {
             execution.networkOriginFilter = {
               expectedOrigin: inspectSnap?.origin ?? "",
               ...(devtoolsBypass ? { whitelist: browserUse.devtoolsWhitelist ?? [] } : {}),
@@ -1113,6 +1144,9 @@ export class ToolPipeline {
           }
           sensitiveApproved = sensitive;
           execution.explicitlyApproved = true;
+          if (certTrustCall) {
+            execution.approvedCertSessionScope = approval.optionId === "allow_session";
+          }
         }
       } else if (tier === "write" && autoMode) {
         if (await h.probeActionSensitive(sessionId, def, args)) {
@@ -1270,8 +1304,9 @@ export class ToolPipeline {
                     const checked = await buildSaveTarget(
                       reVerdict.realPath,
                       pendingSaveAdmit.isolatedRoot,
+                      h.downloadsRoot?.(),
                     );
-                    liveSaveTarget = { ...liveSaveTarget, isolated: checked.isolated };
+                    liveSaveTarget = { ...liveSaveTarget, isolated: checked.isolated, rootKind: checked.rootKind };
                   }
                 } else {
                   liveSaveTarget = await refreshSaveTarget(saveTarget);

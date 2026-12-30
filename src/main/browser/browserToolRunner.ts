@@ -7,6 +7,12 @@ import type { CDPSession, Page } from "playwright-core";
 
 import type { AgentCertificateError, AgentCertificateTrustResult, AgentTabIdentity } from "../util/certificateTrust";
 import { httpsOriginOf } from "../util/certificateTrust";
+import {
+  appendCertTrustScopeNote,
+  buildCertTrustFailureResult,
+  certRetryHintText,
+  type CertTrustScope,
+} from "./certApproval";
 import { L, mainLang } from "../i18n";
 import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import { withTimeout } from "../util/async";
@@ -170,10 +176,7 @@ async function appendCertificateEvidence(
     error: maskSensitiveInlineText(redactTextUrls(certificate.error, "full")),
     retryUrl: redactUrlForTool(certificate.retryUrl),
   };
-  const hint = L(
-    "如确认这是你的自签开发站点，请用相同 navigate_page 调用并传 certificateFingerprint=certificate.fingerprint；审批时可选「本会话允许」跨页签复用该 origin+指纹（不写全局设置），信任成功后同源后续导航无需重复携带该参数。",
-    "If this is your self-signed development site, retry navigate_page with certificateFingerprint=certificate.fingerprint. Choose 'Allow for session' to reuse this exact origin+fingerprint across tabs in this session (never written to global settings); after trust succeeds, omit certificateFingerprint on subsequent same-origin navigations.",
-  );
+  const hint = certRetryHintText("navigate_page");
   return {
     ...result,
     content: result.content.map((entry, index) =>
@@ -333,6 +336,7 @@ export interface BrowserToolRunHost {
     origin: string,
     fingerprint: string,
     identity: AgentTabIdentity,
+    opts?: { sessionScope?: boolean },
   ) => AgentCertificateTrustResult | Promise<AgentCertificateTrustResult>;
   isCurrentPage: (ref: PageRuntimeSession, page: Page) => boolean;
   awaitDialogSettle?: (
@@ -822,6 +826,7 @@ async function runBrowserToolBodyDispatch(
         isAllowedNavUrl(String(args.url ?? ""));
       const certificateOrigin = isReload ? "" : httpsOriginOf(String(args.url ?? ""));
       const certificateIdentity = builtinMeta ? { epoch: builtinMeta.epoch, tabId: builtinMeta.tabId } : undefined;
+      let appliedCertTrustScope: CertTrustScope | undefined;
       if (!isReload && typeof args.certificateFingerprint === "string") {
         const fp = args.certificateFingerprint.trim();
         const alreadyTrusted = Boolean(
@@ -830,20 +835,16 @@ async function runBrowserToolBodyDispatch(
             (await h.isCertificateTrusted(sessionId, certificateOrigin, fp, certificateIdentity)),
         );
         if (!alreadyTrusted) {
+          const wantSessionScope = execution.approvedCertSessionScope === true;
           const trusted = h.trustCertificate && certificateIdentity
-            ? await h.trustCertificate(sessionId, certificateOrigin, fp, certificateIdentity)
+            ? await h.trustCertificate(sessionId, certificateOrigin, fp, certificateIdentity, {
+                sessionScope: wantSessionScope,
+              })
             : { ok: false as const, reason: "not-found" as const };
           if (!trusted.ok) {
-            return textResult(JSON.stringify({
-              ok: false,
-              errorCode: trusted.reason === "fingerprint-mismatch" ? "CERTIFICATE_FINGERPRINT_MISMATCH" : "CERTIFICATE_ERROR_NOT_FOUND",
-              origin: certificateOrigin,
-              hint: L(
-                "先导航到该自签 origin 获取当前证书错误与指纹，再原样回传 certificateFingerprint；不接受其他 origin 或旧指纹。",
-                "Navigate to the self-signed origin first to obtain its current certificate error and fingerprint, then pass that exact certificateFingerprint; other origins and stale fingerprints are rejected.",
-              ),
-            }), true);
+            return buildCertTrustFailureResult(certificateOrigin, trusted.reason, false);
           }
+          appliedCertTrustScope = trusted.scope ?? (wantSessionScope ? "session" : "tab");
         }
       }
       const result = await withNavCoverageMigration(
@@ -897,7 +898,10 @@ async function runBrowserToolBodyDispatch(
           ),
         shouldMigrateCoverage,
       );
-      return appendCertificateEvidence(h, sessionId, result, certificateOrigin, certificateIdentity);
+      return appendCertTrustScopeNote(
+        await appendCertificateEvidence(h, sessionId, result, certificateOrigin, certificateIdentity),
+        result.isError ? undefined : appliedCertTrustScope,
+      );
     }
     case "snapshot": {
       try {

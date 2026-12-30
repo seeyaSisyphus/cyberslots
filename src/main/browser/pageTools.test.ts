@@ -180,6 +180,8 @@ describe("Step 3.2 — new_page(certificateFingerprint)", () => {
     expect(res.isError).toBeUndefined();
     expect(getNavAttempts()).toBe(2);
     expect(closedTabs).toEqual([]);
+    const okText = res.content[0]?.type === "text" ? res.content[0].text : "";
+    expect(okText).toContain("[certTrust=tab]");
   });
 
   it("指纹失配：必须关闭新建标签页（防空/错误 tab 泄漏）并返回 CERTIFICATE_FINGERPRINT_MISMATCH", async () => {

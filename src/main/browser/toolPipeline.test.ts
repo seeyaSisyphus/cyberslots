@@ -602,31 +602,61 @@ describe("ToolPipeline", () => {
       expect(dispatchAnc).not.toHaveBeenCalled();
     });
 
-    it("certificateFingerprint 在 YOLO 首次弹窗携带 exact origin+指纹 memKey，会话允许或已信任后幂等免重复弹窗", async () => {
+    it("certificateFingerprint 以 AgentCertificateTrust 为单一真源，透传真实 optionId 且拒绝 managed/隔离页签", async () => {
       const args = { url: "https://localhost:8443/app", certificateFingerprint: "sha256/AbCdEf" };
-      const reqSpy = vi.fn(async (_sid, _def, _args, _reason, memKey?: string) => {
-        if (memKey) h.grants.add(memKey);
-        return { approved: true };
+      let sessionTrusted = false;
+      const seenSessionScopes: Array<boolean | undefined> = [];
+      let nextOptionId = "allow_session";
+      const reqSpy = vi.fn(async (_sid, _def, _args, _reason, _memKey?: string) => ({
+        approved: true,
+        optionId: nextOptionId,
+      }));
+      const dispatch = vi.fn(async (call) => {
+        seenSessionScopes.push(call.execution.approvedCertSessionScope);
+        if (call.execution.approvedCertSessionScope) sessionTrusted = true;
+        return textResult("navigated");
       });
-      const dispatch = vi.fn(async () => textResult("navigated"));
       const { host: h } = makeHost({
+        host: {
+          mode: "builtin",
+          running: true,
+          setExitHook: vi.fn(),
+          ensure: async () => 0,
+          stop: vi.fn(),
+          agentListTabs: () => [],
+          agentListTargets: () => [],
+        } as unknown as BrowserExecuteHost["host"],
         getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
         requestApproval: reqSpy,
+        isCertificateTrusted: (_sid, _def, callArgs) =>
+          sessionTrusted &&
+          typeof callArgs.url === "string" &&
+          new URL(callArgs.url).origin === "https://localhost:8443" &&
+          callArgs.certificateFingerprint === "sha256/AbCdEf",
       });
       const pipe = new ToolPipeline(h, { dispatch });
 
-      // 首次即使 YOLO 也必须审批，且给出 exact origin+指纹 memKey
-      const r1 = await pipe.execute("s1", "navigate_page", args);
-      expect(r1.isError).toBeUndefined();
+      // 预置陈旧 grants 键绝不能跳过证书审批（防止 destroyGroup 后从 GrantMemory 复活）
+      h.grants.add("s1|cert:https://localhost:8443|sha256/AbCdEf");
+      nextOptionId = "allow";
+      const rOnce = await pipe.execute("s1", "navigate_page", args);
+      expect(rOnce.isError).toBeUndefined();
       expect(reqSpy).toHaveBeenCalledTimes(1);
       expect(reqSpy.mock.calls[0]?.[4]).toBe("s1|cert:https://localhost:8443|sha256/AbCdEf");
+      expect(seenSessionScopes).toEqual([false]);
 
-      // 本会话允许后，同源同指纹重复 navigate_page 或 new_page 均免审批
+      // 点 allow_session 后执行段收到 true 并写入权威信任，后续同源同指纹免审批
+      nextOptionId = "allow_session";
+      const r1 = await pipe.execute("s1", "navigate_page", args);
+      expect(r1.isError).toBeUndefined();
+      expect(reqSpy).toHaveBeenCalledTimes(2);
+      expect(seenSessionScopes).toEqual([false, true]);
+
       const r2 = await pipe.execute("s1", "navigate_page", { ...args, url: "https://localhost:8443/other" });
       expect(r2.isError).toBeUndefined();
       const r3 = await pipe.execute("s1", "new_page", { ...args, url: "https://localhost:8443/tab2" });
       expect(r3.isError).toBeUndefined();
-      expect(reqSpy).toHaveBeenCalledTimes(1);
+      expect(reqSpy).toHaveBeenCalledTimes(2);
 
       // 换端口或换指纹仍必须重新审批
       const r4 = await pipe.execute("s1", "navigate_page", {
@@ -634,22 +664,190 @@ describe("ToolPipeline", () => {
         certificateFingerprint: "sha256/AbCdEf",
       });
       expect(r4.isError).toBeUndefined();
-      expect(reqSpy).toHaveBeenCalledTimes(2);
+      expect(reqSpy).toHaveBeenCalledTimes(3);
 
-      // 未点击本会话允许但单页签已信任（isCertificateTrusted === true）：同页签重复携带亦幂等跳过弹窗
-      const req2 = vi.fn(async () => ({ approved: true }));
-      const { host: hTab } = makeHost({
-        getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
-        requestApproval: req2,
-        isCertificateTrusted: () => true,
+      // managed 模式携带 certificateFingerprint 在审批前直接返 CAPABILITY_UNSUPPORTED
+      const managedReq = vi.fn(async () => ({ approved: true, optionId: "allow_session" }));
+      const { host: hManaged } = makeHost({
+        host: {
+          mode: "managed",
+          running: true,
+          setExitHook: vi.fn(),
+          ensure: async () => 9222,
+          stop: vi.fn(),
+        } as unknown as BrowserExecuteHost["host"],
+        requestApproval: managedReq,
       });
-      const rTab = await new ToolPipeline(hTab, { dispatch: vi.fn(async () => textResult("ok")) }).execute(
+      const rManaged = await new ToolPipeline(hManaged, { dispatch: vi.fn(async () => textResult("nope")) }).execute(
         "s1",
         "navigate_page",
         args,
       );
-      expect(rTab.isError).toBeUndefined();
-      expect(req2).not.toHaveBeenCalled();
+      expect(rManaged.isError).toBe(true);
+      expect(JSON.parse(firstText(rManaged)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
+      expect(managedReq).not.toHaveBeenCalled();
+
+      // new_page({ isolatedContext: true, certificateFingerprint }) 在审批前直接返 CAPABILITY_UNSUPPORTED
+      const isoReq = vi.fn(async () => ({ approved: true, optionId: "allow_session" }));
+      const { host: hIso } = makeHost({
+        host: {
+          mode: "builtin",
+          running: true,
+          setExitHook: vi.fn(),
+          ensure: async () => 0,
+          stop: vi.fn(),
+          agentListTabs: () => [],
+          agentListTargets: () => [],
+        } as unknown as BrowserExecuteHost["host"],
+        requestApproval: isoReq,
+      });
+      const rIso = await new ToolPipeline(hIso, { dispatch: vi.fn(async () => textResult("nope")) }).execute(
+        "s1",
+        "new_page",
+        { ...args, isolatedContext: true },
+      );
+      expect(rIso.isError).toBe(true);
+      expect(JSON.parse(firstText(rIso)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
+      expect(isoReq).not.toHaveBeenCalled();
+
+      // navigate_page 目标页为隔离页签时返 CAPABILITY_UNSUPPORTED；但活动页是隔离页签且显式传普通 pageId 时不得误拦
+      const normalTarget = fakePage();
+      const isoTarget = fakePage();
+      const navIsoReq = vi.fn(async () => ({ approved: true, optionId: "allow" }));
+      const { host: hNavIso, pages: navIsoPages } = makeHost({
+        host: {
+          mode: "builtin",
+          running: true,
+          setExitHook: vi.fn(),
+          ensure: async () => 0,
+          stop: vi.fn(),
+          agentListTabs: () => [],
+          agentListTargets: () => [],
+        } as unknown as BrowserExecuteHost["host"],
+        requestApproval: navIsoReq,
+        resolveProbePage: async (_sid, _tool, callArgs) =>
+          callArgs?.pageId ? normalTarget : isoTarget,
+      });
+      const bIso = navIsoPages.get("s1")!;
+      bIso.builtinPageMeta.set(isoTarget, {
+        targetId: "t-iso",
+        tabId: "tab-iso",
+        epoch: 1,
+        owner: "agent",
+        active: true,
+        url: "https://localhost:8443/iso",
+        title: "Iso",
+        partitionOverride: "iso-agent:s1:1",
+      });
+      bIso.setActivePage(isoTarget, "p-iso");
+      const rActiveIso = await new ToolPipeline(hNavIso, { dispatch: vi.fn(async () => textResult("nope")) }).execute(
+        "s1",
+        "navigate_page",
+        args,
+      );
+      expect(rActiveIso.isError).toBe(true);
+      expect(JSON.parse(firstText(rActiveIso)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
+      expect(navIsoReq).not.toHaveBeenCalled();
+
+      const normalRec = hNavIso.ledger.bind(normalTarget, { owner: "s1", origin: "browser", ownsPage: true });
+      hNavIso.preparePageTarget = async (_sid, _def, _args, execution) => {
+        execution.explicitTarget = {
+          page: normalTarget,
+          pageId: normalRec.id,
+          ps: bIso.ensurePageSession(normalTarget, normalRec.id),
+          wasThawed: false,
+        };
+        return undefined;
+      };
+      const rExplicitNormal = await new ToolPipeline(hNavIso, { dispatch: vi.fn(async () => textResult("ok")) }).execute(
+        "s1",
+        "navigate_page",
+        { ...args, pageId: normalRec.id },
+      );
+      expect(rExplicitNormal.isError).toBeUndefined();
+      expect(navIsoReq).toHaveBeenCalledTimes(1);
+    });
+
+    it("预置目录记忆跳过审批后锁内仍拦住 new->exists 漂移；兄弟目录互不串键；YOLO responseFilePath 仍挂域过滤", async () => {
+      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-dir-ws-"));
+      const dirA = join(ws, "a");
+      const dirB = join(ws, "b");
+      mkdirSync(dirA);
+      mkdirSync(dirB);
+      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-dir-iso-"));
+      tmpDirs.push(ws, iso);
+
+      // 1) 预置 dirA 记忆，跳过审批后在锁前（dispatch 前）文件突然出现 → 锁内必拒且绝不 dispatch
+      const targetA = join(dirA, "shot.png");
+      const req1 = vi.fn(async () => ({ approved: true, optionId: "allow" }));
+      const disp1 = vi.fn(async () => textResult("wrote"));
+      const { host: h1 } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: req1,
+        resolveProbePage: async () => {
+          writeFileSync(targetA, "PREEXISTING", "utf8");
+          return undefined;
+        },
+      });
+      // 用 inspect/preparePageTarget 在拿到 saveTarget 后、入锁前制造文件
+      h1.preparePageTarget = async () => {
+        writeFileSync(targetA, "APPEARED_BEFORE_LOCK", "utf8");
+        return undefined;
+      };
+      h1.grants.add(`s1|save:take_screenshot:dir:${dirA.replace(/\\/g, "/")}`);
+      const rDrift = await new ToolPipeline(h1, { dispatch: disp1 }).execute("s1", "take_screenshot", {
+        filePath: targetA,
+      });
+      expect(rDrift.isError).toBe(true);
+      expect(req1).not.toHaveBeenCalled();
+      expect(disp1).not.toHaveBeenCalled();
+
+      // 2) 兄弟目录 dirB 不命中 dirA 的会话记忆，必须重新弹窗
+      const targetB = join(dirB, "shot.png");
+      const req2 = vi.fn(async () => ({ approved: true, optionId: "allow" }));
+      const { host: h2 } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default", planMode: false }),
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: req2,
+      });
+      h2.grants.add(`s1|save:take_screenshot:dir:${dirA.replace(/\\/g, "/")}`);
+      const rB = await new ToolPipeline(h2, { dispatch: vi.fn(async () => textResult("ok")) }).execute(
+        "s1",
+        "take_screenshot",
+        { filePath: targetB },
+      );
+      expect(rB.isError).toBeUndefined();
+      expect(req2).toHaveBeenCalledTimes(1);
+
+      // 3) YOLO 下 get_network({ responseFilePath }) 命中按域+目录授权后仍必须挂 networkOriginFilter
+      const netOut = join(dirA, "net.json");
+      let seenOriginFilter: unknown;
+      const req3 = vi.fn(async () => ({ approved: true, optionId: "allow" }));
+      const { host: h3 } = makeHost({
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: req3,
+        inspectContextHost: async () => "a.example",
+        inspectContextSnapshot: async () => ({
+          host: "a.example",
+          origin: "https://a.example",
+          hadPage: true,
+        }),
+      });
+      h3.grants.add(`s1|inspect:get_network_body:a.example:dir:${dirA.replace(/\\/g, "/")}`);
+      const rNet = await new ToolPipeline(h3, {
+        dispatch: vi.fn(async (call) => {
+          seenOriginFilter = call.execution.networkOriginFilter;
+          return textResult("ok");
+        }),
+      }).execute("s1", "get_network", { requestId: "r1", responseFilePath: netOut });
+      expect(rNet.isError).toBeUndefined();
+      expect(req3).not.toHaveBeenCalled();
+      expect(seenOriginFilter).toEqual({ expectedOrigin: "https://a.example" });
     });
   });
 });

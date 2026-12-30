@@ -11,6 +11,8 @@ import { dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 import type { Route } from 'playwright-core';
+import { AgentCertificateTrust } from '../webbrowser/agentCertificateTrust';
+import type { WebGroup, WebTab } from '../webbrowser/webBrowserTypes';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-test-')) },
@@ -2436,7 +2438,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     await waitRequests(send, 1);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     const r1 = await p1;
-    expect(r1.isError).toBeUndefined();
+    expect(r1.isError, toolText(r1)).toBeUndefined();
     expect(readFileSync(dumpPath, 'utf8')).toBe('{"ok":true}');
 
     // 第二次调用 heap 仍必须再次审批（绝不吃 yolo 或 grantKey）
@@ -3141,5 +3143,230 @@ describe("公司真机可视化测试反馈回归", () => {
     ensureSpy.mockRejectedValueOnce(fatal);
     await svc.ensure();
     expect(vi.mocked(log.error)).toHaveBeenCalledWith("browser", "service start failed", {}, fatal);
+  });
+
+  it('BrowserService + AgentCertificateTrust 真实联动：单一真源、allow vs allow_session、隔离页拒绝、组销毁不复活与 stop 清理', async () => {
+    const { svc, send } = harness({
+      browserUse: {
+        enabled: true,
+        mode: 'builtin',
+        warmStart: true,
+        navWhitelist: ['localhost'],
+        devtoolsWhitelist: [],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+    });
+    useRealRun(svc);
+    const trustStore = new AgentCertificateTrust();
+    const clearAllSpy = vi.fn(() => trustStore.clearAll());
+    const tab1 = {
+      id: 'tab-1',
+      owner: 'agent',
+      sessionId: 's1',
+      certError: { host: 'localhost', fingerprint: 'sha256/CaseFP' },
+      pendingUrl: 'https://localhost:8443/app',
+    } as WebTab;
+    const tab2 = {
+      id: 'tab-2',
+      owner: 'agent',
+      sessionId: 's1',
+      certError: { host: 'localhost', fingerprint: 'sha256/CaseFP' },
+      pendingUrl: 'https://localhost:8443/other',
+    } as WebTab;
+    const g = { sessionId: 's1', epoch: 1, tabs: [tab1, tab2] } as WebGroup;
+    trustStore.noteError(tab1, 'https://localhost:8443/app', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
+    trustStore.noteError(tab2, 'https://localhost:8443/other', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
+
+    const anySvc = svc as unknown as {
+      host: unknown;
+      builtinWebBrowser: () => unknown;
+      grants: { has: (k: string) => boolean; size: number };
+      refFor: (s: string) => SessionBucket;
+    };
+    anySvc.host = {
+      mode: 'builtin',
+      running: true,
+      setExitHook: vi.fn(),
+      ensure: async () => 0,
+      stop: vi.fn(),
+      ensureAgentTab: vi.fn(),
+      agentViewReady: () => false,
+      onAgentViewReady: () => () => undefined,
+      agentListTabs: () => [
+        { targetId: 't1', tabId: 'tab-1', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'https://localhost:8443/app', title: 'T1', owner: 'agent', active: true, visible: false },
+      ],
+      agentListTargets: () => [
+        { targetId: 't1', tabId: 'tab-1', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'https://localhost:8443/app', title: 'T1', owner: 'agent', active: true, visible: false },
+      ],
+      agentNewTab: vi.fn(),
+      agentCloseTab: vi.fn(async () => true),
+      closeAgentTabs: vi.fn(),
+      agentMountZeroBounds: vi.fn(),
+      agentSetBackgroundViewport: vi.fn(),
+      agentActivateTab: vi.fn(),
+      agentTabQuota: vi.fn(),
+    };
+    anySvc.builtinWebBrowser = () => ({
+      agentCertificateError: (sid: string, origin: string, identity: { epoch: number; tabId: string }) =>
+        trustStore.errorFor(g, sid, origin, identity),
+      agentIsCertificateTrusted: (sid: string, origin: string, fp: string, identity?: { epoch: number; tabId: string }) =>
+        trustStore.isTrustedForCaller(g, sid, origin, fp, identity),
+      agentTrustCertificate: (sid: string, origin: string, fp: string, identity: { epoch: number; tabId: string }, opts?: { sessionScope?: boolean }) =>
+        trustStore.trust(g, sid, origin, fp, identity, opts),
+      agentClearSessionCertificates: (sid: string) => trustStore.clearSession(sid),
+      agentClearAllSessionCertificates: clearAllSpy,
+    });
+    const page1 = new FakePage('t1', { url: 'chrome-error://chromewebdata/' });
+    page1.goto = vi.fn(async (url: string) => {
+      if (!trustStore.isTrusted(tab1, url, 'sha256/CaseFP')) {
+        page1.currentUrl = 'chrome-error://chromewebdata/';
+        throw new Error('net::ERR_CERT_AUTHORITY_INVALID');
+      }
+      page1.currentUrl = url;
+    });
+    seedPage(svc, page1, 's1');
+    anySvc.refFor('s1').builtinPageMeta.set(page1 as unknown as Page, {
+      targetId: 't1',
+      tabId: 'tab-1',
+      epoch: 1,
+      owner: 'agent',
+      active: true,
+      url: 'https://localhost:8443/app',
+      title: 'T1',
+    });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: '' })) as never);
+
+    // 1) 首次 YOLO 弹窗：点 allow_session -> 写入 AgentCertificateTrust，grants 不落 |cert: 键，回执带 [certTrust=session]
+    const p1 = svc.execute('s1', 'navigate_page', { url: 'https://localhost:8443/app', certificateFingerprint: 'sha256/CaseFP' });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.title).toContain('[信任自签证书]');
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    const r1 = await p1;
+    expect(r1.isError, toolText(r1)).toBeUndefined();
+    expect(toolText(r1)).toContain('[certTrust=session]');
+    expect(anySvc.grants.has('s1|cert:https://localhost:8443|sha256/CaseFP')).toBe(false);
+    expect(trustStore.isTrusted(tab2, 'https://localhost:8443/other', 'sha256/CaseFP')).toBe(true);
+
+    // 2) 同会话再带相同指纹免审批幂等通过
+    const r2 = await svc.execute('s1', 'navigate_page', { url: 'https://localhost:8443/app', certificateFingerprint: 'sha256/CaseFP' });
+    expect(r2.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(1);
+
+    // 3) 隔离上下文 new_page 带指纹前置拒绝，且绝不误删已有普通会话信任
+    const rIso = await svc.execute('s1', 'new_page', { url: 'https://localhost:8443/iso', isolatedContext: true, certificateFingerprint: 'sha256/CaseFP' });
+    expect(rIso.isError).toBe(true);
+    expect(JSON.parse(toolText(rIso)).errorCode).toBe('CAPABILITY_UNSUPPORTED');
+    expect(requests(send)).toHaveLength(1);
+    expect(trustStore.isTrusted(tab2, 'https://localhost:8443/other', 'sha256/CaseFP')).toBe(true);
+
+    // 4) 模拟浏览器组销毁（clearGroup + 旧 WebTab 销毁重建）：会话级信任失效，重开后绝不从 grants 复活，必须重新审批；选 allow 仅 tab 级
+    trustStore.clearGroup(g);
+    expect(trustStore.isTrusted(tab2, 'https://localhost:8443/other', 'sha256/CaseFP')).toBe(false);
+    const tab1Reopened = {
+      id: 'tab-1-new',
+      owner: 'agent',
+      sessionId: 's1',
+      certError: { host: 'localhost', fingerprint: 'sha256/CaseFP' },
+      pendingUrl: 'https://localhost:8443/app',
+    } as WebTab;
+    g.tabs = [tab1Reopened, tab2];
+    trustStore.noteError(tab1Reopened, 'https://localhost:8443/app', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
+    const pageReopened = new FakePage('t1-new', { url: 'chrome-error://chromewebdata/' });
+    pageReopened.goto = vi.fn(async (url: string) => {
+      if (!trustStore.isTrusted(tab1Reopened, url, 'sha256/CaseFP')) {
+        pageReopened.currentUrl = 'chrome-error://chromewebdata/';
+        throw new Error('net::ERR_CERT_AUTHORITY_INVALID');
+      }
+      pageReopened.currentUrl = url;
+    });
+    seedPage(svc, pageReopened, 's1');
+    anySvc.refFor('s1').builtinPageMeta.set(pageReopened as unknown as Page, {
+      targetId: 't1-new',
+      tabId: 'tab-1-new',
+      epoch: 1,
+      owner: 'agent',
+      active: true,
+      url: 'https://localhost:8443/app',
+      title: 'T1-new',
+    });
+    anySvc.host = {
+      ...(anySvc.host as Record<string, unknown>),
+      agentListTabs: () => [
+        { targetId: 't1-new', tabId: 'tab-1-new', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'https://localhost:8443/app', title: 'T1-new', owner: 'agent', active: true, visible: false },
+      ],
+      agentListTargets: () => [
+        { targetId: 't1-new', tabId: 'tab-1-new', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'https://localhost:8443/app', title: 'T1-new', owner: 'agent', active: true, visible: false },
+      ],
+    };
+    const pOnce = svc.execute('s1', 'navigate_page', { url: 'https://localhost:8443/app', certificateFingerprint: 'sha256/CaseFP' });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    const rOnce = await pOnce;
+    expect(rOnce.isError, toolText(rOnce)).toBeUndefined();
+    expect(toolText(rOnce)).toContain('[certTrust=tab]');
+    expect(trustStore.isTrusted(tab2, 'https://localhost:8443/other', 'sha256/CaseFP')).toBe(false);
+
+    // 5) BrowserService.stop() 同步清理全部会话级证书信任
+    await svc.stop();
+    expect(clearAllSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('YOLO 下 get_network(responseFilePath) 命中 A 域+目录授权后不得导出第三方 B 域响应正文', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-yolo-net-dir-')));
+    const mixedNet = [
+      { id: 'n-a', method: 'GET', url: 'https://a.example/api', type: 'XHR', status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
+      { id: 'n-b', method: 'GET', url: 'https://b.example/secret', type: 'Fetch', status: 200, reqHeaders: {}, resHeaders: {}, ts: 20 },
+    ];
+    const wbMock = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: 'https://a.example/app',
+        title: 'A',
+        network: mixedNet,
+        netErrors: [],
+        console: [],
+        consoleErrors: [],
+      })),
+      agentNetworkBodies: vi.fn(async (_s: string, _t: string, ids: string[]) =>
+        new Map(ids.map((id) => [id, { body: `{"src":"${id}"}`, truncated: false }])),
+      ),
+    };
+    const { svc, send } = harness({
+      browserUse: {
+        enabled: true,
+        mode: 'builtin',
+        warmStart: true,
+        navWhitelist: ['a.example'],
+        devtoolsWhitelist: [],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+    });
+    useRealRun(svc);
+    const anySvc = svc as unknown as {
+      builtinTabIdForPage: (s: string, r: unknown, p: FakePage) => Promise<string>;
+      builtinWebBrowser: () => unknown;
+    };
+    anySvc.builtinTabIdForPage = async () => 'tab-1';
+    anySvc.builtinWebBrowser = () => wbMock;
+    const page1 = new FakePage('p-net-a', { url: 'https://a.example/app' });
+    seedPage(svc, page1, 's1');
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+
+    const outA = join(ws, 'a.json');
+    const outB = join(ws, 'b.json');
+    const pA = svc.execute('s1', 'get_network', { requestId: 'n-a', responseFilePath: outA });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    const resA = await pA;
+    expect(resA.isError).toBeUndefined();
+    expect(existsSync(outA)).toBe(true);
+
+    // 命中 A 域+目录会话记忆，但传入第三方 B 域 requestId：即使 YOLO 也必须拒绝导出且不创建 b.json
+    const resB = await svc.execute('s1', 'get_network', { requestId: 'n-b', responseFilePath: outB });
+    expect(resB.isError).toBe(true);
+    expect(existsSync(outB)).toBe(false);
+    expect(requests(send)).toHaveLength(1);
   });
 });

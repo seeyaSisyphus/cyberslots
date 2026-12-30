@@ -91,22 +91,36 @@ describe('AgentCertificateTrust 会话/origin/指纹隔离', () => {
       id: 'tab-iso',
       partitionOverride: 'iso-agent-n:s1:secret',
     } as WebTab;
-    const g = group([tab1, tab2SameSession, tabOtherSession, tabIsolated]);
+    const tabSecretCtx = {
+      ...agentTab('s1'),
+      id: 'tab-secret-ctx',
+      secretContextId: 'ctx-secret-1',
+    } as WebTab;
+    const g = group([tab1, tab2SameSession, tabOtherSession, tabIsolated, tabSecretCtx]);
 
     trust.noteError(tab1, 'https://localhost:9531/a', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
     expect(
       trust.trust(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tab1), { sessionScope: true }),
-    ).toMatchObject({ ok: true });
+    ).toMatchObject({ ok: true, scope: 'session' });
+
+    // 对隔离页签调用 trust 返回 isolated-tab（不与 not-found 混淆）
+    trust.noteError(tabIsolated, 'https://localhost:9531/a', 'ERR_CERT_AUTHORITY_INVALID', 'sha256/CaseFP');
+    tabIsolated.certError = { host: 'localhost', fingerprint: 'sha256/CaseFP' };
+    expect(
+      trust.trust(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tabIsolated), { sessionScope: true }),
+    ).toEqual({ ok: false, reason: 'isolated-tab' });
 
     // 同会话新页签自动信任相同 exact origin + 区分大小写指纹
     expect(trust.isTrusted(tab2SameSession, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(true);
     expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP')).toBe(true);
-    // 不同指纹大小写、不同端口、兄弟会话、隔离分区全部拒绝
+    // 不同指纹大小写、不同端口、兄弟会话、隔离分区、secretContextId 全部拒绝
     expect(trust.isTrusted(tab2SameSession, 'https://localhost:9531/b', 'sha256/casefp')).toBe(false);
     expect(trust.isTrusted(tab2SameSession, 'https://localhost:9532/b', 'sha256/CaseFP')).toBe(false);
     expect(trust.isTrusted(tabOtherSession, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
     expect(trust.isTrusted(tabIsolated, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
+    expect(trust.isTrusted(tabSecretCtx, 'https://localhost:9531/b', 'sha256/CaseFP')).toBe(false);
     expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tabIsolated))).toBe(false);
+    expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP', identity(tabSecretCtx))).toBe(false);
 
     // 清理会话后会话级信任立即失效（单页签信任不跨 tab2）
     trust.clearSession('s1');
@@ -114,5 +128,24 @@ describe('AgentCertificateTrust 会话/origin/指纹隔离', () => {
     expect(trust.isTrustedForCaller(g, 's1', 'https://localhost:9531', 'sha256/CaseFP')).toBe(false);
     // 原 tab1 自身页签级信任仍保留直至关闭
     expect(trust.isTrusted(tab1, 'https://localhost:9531/a', 'sha256/CaseFP')).toBe(true);
+
+    // clearGroup 必须同时清理根组 sessionId 与组内派生 XAgent tab.sessionId
+    const childTab = agentTab('child-xagent');
+    childTab.certError = { host: 'localhost', fingerprint: 'sha256/ChildFP' };
+    const parentTab = agentTab('parent');
+    parentTab.certError = { host: 'localhost', fingerprint: 'sha256/ParentFP' };
+    const g2 = group([parentTab, childTab]);
+    trust.noteError(parentTab, 'https://localhost:9531/p', 'cert', 'sha256/ParentFP');
+    trust.noteError(childTab, 'https://localhost:9531/c', 'cert', 'sha256/ChildFP');
+    expect(trust.trust(g2, 'parent', 'https://localhost:9531', 'sha256/ParentFP', identity(parentTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
+    expect(trust.trust(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP', identity(childTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
+    trust.clearGroup(g2);
+    expect(trust.isTrustedForCaller(g2, 'parent', 'https://localhost:9531', 'sha256/ParentFP')).toBe(false);
+    expect(trust.isTrustedForCaller(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP')).toBe(false);
+
+    // clearAll 清空全部会话级信任
+    expect(trust.trust(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP', identity(childTab), { sessionScope: true })).toMatchObject({ ok: true, scope: 'session' });
+    trust.clearAll();
+    expect(trust.isTrustedForCaller(g2, 'child-xagent', 'https://localhost:9531', 'sha256/ChildFP')).toBe(false);
   });
 });

@@ -237,7 +237,10 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         initScript: { type: "string" },
         initScriptPath: { type: "string" },
         persistInitScript: { type: "boolean" },
-        certificateFingerprint: { type: "string" },
+        certificateFingerprint: {
+          type: "string",
+          description: "Trust https cert fingerprint (builtin non-isolated; approval).",
+        },
         isolatedContext: {
           oneOf: [{ type: "boolean" }, { type: "string" }],
         },

@@ -77,6 +77,49 @@ describe('approvalGate', () => {
       's1|cert:https://a.example:8443|sha256/AbCd',
     );
     expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'http://a.example/p', certificateFingerprint: 'sha256/AbCd' })).toBeUndefined();
+    expect(
+      grantKey(
+        's1',
+        { name: 'new_page', tier: 'write' },
+        { url: 'https://a.example/p', certificateFingerprint: 'sha256/AbCd', isolatedContext: true },
+      ),
+    ).toBeUndefined();
+
+    // P0-4: POSIX 反斜杠是普通文件名字符，严禁折叠为 `/` 导致目录授权碰撞；Windows 形态折叠 `\` 与大小写。
+    const posixBackslash: SaveTargetLike = { canonicalRealPath: '/ws/alpha\\beta/one.png', isolated: false, exists: false };
+    const posixNested: SaveTargetLike = { canonicalRealPath: '/ws/alpha/beta/two.png', isolated: false, exists: false };
+    if (process.platform !== 'win32') {
+      expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: posixBackslash.canonicalRealPath }, undefined, posixBackslash)).toBe(
+        's1|save:take_screenshot:dir:/ws/alpha\\beta',
+      );
+      expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: posixNested.canonicalRealPath }, undefined, posixNested)).toBe(
+        's1|save:take_screenshot:dir:/ws/alpha/beta',
+      );
+      expect(
+        grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: posixBackslash.canonicalRealPath }, undefined, posixBackslash),
+      ).not.toBe(
+        grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: posixNested.canonicalRealPath }, undefined, posixNested),
+      );
+    }
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/a.png' }, undefined, { canonicalRealPath: '/a.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir:/',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: 'C:\\Users\\Me\\a.png' }, undefined, { canonicalRealPath: 'C:\\Users\\Me\\a.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir:c:/users/me',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: 'c:/users/me/b.png' }, undefined, { canonicalRealPath: 'c:/users/me/b.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir:c:/users/me',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: 'C:\\root.png' }, undefined, { canonicalRealPath: 'C:\\root.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir:c:/',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '\\\\server\\share\\a.png' }, undefined, { canonicalRealPath: '\\\\server\\share\\a.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir://server/share',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '//server/share/b.png' }, undefined, { canonicalRealPath: '//server/share/b.png', isolated: false, exists: false })).toBe(
+      's1|save:take_screenshot:dir://server/share',
+    );
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: 'rel/a.png' }, undefined, { canonicalRealPath: 'rel/a.png', isolated: false, exists: false })).toBeUndefined();
 
     const customGrant = createBrowserGrantKey({
       requiresPerCallApproval: (_def, _args, _m, _p, st) => !st || st.exists,

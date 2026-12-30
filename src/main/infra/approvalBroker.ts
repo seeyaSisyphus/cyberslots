@@ -48,8 +48,15 @@ export interface ApprovalRequest {
   allKey?: string;
   /** devtoolsReadPolicy='session'：首次「本次允许」也自动写入域记忆（仅 browser 用）。 */
   grantOnAllow?: boolean;
+  /** 延迟记忆提交：置真时 answer 不直接写入 grants，由调用方依据返回的 optionId 在副作用成功后自行提交/登记。 */
+  deferGrantCommit?: boolean;
   /** 可选隔离秘密上下文 ID：taint 切换时由 `rejectContext(secretContextId)` 同步撤销在途审批卡（Wave 4 Step 4.1）。 */
   secretContextId?: string;
+}
+
+export interface ApprovalOutcome {
+  approved: boolean;
+  optionId?: string;
 }
 
 /** 「本会话允许全部」的选项 id：一次应答写入域级键（覆盖该域全部工具）。 */
@@ -67,11 +74,12 @@ interface PendingApproval {
   sessionId: string;
   summary: string;
   requestedAt: number;
-  resolve: (approved: boolean) => void;
+  resolve: (outcome: ApprovalOutcome) => void;
   timer: NodeJS.Timeout;
   memKey?: string;
   allKey?: string;
   grantOnAllow?: boolean;
+  deferGrantCommit?: boolean;
   secretContextId?: string;
 }
 
@@ -93,23 +101,28 @@ export class ApprovalBroker {
   /** 发送审批卡并挂起等待：应答/超时/会话回收/关停任一收尾路径都会 resolve。
    *  信封不是 permission.request（调用方误用）时 fail-closed：不发送、直接拒绝。 */
   request(o: ApprovalRequest): Promise<boolean> {
+    return this.requestWithOutcome(o).then((r) => r.approved);
+  }
+
+  /** 发送审批卡并返回精确应答结果（approved + 实际 optionId，供需按单次选择传参的调用方消费）。 */
+  requestWithOutcome(o: ApprovalRequest): Promise<ApprovalOutcome> {
     const ev = o.envelope.event;
     if (ev.type !== 'permission.request') {
       log.warn(this.cfg.scope, 'approval request ignored: envelope is not permission.request', {
         sessionId: o.sessionId,
       });
-      return Promise.resolve(false);
+      return Promise.resolve({ approved: false });
     }
     const requestId = ev.requestId;
     const summary = o.summary ?? ev.browserAction?.summary ?? ev.title;
     const requestedAt = Date.now();
     this.cfg.send(o.envelope);
-    const p = new Promise<boolean>((resolve) => {
+    const p = new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         this.emitResolved(o.sessionId, requestId, undefined);
         log.warn(this.cfg.scope, 'approval timed out', { requestId, sessionId: o.sessionId });
-        resolve(false);
+        resolve({ approved: false });
         this.notifyPendingChange();
       }, this.cfg.timeoutMs);
       this.pending.set(requestId, {
@@ -121,6 +134,7 @@ export class ApprovalBroker {
         memKey: o.memKey,
         allKey: o.allKey,
         grantOnAllow: o.grantOnAllow,
+        deferGrantCommit: o.deferGrantCommit,
         ...(o.secretContextId ? { secretContextId: o.secretContextId } : {}),
       });
     });
@@ -130,7 +144,7 @@ export class ApprovalBroker {
 
   /** SessionManager 应答路由的落点：'allow'/'allow_session'/'allow_session_all' 判
    *  通过；'allow_session'（或 grantOnAllow 的 'allow'）把本动作写入「本会话允许」
-   *  记忆（有 memKey 可归键时），'allow_session_all' 写入域级键（有 allKey 时）。
+   *  记忆（有 memKey 可归键且非 deferGrantCommit 时），'allow_session_all' 写入域级键（有 allKey 时）。
    *  返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎通道）。 */
   answer(requestId: string, optionId?: string): boolean {
     const p = this.pending.get(requestId);
@@ -143,6 +157,7 @@ export class ApprovalBroker {
       optionId: optionId ?? '(cancelled)',
     });
     if (
+      p.deferGrantCommit !== true &&
       (optionId === 'allow_session' ||
         (p.grantOnAllow === true && optionId === 'allow')) &&
       p.memKey
@@ -156,11 +171,13 @@ export class ApprovalBroker {
       this.cfg.grants.add(p.allKey);
       log.info(this.cfg.scope, '本会话允许全部已写入记忆', { memKey: p.allKey });
     }
-    p.resolve(
-      optionId === 'allow' ||
+    p.resolve({
+      approved:
+        optionId === 'allow' ||
         optionId === 'allow_session' ||
         optionId === ALLOW_SESSION_ALL_OPTION_ID,
-    );
+      optionId,
+    });
     this.notifyPendingChange();
     return true;
   }
@@ -173,7 +190,7 @@ export class ApprovalBroker {
       this.pending.delete(requestId);
       clearTimeout(p.timer);
       this.emitResolved(p.sessionId, requestId, undefined);
-      p.resolve(false);
+      p.resolve({ approved: false });
       rejected++;
     }
     if (rejected > 0) {
@@ -192,7 +209,7 @@ export class ApprovalBroker {
       this.pending.delete(requestId);
       clearTimeout(p.timer);
       this.emitResolved(p.sessionId, requestId, undefined);
-      p.resolve(false);
+      p.resolve({ approved: false });
       rejected++;
     }
     if (rejected > 0) {
@@ -208,7 +225,7 @@ export class ApprovalBroker {
     for (const [requestId, p] of this.pending) {
       clearTimeout(p.timer);
       this.emitResolved(p.sessionId, requestId, undefined);
-      p.resolve(false);
+      p.resolve({ approved: false });
     }
     this.pending.clear();
     if (count > 0) {

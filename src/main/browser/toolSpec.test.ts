@@ -20,6 +20,7 @@ import {
   BROWSER_TOOL_SPECS,
   isDevtoolsHiddenWhenOff,
   isWriteLikeToolSpec,
+  perCallApprovalReasonSpec,
   SAVE_PATH_TOOL_NAMES,
   toolSpec,
 } from "./toolSpec";
@@ -315,8 +316,37 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(certKey).toBe("s1|cert:https://localhost:8443|sha256/ABC");
     const certPol = buildBrowserApprovalPolicy(navDef, { url: "https://localhost:8443/app", certificateFingerprint: "sha256/ABC" }, certKey, "session");
     expect(certPol.hideSessionOption).toBe(false);
+    expect(certPol.deferGrantCommit).toBe(true);
     expect(certPol.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
     expect(certPol.options[1]?.name).toMatch(/证书指纹|certificate fingerprint/i);
+
+    // 路径名包含 `:isolated` 或 `|cert:` 时绝不被字符串嗅探误导文案
+    const trickyIso: SaveTargetLike = {
+      canonicalRealPath: "/ws/output:isolated/a.png",
+      isolated: false,
+      exists: false,
+      rootKind: "workspace",
+    };
+    const trickyKey = grantKey("s1", shotDef, { filePath: trickyIso.canonicalRealPath }, undefined, trickyIso);
+    const trickyPol = buildBrowserApprovalPolicy(shotDef, { filePath: trickyIso.canonicalRealPath }, trickyKey, "session", trickyIso);
+    expect(trickyPol.options[1]?.name).not.toMatch(/隔离目录|isolated directory/i);
+
+    const trickyCert: SaveTargetLike = {
+      canonicalRealPath: "/ws/foo|cert:bar/a.png",
+      isolated: false,
+      exists: false,
+      rootKind: "downloads",
+    };
+    const trickyCertKey = grantKey("s1", shotDef, { filePath: trickyCert.canonicalRealPath }, undefined, trickyCert);
+    const trickyCertPol = buildBrowserApprovalPolicy(shotDef, { filePath: trickyCert.canonicalRealPath, dismissOverlays: true }, trickyCertKey, "session", trickyCert);
+    expect(trickyCertPol.options[1]?.name).toMatch(/下载目录|downloads/i);
+    expect(trickyCertPol.options[1]?.name).toMatch(/遮罩|overlay/i);
+    expect(trickyCertPol.options[1]?.name).not.toMatch(/证书指纹|certificate fingerprint/i);
+
+    // visual_compare 带 baselinePath + filePath：隐藏 allow_session 且理由文案不误导称可按本会话授权
+    const cmpDef = toolDef("visual_compare")!;
+    const cmpArgs = { baselinePath: "/ws/base.png", filePath: WS_FRESH.canonicalRealPath };
+    expect(perCallApprovalReasonSpec(cmpDef, cmpArgs, WS_FRESH)).toMatch(/不记忆|no session grant/i);
 
     // Sensitive fill passes memKey=undefined -> hides allow_session even though fill itself is not forcedApproval
     const fillDef = toolDef("fill")!;
@@ -352,7 +382,7 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: "/ws/a.json" })).toBe(false);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_EXISTING.canonicalRealPath }, WS_EXISTING)).toBe(false);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: ISO_EXISTING.canonicalRealPath }, ISO_EXISTING)).toBe(false);
-    expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, WS_FRESH)).toBe(true);
+    expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, WS_FRESH)).toBe(false);
     expect(isDevtoolsWhitelisted(netDef, "example.com", wl, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, ISO_FRESH)).toBe(true);
   });
 

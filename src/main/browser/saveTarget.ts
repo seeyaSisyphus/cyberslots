@@ -68,6 +68,7 @@ async function nearestExistingAncestorAsync(targetPath: string): Promise<{
 export async function buildSaveTarget(
   canonicalRealPath: string,
   isolatedRoot: string,
+  downloadsRoot?: string,
 ): Promise<SaveTargetLike> {
   let isolated = false;
   if (isolatedRoot && isolatedRoot.trim()) {
@@ -78,6 +79,17 @@ export async function buildSaveTarget(
       isolated = false;
     }
   }
+  let rootKind: SaveTargetLike["rootKind"] = isolated ? "isolated" : "workspace";
+  if (!isolated && downloadsRoot && downloadsRoot.trim()) {
+    try {
+      const realDownloads = realpathResolved(downloadsRoot);
+      if (isPathWithin(canonicalRealPath, realDownloads)) {
+        rootKind = "downloads";
+      }
+    } catch {
+      /* 下载目录尚未创建或无法解析时按 workspace 口径处理 */
+    }
+  }
   const [target, ancestor] = await Promise.all([
     targetIdentityAsync(canonicalRealPath),
     nearestExistingAncestorAsync(canonicalRealPath),
@@ -86,6 +98,7 @@ export async function buildSaveTarget(
     canonicalRealPath,
     isolated,
     exists: target.exists,
+    rootKind,
     ...(target.targetDevIno ? { targetDevIno: target.targetDevIno } : {}),
     ...(ancestor.parentDevIno ? { parentDevIno: ancestor.parentDevIno } : {}),
     ...(ancestor.ancestorPath ? { ancestorPath: ancestor.ancestorPath } : {}),

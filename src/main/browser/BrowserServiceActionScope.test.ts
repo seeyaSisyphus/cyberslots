@@ -533,6 +533,25 @@ describe('BrowserService 动作作用域接线', () => {
 
   it('自签导航返回指纹，审批后按 origin/指纹临时信任并重试（变异点：信任绕过审批或指纹不匹配仍 goto → 红）', async () => {
     const { svc, anySvc } = harness();
+    anySvc.host = {
+      mode: 'builtin',
+      running: true,
+      setExitHook: vi.fn(),
+      ensure: async () => 0,
+      stop: vi.fn(),
+      ensureAgentTab: vi.fn(),
+      agentViewReady: () => false,
+      onAgentViewReady: () => () => undefined,
+      agentListTabs: () => [],
+      agentListTargets: () => [],
+      agentNewTab: vi.fn(),
+      agentCloseTab: vi.fn(async () => true),
+      closeAgentTabs: vi.fn(),
+      agentMountZeroBounds: vi.fn(),
+      agentSetBackgroundViewport: vi.fn(),
+      agentActivateTab: vi.fn(),
+      agentTabQuota: vi.fn(),
+    };
     const page = new FakePage('cert', { url: 'about:blank' });
     anySvc.sessionPage = vi.fn(async () => page);
     const ref = (anySvc.refFor as (sid: string) => { builtinPageMeta: Map<unknown, unknown> }).call(svc, 's1');
@@ -556,9 +575,10 @@ describe('BrowserService 动作作用域接线', () => {
     anySvc.builtinWebBrowser = () => ({
       agentCertificateError: (_sid: string, _origin: string, identity: { tabId: string }) =>
         identity.tabId === 'tab-cert' ? certificate : undefined,
+      agentIsCertificateTrusted: () => false,
       agentTrustCertificate: trust,
     });
-    const approval = vi.fn(async () => ({ approved: true }));
+    const approval = vi.fn(async () => ({ approved: true, optionId: 'allow' }));
     anySvc.requestApproval = approval;
     let attempts = 0;
     page.goto = vi.fn(async (url: string) => {
@@ -584,7 +604,7 @@ describe('BrowserService 动作作用域接线', () => {
     });
     expect(trusted.isError).toBeUndefined();
     expect(approval).toHaveBeenCalledTimes(1);
-    expect(trust).toHaveBeenCalledWith('s1', origin, 'fp-current', { epoch: 1, tabId: 'tab-cert' });
+    expect(trust).toHaveBeenCalledWith('s1', origin, 'fp-current', { epoch: 1, tabId: 'tab-cert' }, { sessionScope: false });
     expect(attempts).toBe(2);
 
     const rejected = await svc.execute('s1', 'navigate_page', {

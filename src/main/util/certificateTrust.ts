@@ -15,8 +15,8 @@ export interface AgentTabIdentity {
 }
 
 export type AgentCertificateTrustResult =
-  | { ok: true; certificate: AgentCertificateError }
-  | { ok: false; reason: 'not-found' | 'fingerprint-mismatch' };
+  | { ok: true; certificate: AgentCertificateError; scope?: 'tab' | 'session' }
+  | { ok: false; reason: 'not-found' | 'fingerprint-mismatch' | 'isolated-tab' };
 
 export function httpsOriginOf(rawUrl: string): string {
   try {

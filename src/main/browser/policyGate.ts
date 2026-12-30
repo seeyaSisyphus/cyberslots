@@ -61,7 +61,8 @@ export function isDevtoolsWhitelisted(
   if (args) {
     if (def.name === "get_storage" && args.values === true) return false;
     if (def.name === "get_network" && typeof args.responseFilePath === "string" && args.responseFilePath.trim()) {
-      if (!saveTarget || saveTarget.exists) return false;
+      // devtoolsWhitelist 属调试读取白名单：仅放行写入隔离目录且非覆写文件；工作区/下载目录新建须显式走域+目录审批。
+      if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return false;
     }
   }
   return !!host && hostMatchesWhitelist(host, whitelist);
@@ -97,14 +98,79 @@ export interface BrowserApprovalPolicy {
   /** 经双锁收口后实际传入 ApprovalBroker 的 memKey（hideSessionOption=true 时必为 undefined）。 */
   readonly effectiveMemKey: string | undefined;
   readonly grantOnAllow: boolean;
+  /** 自签证书指纹授权延迟到 `trustCertificate` 成功后再以 AgentCertificateTrust 为单一真源落账，不在 Broker 抢先写 grants。 */
+  readonly deferGrantCommit: boolean;
   readonly options: readonly BrowserApprovalOption[];
+}
+
+function resolveSessionOptionName(
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  saveTarget: SaveTargetLike | undefined,
+  isCertCall: boolean,
+): string {
+  if (isCertCall) {
+    return L("本会话允许信任此证书指纹", "Allow trusting this certificate fingerprint for session");
+  }
+  const hasSave = hasSavePathArg(def, args);
+  if (hasSave && saveTarget && !saveTarget.exists) {
+    if (def.name === "get_network") {
+      if (saveTarget.isolated) {
+        return L(
+          "本会话允许该域 network 正文写入隔离目录",
+          "Allow writing network bodies for this domain to isolated directory",
+        );
+      }
+      if (saveTarget.rootKind === "downloads") {
+        return L(
+          "本会话允许该域 network 正文写入下载目录（仅新建）",
+          "Allow writing new network body files for this domain to downloads directory",
+        );
+      }
+      return L(
+        "本会话允许该域 network 正文写入该目录（仅新建）",
+        "Allow writing new network body files for this domain to this directory",
+      );
+    }
+    const overlayWrite = def.name === "take_screenshot" && args.dismissOverlays === true;
+    if (saveTarget.isolated) {
+      return overlayWrite
+        ? L(
+            "本会话允许自动关遮罩截图并写入隔离目录",
+            "Allow dismissing overlays and saving screenshots to isolated directory for session",
+          )
+        : L("本会话允许写入隔离目录", "Allow writing to isolated directory for session");
+    }
+    if (saveTarget.rootKind === "downloads") {
+      return overlayWrite
+        ? L(
+            "本会话允许自动关遮罩截图并写入下载目录（仅新建）",
+            "Allow dismissing overlays and saving new screenshots to downloads directory for session",
+          )
+        : L(
+            "本会话允许写入下载目录（仅新建文件）",
+            "Allow writing new files to downloads directory for session",
+          );
+    }
+    return overlayWrite
+      ? L(
+          "本会话允许自动关遮罩截图并写入该目录（仅新建）",
+          "Allow dismissing overlays and saving new screenshots to this directory for session",
+        )
+      : L("本会话允许写入该目录（仅新建文件）", "Allow writing new files to this directory for session");
+  }
+  if (def.name === "get_network" && (args.includeBody === true || typeof args.responseFilePath === "string")) {
+    return L("本会话允许该域 network 正文", "Allow network bodies for this domain");
+  }
+  return L("本会话允许该域", "Allow this domain for session");
 }
 
 /**
  * 审批卡选项与 `grantOnAllow` 单一策略真源（供 BrowserService.requestApproval 消费）：
  * - 双锁：`hideSessionOption = forcedApproval || memKey === undefined`（绝不移除 forcedApproval）；
  * - 强制逐次审批、敏感字段（memKey=undefined）与覆写既有文件一律仅显示 `['allow', 'reject']`；
- * - 隔离目录/工作区新建文件与自签证书指纹均显示受控范围的「本会话允许」文案；`grantOnAllow` 严禁对落盘调用生效。
+ * - 文案一律依据结构化 `def/args/saveTarget/isCertCall` 生成，严禁嗅探 `memKey` 字符串（防目录名含 `:isolated`/`|cert:` 误导）；
+ * - 自签证书指纹标记 `deferGrantCommit=true`，不在 Broker 抢先写入 `GrantMemory`。
  */
 export function buildBrowserApprovalPolicy(
   def: BrowserToolDef,
@@ -116,26 +182,11 @@ export function buildBrowserApprovalPolicy(
   const tier = effectiveTier(def, args);
   const forcedApproval = requiresPerCallApproval(def, args, undefined, undefined, saveTarget);
   const hideSessionOption = forcedApproval || memKey === undefined;
-  const sessionOptionName =
-    memKey?.includes("|cert:")
-      ? L("本会话允许信任此证书指纹", "Allow trusting this certificate fingerprint for session")
-      : memKey?.includes("|save:") && memKey.endsWith(":isolated")
-        ? L("本会话允许写入隔离目录", "Allow writing to isolated directory for session")
-        : memKey?.includes("|save:")
-          ? L("本会话允许写入该目录（仅新建文件）", "Allow writing new files to this directory for session")
-          : def.name === "get_network" && memKey?.endsWith(":isolated")
-            ? L(
-                "本会话允许该域 network 正文写入隔离目录",
-                "Allow writing network bodies for this domain to isolated directory",
-              )
-            : def.name === "get_network" && memKey?.includes(":dir:")
-              ? L(
-                  "本会话允许该域 network 正文写入该目录（仅新建）",
-                  "Allow writing new network body files for this domain to this directory",
-                )
-              : def.name === "get_network" && (args.includeBody === true || typeof args.responseFilePath === "string")
-                ? L("本会话允许该域 network 正文", "Allow network bodies for this domain")
-                : L("本会话允许该域", "Allow this domain for session");
+  const isCertCall =
+    (def.name === "navigate_page" || def.name === "new_page") &&
+    typeof args.certificateFingerprint === "string" &&
+    args.certificateFingerprint.trim().length > 0;
+  const sessionOptionName = resolveSessionOptionName(def, args, saveTarget, isCertCall);
 
   const options: BrowserApprovalOption[] = hideSessionOption
     ? [
@@ -161,6 +212,7 @@ export function buildBrowserApprovalPolicy(
     hideSessionOption,
     effectiveMemKey: hideSessionOption ? undefined : memKey,
     grantOnAllow,
+    deferGrantCommit: isCertCall,
     options,
   };
 }

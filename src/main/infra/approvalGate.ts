@@ -9,6 +9,7 @@
 import type { BrowserToolTier, ComputerToolTier, PermissionMode } from '@shared/types';
 
 import { L } from '../i18n';
+import { pathKeyOf, pathOps, stripExtendedPathPrefix } from '../util/pathFlavor';
 
 /** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
 export const GRANT_MEMORY_MAX = 500;
@@ -76,6 +77,7 @@ export interface SaveTargetLike {
   canonicalRealPath: string;
   isolated: boolean;
   exists: boolean;
+  rootKind?: 'workspace' | 'downloads' | 'isolated';
   targetDevIno?: string;
   parentDevIno?: string;
   ancestorPath?: string;
@@ -184,15 +186,15 @@ export function certificateGrantKey(
   }
 }
 
-/** 规范化落盘目标父目录键（跨 POSIX / Windows 路径分隔符，纯函数守 D17 零外部依赖）。 */
+/** 规范化落盘目标父目录键（复用 pathFlavor：POSIX 仅认 `/` 不折叠 `\`，Windows 折叠 `\` 与大小写）。 */
 function parentDirKey(canonicalRealPath: string): string | undefined {
   const trimmed = canonicalRealPath.trim();
   if (!trimmed) return undefined;
-  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
-  const idx = normalized.lastIndexOf('/');
-  if (idx < 0) return undefined;
-  const dir = idx === 0 ? '/' : normalized.slice(0, idx);
-  return /^[A-Za-z]:/.test(dir) ? `${dir[0]!.toLowerCase()}${dir.slice(1)}` : dir;
+  const normalized = stripExtendedPathPrefix(trimmed);
+  const ops = pathOps(normalized);
+  if (!ops.isAbsolute(normalized)) return undefined;
+  const key = pathKeyOf(ops.dirname(normalized));
+  return /^[a-z]:$/.test(key) ? `${key}/` : key;
 }
 
 function standaloneRequiresPerCallInYolo(
@@ -263,11 +265,7 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
 
     // 1. 落盘分支必须先于 visual_compare / autoMode 早退（闭合 visual_compare + filePath 在 auto/yolo 旁路）。
     if (hasSave && tier !== 'inspect') {
-      const writeNavReason = hooks.navigateApprovalReason?.(def, args);
-    if (writeNavReason) {
-      return { decision: 'approve', reason: writeNavReason };
-    }
-    if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
+      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
         return {
           decision: 'approve',
           reason:
@@ -393,8 +391,9 @@ function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
   saveTarget?: SaveTargetLike,
 ): string | undefined {
   if (def.name === 'mock_route') return undefined;
-  // 自签 HTTPS 证书指纹：严格按 (sessionId + exact origin + exact fingerprint) 归键，绝不复用 nav/tool 宽键。
+  // 自签 HTTPS 证书指纹：严格按 (sessionId + exact origin + exact fingerprint) 归键，绝不复用 nav/tool 宽键或作用于隔离上下文。
   if (isCertificateFingerprintCall(def, args)) {
+    if (def.name === 'new_page' && args.isolatedContext) return undefined;
     return certificateGrantKey(sessionId, args.url, args.certificateFingerprint);
   }
   // 全局安全不变量：任何在 yolo 档仍强制逐次审批的调用，绝对禁止归键（grantKey === undefined）。

@@ -186,10 +186,12 @@ export function approvalSummary(
   if (!hasSavePathArg({ name: tool }, args)) return base;
   const saveBadge = saveTarget?.exists
     ? L(" [覆盖已有文件]", " [overwrite existing file]")
-    : saveTarget && !saveTarget.isolated
-      ? L(" [写入工作区]", " [write to workspace]")
+    : saveTarget?.rootKind === "downloads"
+      ? L(" [写入下载目录]", " [write to downloads]")
       : saveTarget?.isolated
         ? L(" [写入隔离目录]", " [write to isolated dir]")
-        : L(" [写入本地文件]", " [write to local file]");
+        : saveTarget
+          ? L(" [写入工作区]", " [write to workspace]")
+          : L(" [写入本地文件]", " [write to local file]");
   return `${base}${saveBadge}`;
 }

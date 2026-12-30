@@ -459,6 +459,16 @@ export function perCallApprovalReasonSpec(
         "Overwriting an existing local file requires per-call user approval (not bypassed by auto/yolo)",
       );
     }
+    if (
+      def.name === "visual_compare" &&
+      typeof args.baselinePath === "string" &&
+      args.baselinePath.trim().length > 0
+    ) {
+      return L(
+        "指定本地基线图（baselinePath）并写入 diff 文件需要逐次审批（auto/yolo 按权限档直通；不记忆会话授权）",
+        "Saving a diff file with a local baselinePath requires per-call approval (allowed in auto/yolo modes; no session grant)",
+      );
+    }
     if (!saveTarget.isolated) {
       return L(
         "保存新文件到工作区/下载目录需要用户审批（auto/yolo 放行或可按本会话该目录授权；覆盖已有文件仍须逐次审批）",

@@ -1387,7 +1387,7 @@ export class WebBrowserService {
     this.relay.cancelSession(g.sessionId);
     this.passwords.cancelForSession(g.sessionId);
     this.annotator.clearDebugWatchers(g.sessionId);
-    this.agentCertTrust.clearSession(g.sessionId);
+    this.agentCertTrust.clearGroup(g);
     this.bridge.clearSessionState(g.sessionId, opts);
     destroyGroupImpl(this.tabLifecycleHost(), g);
   }
@@ -2153,6 +2153,11 @@ export class WebBrowserService {
   /** 清理某会话的纯内存会话级临时证书信任。 */
   agentClearSessionCertificates(sessionId: string): void {
     this.agentCertTrust.clearSession(sessionId);
+  }
+
+  /** 清空全部会话级临时证书信任（BrowserService.stop 等全局关停对齐用）。 */
+  agentClearAllSessionCertificates(): void {
+    this.agentCertTrust.clearAll();
   }
 
   /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载（隔离/tainted 页签出生即硬拒写全局信任库）。 */

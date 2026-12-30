@@ -13,9 +13,9 @@
  *   理论上仍存在攻击者并发替换祖先目录段的极窄 TOCTOU 窗口。
  * - 因此：自动化/批量落盘一律强制落入应用独享 `0o700` 隔离目录 `<userData>/browser-payloads/<sid>`
  *   （同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` + `link()` 原子非覆写发布）；用户显式指定工作区/下载路径
- *   由 Step 1.1 强制人工 `per_call` 审批（`auto`/`yolo` 亦不得绕过），并在锁内执行二次 `admitSavePathAsync`
- *   + 父目录 `(dev, ino)` 身份校验 + 存在性漂移校验 + Windows `lstat`+`realpath`+`fstat` ReparsePoint/symlink 拦截
- *   + 新建文件 `link()` 非覆写发布 + Windows `EBUSY`/`EPERM` 有界退避重试。
+ *   的新建文件按权限档/父目录记忆授权，缺失快照与覆盖任意既有文件仍恒强制人工 `per_call` 审批（`auto`/`yolo` 亦不得绕过），
+ *   并在锁内执行二次 `admitSavePathAsync` + 父目录 `(dev, ino)` 身份校验 + 存在性漂移校验
+ *   + Windows `lstat`+`realpath`+`fstat` ReparsePoint/symlink 拦截 + 新建文件 `link()` 非覆写发布 + Windows `EBUSY`/`EPERM` 有界退避重试。
  */
 
 import { randomBytes } from "node:crypto";

@@ -221,7 +221,6 @@ import {
   GrantMemory,
   approvalSummary,
   buildBrowserApprovalPolicy,
-  certificateGrantKey,
   type BrowserToolDef,
   type SaveTargetLike,
 } from "./policy";
@@ -1046,6 +1045,7 @@ export class BrowserService {
     await this.stopCasts([...this.screencasts.keys()]);
     this.broker.rejectAll();
     this.grants.clear();
+    this.builtinWebBrowser()?.agentClearAllSessionCertificates?.();
     const browser = this.pwBrowser;
     this.pwBrowser = undefined;
     this.connectedPort = 0;
@@ -2091,6 +2091,7 @@ export class BrowserService {
         this.focusSessionId = sessionId;
       },
       uploadRoots: (sessionId) => this.uploadRoots(sessionId),
+      downloadsRoot: () => join(app.getPath("downloads"), "CyberSlots"),
       payloadDir: (sessionId) => payloadDirOf(sessionId),
       onChromeGone: () => this.onChromeGone(),
       ensure: () => this.ensure(),
@@ -2431,8 +2432,8 @@ export class BrowserService {
         this.builtinWebBrowser()?.agentInvalidate(sessionId, tabId),
       isCertificateTrusted: (sessionId, origin, fingerprint, identity) =>
         this.builtinWebBrowser()?.agentIsCertificateTrusted(sessionId, origin, fingerprint, identity) ?? false,
-      trustCertificate: (sessionId, origin, fingerprint, identity) =>
-        this.trustCertificate(sessionId, origin, fingerprint, identity),
+      trustCertificate: (sessionId, origin, fingerprint, identity, opts) =>
+        this.trustCertificate(sessionId, origin, fingerprint, identity, opts),
       isCurrentPage: (ps, page) =>
         [...this.pages.values()].includes(ps.bucket) && ps.bucket.activePage() === page,
       awaitDialogSettle: (sessionId, opts) => this.awaitDialogSettle(sessionId, opts),
@@ -2645,18 +2646,16 @@ export class BrowserService {
     origin: string,
     fingerprint: string,
     identity: { epoch: number; tabId: string },
+    opts?: { sessionScope?: boolean },
   ) {
-    const certKey = certificateGrantKey(sessionId, origin, fingerprint);
-    const sessionScope = Boolean(certKey && this.grants.has(certKey));
-    const res =
+    return (
       this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity, {
-        sessionScope,
+        sessionScope: opts?.sessionScope === true,
       }) ?? {
         ok: false as const,
         reason: "not-found" as const,
-      };
-    if (!res.ok && certKey) this.grants.delete(certKey);
-    return res;
+      }
+    );
   }
 
   /** new_page 只观察旧页 dialog；旧页由动作主动关闭，close/crash 不得 abort 自己。 */
@@ -2669,7 +2668,7 @@ export class BrowserService {
     const ref = this.refFor(sessionId);
     try {
       const page = livePageOf(ref.activePage());
-      if (!page) return await this.runNewPage(sessionId, args, guard);
+      if (!page) return await this.runNewPage(sessionId, args, guard, execution.approvedCertSessionScope);
       const scope = this.beginActionScope(
         sessionId,
         ref,
@@ -2684,7 +2683,7 @@ export class BrowserService {
         ref,
         scope,
         execution,
-        () => this.runNewPage(sessionId, args, guard),
+        () => this.runNewPage(sessionId, args, guard, execution.approvedCertSessionScope),
         { skipWait: () => true },
       );
       // 动作后事件（dialog 等）与其余工具同一出口；无事件时原样返回（文案零变化）。
@@ -2707,6 +2706,7 @@ export class BrowserService {
     sessionId: string,
     args: Record<string, unknown>,
     guard?: PageExecutionGuard,
+    certSessionScope?: boolean,
   ): Promise<ToolResult> {
     return runNewPage(
       this as unknown as PageToolHost,
@@ -2716,6 +2716,7 @@ export class BrowserService {
       BUDGET.viewport,
       BUILTIN_TAB_ENSURE_TIMEOUT_MS,
       guard,
+      certSessionScope,
     );
   }
 
@@ -3355,6 +3356,7 @@ export class BrowserService {
         summary: payload.approvalText,
         memKey: approvalPolicy.effectiveMemKey,
         grantOnAllow: approvalPolicy.grantOnAllow,
+        deferGrantCommit: approvalPolicy.deferGrantCommit,
         secretContextId: payload.secretContextId,
       },
       requestId,

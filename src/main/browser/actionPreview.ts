@@ -181,6 +181,10 @@ export async function buildActionPreview(
             crossOriginHosts = [...hosts].sort().slice(0, 12);
           }
         }
+        const netHasResponseFile =
+          def.name === "get_network" &&
+          typeof args.responseFilePath === "string" &&
+          args.responseFilePath.trim().length > 0;
         preview.dataAccess = {
           category,
           title:
@@ -191,7 +195,7 @@ export async function buildActionPreview(
           ...(crossOriginHosts ? { crossOriginHosts } : {}),
           values: def.name === "get_storage" && args.values === true,
           includeBody:
-            def.name === "get_network" && args.includeBody === true,
+            def.name === "get_network" && (args.includeBody === true || netHasResponseFile),
         };
         if (def.name === "get_storage" && wb && tabId && storageKindType && storageKindType !== "indexeddb") {
           const st = storageKindType;
@@ -279,15 +283,22 @@ export async function buildActionPreview(
                     `${hostLabel} ${storageKind} key list and lengths (values not returned)`,
                   )
               : def.name === "get_network" || def.name === "get_network_errors"
-                ? args.includeBody === true
+                ? def.name === "get_network" &&
+                  typeof args.responseFilePath === "string" &&
+                  args.responseFilePath.trim().length > 0
                   ? L(
-                      `${hostLabel} network 请求与响应正文摘要（URL/头/正文经脱敏）`,
-                      `${hostLabel} network requests and response bodies summary (URLs/headers/bodies redacted)`,
+                      `${hostLabel} network 响应正文将被抓取并写入本地文件（脱敏处理，回执仅返回路径与摘要）`,
+                      `${hostLabel} network response body will be captured and written to a local file (redacted; receipt returns path and summary only)`,
                     )
-                  : L(
-                      `${hostLabel} network 请求元数据摘要（不回传响应正文）`,
-                      `${hostLabel} network request metadata summary (response bodies not returned)`,
-                    )
+                  : args.includeBody === true
+                    ? L(
+                        `${hostLabel} network 请求与响应正文摘要（URL/头/正文经脱敏）`,
+                        `${hostLabel} network requests and response bodies summary (URLs/headers/bodies redacted)`,
+                      )
+                    : L(
+                        `${hostLabel} network 请求元数据摘要（不回传响应正文）`,
+                        `${hostLabel} network request metadata summary (response bodies not returned)`,
+                      )
                 : L(
                     `${hostLabel} console 日志缓冲摘要（URL 与行内敏感信息经脱敏）`,
                     `${hostLabel} console log buffer summary (URLs and inline secrets redacted)`,

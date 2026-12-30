@@ -17,6 +17,12 @@ import {
   type AgentCertificateTrustResult,
   type AgentTabIdentity,
 } from "../util/certificateTrust";
+import {
+  appendCertTrustScopeNote,
+  buildCertTrustFailureResult,
+  certRetryHintText,
+  type CertTrustScope,
+} from "./certApproval";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { BUDGET } from "./budget";
 import { formatPageTargetTag } from "./actionTargetEcho";
@@ -153,6 +159,7 @@ export interface PageToolHost {
     origin: string,
     fingerprint: string,
     identity: AgentTabIdentity,
+    opts?: { sessionScope?: boolean },
   ): Promise<AgentCertificateTrustResult> | AgentCertificateTrustResult;
   setPageViewport?(
     sessionId: string,
@@ -387,6 +394,7 @@ export async function runNewPage(
   viewport: { width: number; height: number },
   tabEnsureTimeoutMs: number,
   guard: PageExecutionGuard = NO_GUARD,
+  certSessionScope?: boolean,
 ): Promise<PageToolResult> {
   const ref = host.refFor(sessionId);
   if (!guard.alive(ref)) return staleResult();
@@ -426,6 +434,7 @@ export async function runNewPage(
       timeout,
       tabEnsureTimeoutMs,
       guard,
+      certSessionScope,
     );
   }
   if (ref.origin === "app") {
@@ -670,6 +679,7 @@ async function runBuiltinNewPage(
   timeout: number,
   tabEnsureTimeoutMs: number,
   guard: PageExecutionGuard,
+  certSessionScope?: boolean,
 ): Promise<PageToolResult> {
   const driver = resolvePageDriver(host.host);
   if (!driver.isBuiltin)
@@ -860,6 +870,7 @@ async function runBuiltinNewPage(
       : runBuiltinInitNav();
 
   let builtinNavErr: PageToolResult | undefined;
+  let appliedCertTrustScope: CertTrustScope | undefined;
   if (certFp && url) {
     let firstFailed = false;
     let firstThrowErr: unknown;
@@ -883,7 +894,9 @@ async function runBuiltinNewPage(
       try {
         trusted =
           host.trustCertificate && identity && certOrigin
-            ? await host.trustCertificate(sessionId, certOrigin, certFp, identity)
+            ? await host.trustCertificate(sessionId, certOrigin, certFp, identity, {
+                sessionScope: certSessionScope === true,
+              })
             : { ok: false as const, reason: "not-found" as const };
       } catch (trustErr) {
         await abortCreatedOnCertFailure();
@@ -894,22 +907,9 @@ async function runBuiltinNewPage(
         if (trusted.reason === "not-found" && firstThrowErr !== undefined) {
           throw firstThrowErr;
         }
-        return textResult(
-          JSON.stringify({
-            ok: false,
-            errorCode:
-              trusted.reason === "fingerprint-mismatch"
-                ? "CERTIFICATE_FINGERPRINT_MISMATCH"
-                : "CERTIFICATE_ERROR_NOT_FOUND",
-            origin: certOrigin,
-            hint: L(
-              "目标自签站点证书指纹与传入 certificateFingerprint 不一致或未产生证书错误，已自动关闭新建标签页",
-              "Target self-signed certificate fingerprint did not match or no certificate error occurred; newly created tab was closed",
-            ),
-          }),
-          true,
-        );
+        return buildCertTrustFailureResult(certOrigin, trusted.reason, true);
       }
+      appliedCertTrustScope = trusted.scope ?? (certSessionScope === true ? "session" : "tab");
       try {
         builtinNavErr = await runNavWithOptionalInit();
       } catch (retryErr) {
@@ -951,10 +951,7 @@ async function runBuiltinNewPage(
                   error: maskSensitiveInlineText(redactTextUrls(cert.error, "full")),
                   retryUrl: redactUrlForTool(cert.retryUrl),
                 },
-                trustCertificateHint: L(
-                  "如确认这是你的自签开发站点，可传 certificateFingerprint=certificate.fingerprint 重试 new_page 或 navigate_page（审批时可选「本会话允许」跨页签复用该 origin+指纹，信任后同源后续导航无需重复携带）",
-                  "If this is your self-signed dev site, retry new_page or navigate_page with certificateFingerprint=certificate.fingerprint (choose 'Allow for session' to reuse this exact origin+fingerprint across tabs; omit certificateFingerprint after trust succeeds)",
-                ),
+                trustCertificateHint: certRetryHintText("new_page"),
               }),
               true,
             );
@@ -984,19 +981,22 @@ async function runBuiltinNewPage(
     args.keepAlive === true
       ? L(" [keepAlive=true；跨回合与 LRU 冻结保留，releaseSession/重启仍回收]", " [keepAlive=true; preserved across turns and LRU freezing; releaseSession/restart still reclaim]")
       : "";
-  return textResult(
-    truncate(
-      L(
-        `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${safePageUrl}）`,
-        `Created ${args.foreground === true && fgActivated ? "foreground" : "background"} agent tab pageId=${pageId} (${safePageUrl})`,
-      ),
-      BUDGET.confirmMaxChars,
-      mainLang(),
-    ) +
-      formatNetworkQuietNotice(networkQuietResult) +
-      keepNote +
-      fgNote +
-      mockNote,
+  return appendCertTrustScopeNote(
+    textResult(
+      truncate(
+        L(
+          `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${safePageUrl}）`,
+          `Created ${args.foreground === true && fgActivated ? "foreground" : "background"} agent tab pageId=${pageId} (${safePageUrl})`,
+        ),
+        BUDGET.confirmMaxChars,
+        mainLang(),
+      ) +
+        formatNetworkQuietNotice(networkQuietResult) +
+        keepNote +
+        fgNote +
+        mockNote,
+    ),
+    appliedCertTrustScope,
   );
 }
 

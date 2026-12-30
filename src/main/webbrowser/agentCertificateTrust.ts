@@ -48,6 +48,16 @@ export class AgentCertificateTrust {
     this.sessionTrusted.delete(sessionId);
   }
 
+  /** 组销毁清理：一并清空根组会话及组内全部派生调用方 tab.sessionId 的会话级证书信任。 */
+  clearGroup(g: Pick<WebGroup, 'sessionId' | 'tabs'>): void {
+    const ids = new Set<string>();
+    if (g.sessionId) ids.add(g.sessionId);
+    for (const tab of g.tabs) {
+      if (tab.sessionId) ids.add(tab.sessionId);
+    }
+    for (const id of ids) this.sessionTrusted.delete(id);
+  }
+
   clearAll(): void {
     this.sessionTrusted.clear();
   }
@@ -119,16 +129,18 @@ export class AgentCertificateTrust {
       && this.errors.get(candidate)?.origin === origin
       && candidate.certError?.fingerprint === fingerprint,
     );
-    if (!tab || isIsolatedTab(tab)) return { ok: false, reason: 'not-found' };
+    if (!tab) return { ok: false, reason: 'not-found' };
+    if (isIsolatedTab(tab)) return { ok: false, reason: 'isolated-tab' };
     const key = certificateKey(origin, fingerprint);
     const set = this.trusted.get(tab) ?? new Set<string>();
     set.add(key);
     this.trusted.set(tab, set);
-    if (opts?.sessionScope === true && callerSessionId) {
+    const scope: 'tab' | 'session' = opts?.sessionScope === true && callerSessionId ? 'session' : 'tab';
+    if (scope === 'session') {
       const sessSet = this.sessionTrusted.get(callerSessionId) ?? new Set<string>();
       sessSet.add(key);
       this.sessionTrusted.set(callerSessionId, sessSet);
     }
-    return { ok: true, certificate: record };
+    return { ok: true, certificate: record, scope };
   }
 }

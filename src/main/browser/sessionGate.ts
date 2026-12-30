@@ -54,6 +54,8 @@ export interface ActionPhase {
   explicitDownloadOriginTabKey?: string;
   explicitPageId?: string;
   explicitlyApproved?: boolean;
+  /** 本次调用审批时用户是否显式选择了 `allow_session` 授予会话级自签证书信任（逐次传参，绝不从共享记忆推断）。 */
+  approvedCertSessionScope?: boolean;
   /** Wave 4 Step 4.1：关联的跨层秘密上下文 ID 与污点态标志（供管线/执行器共享，零改函数签名）。 */
   secretContextId?: string;
   taintedContext?: boolean;
