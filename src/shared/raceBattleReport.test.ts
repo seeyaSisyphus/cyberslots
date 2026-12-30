@@ -547,6 +547,7 @@ describe('buildRaceBattleReportModel & Markdown', () => {
           auditor: { engine: 'claude', modelId: 'sonnet' },
           auditor2: { engine: 'codex', modelId: 'gpt-5.4' },
         },
+        roleViews: {},
         repairHistory: undefined,
         repairRound: 0,
         audit: {
@@ -583,6 +584,7 @@ describe('buildRaceBattleReportModel & Markdown', () => {
           racerA: { engine: 'claude', modelId: 'opus' },
           racerB: { engine: 'codex', modelId: 'vendor/password=!bangsecret123' },
         },
+        roleViews: {},
         bodies: {
           finalPlan: [
             '<image src=x onerror=alert(1)><html onload=alert(2)><p onmouseover=alert(3)>hi</p><pre>raw</pre>',
@@ -1366,5 +1368,95 @@ describe('buildRaceBattleReportModel & Markdown', () => {
       { lang: 'en', currency: 'usd', cnyRate: 7.2, privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false } },
     );
     expect(longEnModel.title).toBe(longEnPrompt);
+  });
+
+  it('战报角色模型名复用 displayModelLabel（覆盖 DSH/OMP/Pi 等非 Claude 引擎），同时保留 Claude 按语言解析', () => {
+    const model = buildRaceBattleReportModel(
+      makeRaceViewModel({
+        roles: {
+          racerA: { engine: 'dsh', modelId: 'common-agent' },
+          racerB: { engine: 'omp', modelId: 'omp/raw-id' },
+          judge: { engine: 'claude', modelId: 'default' },
+        },
+        roleViews: {
+          racerA: {
+            role: 'racerA',
+            memberStatus: 'finished',
+            finished: true,
+            active: false,
+            hasSession: true,
+            presetLocked: false,
+            displayModelLabel: 'deepseek-v4.1-flash',
+            canStop: false,
+            canRetry: false,
+            canTune: false,
+            canEliminate: false,
+          },
+          racerB: {
+            role: 'racerB',
+            memberStatus: 'finished',
+            finished: true,
+            active: false,
+            hasSession: true,
+            presetLocked: false,
+            displayModelLabel: 'OMP Pretty',
+            canStop: false,
+            canRetry: false,
+            canTune: false,
+            canEliminate: false,
+          },
+          judge: {
+            role: 'judge',
+            memberStatus: 'finished',
+            finished: true,
+            active: false,
+            hasSession: true,
+            presetLocked: false,
+            displayModelLabel: 'Default（跟随登录）',
+            canStop: false,
+            canRetry: false,
+            canTune: false,
+            canEliminate: false,
+          },
+        },
+      }),
+      { lang: 'en', currency: 'usd', cnyRate: 7.2, privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false } },
+    );
+    const md = buildRaceBattleReportMarkdown(model);
+    expect(md).toContain('deepseek-v4.1-flash');
+    expect(md).toContain('OMP Pretty');
+    expect(md).toContain('Default (follows login)');
+    expect(md).not.toContain('Default（跟随登录）');
+
+    // 英文战报 Claude 网关别名省略全角「（Sonnet）」；非 Claude displayModelLabel 含路径/凭据同样脱敏
+    const gwEnModel = buildRaceBattleReportModel(
+      makeRaceViewModel({
+        roles: {
+          racerA: { engine: 'claude', modelId: 'sonnet' },
+          racerB: { engine: 'dsh', modelId: 'secret/slug' },
+        },
+        modelLabels: { sonnet: 'gw-claude-4' },
+        roleViews: {
+          racerB: {
+            role: 'racerB',
+            memberStatus: 'finished',
+            finished: true,
+            active: false,
+            hasSession: true,
+            presetLocked: false,
+            displayModelLabel: 'vendor/pass=secret999',
+            canStop: false,
+            canRetry: false,
+            canTune: false,
+            canEliminate: false,
+          },
+        },
+      }),
+      { lang: 'en', currency: 'usd', cnyRate: 7.2, privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false } },
+    );
+    const gwEnMd = buildRaceBattleReportMarkdown(gwEnModel);
+    expect(gwEnMd).toContain('gw-claude-4');
+    expect(gwEnMd).not.toContain('gw-claude-4（Sonnet）');
+    expect(gwEnMd).not.toContain('secret999');
   });
 });

@@ -211,6 +211,25 @@ export class OpencodeServerHost {
     return d || undefined;
   }
 
+  /** 只读查询内存中的模型目录缓存（零 I/O / 零启动，不调 defaultDirectoryProvider 避开磁盘 stat）；
+   *  优先命中显式 directory 或 bootstrapDirectory，未命中时跨目录回落当前代次首个非空缓存。 */
+  peekCatalog(directory?: string): OpencodeCatalog | undefined {
+    const preferred = directory?.trim() || this.bootstrapDirectory;
+    if (preferred) {
+      const key = catalogDirCacheKey(preferred);
+      const direct = this.catalogCacheByDir.get(key);
+      if (direct && direct.gen === this.generation && direct.catalog.models.length > 0) {
+        return direct.catalog;
+      }
+    }
+    for (const entry of this.catalogCacheByDir.values()) {
+      if (entry.gen === this.generation && entry.catalog.models.length > 0) {
+        return entry.catalog;
+      }
+    }
+    return undefined;
+  }
+
   /** 清除目录缓存（指定目录或全部）。 */
   invalidateCatalogCache(directory?: string): void {
     if (directory !== undefined) {

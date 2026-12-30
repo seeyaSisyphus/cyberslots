@@ -1,6 +1,6 @@
 /** @shared/claudeModelLabels 展示名回归（手机端与桌面共用同一格式化逻辑）。 */
 import { describe, expect, it } from 'vitest';
-import { claudeModelLabel, engineRoleModelLabel } from './claudeModelLabels';
+import { claudeModelLabel, engineRoleModelLabel, raceModelDisplayLabelForPair, raceRoleDisplayModelLabel } from './claudeModelLabels';
 
 describe('claudeModelLabel', () => {
   it('网关映射的别名显示「自定义名（别名短名）」', () => {
@@ -52,5 +52,46 @@ describe('engineRoleModelLabel（赛马「引擎 · 模型」展示位）', () =
   it('无 modelId 时返回空串（调用方据此回落「默认模型」文案）', () => {
     expect(engineRoleModelLabel('claude', '', {}, 'zh')).toBe('');
     expect(engineRoleModelLabel('claude', undefined, {}, 'zh')).toBe('');
+  });
+});
+
+describe('raceRoleDisplayModelLabel & raceModelDisplayLabelForPair', () => {
+  it('DSH/OMP 优先展示主进程预投影的目录别名而非技术 ID', () => {
+    expect(
+      raceRoleDisplayModelLabel('dsh', 'common-agent', 'deepseek-v4.1-flash', undefined, 'zh', { short: true }),
+    ).toBe('deepseek-v4.1-flash');
+    expect(
+      raceRoleDisplayModelLabel('omp', 'deepseek/deepseek-v4-flash', 'DeepSeek V4 Flash', undefined, 'zh', { short: true }),
+    ).toBe('DeepSeek V4 Flash');
+    expect(
+      raceRoleDisplayModelLabel('dsh', 'common-agent', undefined, undefined, 'zh', { short: true }),
+    ).toBe('common-agent');
+  });
+
+  it('Claude 仍按本地语言解析别名映射，不受预投影中文值覆盖', () => {
+    expect(
+      raceRoleDisplayModelLabel('claude', 'default', 'Default（跟随登录）', undefined, 'en', { short: true }),
+    ).toBe('Default (follows login)');
+    expect(
+      raceRoleDisplayModelLabel('claude', 'sonnet', 'ignored', { sonnet: 'deepseek-v4-pro' }, 'zh', { short: true }),
+    ).toBe('deepseek-v4-pro');
+  });
+
+  it('产物芯片按 (engine, modelId) 精确匹配角色投影，避免跨引擎同 ID 串味', () => {
+    const race = {
+      roles: {
+        racerA: { engine: 'dsh', modelId: 'common-agent' },
+        racerB: { engine: 'codex', modelId: 'common-agent' },
+      },
+      roleViews: {
+        racerA: { displayModelLabel: 'deepseek-v4.1-flash' },
+        racerB: { displayModelLabel: 'common-agent' },
+      },
+    };
+    expect(raceModelDisplayLabelForPair(race, 'dsh', 'common-agent', 'zh', { short: true })).toBe('deepseek-v4.1-flash');
+    expect(raceModelDisplayLabelForPair(race, 'codex', 'common-agent', 'zh', { short: true })).toBe('common-agent');
+    expect(raceModelDisplayLabelForPair(race, 'omp', 'missing-model', 'zh', { short: true })).toBe('missing-model');
+    expect(raceRoleDisplayModelLabel('dsh', 'common-agent', '   ', undefined, 'zh', { short: true })).toBe('common-agent');
+    expect(raceRoleDisplayModelLabel('dsh', 'common-agent', 'common-agent', undefined, 'zh', { short: true })).toBe('common-agent');
   });
 });

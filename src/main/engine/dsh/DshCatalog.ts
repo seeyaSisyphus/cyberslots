@@ -59,6 +59,7 @@ export class DshCatalogService {
   private fetchSeq = 0;
   private refreshSeq = 0;
   private latestCatalog: DshCatalog | undefined;
+  private latestCatalogGen: number | undefined;
   private readonly updateListeners = new Set<(catalog: DshCatalog) => void>();
   private signalTimer: NodeJS.Timeout | undefined;
 
@@ -81,6 +82,14 @@ export class DshCatalogService {
   onUpdated(fn: (catalog: DshCatalog) => void): () => void {
     this.updateListeners.add(fn);
     return () => this.updateListeners.delete(fn);
+  }
+
+  /** 同步读取当前宿主代次最近一次非空目录快照（零 IPC/读盘，供赛马投影等展示位回显 alias）。 */
+  peekCatalog(): DshCatalog | undefined {
+    if (!this.latestCatalog) return undefined;
+    if (this.latestCatalogGen !== this.host.gen) return undefined;
+    if (this.latestCatalog.models.length === 0) return undefined;
+    return this.latestCatalog;
   }
 
   /** 拉目录（按 server 代次缓存；force 绕过缓存重新拉取）。 */
@@ -184,6 +193,7 @@ export class DshCatalogService {
     };
     if (this.host.gen === gen && seq === this.fetchSeq) {
       this.latestCatalog = catalog;
+      this.latestCatalogGen = gen;
       // 空模型或降级 presets 结果不钉死在 gen 缓存里，允许后续 get() 重试自愈。
       if (models.length > 0 && !presetFallback) {
         this.cache = { gen, catalog };

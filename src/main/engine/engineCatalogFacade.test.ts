@@ -11,6 +11,7 @@ import type { SettingsStore } from '../config/settings';
 
 const mockReadEngineConfigs = vi.fn();
 const mockFetchOmpCatalogCached = vi.fn();
+const mockPeekOmpCatalogCached = vi.fn();
 const mockWarmPiCatalog = vi.fn();
 const mockPiCatalogSnapshotFromProbe = vi.fn();
 
@@ -20,6 +21,7 @@ vi.mock('../config/engineConfigs', () => ({
 
 vi.mock('./ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: (...args: unknown[]) => mockFetchOmpCatalogCached(...args),
+  peekOmpCatalogCached: (...args: unknown[]) => mockPeekOmpCatalogCached(...args),
 }));
 
 vi.mock('./pi/piCatalogProbe', () => ({
@@ -76,6 +78,7 @@ describe('engineCatalogFacade', () => {
       models: [{ slug: 'anthropic/claude-sonnet', provider: 'anthropic', modelID: 'claude-sonnet', displayName: 'Claude Sonnet' }],
     });
     mockWarmPiCatalog.mockResolvedValue({ ok: true, models: 0 });
+    mockPeekOmpCatalogCached.mockReturnValue(undefined);
     mockPiCatalogSnapshotFromProbe.mockImplementation((r: { ok?: boolean; error?: string }) => ({
       models: [],
       ...(r.ok ? {} : { error: r.error }),
@@ -1572,5 +1575,161 @@ describe('engineCatalogFacade', () => {
     // 若同时触发 403 熔断，报错文案优先表达受限/不可用
     restricted.value = true;
     expect(() => assertAntigravitySlotValidForHandover(recovery, 2, false)).toThrow(/403|restricted/);
+  });
+
+  it('peekCachedModelDisplayLabel：复用共享 modelDisplayLabel 覆盖全 9 类 modelCatalogSource', async () => {
+    const { loadEngineConfigsSnap, peekCachedModelDisplayLabel } = await import('./engineCatalogFacade');
+    const { rememberPiCatalog, clearPiCatalog } = await import('./pi/piCatalog');
+    const { rememberAntigravityCatalog, setAntigravityCatalogAuthority, forgetAntigravityCatalog } = await import('./antigravity/antigravityCatalog');
+    try {
+      mockReadEngineConfigs.mockResolvedValueOnce(
+        createFakeEngineConfigsSnapshot({
+          ...makeSnapshot(),
+          codex: {
+            home: '',
+            configPath: '',
+            exists: true,
+            authMode: 'none',
+            providers: [],
+            catalogModels: [{ slug: 'codex-custom', displayName: 'Codex Alias', efforts: ['high'] }],
+          },
+          kimi: {
+            home: '',
+            configPath: '',
+            exists: true,
+            providers: [
+              {
+                id: 'moonshot',
+                type: 'openai',
+                baseUrl: '',
+                hasKey: false,
+                models: [{ alias: 'kimi-user-alias', model: 'k2-raw', efforts: ['high'] }],
+              },
+            ],
+          },
+        }),
+      );
+      await loadEngineConfigsSnap(true, makeSettingsStore());
+      mockPeekOmpCatalogCached.mockReturnValue({
+        data: { models: [{ slug: 'omp/raw-id', provider: 'omp', modelID: 'raw-id', displayName: 'OMP Pretty' }] },
+        stale: false,
+      });
+      rememberPiCatalog(
+        [{ id: 'pi-raw', provider: 'pi-prov', name: 'Pi Pretty', reasoning: true }],
+        'pi-test-cli',
+      );
+      rememberAntigravityCatalog(
+        [{ slug: 'agy-raw', displayName: 'AGY Pretty', efforts: ['high'] }],
+        'agy-test-cli',
+      );
+      setAntigravityCatalogAuthority('agy-test-cli');
+      const hosts = {
+        opencodeHost: {
+          peekCatalog: () => ({
+            models: [{ slug: 'oc/raw-id', providerID: 'oc', providerName: 'OC', modelID: 'raw-id', displayName: 'OpenCode Pretty', efforts: [] }],
+            defaults: {},
+          }),
+        },
+        dshCatalog: {
+          peekCatalog: () => ({
+            models: [{ slug: 'common-agent', provider: 'deepseek', model: 'common-agent', displayName: 'deepseek-v4.1-flash', efforts: [] }],
+            presets: [],
+          }),
+        },
+        kapHost: {
+          catalogEntries: [{ model: 'k2-raw', displayName: 'Kimi KAP Pretty' }],
+        },
+        claudeLabels: { sonnet: 'Claude Gateway 4.5' },
+        customAcpModelLabels: { 'acp-raw': 'Custom ACP Pretty' },
+        lang: 'en' as const,
+      };
+
+      expect(peekCachedModelDisplayLabel('claude', 'sonnet', hosts)).toBe('Claude Gateway 4.5');
+      expect(peekCachedModelDisplayLabel('codex', 'codex-custom', hosts)).toBe('Codex Alias');
+      expect(peekCachedModelDisplayLabel('kimi', 'k2-raw', hosts)).toBe('Kimi KAP Pretty');
+      expect(peekCachedModelDisplayLabel('opencode', 'oc/raw-id', hosts)).toBe('OpenCode Pretty');
+      expect(peekCachedModelDisplayLabel('omp', 'omp/raw-id', hosts)).toBe('OMP Pretty');
+      expect(peekCachedModelDisplayLabel('pi', 'pi-prov/pi-raw', hosts)).toBe('Pi Pretty');
+      expect(peekCachedModelDisplayLabel('dsh', 'common-agent', hosts)).toBe('deepseek-v4.1-flash');
+      expect(peekCachedModelDisplayLabel('antigravity', 'agy-raw', hosts)).toBe('AGY Pretty');
+      expect(peekCachedModelDisplayLabel('acp', 'acp-raw', hosts)).toBe('Custom ACP Pretty');
+
+      // 无 authority 时仍可在纯内存多槽位中命中 Antigravity 展示名（如仅槽 2+ 预热）
+      setAntigravityCatalogAuthority('');
+      rememberAntigravityCatalog(
+        [{ slug: 'slot2-model', displayName: 'Slot 2 Model', efforts: ['high'] }],
+        'agy-test-cli#account-2',
+      );
+      expect(peekCachedModelDisplayLabel('antigravity', 'slot2-model')).toBe('Slot 2 Model');
+
+      // 填充陈旧远端聚合缓存：验证 Kimi aliasGuard 与真实 displayName===stripSlugPrefix 不会被陈旧缓存覆盖，
+      // 以及缺 hosts.claudeLabels 时仍可读取远端 claude.modelLabels。
+      mockReadEngineConfigs.mockResolvedValueOnce(
+        createFakeEngineConfigsSnapshot({
+          ...makeSnapshot(),
+          claude: {
+            installed: true,
+            modelLabels: { sonnet: 'Remote Gateway Claude' },
+          },
+          kimi: {
+            home: '',
+            configPath: '',
+            exists: true,
+            providers: [
+              {
+                id: 'moonshot',
+                type: 'openai',
+                baseUrl: '',
+                hasKey: false,
+                models: [{ alias: 'kimi-user-alias', model: 'k2-raw', efforts: ['high'] }],
+              },
+            ],
+          },
+        }),
+      );
+      const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+      const fakeDsh = createFakeDshCatalogService();
+      vi.spyOn(fakeDsh, 'get').mockResolvedValueOnce({
+        models: [{ slug: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'STALE DSH' }],
+        presets: [],
+      });
+      await getEngineSettingsCatalog(
+        {
+          settings: makeSettingsStore(),
+          opencodeHost: { getCatalog: vi.fn(async () => ({ models: [], defaults: {} })) },
+          dshCatalog: fakeDsh,
+          kimiCatalogSnapshot: vi.fn(async () => ({
+            models: [{ model: 'kimi-user-alias', displayName: 'STALE KIMI UPSTREAM' }],
+            revision: 1,
+          })),
+          kimiCatalogRevision: () => 1,
+        },
+        { force: true },
+      );
+      // Kimi aliasGuard 命中（displayName === alias）：保留 modelId，不得被陈旧远端缓存覆盖
+      expect(
+        peekCachedModelDisplayLabel('kimi', 'kimi-user-alias', {
+          kapHost: { catalogEntries: [{ model: 'kimi-user-alias', displayName: 'kimi-user-alias' }] },
+        }),
+      ).toBe('kimi-user-alias');
+      // DSH 活目录真实 displayName 恰好等于 stripSlugPrefix(modelId)：不得被陈旧远端缓存覆盖
+      expect(
+        peekCachedModelDisplayLabel('dsh', 'deepseek/deepseek-v4.1-flash', {
+          dshCatalog: {
+            peekCatalog: () => ({
+              models: [{ slug: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'deepseek-v4.1-flash' }],
+              presets: [],
+            }),
+          },
+        }),
+      ).toBe('deepseek-v4.1-flash');
+      // 省略 hosts.claudeLabels 时命中远端缓存 claude.modelLabels
+      expect(peekCachedModelDisplayLabel('claude', 'sonnet')).toBe('Remote Gateway Claude');
+    } finally {
+      clearPiCatalog();
+      setAntigravityCatalogAuthority('');
+      forgetAntigravityCatalog('agy-test-cli');
+      forgetAntigravityCatalog('agy-test-cli#account-2');
+    }
   });
 });

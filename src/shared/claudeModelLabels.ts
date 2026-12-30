@@ -61,3 +61,50 @@ export function engineRoleModelLabel(
   }
   return modelId;
 }
+
+/** 赛马角色展示名：Claude 按当前设备语言解析别名映射，其余引擎优先采用主进程/目录预投影的
+ *  `displayModelLabel`（避免 DSH/OMP 等目录型引擎把技术 ID 直接暴露到选手栏）。 */
+export function raceRoleDisplayModelLabel(
+  engine: string | undefined,
+  modelId: string | undefined,
+  projectedLabel: string | undefined,
+  claudeLabels: Record<string, string> | null | undefined,
+  lang: 'zh' | 'en',
+  opts?: { short?: boolean },
+): string {
+  if (!modelId) return '';
+  if (usesClaudeModelLabels(engine)) {
+    return claudeModelLabel(modelId, claudeLabels?.[modelId], lang, opts);
+  }
+  const trimmed = projectedLabel?.trim();
+  return trimmed && trimmed !== modelId ? trimmed : modelId;
+}
+
+/** 无显式角色名位（产物芯片等）的模型展示名：在 `race.roles` 中按 `(engine, modelId)` 查找
+ *  匹配的 `roleViews[role].displayModelLabel`，避免跨引擎同 ID 串味。 */
+export function raceModelDisplayLabelForPair(
+  race: {
+    roles?: Partial<Record<string, { engine: string; modelId?: string }>>;
+    roleViews?: Partial<Record<string, { displayModelLabel?: string }>>;
+    modelLabels?: Record<string, string>;
+  } | null | undefined,
+  engine: string | undefined,
+  modelId: string | undefined,
+  lang: 'zh' | 'en',
+  opts?: { short?: boolean },
+): string {
+  if (!modelId) return '';
+  let projected: string | undefined;
+  if (race?.roles && race.roleViews) {
+    for (const [role, cfg] of Object.entries(race.roles)) {
+      if (cfg?.engine === engine && cfg?.modelId === modelId) {
+        const candidate = race.roleViews[role]?.displayModelLabel?.trim();
+        if (candidate && candidate !== modelId) {
+          projected = candidate;
+          break;
+        }
+      }
+    }
+  }
+  return raceRoleDisplayModelLabel(engine, modelId, projected, race?.modelLabels, lang, opts);
+}

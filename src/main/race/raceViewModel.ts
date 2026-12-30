@@ -42,11 +42,12 @@ import {
   type RaceViewModel,
   type RaceViewRoleConfig,
 } from '@shared/raceViewModel';
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionQueryPort } from '../app/sessionPort';
 
 export type ClaudeAliasModelMap = Record<string, { actualId: string; label?: string }>;
 export type ReadClaudeAliasesFn = () => ClaudeAliasModelMap;
+export type ResolveModelLabelFn = (engine: EngineId, modelId: string) => string | undefined;
 
 function stripAuditBodies(audit: RaceAuditResult): RaceAuditResult {
   return {
@@ -252,6 +253,7 @@ function projectRoleView(
   isAwaitingBgDrain?: (sessionId: string) => boolean,
   includeBodies = true,
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean,
+  resolveModelLabel?: ResolveModelLabelFn,
 ): RaceRoleViewModel {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf?.(sessionId) : undefined;
@@ -306,10 +308,14 @@ function projectRoleView(
     turnClock || settledRoleMs > 0 ? settledRoleMs + (turnClock?.ms ?? 0) : undefined;
 
   const cfg = g.roles[role];
-  const displayModelLabel =
-    cfg && usesClaudeModelLabels(cfg.engine) && cfg.modelId
-      ? claudeLabels?.[cfg.modelId] ?? cfg.modelId
-      : cfg?.modelId || undefined;
+  const displayModelLabel = (() => {
+    if (!cfg?.modelId) return undefined;
+    if (usesClaudeModelLabels(cfg.engine)) {
+      return claudeLabels?.[cfg.modelId] ?? cfg.modelId;
+    }
+    const resolved = resolveModelLabel?.(cfg.engine, cfg.modelId)?.trim();
+    return resolved || cfg.modelId;
+  })();
 
   const rawPendingSteers = isSteerableRole(role) ? g.pendingSteers?.[role] : undefined;
   const pendingSteers = rawPendingSteers?.length
@@ -377,6 +383,7 @@ export interface BuildRaceViewModelOptions {
   isAwaitingBgDrain?: (sessionId: string) => boolean;
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
+  resolveModelLabel?: ResolveModelLabelFn;
   /** 是否在 `bodies` 携带完整产物正文（桌面本机 IPC 启用；远程中继禁止下发）。 */
   includeBodies?: boolean;
   /** 本机 workspace 显示名（仅供桌面侧栏按工作区筛选）。 */
@@ -422,6 +429,7 @@ export function buildRaceViewModel(
       options.isAwaitingBgDrain,
       includeBodies,
       options.isRoleTurnSettling,
+      options.resolveModelLabel,
     );
   }
 
@@ -447,6 +455,7 @@ export function buildRaceViewModel(
       options.isAwaitingBgDrain,
       includeBodies,
       options.isRoleTurnSettling,
+      options.resolveModelLabel,
     );
   }
 
@@ -625,6 +634,7 @@ export interface RaceViewModelProjectorOptions {
   isAwaitingBgDrain?: (sessionId: string) => boolean;
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
+  resolveModelLabel?: ResolveModelLabelFn;
   resolveWorkspace?: (cwd: string) => string | undefined;
   initialEpoch?: number;
   now?: () => number;
@@ -682,6 +692,7 @@ export class RaceViewModelProjector {
       isAwaitingBgDrain: this.options.isAwaitingBgDrain,
       isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
+      resolveModelLabel: this.options.resolveModelLabel,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,
       head,
@@ -699,6 +710,7 @@ export class RaceViewModelProjector {
       isAwaitingBgDrain: this.options.isAwaitingBgDrain,
       isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
+      resolveModelLabel: this.options.resolveModelLabel,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,
       head,

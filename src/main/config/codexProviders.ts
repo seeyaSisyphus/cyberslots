@@ -579,6 +579,16 @@ function configStamp(home: string): string {
   return `${home}|${tag(join(home, 'config.toml'))}|${tag(join(home, 'auth.json'))}`;
 }
 
+/** 纯内存只读查询所有驻留缓存的 Provider 目录模型（零 stat/readFile/spawn，供热路径展示别名查表）。 */
+export function peekCodexProviderCatalogModels(): CodexCatalogModel[] {
+  const models: CodexCatalogModel[] = [];
+  for (const hit of providerCatalogCache.values()) {
+    if (hit.catalog.error || hit.catalog.models.length === 0) continue;
+    for (const model of hit.catalog.models) models.push(model);
+  }
+  return models;
+}
+
 /** 当前 home 配置版本下、仍在有效期内的已发现 Provider 目录（只读，不触发探测）。 */
 export function cachedCodexProviderCatalogs(home = codexHomeDir()): CodexProviderCatalog[] {
   const stamp = configStamp(home);

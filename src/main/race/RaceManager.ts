@@ -72,7 +72,7 @@ import { computePricedRowSegments } from '../usage/effectiveUsageCore';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
-import { RaceViewModelProjector, RaceViewPushCoalescer, type ReadClaudeAliasesFn } from './raceViewModel';
+import { RaceViewModelProjector, RaceViewPushCoalescer, type ReadClaudeAliasesFn, type ResolveModelLabelFn } from './raceViewModel';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
 import { RaceHistoryStore } from './raceHistoryStore';
@@ -90,6 +90,7 @@ export interface RaceManagerOptions extends RaceOrchestratorOptions {
   verifyMsOverride?: number;
   bgDrainMaxWaitMs?: number;
   readClaudeAliases?: ReadClaudeAliasesFn;
+  resolveModelLabel?: ResolveModelLabelFn;
   initialEpoch?: number;
   /** 组合根共享单例；单测缺省时由 RaceManager 自建默认实例。 */
   stagedStore?: RaceStagedContextStore;
@@ -275,6 +276,7 @@ export class RaceManager implements RaceSessionHost {
       isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
       isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
+      resolveModelLabel: options.resolveModelLabel,
       initialEpoch: options.initialEpoch,
       now: this.nowMs,
     });
@@ -282,6 +284,7 @@ export class RaceManager implements RaceSessionHost {
       isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
       isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
+      resolveModelLabel: options.resolveModelLabel,
       initialEpoch: this.projector.currentEpoch,
       now: this.nowMs,
     });

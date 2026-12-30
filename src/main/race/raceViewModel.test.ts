@@ -91,6 +91,29 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     expect(remoteVm.roleViews.racerC?.displayModelLabel).toBe('Claude 4 Gateway');
     expect(remoteVm.activeAt).toBe(50);
 
+    const dshGroup = makeGroup({
+      roles: {
+        racerA: { engine: 'dsh', modelId: 'common-agent' },
+        racerB: { engine: 'omp', modelId: 'deepseek/deepseek-v4-flash' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+    });
+    const dshVm = buildRaceViewModel(dshGroup, sessions, {
+      includeBodies: false,
+      resolveModelLabel: (engine, modelId) => {
+        if (engine === 'dsh' && modelId === 'common-agent') return 'deepseek-v4.1-flash';
+        if (engine === 'omp' && modelId === 'deepseek/deepseek-v4-flash') return 'DeepSeek V4 Flash';
+        return undefined;
+      },
+    });
+    expect(dshVm.roles.racerA?.modelId).toBe('common-agent');
+    expect(dshVm.roleViews.racerA?.displayModelLabel).toBe('deepseek-v4.1-flash');
+    expect(dshVm.roleViews.racerB?.displayModelLabel).toBe('DeepSeek V4 Flash');
+    expect(dshVm.roleViews.judge?.displayModelLabel).toBe('gpt-5');
+    expect(dshVm.modelLabels).toBeUndefined();
+
     const desktopVm = buildRaceViewModel(g, sessions, { includeBodies: true });
     expect(desktopVm.cwd).toBe('/secret/worktree');
     expect(desktopVm.bodies?.artifacts?.planA).toBe('TOP_SECRET_PLAN_BODY');

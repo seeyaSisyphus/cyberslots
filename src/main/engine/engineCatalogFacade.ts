@@ -9,7 +9,8 @@
  * Antigravity 多槽预热函数由调用方经 {@link EngineCatalogDeps.warmAntigravity} 注入。
  */
 import { BoundedLruCache } from '@shared/boundedCache';
-import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, antigravityCanonicalModelId, type AntigravityAccountSlotId } from '@shared/antigravity';
+import { claudeModelLabel } from '@shared/claudeModelLabels';
 import type { PiCatalogSnapshot } from '@shared/ipc';
 import type {
   AppSettings,
@@ -21,13 +22,21 @@ import type {
 import { ENGINE_LABELS } from '@shared/types';
 import { BUILT_IN_ENGINE_IDS, engineManifest, isCustomAcpEngine, kimiKapCatalogAvailable } from '@shared/engines';
 import { mergeEngineAvailabilityFromSnapshot } from '@shared/engineAvailability';
-import { collectProviderNames, hiddenModelSlugs, modelProviderLabel, modelVisibilitySpec } from '@shared/modelCatalog';
+import {
+  collectProviderNames,
+  hiddenModelSlugs,
+  modelProviderLabel,
+  modelVisibilitySpec,
+  stripProviderPrefix,
+  stripSlugPrefix,
+} from '@shared/modelCatalog';
 import {
   canonicalizeEngineModelIds,
   engineDefaultEfforts,
   engineModelDefault,
   engineModelDefaultEffort,
   enumerateEngineVisibilityRows,
+  modelDisplayLabel,
   type EngineModelSource,
 } from '@shared/engineModelCatalog';
 import type {
@@ -44,20 +53,25 @@ import {
   type EngineProbeLoadResult,
   type EngineProbeOpts,
 } from '../config/engineProbeStore';
-import { codexProviderCatalogsWithActiveProfile } from '../config/codexProviders';
+import { codexProviderCatalogsWithActiveProfile, peekCodexProviderCatalogModels } from '../config/codexProviders';
 import type { SettingsStore } from '../config/settings';
-import { L } from '../i18n';
+import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import type { SessionAccountRecovery } from './engineAccountRecovery';
 import { enginePlugin, type EffortProviderHosts, type EffortView } from './plugins';
-import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
+import { fetchOmpCatalogCached, peekOmpCatalogCached } from './ompShared/resolveOmp';
+import { getPiCatalog } from './pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from './pi/piCatalogProbe';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import type { KapServerHost } from './kimi/KapServerHost';
 
-import type { AntigravitySlotModelFallback } from './antigravity/antigravityCatalog';
+import {
+  getAntigravityCatalog,
+  peekAnyAntigravityCatalogDisplayName,
+  type AntigravitySlotModelFallback,
+} from './antigravity/antigravityCatalog';
 export {
   antigravityCatalogKeyForSlot,
   antigravityCatalogViews,
@@ -349,6 +363,154 @@ export function engineConfigGeneration(engine: EngineId): number {
 /** 当前引擎配置快照修订号（作废或刷新落盘缓存时递增，供远端按需重刷 providerBaseUrls）。 */
 export function engineConfigsRevision(): number {
   return engineProbeStore.revision();
+}
+
+function labelFromRemoteCatalog(
+  catalog: RemoteEngineSettingsCatalog | undefined,
+  engine: EngineId,
+  modelId: string,
+): string | undefined {
+  const seg = catalog?.[engine];
+  if (!seg) return undefined;
+  const manifest = engineManifest(engine);
+  if (manifest?.modelCatalogSource === 'claude-aliases') {
+    const label = seg.modelLabels?.[modelId]?.trim();
+    return label && label !== modelId ? label : undefined;
+  }
+  const canonicalId = manifest?.canonicalizesModelId
+    ? antigravityCanonicalModelId(
+        modelId,
+        [...(seg.visibility?.rows ?? []).map((row) => row.slug), ...(seg.models ?? []).map((m) => m.value)],
+      )
+    : modelId;
+  const vis = seg.visibility?.rows?.find((row) => row.slug === canonicalId)?.label?.trim();
+  if (vis && vis !== canonicalId && vis !== modelId) return vis;
+  const entry = seg.models?.find((m) => m.value === canonicalId);
+  const rawLabel = entry?.label?.trim();
+  if (!rawLabel) return undefined;
+  const shortLabel = stripProviderPrefix(rawLabel, [entry?.providerLabel, entry?.provider]).trim();
+  return shortLabel && shortLabel !== canonicalId && shortLabel !== modelId ? shortLabel : undefined;
+}
+
+function peekRemoteCatalogLabel(engine: EngineId, modelId: string): string | undefined {
+  const fromFull = labelFromRemoteCatalog(engineCatalogCache?.data, engine, modelId);
+  if (fromFull) return fromFull;
+  for (const key of engineCatalogSegmentCache.keys()) {
+    const fromSeg = labelFromRemoteCatalog(engineCatalogSegmentCache.peek(key)?.data, engine, modelId);
+    if (fromSeg) return fromSeg;
+  }
+  return undefined;
+}
+
+export interface LiveModelLabelHosts {
+  opencodeHost?: Pick<OpencodeServerHost, 'peekCatalog'>;
+  dshCatalog?: Pick<DshCatalogService, 'peekCatalog'>;
+  kapHost?: Pick<KapServerHost, 'catalogEntries'>;
+  claudeLabels?: Record<string, string> | null;
+  /** 接口预留：赛马目前尚未支持 custom-acp（`DEFAULT_ENGINE_ORDER` 不含 `acp` 且无 `customAcpEngineId`）。 */
+  customAcpModelLabels?: Record<string, string>;
+  lang?: 'zh' | 'en';
+}
+
+/** 统一从主进程内存热缓存复用共享 `modelDisplayLabel` 解析展示名（严格零 I/O / 零读盘 / 零 spawn）：
+ *  按 `modelCatalogSource` 分派仅查询目标引擎缓存；只有活缓存确实未命中条目（也不在别名守卫中）时，
+ *  才回落远端聚合目录热缓存，避免陈旧远端缓存覆盖最新活目录或绕过 Kimi `aliasGuard`。 */
+export function peekCachedModelDisplayLabel(
+  engine: EngineId | undefined,
+  modelId: string | undefined,
+  hosts?: LiveModelLabelHosts,
+): string | undefined {
+  if (!engine || !modelId) return undefined;
+  const lang = hosts?.lang ?? mainLang();
+  const source = engineManifest(engine)?.modelCatalogSource ?? 'codex-config';
+  const strippedFallback = (): string | undefined => {
+    const stripped = stripSlugPrefix(modelId);
+    return stripped !== modelId ? stripped : undefined;
+  };
+  switch (source) {
+    case 'claude-aliases': {
+      if (hosts?.claudeLabels) {
+        return claudeModelLabel(modelId, hosts.claudeLabels[modelId], lang, { short: true });
+      }
+      const remoteAlias = peekRemoteCatalogLabel(engine, modelId);
+      if (remoteAlias) return claudeModelLabel(modelId, remoteAlias, lang, { short: true });
+      return claudeModelLabel(modelId, undefined, lang, { short: true });
+    }
+    case 'codex-config': {
+      const codexSnap =
+        engineProbeStore.getCell('full', 'codex')?.value ??
+        engineProbeStore.getCell('fast', 'codex')?.value;
+      const codexCatalog = [
+        ...(codexSnap?.catalogModels ?? []),
+        ...peekCodexProviderCatalogModels(),
+      ];
+      if (codexCatalog.some((m) => m.slug === modelId && Boolean(m.displayName))) {
+        return modelDisplayLabel(engine, modelId, { codexCatalog, lang, short: true });
+      }
+      const remote = peekRemoteCatalogLabel(engine, modelId);
+      if (remote) return remote;
+      const fromStatic = modelDisplayLabel(engine, modelId, { codexCatalog, lang, short: true });
+      return fromStatic && fromStatic !== modelId ? fromStatic : undefined;
+    }
+    case 'kimi-catalog': {
+      const kapEntries = hosts?.kapHost?.catalogEntries;
+      if (kapEntries?.some((m) => m.model === modelId && Boolean(m.displayName))) {
+        const kimiSnap =
+          engineProbeStore.getCell('full', 'kimi')?.value ??
+          engineProbeStore.getCell('fast', 'kimi')?.value;
+        const kimiModels = kimiSnap?.providers?.flatMap((provider) => provider.models);
+        // 命中活目录条目（含 Kimi aliasGuard 拦回 modelId）即直接返回，绝不回落陈旧远端缓存绕过守卫。
+        return modelDisplayLabel(engine, modelId, {
+          kimiCatalog: [...kapEntries],
+          kimiModels,
+          lang,
+          short: true,
+        });
+      }
+      return peekRemoteCatalogLabel(engine, modelId);
+    }
+    case 'opencode-catalog': {
+      const opencodeCatalog = hosts?.opencodeHost?.peekCatalog();
+      if (opencodeCatalog?.models.some((m) => m.slug === modelId && Boolean(m.displayName))) {
+        return modelDisplayLabel(engine, modelId, { opencodeCatalog, lang, short: true });
+      }
+      return peekRemoteCatalogLabel(engine, modelId) ?? strippedFallback();
+    }
+    case 'omp-catalog': {
+      const ompCatalog = peekOmpCatalogCached()?.data;
+      if (ompCatalog?.models.some((m) => m.slug === modelId && Boolean(m.displayName))) {
+        return modelDisplayLabel(engine, modelId, { ompCatalog, lang, short: true });
+      }
+      return peekRemoteCatalogLabel(engine, modelId) ?? strippedFallback();
+    }
+    case 'pi-probe': {
+      const piHit = getPiCatalog()?.models.find((m) => m.slug === modelId && Boolean(m.displayName));
+      if (piHit?.displayName) return piHit.displayName;
+      return peekRemoteCatalogLabel(engine, modelId) ?? strippedFallback();
+    }
+    case 'dsh-catalog': {
+      const dshCatalog = hosts?.dshCatalog?.peekCatalog();
+      if (dshCatalog?.models.some((m) => m.slug === modelId && Boolean(m.displayName))) {
+        return modelDisplayLabel(engine, modelId, { dshCatalog, lang, short: true });
+      }
+      return peekRemoteCatalogLabel(engine, modelId) ?? strippedFallback();
+    }
+    case 'antigravity-probe': {
+      const authModels = getAntigravityCatalog()?.models;
+      if (authModels?.length) {
+        const canonical = antigravityCanonicalModelId(modelId, authModels.map((m) => m.slug));
+        const hit = authModels.find((m) => m.slug === canonical && Boolean(m.displayName));
+        if (hit?.displayName) return hit.displayName;
+      }
+      const anySlotHit = peekAnyAntigravityCatalogDisplayName(modelId);
+      if (anySlotHit) return anySlotHit;
+      return peekRemoteCatalogLabel(engine, modelId) ?? strippedFallback();
+    }
+    case 'acp-custom': {
+      const customLabel = hosts?.customAcpModelLabels?.[modelId]?.trim();
+      return customLabel || undefined;
+    }
+  }
 }
 
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog; hasAgy: boolean; kimiRevision?: number; configGeneration: number } | null = null;

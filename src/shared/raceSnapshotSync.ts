@@ -24,6 +24,7 @@ import {
   type RaceRole,
   type RacerRole,
 } from './race';
+import { usesClaudeModelLabels } from './claudeModelLabels';
 import { raceAvailableCommands, raceCommandAllowed } from './raceMachine';
 import { isRaceRoleLiveBusy, raceMemberStatus } from './raceMemberStatus';
 import { raceNoticeSignature } from './raceNotice';
@@ -257,7 +258,13 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       ...(isDesignatedTarget ? { isDesignatedTarget: true } : {}),
       hasSession,
       presetLocked: role === 'builder' && Boolean(rawSessions.builder),
-      ...(cfg?.modelId ? { displayModelLabel: r.modelLabels?.[cfg.modelId] ?? cfg.modelId } : {}),
+      ...(cfg?.modelId
+        ? {
+            displayModelLabel: usesClaudeModelLabels(cfg.engine)
+              ? (r.modelLabels?.[cfg.modelId] ?? cfg.modelId)
+              : cfg.modelId,
+          }
+        : {}),
       ...(rv?.inputTokens !== undefined ? { inputTokens: rv.inputTokens } : {}),
       ...(rv?.outputTokens !== undefined ? { outputTokens: rv.outputTokens } : {}),
       ...(rv?.costUsd !== undefined ? { costUsd: rv.costUsd } : {}),

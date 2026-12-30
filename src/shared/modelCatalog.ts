@@ -131,7 +131,7 @@ export interface ModelLabelSources {
 }
 
 /** 剥掉 `provider/` 前缀：首个 `/` 之前非空、`/` 之后非空才剥（`/leading`、`trailing/` 原样）。 */
-function stripSlugPrefix(id: string): string {
+export function stripSlugPrefix(id: string): string {
   const slash = id.indexOf('/');
   return slash > 0 && slash < id.length - 1 ? id.slice(slash + 1) : id;
 }

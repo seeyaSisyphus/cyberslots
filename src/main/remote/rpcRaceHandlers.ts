@@ -42,6 +42,7 @@ import type { ApplicationServices } from '../composition/application';
 import { RemoteError } from './deviceRegistry';
 import { mergeAttachmentParams, raceAttachmentLimits, sessionAttachmentLimits } from './attachmentStore';
 import { toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
+import { peekCachedModelDisplayLabel } from '../engine/engineCatalogFacade';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
@@ -71,6 +72,11 @@ function projectRace(
     race ? (sid) => race.isAwaitingBgDrain?.(sid) ?? false : undefined,
     readAliases,
     head,
+    (engine, modelId) =>
+      peekCachedModelDisplayLabel(engine, modelId, {
+        opencodeHost: host.deps.opencodeHost,
+        dshCatalog: host.deps.dshCatalog,
+      }),
   );
 }
 

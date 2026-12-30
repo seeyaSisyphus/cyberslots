@@ -16,11 +16,13 @@ import type { UnifiedMessage } from '@shared/types';
 
 import type { SessionQueryPort } from '../app/sessionPort';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
+import { peekCachedModelDisplayLabel } from '../engine/engineCatalogFacade';
 import {
   buildRaceViewModel,
   clearRaceViewModelCacheForTest,
   raceRoleMessages,
   type ReadClaudeAliasesFn,
+  type ResolveModelLabelFn,
 } from '../race/raceViewModel';
 
 export function clearRaceProjectionCacheForTest(): void {
@@ -40,10 +42,12 @@ export function toRemoteRaceGroup(
   isAwaitingBgDrain?: (sessionId: string) => boolean,
   readAliases?: ReadClaudeAliasesFn,
   head?: RaceViewEnvelopeHead,
+  resolveModelLabel?: ResolveModelLabelFn,
 ): RemoteRaceGroup {
   const vm = buildRaceViewModel(g, sessions, {
     isAwaitingBgDrain,
     readClaudeAliases: readAliases ?? readClaudeAliasModelMap,
+    resolveModelLabel: resolveModelLabel ?? peekCachedModelDisplayLabel,
     includeBodies: false,
     head,
   });

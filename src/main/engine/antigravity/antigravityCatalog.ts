@@ -540,6 +540,21 @@ export function antigravityCatalogSupportsModel(
   return models.some((m) => antigravityModelKey(m.slug) === targetKey) ? 'yes' : 'no';
 }
 
+/** 纯内存跨槽位查找模型展示名（零磁盘探测 / 零 PATH 解析，供热路径无 authority 或仅槽 2+ 时兜底）。 */
+export function peekAnyAntigravityCatalogDisplayName(modelId: string | undefined): string | undefined {
+  if (!modelId) return undefined;
+  const targetKey = antigravityModelKey(modelId);
+  if (!targetKey) return undefined;
+  for (const snap of catalogs.values()) {
+    for (const model of snap.models) {
+      if (antigravityModelKey(model.slug) === targetKey && model.displayName) {
+        return model.displayName;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** 从同 CLI 任意已缓存账号目录中查找模型展示名（供跨槽 `/usage` 模型清单匹配，如 `Orchestrator (Carbon)`）。 */
 export function findAntigravityCatalogDisplayName(
   cliPath: string | undefined,

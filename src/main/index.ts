@@ -37,7 +37,7 @@ import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { OpencodeCatalogWatcher, pickRecentProjectDirectory } from './engine/opencode/OpencodeCatalogWatcher';
-import { invalidateAntigravityCatalogProbe, invalidateEngineSettingsCatalog, invalidateKimiCatalogCaches } from './engine/engineCatalogFacade';
+import { invalidateAntigravityCatalogProbe, invalidateEngineSettingsCatalog, invalidateKimiCatalogCaches, peekCachedModelDisplayLabel } from './engine/engineCatalogFacade';
 import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
 import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
@@ -1334,7 +1334,16 @@ function startApp(): void {
     bridgeSessionDomainPort(domainBus, sessions.domainEvents);
     cron = new CronService(sessions, settings, directUsage);
     const stagedStore = new RaceStagedContextStore(join(app.getPath('userData'), 'race-staged'));
-    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap, stagedStore });
+    race = new RaceManager(sessions, settings, {
+      readClaudeAliases: readClaudeAliasModelMap,
+      resolveModelLabel: (engine, modelId) =>
+        peekCachedModelDisplayLabel(engine, modelId, {
+          opencodeHost,
+          dshCatalog,
+          kapHost,
+        }),
+      stagedStore,
+    });
     const sessionsForDistill = sessions;
     specDistill = new SpecDistillService({
       sessions: sessionsForDistill,

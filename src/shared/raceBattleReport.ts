@@ -8,7 +8,7 @@
  *  - 分享图保持 3 秒可读的 F1 领奖台 + 交付接力 + 纯数字指标；全量明细（来源表/反驳原文/取舍/审计/账单）下沉 Markdown。
  */
 
-import { engineRoleModelLabel } from './claudeModelLabels';
+import { raceRoleDisplayModelLabel } from './claudeModelLabels';
 import { two } from './dates';
 import { effortLabel, fmtCost, fmtDurationPadded, fmtTokens } from './format';
 import {
@@ -706,13 +706,19 @@ function resolveCleanModel(
   const cfg = race.roles[role];
   const rv = race.roleViews[role];
   const rawId = cfg?.modelId?.trim();
-  // 优先按当前报告语言解析，防止宿主预计算的中文 displayModelLabel 泄漏进英文战报
+  // Claude 优先按当前报告语言解析，防止宿主预计算的中文 displayModelLabel 泄漏进英文战报；
+  // 其余引擎复用主进程/目录预投影的 displayModelLabel（覆盖全目录型引擎别名）。
   const baseLabel = (() => {
     if (cfg) {
       // 传 { short: true } 避免 Claude 网关映射拼出全角「（Sonnet）」漏入英文战报
-      const resolved = engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, lang, {
-        short: true,
-      });
+      const resolved = raceRoleDisplayModelLabel(
+        cfg.engine,
+        cfg.modelId,
+        rv?.displayModelLabel,
+        race.modelLabels,
+        lang,
+        { short: true },
+      );
       if (resolved?.trim()) return resolved.trim();
     }
     if (rv?.displayModelLabel?.trim()) return rv.displayModelLabel.trim();
