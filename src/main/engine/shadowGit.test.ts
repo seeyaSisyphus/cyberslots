@@ -941,4 +941,50 @@ describe('ShadowGit 空间治理：纯 --git-dir GC、空索引回收、大文�
     await hold;
     expect(shadow.isRepoLocked(repoKey)).toBe(false);
   });
+
+  it('snapshot 尾沿单飞合并：1 个在飞 + 3 个并发后续调用合并为至多 2 次执行，且尾沿调用必捕获最新改动', async () => {
+    const root = join(userData, 'snap-coalesce');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'a.txt'), 'v1\n', 'utf8');
+    const git = new ShadowGit();
+    try {
+      const first = await git.snapshot(root);
+      expect(first).toBeTruthy();
+
+      let execCount = 0;
+      let releaseFirst!: () => void;
+      let firstEntered!: () => void;
+      const entered = new Promise<void>((r) => { firstEntered = r; });
+      const origExec = Reflect.get(git, 'executeSnapshot') as (r: string) => Promise<string | null>;
+      Reflect.set(git, 'executeSnapshot', async (r: string) => {
+        execCount += 1;
+        if (execCount === 1) {
+          firstEntered();
+          await new Promise<void>((res) => { releaseFirst = res; });
+        }
+        return origExec.call(git, r);
+      });
+
+      try {
+        const p1 = git.snapshot(root);
+        await entered;
+        writeFileSync(join(root, 'a.txt'), 'v2\n', 'utf8');
+        const p2 = git.snapshot(root);
+        const p3 = git.snapshot(root);
+        const p4 = git.snapshot(root);
+        releaseFirst();
+        const [h1, h2, h3, h4] = await Promise.all([p1, p2, p3, p4]);
+        expect(execCount).toBe(2);
+        expect(h2).toBeTruthy();
+        expect(h2).toBe(h3);
+        expect(h3).toBe(h4);
+        expect(h1).toBeTruthy();
+        expect(await git.show(root, h2!, join(root, 'a.txt'))).toBe('v2\n');
+      } finally {
+        Reflect.set(git, 'executeSnapshot', origExec);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

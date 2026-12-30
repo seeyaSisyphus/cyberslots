@@ -30,11 +30,11 @@ import { recordGitCall } from '../system/gitTelemetry';
 import { perfNow } from '@shared/perfWindow';
 import { dirSize } from '../fs/dirSize';
 import { throwIfAborted } from '../util/async';
-import { createKeyedMutex } from '../util/concurrency';
+import { createAsyncSemaphore, createKeyedMutex } from '../util/concurrency';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import { canonicalPathOf } from '../util/pathIdentity';
 import { shadowEventBus, generateTraceId } from './shadowGitObserver';
-import { emptyExcludesPathFor, ensureEmptyExcludesFileAsync, readFreeDiskBytesAsync } from './shadowGitFs';
+import { emptyExcludesPathFor, ensureEmptyExcludesFileAsync, readFreeDiskBytesAsync, SnapshotFlightCoalescer } from './shadowGitFs';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 import { cleanStaleTmpPacksInDir, destroyShadowRepoByName, quickPackBytes, runShadowGc } from './shadowGitGc';
 import {
@@ -55,6 +55,10 @@ import {
 } from './shadowGitStaging';
 
 const execFileAsync = promisify(execFile);
+
+/** 影子 git 全局子进程并发上限（置于 per-root lock 内部，绝不包裹 lock，避免死锁与 NTFS/杀软风暴）。 */
+const SHADOW_GIT_CONCURRENCY = 4;
+const shadowGitSemaphore = createAsyncSemaphore(SHADOW_GIT_CONCURRENCY);
 
 type GitResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
 
@@ -286,6 +290,8 @@ export class ShadowGit {
   private readonly ready = new Map<string, Promise<string | null>>();
   /** root → 串行互斥锁（排空即自动回收 Map 条目），避免并发 git 操作抢 index 锁。 */
   private readonly locks = createKeyedMutex<string>();
+  /** root → snapshot 单飞合并器（1 个在飞 + 至多 1 个尾沿排队，保证后到调用必拍到自身抵达后的树态）。 */
+  private readonly snapshotCoalescer = new SnapshotFlightCoalescer<string | null>();
   /** root → 判拒原因（进程生命周期内缓存；判拒后 ensure 直接返 null）。 */
   private readonly refusals = new Map<string, ShadowRefusal>();
   /** root → scan-timeout 判拒时刻（冷却判据；见 ensure 的瞬时判据分支）。 */
@@ -508,13 +514,15 @@ export class ShadowGit {
     const workTree = opts?.workTree !== false;
     try {
       const argv = await this.gitArgv(gitdir, root, args, workTree);
-      const { stdout, stderr } = await execFileAsync('git', argv, {
-        cwd: workTree ? root : gitdir,
-        env: this.gitEnv(),
-        windowsHide: true,
-        maxBuffer: 64 * 1024 * 1024,
-        timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-      });
+      const { stdout, stderr } = await shadowGitSemaphore.run(() =>
+        execFileAsync('git', argv, {
+          cwd: workTree ? root : gitdir,
+          env: this.gitEnv(),
+          windowsHide: true,
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+        }),
+      );
       recordGitCall('shadowGit', args, perfNow() - start, { ok: true });
       return { code: 0, stdout, stderr, timedOut: false };
     } catch (e) {
@@ -548,38 +556,41 @@ export class ShadowGit {
     const workTree = opts?.workTree !== false;
     try {
       const argv = await this.gitArgv(gitdir, root, args, workTree);
-      return await new Promise<GitResult>((resolve, reject) => {
-        try {
-          const child = execFile(
-            'git',
-            argv,
-            {
-              cwd: workTree ? root : gitdir,
-              env: this.gitEnv(),
-              windowsHide: true,
-              maxBuffer: 64 * 1024 * 1024,
-              timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-            },
-            (err, stdout, stderr) => {
-              const rawCode = err && typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : undefined;
-              const timedOut = err ? isTimeoutKill(err) : false;
-              recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut });
-              resolve({
-                code: err ? (rawCode ?? 1) : 0,
-                stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-                stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-                timedOut,
+      return await shadowGitSemaphore.run(
+        () =>
+          new Promise<GitResult>((resolve, reject) => {
+            try {
+              const child = execFile(
+                'git',
+                argv,
+                {
+                  cwd: workTree ? root : gitdir,
+                  env: this.gitEnv(),
+                  windowsHide: true,
+                  maxBuffer: 64 * 1024 * 1024,
+                  timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+                },
+                (err, stdout, stderr) => {
+                  const rawCode = err && typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : undefined;
+                  const timedOut = err ? isTimeoutKill(err) : false;
+                  recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut });
+                  resolve({
+                    code: err ? (rawCode ?? 1) : 0,
+                    stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
+                    stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
+                    timedOut,
+                  });
+                },
+              );
+              child.stdin?.on('error', () => {
+                /* 子进程早退关闭管道时吞掉 EPIPE，结果以 execFile 回调为准 */
               });
-            },
-          );
-          child.stdin?.on('error', () => {
-            /* 子进程早退关闭管道时吞掉 EPIPE，结果以 execFile 回调为准 */
-          });
-          child.stdin?.end(input);
-        } catch (err) {
-          reject(err);
-        }
-      });
+              child.stdin?.end(input);
+            } catch (err) {
+              reject(err);
+            }
+          }),
+      );
     } finally {
       endInFlight();
     }
@@ -599,33 +610,36 @@ export class ShadowGit {
     const start = perfNow();
     try {
       const argv = await this.gitArgv(gitdir, root, args);
-      return await new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
-        try {
-          execFile(
-            'git',
-            argv,
-            {
-              cwd: root,
-              env: this.gitEnv(),
-              windowsHide: true,
-              maxBuffer: 64 * 1024 * 1024,
-              encoding: 'buffer',
-              timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-            },
-            (err, stdout, stderr) => {
-              const code = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? 1 : 0;
-              recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut: isTimeoutKill(err) });
-              resolve({
-                code,
-                stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ''),
-                stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? ''),
-              });
-            },
-          );
-        } catch (err) {
-          reject(err);
-        }
-      });
+      return await shadowGitSemaphore.run(
+        () =>
+          new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
+            try {
+              execFile(
+                'git',
+                argv,
+                {
+                  cwd: root,
+                  env: this.gitEnv(),
+                  windowsHide: true,
+                  maxBuffer: 64 * 1024 * 1024,
+                  encoding: 'buffer',
+                  timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+                },
+                (err, stdout, stderr) => {
+                  const code = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? 1 : 0;
+                  recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut: isTimeoutKill(err) });
+                  resolve({
+                    code,
+                    stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ''),
+                    stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? ''),
+                  });
+                },
+              );
+            } catch (err) {
+              reject(err);
+            }
+          }),
+      );
     } finally {
       endInFlight();
     }
@@ -1026,6 +1040,10 @@ export class ShadowGit {
    *  此前一律 `return null` 且**零留痕** —— 调用方只看到「基线没拍成」，
    *  排查时无从区分「磁盘不够 / git 挂了 / 判拒中」。故每次快照都发一条事件。 */
   snapshot(root: string, ctx?: ShadowOpContext): Promise<string | null> {
+    return this.snapshotCoalescer.schedule(ShadowGit.repoNameFor(root), () => this.executeSnapshot(root, ctx));
+  }
+
+  private executeSnapshot(root: string, ctx?: ShadowOpContext): Promise<string | null> {
     return this.lock(root, async () => {
       const traceId = generateTraceId();
       const startedAt = Date.now();
@@ -1800,12 +1818,14 @@ export class ShadowGit {
       noteMainActivity('git');
       const endInFlight = beginMainInFlight('git');
       try {
-        const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
-          env: this.gitEnv(),
-          windowsHide: true,
-          maxBuffer: 64 * 1024 * 1024,
-          timeout: MERGE_TIMEOUT_MS,
-        });
+        const { stdout } = await shadowGitSemaphore.run(() =>
+          execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
+            env: this.gitEnv(),
+            windowsHide: true,
+            maxBuffer: 64 * 1024 * 1024,
+            timeout: MERGE_TIMEOUT_MS,
+          }),
+        );
         recordGitCall('shadowGit', ['merge-file'], perfNow() - start, { ok: true });
         return { content: stdout, conflicts: 0 };
       } catch (e) {
@@ -1988,50 +2008,53 @@ export class ShadowGit {
       timedOut: boolean;
     };
     try {
-      res = await new Promise((resolvePromise, rejectPromise) => {
-        try {
-          const child = execFile(
-            'git',
-            argv,
-            {
-              cwd: workTree,
-              env,
-              windowsHide: true,
-              maxBuffer: 16 * 1024 * 1024,
-              timeout: timeoutMs,
-            },
-            (err, stdout, stderr) => {
-              const outText = String(stdout ?? '');
-              const errText = String(stderr ?? '');
-              if (!err) {
-                resolvePromise({ ok: true, matched: true, stdout: outText, stderr: errText, code: 0, timedOut: false });
-                return;
-              }
-              const e = err as { code?: unknown; killed?: unknown; signal?: unknown };
-              const timedOut = isTimeoutKill(err);
-              const isCleanNoMatch =
-                e.code === 1 &&
-                e.killed !== true &&
-                !e.signal &&
-                errText.trim().length === 0;
-              resolvePromise({
-                ok: isCleanNoMatch,
-                matched: false,
-                stdout: outText,
-                stderr: errText,
-                code: ['number', 'string'].includes(typeof e.code) ? (e.code as number | string) : undefined,
-                timedOut,
+      res = await shadowGitSemaphore.run(
+        () =>
+          new Promise((resolvePromise, rejectPromise) => {
+            try {
+              const child = execFile(
+                'git',
+                argv,
+                {
+                  cwd: workTree,
+                  env,
+                  windowsHide: true,
+                  maxBuffer: 16 * 1024 * 1024,
+                  timeout: timeoutMs,
+                },
+                (err, stdout, stderr) => {
+                  const outText = String(stdout ?? '');
+                  const errText = String(stderr ?? '');
+                  if (!err) {
+                    resolvePromise({ ok: true, matched: true, stdout: outText, stderr: errText, code: 0, timedOut: false });
+                    return;
+                  }
+                  const e = err as { code?: unknown; killed?: unknown; signal?: unknown };
+                  const timedOut = isTimeoutKill(err);
+                  const isCleanNoMatch =
+                    e.code === 1 &&
+                    e.killed !== true &&
+                    !e.signal &&
+                    errText.trim().length === 0;
+                  resolvePromise({
+                    ok: isCleanNoMatch,
+                    matched: false,
+                    stdout: outText,
+                    stderr: errText,
+                    code: ['number', 'string'].includes(typeof e.code) ? (e.code as number | string) : undefined,
+                    timedOut,
+                  });
+                },
+              );
+              child.stdin?.on('error', () => {
+                /* git 早退关闭管道时吞掉 EPIPE，结果以 execFile 回调为准 */
               });
-            },
-          );
-          child.stdin?.on('error', () => {
-            /* git 早退关闭管道时吞掉 EPIPE，结果以 execFile 回调为准 */
-          });
-          child.stdin?.end(`${valid.join('\0')}\0`);
-        } catch (err) {
-          rejectPromise(err);
-        }
-      });
+              child.stdin?.end(`${valid.join('\0')}\0`);
+            } catch (err) {
+              rejectPromise(err);
+            }
+          }),
+      );
     } finally {
       endInFlight();
     }

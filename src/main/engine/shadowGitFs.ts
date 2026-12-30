@@ -49,3 +49,33 @@ export async function readFreeDiskBytesAsync(dirPath: string): Promise<number> {
     return Number.POSITIVE_INFINITY;
   }
 }
+
+/** Per-root 快照尾沿单飞合并器：1 个在飞 + 至多 1 个尾沿排队，保证后到调用必捕获自身抵达后的树态。 */
+export class SnapshotFlightCoalescer<T> {
+  private readonly flights = new Map<string, { running: Promise<T>; trailing?: Promise<T> }>();
+
+  schedule(key: string, run: () => Promise<T>): Promise<T> {
+    const existing = this.flights.get(key);
+    if (existing) {
+      if (existing.trailing) return existing.trailing;
+      const runNext = (): Promise<T> => this.start(key, run);
+      const trailing = existing.running.then(runNext, runNext);
+      existing.trailing = trailing;
+      return trailing;
+    }
+    return this.start(key, run);
+  }
+
+  private start(key: string, run: () => Promise<T>): Promise<T> {
+    const p = run();
+    const entry: { running: Promise<T>; trailing?: Promise<T> } = { running: p };
+    this.flights.set(key, entry);
+    const clear = (): void => {
+      if (!entry.trailing && this.flights.get(key) === entry) {
+        this.flights.delete(key);
+      }
+    };
+    p.then(clear, clear);
+    return p;
+  }
+}
