@@ -20,6 +20,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as realSetImmediate } from 'node:timers';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -1219,8 +1220,12 @@ describe('思考深度（effort）全 8 引擎编排层契约与真实热切回�
         sm.outboxEnqueue({ sessionId: sid, text: 'queued next turn' });
         sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
         sessionManagerSeam(sm).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
-        await vi.advanceTimersByTimeAsync(600);
-        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        // 出队派发链路含真实 I/O（引擎配置 / 工作区探测）：Windows CI 慢盘上固定 10 次微任务
+        // 不足以让整条 promise 链落地，改为有界「真实事件循环让渡 + 假定时器推进」等到真正 prompt。
+        for (let i = 0; i < 20 && promptEfforts.length === 0; i += 1) {
+          await vi.advanceTimersByTimeAsync(600);
+          await new Promise<void>((resolve) => realSetImmediate(resolve));
+        }
         expect(promptEfforts, `${engine}: outbox 出队应自动读取 meta.effort`).toEqual(['max']);
 
         // 4) 回合出错挂起 turnRetry 后再切 effort('medium') → 自动重试读取最新 meta.effort
@@ -1236,7 +1241,10 @@ describe('思考深度（effort）全 8 引擎编排层契约与真实热切回�
         });
         expect(sm.retryChainFor(sid)?.get()?.phase).toBe('waiting');
         await expect(sm.setEffort(sid, 'medium')).resolves.toBe('next-turn');
-        await vi.advanceTimersByTimeAsync(1_100);
+        for (let i = 0; i < 5 && promptEfforts.length < 2; i += 1) {
+          await vi.advanceTimersByTimeAsync(1_100);
+          await new Promise<void>((resolve) => realSetImmediate(resolve));
+        }
         expect(promptEfforts, `${engine}: turnRetry 应读取最新 meta.effort`).toEqual(['max', 'medium']);
         sessionManagerSeam(sm).cancelTurnRetry(sid, 'user-cancel', false);
       }

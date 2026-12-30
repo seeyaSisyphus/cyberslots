@@ -112,9 +112,12 @@ describe('approvalGate', () => {
         grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: posixNested.canonicalRealPath }, undefined, posixNested),
       );
     }
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/a.png' }, undefined, { canonicalRealPath: '/a.png', isolated: false, exists: false })).toBe(
-      's1|save:take_screenshot:dir:/',
-    );
+    if (process.platform !== 'win32') {
+      // POSIX 根是最小绝对路径；Windows 上 `/a.png` 会按当前盘符补前缀，断言会随 cwd 漂移。
+      expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/a.png' }, undefined, { canonicalRealPath: '/a.png', isolated: false, exists: false })).toBe(
+        's1|save:take_screenshot:dir:/',
+      );
+    }
     expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: 'C:\\Users\\Me\\a.png' }, undefined, { canonicalRealPath: 'C:\\Users\\Me\\a.png', isolated: false, exists: false })).toBe(
       's1|save:take_screenshot:dir:c:/users/me',
     );

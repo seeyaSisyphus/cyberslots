@@ -27,16 +27,16 @@ const rule = (pattern: string, effect: FsGuardRule['effect']): FsGuardRule => ({
 
 describe('realpathResolved', () => {
   it('存在的文件/目录直接返回 realpath', () => {
-    expect(realpathResolved(join(dir, 'sub', 'a.txt'))).toBe(realpathSync(join(dir, 'sub', 'a.txt')));
-    expect(realpathResolved(dir)).toBe(realpathSync(dir));
+    expect(realpathResolved(join(dir, 'sub', 'a.txt'))).toBe(realpathSync.native(join(dir, 'sub', 'a.txt')));
+    expect(realpathResolved(dir)).toBe(realpathSync.native(dir));
   });
 
   it('不存在的文件：realpath 最近已存在祖先后拼回', () => {
-    expect(realpathResolved(join(dir, 'sub', 'new.txt'))).toBe(join(realpathSync(join(dir, 'sub')), 'new.txt'));
+    expect(realpathResolved(join(dir, 'sub', 'new.txt'))).toBe(join(realpathSync.native(join(dir, 'sub')), 'new.txt'));
   });
 
   it('多级不存在：拼回全部缺失段', () => {
-    expect(realpathResolved(join(dir, 'ghost', 'deep', 'f.txt'))).toBe(join(realpathSync(dir), 'ghost', 'deep', 'f.txt'));
+    expect(realpathResolved(join(dir, 'ghost', 'deep', 'f.txt'))).toBe(join(realpathSync.native(dir), 'ghost', 'deep', 'f.txt'));
   });
 });
 

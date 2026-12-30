@@ -220,6 +220,12 @@ function isGenericSharedDir(
       add(win32.join(home, 'scoop', 'shims'));
       add(win32.join(home, '.local'));
       add(win32.join(home, '.local', 'bin'));
+      // 通用全局 npm / yarn 前缀同样是共享目录：其下 `runtime/` 不得当成私有随附运行时
+      // （与 POSIX 清单对齐，避免 win32 分支漏排除导致同一布局在两平台结论相反）。
+      add(win32.join(home, '.npm-global'));
+      add(win32.join(home, '.npm-global', 'bin'));
+      add(win32.join(home, '.yarn'));
+      add(win32.join(home, '.yarn', 'bin'));
       add(win32.join(home, '.bun'));
       add(win32.join(home, '.bun', 'bin'));
       add(win32.join(home, '.volta'));

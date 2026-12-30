@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -358,9 +358,10 @@ describe("ToolPipeline", () => {
     });
 
     it("锁内拦住工作区新建→已存在漂移、父目录替换漂移与祖先 symlink 逃逸，并透传审批期不可变 saveTarget", async () => {
-      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-ws-"));
-      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-iso-"));
-      const outside = mkdtempSync(join(tmpdir(), "cs-pipe-out-"));
+      // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），产品侧落盘前必然实解析。
+      const ws = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-ws-")));
+      const iso = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-iso-")));
+      const outside = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-out-")));
       tmpDirs.push(ws, iso, outside);
 
       // 1) 工作区文件审批后被抢先创建：锁内必须拒绝且绝不调用 dispatch（变异点：加回 && saveTarget.isolated → 红）
@@ -539,8 +540,8 @@ describe("ToolPipeline", () => {
     });
 
     it("Round-2 P0 安全闭环：不支持 dialogAction 的只读工具在参数校验即拒，既有文件 A→B 替换与祖先替换在锁内即拒", async () => {
-      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-r2-ws-"));
-      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-r2-iso-"));
+      const ws = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-r2-ws-")));
+      const iso = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-r2-iso-")));
       tmpDirs.push(ws, iso);
 
       // 1) find 传 dialogAction='accept' 必须在参数校验阶段即被拦截，绝不触碰审批或 dispatch
@@ -819,12 +820,12 @@ describe("ToolPipeline", () => {
     });
 
     it("预置目录记忆跳过审批后锁内仍拦住 new->exists 漂移；兄弟目录互不串键；YOLO responseFilePath 仍挂域过滤", async () => {
-      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-dir-ws-"));
+      const ws = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-dir-ws-")));
       const dirA = join(ws, "a");
       const dirB = join(ws, "b");
       mkdirSync(dirA);
       mkdirSync(dirB);
-      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-dir-iso-"));
+      const iso = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-pipe-dir-iso-")));
       tmpDirs.push(ws, iso);
 
       // 1) 预置 dirA 记忆，跳过审批后在锁前（dispatch 前）文件突然出现 → 锁内必拒且绝不 dispatch

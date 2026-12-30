@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -115,7 +115,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     const noActive = await runScreencastStop("s1", ref, {});
     expect(noActive.isError).toBe(true);
 
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-")));
     tempDirs.push(dir);
     const htmlPath = join(dir, "clip.html");
 
@@ -146,7 +146,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     const page = makePage(cdp);
     const ref = makeRef();
     const host = makeHost();
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-")));
     tempDirs.push(dir);
 
     const framesDir = join(dir, "frames-out");
@@ -180,7 +180,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       const page = makePage(cdp);
       const ref = makeRef();
       const host = makeHost();
-      const isoDir = mkdtempSync(join(tmpdir(), "cs-rec-iso-"));
+      const isoDir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-iso-")));
       tempDirs.push(isoDir);
       const mp4Path = join(isoDir, "demo.mp4");
       const isoSaveTarget = { canonicalRealPath: mp4Path, isolated: true, exists: false };
@@ -197,7 +197,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       expect(existsSync(join(isoDir, "demo.html"))).toBe(true);
 
       // 2) 对抗 start(ws) -> stop({})：工作区 demo.html 绝不创建或覆写，降级改落隔离目录
-      const wsDir = mkdtempSync(join(tmpdir(), "cs-rec-ws-"));
+      const wsDir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-ws-")));
       tempDirs.push(wsDir);
       const wsMp4 = join(wsDir, "demo.mp4");
       const wsExistingHtml = join(wsDir, "demo.html");
@@ -251,7 +251,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
   });
 
   it("显式 start format 不被无扩展名路径改写；frames 目录准入、admitFinalSave 复核与 ffmpeg EPIPE/pad 守卫", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-adv-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-adv-")));
     tempDirs.push(dir);
     const existingFramesDir = join(dir, "frames-existing");
     mkdirSync(existingFramesDir, { recursive: true });
@@ -323,7 +323,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
   });
 
   it("B-m5/B-M6 frames 拒绝既有普通文件；stop 编码期间或 start 未落定被 dispose 立即中止不落盘", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-b6-m5-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-b6-m5-")));
     try {
       const ref = makeRef();
       const page = makePage(new FakeCdp());
@@ -409,7 +409,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     const page = makePage(cdp);
     const ref = makeRef();
     const host = makeHost();
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-dots-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-dots-")));
     tempDirs.push(dir);
     const nested = join(dir, "visual.tests");
     mkdirSync(nested, { recursive: true });
@@ -452,7 +452,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       provenance: "cdp-surface" as const,
     }));
     const host: ScreencastToolHost = { ...makeHost(), captureImage };
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-bvt8-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-bvt8-")));
     tempDirs.push(dir);
 
     const framesDir = join(dir, "frames");
@@ -508,7 +508,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
   });
 
   it("P1-4/P1-5: mp4 目标发生审批后漂移时返回 isError 绝不静默降级 .html；frames 模式缺审批上下文不覆写既有帧文件", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "cs-rec-drift-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-rec-drift-")));
     tempDirs.push(dir);
     const ref = makeRef();
     const page = makePage(new FakeCdp());

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,7 +25,9 @@ function makeRef(): PageRuntimeSession {
 
 const dirs: string[] = [];
 function makeTmp(): string {
-  const d = mkdtempSync(join(tmpdir(), "cs-shot-tool-"));
+  // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），准入侧实解析后返回长名，
+  // 不先归一化会让「产品输出 vs 测试期望」在同一目录上判成两个字符串。
+  const d = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-shot-tool-")));
   dirs.push(d);
   return d;
 }
