@@ -1907,11 +1907,6 @@ export interface MobileOnlyTranslations {
   xagentEngineMatrixTitle: string;
   xagentCallerEnginesHint: string;
   xagentCalleeEnginesHint: string;
-  engineCompatAlertToast: string;
-  engineCompatBannerAudit: string;
-  engineCompatBannerUncertified: string;
-  engineCompatOpenDiagnostics: string;
-  engineCompatDismiss: string;
 
   // 魔法贴全量同构（调试报告 / 页面批注 / 选区预览 / @ 文件引用 / 文件树 / 变更 / 终端引用）
   dbgConsole: string;

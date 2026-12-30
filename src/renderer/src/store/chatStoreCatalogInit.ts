@@ -6,7 +6,6 @@ import { mergeSessionListTitles } from '@shared/remote';
 import { normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import type { QueuedMessage } from '@shared/types';
 
-import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { invalidateLiveTail, patchLiveTailPlanImplemented, patchLiveTailRaceResult } from './chatStoreLiveTail';
 import {
@@ -32,7 +31,6 @@ import {
   hasInFlightModelSwitch,
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
-import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
 import {
   catalogFailure,
@@ -810,20 +808,14 @@ export function createChatCatalogInitActions(
               set({ dshCatalog: mergeDshCatalogUpdate(catalog, get().dshCatalog), dshCatalogLoading: false });
             })
           : undefined;
-      // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送并触发即时非阻塞提示。
+      // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送只更新内存快照。
+      // 告警面只留侧栏齿轮黄点与设置 › 引擎诊断卡，不再弹 Toast。
       void window.cyberslots.compatAuditGet().then((snap) => {
-        seedCompatAuditBaseline(snap);
         set({ compatAudit: snap });
       }).catch(() => undefined);
       unsubscribeCompat?.();
       unsubscribeCompat = window.cyberslots.onCompatAudit((snap) => {
-        const prev = get().compatAudit;
-        const activeId = get().activeSessionId;
-        const activeEngine = activeId ? get().sessions.find((s) => s.id === activeId)?.engine : undefined;
         set({ compatAudit: snap });
-        notifyNewCompatAudit(prev, snap, activeEngine, (engine, detail) =>
-          translate('engineCompatAlertToast', { engine, detail }),
-        );
       });
       // 启动期移除 eager refreshVersions(false)，但提升 refreshVersions 并完整保留两个订阅与 cliVersionsGen 守卫（契约 336）。
       let cliVersionsGen = 0;

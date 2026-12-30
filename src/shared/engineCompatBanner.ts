@@ -1,6 +1,5 @@
 import { certifiedVersions, isVersionCertified } from './engineCertification';
 import type {
-  CompatAuditEntry,
   CompatAuditSnapshot,
   EngineCliVersionInfo,
   EngineCliVersionsSnapshot,
@@ -16,12 +15,6 @@ export interface EngineCompatWarning {
   latestDetail?: string;
   installedVersion?: string;
   certifiedList: readonly string[];
-}
-
-export interface CompatFingerprintItem {
-  engine: EngineId;
-  key: string;
-  entry: CompatAuditEntry;
 }
 
 /**
@@ -69,30 +62,4 @@ export function selectEngineCompatWarning(input: {
 /** 构造警告条「忽略本次」稳定键：新增降级条目、计数增加或版本变化时自动解除忽略。 */
 export function compatWarningDismissKey(warning: EngineCompatWarning): string {
   return `${warning.engine}|${warning.reasons.join(',')}|${warning.auditCount}|${warning.latestDetail ?? ''}|${warning.installedVersion ?? ''}`;
-}
-
-/**
- * 对比前后 `CompatAuditSnapshot`，返回本拍新出现或计数净增的指纹条目。
- * 用于触发即时非阻塞 Toast 警告。
- */
-export function findNewCompatAuditFingerprints(
-  prev: CompatAuditSnapshot | null | undefined,
-  next: CompatAuditSnapshot | null | undefined,
-): CompatFingerprintItem[] {
-  if (!next?.engines) return [];
-  const added: CompatFingerprintItem[] = [];
-  for (const [engineKey, list] of Object.entries(next.engines)) {
-    const engine = engineKey as EngineId;
-    if (!list) continue;
-    const prevList = prev?.engines?.[engine] ?? [];
-    const prevMap = new Map(prevList.map((e) => [`${e.kind}:${e.detail}`, e]));
-    for (const entry of list) {
-      const fp = `${entry.kind}:${entry.detail}`;
-      const old = prevMap.get(fp);
-      if (!old || entry.count > old.count) {
-        added.push({ engine, key: `${engine}:${fp}`, entry });
-      }
-    }
-  }
-  return added;
 }

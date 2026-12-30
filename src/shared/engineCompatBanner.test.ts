@@ -1,11 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CompatAuditSnapshot, EngineCliVersionsSnapshot } from './types';
 import { latestTestedVersion } from './engineCertification';
-import {
-  compatWarningDismissKey,
-  findNewCompatAuditFingerprints,
-  selectEngineCompatWarning,
-} from './engineCompatBanner';
+import { compatWarningDismissKey, selectEngineCompatWarning } from './engineCompatBanner';
 
 const CLAUDE_CERTIFIED = latestTestedVersion('claude')!;
 
@@ -80,25 +76,5 @@ describe('engineCompatBanner', () => {
     const key1 = compatWarningDismissKey(warning!);
     const key2 = compatWarningDismissKey({ ...warning!, auditCount: 5 });
     expect(key1).not.toBe(key2);
-  });
-
-  it('detects newly added fingerprints and count growth between audit snapshots', () => {
-    const prev: CompatAuditSnapshot = {
-      logFile: '/tmp/compat.jsonl',
-      engines: {
-        pi: [{ kind: 'unknown-event', detail: 'event:a', count: 1, firstTs: 1, lastTs: 1 }],
-      },
-    };
-    const next: CompatAuditSnapshot = {
-      logFile: '/tmp/compat.jsonl',
-      engines: {
-        pi: [
-          { kind: 'unknown-event', detail: 'event:a', count: 2, firstTs: 1, lastTs: 2 },
-          { kind: 'parse-error', detail: 'bad-json', count: 1, firstTs: 3, lastTs: 3 },
-        ],
-      },
-    };
-    const added = findNewCompatAuditFingerprints(prev, next);
-    expect(added.map((a) => a.key)).toEqual(['pi:unknown-event:event:a', 'pi:parse-error:bad-json']);
   });
 });

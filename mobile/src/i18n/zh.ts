@@ -1874,11 +1874,6 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   xagentEngineMatrixTitle: '引擎支持范围',
   xagentCallerEnginesHint: '调用方：{callers}',
   xagentCalleeEnginesHint: '目标：全部已安装引擎（仅作目标：{targetsOnly}）',
-  engineCompatAlertToast: '检测到 {engine} 协议异常：{detail}',
-  engineCompatBannerAudit: '{engine} 有 {count} 条协议降级（{detail}）',
-  engineCompatBannerUncertified: '{engine} v{version} 未认证（已认证 {certified}）',
-  engineCompatOpenDiagnostics: '查看诊断',
-  engineCompatDismiss: '忽略',
 
   // 魔法贴全量同构
   dbgConsole: '控制台',

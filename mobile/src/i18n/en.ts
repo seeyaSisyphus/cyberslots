@@ -1874,11 +1874,6 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   xagentEngineMatrixTitle: 'Engine coverage',
   xagentCallerEnginesHint: 'Callers: {callers}',
   xagentCalleeEnginesHint: 'Targets: all installed engines (target-only: {targetsOnly})',
-  engineCompatAlertToast: '{engine} protocol warning: {detail}',
-  engineCompatBannerAudit: '{engine} has {count} protocol warning(s) ({detail})',
-  engineCompatBannerUncertified: '{engine} v{version} uncertified (certified {certified})',
-  engineCompatOpenDiagnostics: 'Diagnostics',
-  engineCompatDismiss: 'Dismiss',
 
   // Magic chips parity
   dbgConsole: 'Console',
