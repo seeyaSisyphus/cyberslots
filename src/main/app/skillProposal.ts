@@ -83,11 +83,12 @@ export class SkillProposalAppService {
     }
 
     const meta = this.findMeta(req.sessionId);
-    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
-      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
-    }
+    // race 角色属 hidden 派生会话，只读判定必须先于可见性校验，否则远程侧被 message-not-found 掩盖。
     if (meta?.raceId) {
       return { ok: false, code: 'invalid-request', error: 'Race role sessions are read-only' };
+    }
+    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
 
     if (!this.deps.settings.get().skillManager) {
@@ -169,11 +170,11 @@ export class SkillProposalAppService {
     }
 
     const meta = this.findMeta(req.sessionId);
-    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
-      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
-    }
     if (meta?.raceId) {
       return { ok: false, code: 'invalid-request', error: 'Race role sessions are read-only' };
+    }
+    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
 
     let messages: UnifiedMessage[];
