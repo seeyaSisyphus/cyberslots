@@ -199,7 +199,6 @@ jobs:
       # 只跑 4/4（该文件的归属分片）；健康时成本约 2s。诊断出根因后整段删除。
       - name: Diagnose Kimi host hang (Windows · shard 4/4 only)
         if: matrix.shard == '4/4'
-        continue-on-error: true
         timeout-minutes: 10
         shell: pwsh
         env:
