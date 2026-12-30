@@ -1382,4 +1382,314 @@ describe('WorkspacePanel 左树 + 右多标签编辑区与主动收起/展开', 
     expect(statusBar.className).toContain('border-line/40');
     expect(statusBar.className).not.toContain('bg-bg-panel');
   });
+
+  it('pendingFilePreview 规则 A（零新状态）：空标签宽屏首开默认折叠树且零多余 fsTree，已有标签保持原展开态，窄屏不污染 fileTreeCollapsed', async () => {
+    const fsTreeSpy = vi.mocked(window.cyberslots.fsTree);
+    fsTreeSpy.mockClear();
+
+    // 1. 空标签 + 宽屏（800px）：首次挂载即带 pendingFilePreview → 默认折起文件树、零 fsTree 请求
+    useChatStore.setState({
+      workspaceViews: {},
+      pendingFilePreview: { [SID]: { path: FILE_A, nonce: 1 } },
+    });
+    const first = await mount(
+      <WorkspacePanel
+        sessionId={SID}
+        roots={[ROOT]}
+        activeRoot={ROOT}
+        tab="files"
+        treeWidth={800}
+        changes={[]}
+        changesLoading={false}
+        changesNonce={0}
+        onRefreshChanges={() => undefined}
+      />,
+    );
+    expect(useChatStore.getState().workspaceViews[SID]?.openFiles?.map((f) => f.path)).toEqual([FILE_A]);
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(true);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.style.width).toBe('0px');
+    expect(fsTreeSpy).not.toHaveBeenCalled();
+
+    // 关掉最后标签 → 自动复位展开树并按需拉取
+    await act(async () => {
+      first.host.querySelector<HTMLButtonElement>(`button[data-close-tab="${FILE_A}"]`)!.click();
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(false);
+    expect(fsTreeSpy).toHaveBeenCalled();
+
+    // 2. 已有全宽树挂载（openFiles 为空），此时收到 pendingFilePreview → 折起文件树并可一键展开
+    await act(async () => {
+      useChatStore.setState({
+        pendingFilePreview: { [SID]: { path: FILE_A, nonce: 2 } },
+      });
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(true);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+
+    // 手动展开树后，再从非树入口打开 FILE_B（规则 A：已有打开标签 → 尊重当前展开态，绝不强折）
+    await act(async () => {
+      useChatStore.getState().toggleWorkspaceListCollapsed(SID, 'files');
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(false);
+    await act(async () => {
+      useChatStore.setState({
+        pendingFilePreview: { [SID]: { path: FILE_B, nonce: 3 } },
+      });
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.openFiles?.map((f) => f.path)).toEqual([FILE_A, FILE_B]);
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(false);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('split');
+
+    // 手动折叠后再次打开 FILE_B：保持折叠态
+    await act(async () => {
+      useChatStore.getState().toggleWorkspaceListCollapsed(SID, 'files');
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(true);
+    await act(async () => {
+      useChatStore.setState({
+        pendingFilePreview: { [SID]: { path: FILE_C, nonce: 5 } },
+      });
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBe(true);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+
+    // 3. 窄屏单栏（340px）+ 空标签新鲜挂载：首帧即隐藏不触发 fsTree，且绝不污染 fileTreeCollapsed
+    await act(async () => {
+      first.root.unmount();
+    });
+    first.host.remove();
+    fsTreeSpy.mockClear();
+    useChatStore.setState({
+      workspaceViews: {},
+      pendingFilePreview: { [SID]: { path: FILE_C, nonce: 4 } },
+    });
+    const narrow = await mount(
+      <WorkspacePanel
+        sessionId={SID}
+        roots={[ROOT]}
+        activeRoot={ROOT}
+        tab="files"
+        treeWidth={340}
+        changes={[]}
+        changesLoading={false}
+        changesNonce={0}
+        onRefreshChanges={() => undefined}
+      />,
+    );
+    expect(useChatStore.getState().workspaceViews[SID]?.openFiles?.map((f) => f.path)).toEqual([FILE_C]);
+    expect(useChatStore.getState().workspaceViews[SID]?.fileTreeCollapsed).toBeFalsy();
+    expect(fsTreeSpy).not.toHaveBeenCalled();
+    expect(narrow.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('single');
+    expect(narrow.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.hasAttribute('inert')).toBe(true);
+  });
+
+  it('pendingChangePreview / requestTurnChangePreview 规则 A（零新状态）：空 diff 宽屏默认收起变更列表，已有 diff 保持展开态，关 diff 自动复位，窄屏不污染 changesListCollapsed', async () => {
+    const changes = [makeChange(FILE_A, 'index.ts'), makeChange(FILE_B, 'index.ts')];
+    const onRefresh = vi.fn();
+
+    // 1. 累计 diff：无已开 diff + 宽屏（800px）→ 默认收起变更列表
+    useChatStore.setState({
+      sessions: [makeSession(SID)],
+      workspaceViews: {},
+      pendingChangePreview: { [SID]: { path: FILE_A, nonce: 1 } },
+    });
+    const first = await mount(
+      <WorkspacePanel
+        sessionId={SID}
+        roots={[ROOT]}
+        activeRoot={ROOT}
+        tab="changes"
+        treeWidth={800}
+        changes={changes}
+        changesLoading={false}
+        changesNonce={0}
+        onRefreshChanges={onRefresh}
+      />,
+    );
+    expect(useChatStore.getState().workspaceViews[SID]?.diff?.path).toBe(FILE_A);
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(true);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.style.width).toBe('0px');
+
+    // 手动展开变更列表后，再从外部打开另一条 diff（规则 A：已有 diff → 保持展开态）
+    await act(async () => {
+      useChatStore.getState().toggleWorkspaceListCollapsed(SID, 'changes');
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(false);
+    await act(async () => {
+      useChatStore.setState({
+        pendingChangePreview: { [SID]: { path: FILE_B, nonce: 2 } },
+      });
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.diff?.path).toBe(FILE_B);
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(false);
+    expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('split');
+
+    // 关 diff → 自动复位 changesListCollapsed: false；再通过 requestTurnChangePreview 打开单轮 diff → 默认收起且不调 onRefresh
+    await act(async () => {
+      useChatStore.getState().setWorkspaceView(SID, { diff: null });
+    });
+    await flush();
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(false);
+    onRefresh.mockClear();
+    const cs = window.cyberslots as unknown as {
+      sessionTurnFileDiff?: ReturnType<typeof vi.fn>;
+      sessionChangesDiff: ReturnType<typeof vi.fn>;
+    };
+    const prevTurnFileDiff = cs.sessionTurnFileDiff;
+    const turnDiffSpy = vi.fn(async () => ({
+      path: FILE_A,
+      before: 'const a = 1;\n',
+      after: 'const a = 2;\n',
+      status: 'modified',
+    }));
+    cs.sessionTurnFileDiff = turnDiffSpy;
+    vi.mocked(cs.sessionChangesDiff).mockClear();
+    try {
+      await act(async () => {
+        useChatStore.getState().requestTurnChangePreview(SID, 'msg-turn-1', FILE_A);
+      });
+      await flush();
+      expect(useChatStore.getState().workspaceViews[SID]?.diff).toEqual({
+        path: FILE_A,
+        turn: { messageId: 'msg-turn-1' },
+        external: false,
+        accepted: false,
+      });
+      expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(true);
+      expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+      expect(first.host.querySelector<HTMLElement>('[data-workspace-pane="diff"]')).toBeTruthy();
+      expect(turnDiffSpy).toHaveBeenCalledTimes(1);
+      expect(turnDiffSpy).toHaveBeenCalledWith(SID, 'msg-turn-1', FILE_A);
+      expect(cs.sessionChangesDiff).not.toHaveBeenCalled();
+      expect(onRefresh).not.toHaveBeenCalled();
+
+      // 1b. P1 回归：重挂载时旧累计 openDiff 缺失（external deferred / 普通缺失）+ pendingChange 携带 turn →
+      // 旧清理 effect 不得覆盖刚写入的单轮 diff。
+      for (const staleExternal of [true, false]) {
+        await act(async () => {
+          first.root.unmount();
+        });
+        first.host.remove();
+        turnDiffSpy.mockClear();
+        useChatStore.setState({
+          sessions: [makeSession(SID)],
+          workspaceViews: {
+            [SID]: {
+              diff: { path: `${ROOT}/stale-gone.ts`, external: staleExternal },
+              changesListCollapsed: false,
+            },
+          },
+          pendingChangePreview: { [SID]: { path: FILE_A, nonce: staleExternal ? 10 : 11, turn: { messageId: 'msg-turn-remount' } } },
+        });
+        const remounted = await mount(
+          <WorkspacePanel
+            sessionId={SID}
+            roots={[ROOT]}
+            activeRoot={ROOT}
+            tab="changes"
+            treeWidth={800}
+            changes={[]}
+            changesLoading={false}
+            changesNonce={0}
+            onRefreshChanges={onRefresh}
+          />,
+        );
+        expect(useChatStore.getState().workspaceViews[SID]?.diff).toEqual({
+          path: FILE_A,
+          turn: { messageId: 'msg-turn-remount' },
+          external: false,
+          accepted: false,
+        });
+        expect(remounted.host.querySelector<HTMLElement>('[data-workspace-pane="diff"]')).toBeTruthy();
+        expect(turnDiffSpy).toHaveBeenCalledWith(SID, 'msg-turn-remount', FILE_A);
+        await act(async () => {
+          remounted.root.unmount();
+        });
+        remounted.host.remove();
+      }
+    } finally {
+      cs.sessionTurnFileDiff = prevTurnFileDiff;
+    }
+
+    // 1c. P2 回归：openDiffDeferred 挂起期（changes=[] + changesLoading=true）列表栏持续保持 0px 无滑入回弹
+    useChatStore.setState({
+      workspaceViews: {},
+      pendingChangePreview: { [SID]: { path: FILE_A, nonce: 12 } },
+    });
+    const deferred = await mount(
+      <WorkspacePanel
+        sessionId={SID}
+        roots={[ROOT]}
+        activeRoot={ROOT}
+        tab="changes"
+        treeWidth={800}
+        changes={[]}
+        changesLoading={true}
+        changesNonce={0}
+        changesSettledSeq={0}
+        onRefreshChanges={() => undefined}
+      />,
+    );
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBe(true);
+    expect(deferred.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.style.width).toBe('0px');
+    expect(deferred.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.className).not.toContain('transition-[width]');
+    await act(async () => {
+      deferred.root.render(
+        <WorkspacePanel
+          sessionId={SID}
+          roots={[ROOT]}
+          activeRoot={ROOT}
+          tab="changes"
+          treeWidth={800}
+          changes={changes}
+          changesLoading={false}
+          changesNonce={1}
+          changesSettledSeq={1}
+          onRefreshChanges={() => undefined}
+        />,
+      );
+    });
+    await flush();
+    expect(deferred.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('collapsed-list');
+    expect(deferred.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.style.width).toBe('0px');
+    expect(deferred.host.querySelector<HTMLElement>('[data-workspace-pane="diff"]')).toBeTruthy();
+    await act(async () => {
+      deferred.root.unmount();
+    });
+    deferred.host.remove();
+
+    // 2. 窄屏单栏（340px）+ 空 diff：不污染 changesListCollapsed，且强切到详情预览
+    useChatStore.setState({
+      workspaceViews: {},
+      pendingChangePreview: { [SID]: { path: FILE_A, nonce: 3 } },
+    });
+    const narrow = await mount(
+      <WorkspacePanel
+        sessionId={SID}
+        roots={[ROOT]}
+        activeRoot={ROOT}
+        tab="changes"
+        treeWidth={340}
+        changes={changes}
+        changesLoading={false}
+        changesNonce={0}
+        onRefreshChanges={() => undefined}
+      />,
+    );
+    expect(useChatStore.getState().workspaceViews[SID]?.diff?.path).toBe(FILE_A);
+    expect(useChatStore.getState().workspaceViews[SID]?.changesListCollapsed).toBeFalsy();
+    expect(narrow.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.getAttribute('data-pane-mode')).toBe('single');
+    expect(narrow.host.querySelector<HTMLElement>('[data-workspace-pane="list"]')?.hasAttribute('inert')).toBe(true);
+    expect(narrow.host.querySelector<HTMLElement>('[data-workspace-pane="diff"]')?.hasAttribute('inert')).toBe(false);
+  });
 });

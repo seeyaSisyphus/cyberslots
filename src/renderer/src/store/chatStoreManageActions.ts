@@ -390,24 +390,19 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       if (roots.length === 0) return;
       const path = resolvePanelPath(roots, meta.cwd, rawPath);
       if (!isPathInsideAnyRoot(path, roots)) return;
+      // 切离当前会话时不写陈旧 pending，避免回到该会话时被重放切回 changes tab（与 requestChangePreview 同口径）。
+      if (get().activeSessionId !== sessionId) return;
       // 同步推进 changePreviewSeq，作废任何在途异步 requestChangePreview 相对路径解析。
       changePreviewSeq.set(sessionId, (changePreviewSeq.get(sessionId) ?? 0) + 1);
       const mem = peekSessionMemory(sessionId);
       if (mem) mem.workspace.externalDiffGate = null;
-      set((s) => {
-        const nextPending = { ...s.pendingChangePreview };
-        delete nextPending[sessionId];
-        return {
-          pendingChangePreview: nextPending,
-          workspaceViews: {
-            ...s.workspaceViews,
-            [sessionId]: {
-              ...s.workspaceViews[sessionId],
-              diff: { path, turn: { messageId }, external: false, accepted: false },
-            },
-          },
-        };
-      });
+      // 经 pendingChangePreview 交由 WorkspacePanel 消费，统一按实时 !curView?.diff 与宽窄分栏执行规则 A 自动折起变更列表。
+      set((s) => ({
+        pendingChangePreview: {
+          ...s.pendingChangePreview,
+          [sessionId]: { path, nonce: nextPreviewNonce(), turn: { messageId } },
+        },
+      }));
       get().setRightPanel(sessionId, { activeTab: 'changes', open: true });
     },
 

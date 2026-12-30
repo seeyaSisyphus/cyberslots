@@ -643,4 +643,53 @@ describe('sidechat 分支 → 宿主 RightDock 面板路由', () => {
     await useChatStore.getState().requestFilePreview('s-orphan', 'orphan.md');
     expect(useChatStore.getState().pendingFilePreview['s-orphan']?.path).toBe('D:/repo/orphan.md');
   });
+
+  it('requestTurnChangePreview：走 pendingChangePreview 携带 turn、推进 seq 作废在途请求、守卫 activeSessionId', async () => {
+    let resolveSlow!: (v: string | null) => void;
+    installBridge(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSlow = resolve;
+        }),
+    );
+    const meta = {
+      id: 's-turn',
+      chatMode: 'work',
+      cwd: 'D:/repo',
+      workspaceRoots: ['D:/repo'],
+    };
+    useChatStore.setState({
+      activeSessionId: 's-other',
+      sessions: [meta as never],
+      pendingChangePreview: {},
+      workspaceViews: {},
+      rightPanels: {},
+    } as never);
+
+    // 非当前会话：拒绝写入陈旧 pending
+    useChatStore.getState().requestTurnChangePreview('s-turn', 'm-1', 'src/a.ts');
+    expect(useChatStore.getState().pendingChangePreview['s-turn']).toBeUndefined();
+    expect(useChatStore.getState().workspaceViews['s-turn']?.diff).toBeUndefined();
+
+    // 切回目标会话：先发一条在途相对路径 requestChangePreview，再点单轮 diff
+    useChatStore.setState({ activeSessionId: 's-turn' } as never);
+    useChatStore.getState().requestChangePreview('s-turn', 'src/old.ts');
+    useChatStore.getState().requestTurnChangePreview('s-turn', 'm-2', 'src/a.ts');
+
+    expect(useChatStore.getState().workspaceViews['s-turn']?.diff).toBeUndefined();
+    expect(useChatStore.getState().pendingChangePreview['s-turn']).toMatchObject({
+      path: 'D:/repo/src/a.ts',
+      turn: { messageId: 'm-2' },
+    });
+    expect(useChatStore.getState().rightPanels['s-turn']).toMatchObject({ activeTab: 'changes', open: true });
+
+    // 在途 requestChangePreview 迟到返回：已被 seq 作废，不得覆盖单轮 pending
+    resolveSlow('D:/repo/src/old.ts');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useChatStore.getState().pendingChangePreview['s-turn']).toMatchObject({
+      path: 'D:/repo/src/a.ts',
+      turn: { messageId: 'm-2' },
+    });
+  });
 });

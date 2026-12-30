@@ -403,9 +403,13 @@ export interface ChatState {
    *  ChatView 只负责开 files tab（不清除），WorkspacePanel 消费后清除。
    *  sourceSessionId 为触发打开的源会话（如带独立 worktree 的 sidechat），供预览内二级链接沿用分支根解析。 */
   pendingFilePreview: Record<string, { path: string; nonce: number; line?: number; sourceSessionId?: string } | undefined>;
-  /** 会话 → 待右侧变更面板打开的 diff（编辑工具卡点击；nonce 驱动重复点击）。
-   *  ChatView 只负责开 changes tab（不清除），WorkspacePanel 消费后清除。 */
-  pendingChangePreview: Record<string, { path: string; nonce: number; line?: number } | undefined>;
+  /** 会话 → 待右侧变更面板打开的 diff（编辑工具卡 / 单轮变更浮层点击；nonce 驱动重复点击）。
+   *  ChatView 只负责开 changes tab（不清除），WorkspacePanel 消费后清除。
+   *  turn 仅单轮快照 diff 携带；缺省表示会话累计 diff。 */
+  pendingChangePreview: Record<
+    string,
+    { path: string; nonce: number; line?: number; turn?: { messageId: string } } | undefined
+  >;
   /** 会话 → 待 Composer 插入的文件引用（FileTree 右键「添加到对话」触发；Composer 消费后清除）。 */
   pendingComposerFiles: Record<string, Array<{ name: string; path: string; dir?: boolean }>>;
   /** 全局搜索命中后的高亮标记：sessionId + messageId + 搜索关键词。
