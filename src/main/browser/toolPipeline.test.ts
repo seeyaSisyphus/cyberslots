@@ -26,6 +26,7 @@ import {
   resolvePreexistingPendingDialog,
 } from "./toolResponse";
 import { hasSkipErrorEnvProbe, markSkipErrorEnvProbe, textResult } from "./toolResult";
+import { pathKeyOf } from "../util/pathFlavor";
 
 function firstText(res: { content: Array<{ type: string; text?: string }> }): string {
   const hit = res.content.find((c) => c.type === "text");
@@ -847,7 +848,7 @@ describe("ToolPipeline", () => {
         writeFileSync(targetA, "APPEARED_BEFORE_LOCK", "utf8");
         return undefined;
       };
-      h1.grants.add(`s1|save:take_screenshot:dir:${dirA.replace(/\\/g, "/")}`);
+      h1.grants.add(`s1|save:take_screenshot:dir:${pathKeyOf(dirA)}`);
       const rDrift = await new ToolPipeline(h1, { dispatch: disp1 }).execute("s1", "take_screenshot", {
         filePath: targetA,
       });
@@ -864,7 +865,7 @@ describe("ToolPipeline", () => {
         payloadDir: () => iso,
         requestApproval: req2,
       });
-      h2.grants.add(`s1|save:take_screenshot:dir:${dirA.replace(/\\/g, "/")}`);
+      h2.grants.add(`s1|save:take_screenshot:dir:${pathKeyOf(dirA)}`);
       const rB = await new ToolPipeline(h2, { dispatch: vi.fn(async () => textResult("ok")) }).execute(
         "s1",
         "take_screenshot",
@@ -889,7 +890,7 @@ describe("ToolPipeline", () => {
           hadPage: true,
         }),
       });
-      h3.grants.add(`s1|inspect:get_network_body:a.example:dir:${dirA.replace(/\\/g, "/")}`);
+      h3.grants.add(`s1|inspect:get_network_body:a.example:dir:${pathKeyOf(dirA)}`);
       const rNet = await new ToolPipeline(h3, {
         dispatch: vi.fn(async (call) => {
           seenOriginFilter = call.execution.networkOriginFilter;
