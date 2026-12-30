@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineId, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
-import { serializeHistory } from './historySeed';
+import { serializeHistory, serializeHistoryWithStats, forkIdentityForMeta } from './historySeed';
 import { existsSync, readFileSync } from 'node:fs';
 import { worktreeService } from '../worktree/WorktreeService';
 import { ompSessionStorage } from './ompShared/ompHome';
@@ -187,7 +187,10 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     await sessionManagerSeam(sm).startRuntime(live);
 
     expect(meta.engineSessionId).toBe('fresh-claude-id');
-    expect(meta.contextSeed).toBe(serializeHistory(msgs)); // 补种生效
+    // 补种生效：chained 会话带 parentId，种子头部必须标注 fork 血缘边界。
+    expect(meta.contextSeed).toBe(
+      serializeHistoryWithStats(msgs, { forkIdentity: forkIdentityForMeta(meta) }).text,
+    );
   });
 
   it('chained 分支但已有待注入种子 → 保持既有语义（不双份灌）', async () => {

@@ -436,9 +436,14 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(engineSheetCard?.querySelector('input')).toBeNull();
     expect(engineSheetCard?.querySelector('.grid')).toBeTruthy();
 
-    // 3. 选手 A 切到 DSH：渲染只读标准模式锁形附翼
+    // 3. 选手 A 切到 DSH：只读角色不展示模式附翼，固定标准模式说明收进角色名提示（点击展开）
     await click(sheetButtons('选手 A · 引擎', 'DSH')[0]);
-    expect(roleRow('racerA').textContent).toContain('标准模式');
+    const presetHint = roleRow('racerA').querySelector('[data-dsh-preset-hint="racerA"]') as HTMLElement | null;
+    expect(presetHint).toBeTruthy();
+    expect(presetHint!.getAttribute('title')).toContain('固定标准模式');
+    await click(presetHint!);
+    expect(roleRow('racerA').textContent).toContain('固定标准模式');
+    expect(roleRow('racerA').querySelector('[data-preset-wing]')).toBeNull();
     expect(buttonsIn(roleRow('racerA'), '极简模式')).toHaveLength(0);
 
     // 4. Builder 切离 DSH 到 Codex：显式清空 agentPreset，乐观状态同步剥离残留字段

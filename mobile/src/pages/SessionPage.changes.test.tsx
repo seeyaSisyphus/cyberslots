@@ -78,6 +78,7 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
     // 首屏重放不构成新进展（与真实时序一致 —— 关闭发生在终态之前）。
     const changeCalls: number[] = [];
     const changeFreshFlags: boolean[] = [];
+    const changeModes: Array<string | undefined> = [];
     const rpcListeners: Array<(method: string, params: unknown) => void> = [];
     vi.spyOn(client, 'onEvent').mockImplementation((listener) => {
       rpcListeners.push(listener);
@@ -93,6 +94,7 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
       if (method === 'session.changesList') {
         changeCalls.push(Date.now());
         changeFreshFlags.push(Boolean((params as { fresh?: boolean } | undefined)?.fresh));
+        changeModes.push((params as { mode?: string } | undefined)?.mode);
         return Promise.resolve(entries);
       }
       if (method === 'session.getQueued') return Promise.resolve({ sessionId: SID, items: [] });
@@ -137,7 +139,7 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
     // 关闭记忆未被新清单覆盖（解除隐藏 ≠ 重新落库），旧键在下次真进展前仍有效。
     expect(useRemoteStore.getState().changesDismissed[SID]).toBe(dismissedKeyRef.current);
 
-    // 显式外部变更失效信号（session.changesInvalidated 经 client.onEvent 推送）仍走 fresh:true 现查
+    // 显式外部变更失效信号（session.changesInvalidated 经 client.onEvent 推送）走 revalidate 现查
     const beforeExt = changeFreshFlags.length;
     await act(async () => {
       for (const listener of [...rpcListeners]) {
@@ -146,6 +148,6 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
       await vi.advanceTimersByTimeAsync(50);
     });
     expect(changeFreshFlags.length).toBe(beforeExt + 1);
-    expect(changeFreshFlags[beforeExt]).toBe(true);
+    expect(changeModes[beforeExt]).toBe('revalidate');
   });
 });

@@ -98,9 +98,11 @@ describe('日志系统 — stdio 熔断（EPIPE 自激循环回归）', () => {
   });
 
   it('熔断不影响文件落盘（日志该记的仍然记）', async () => {
-    const { log } = await freshLogger();
+    const { log, flushLogsSync } = await freshLogger();
     breakStdio();
     log.info('session', 'still-persisted');
+    // info 走异步微批缓冲（appendFile），此处显式同步刷盘以断言落盘通道未受影响。
+    flushLogsSync();
     expect(written.length).toBe(1);
     expect(JSON.parse(written[0]!.line).msg).toBe('still-persisted');
   });
@@ -139,7 +141,7 @@ describe('日志系统 — stdio 熔断（EPIPE 自激循环回归）', () => {
    *   stdio 触发 'error' → 熔断置位 → 后续日志不再碰 console。
    */
   it('stdio 异步 error 事件即熔断（同步 try/catch 接不住的路径）', async () => {
-    const { log } = await freshLogger();
+    const { log, flushLogsSync } = await freshLogger();
 
     // 本用例**不**让 console 同步抛：console 正常可用，只有「流 error 事件」发生。
     // 故这里不能用 breakStdio() 的计数器，改为统计真实 console 调用次数。
@@ -160,7 +162,8 @@ describe('日志系统 — stdio 熔断（EPIPE 自激循环回归）', () => {
     // 熔断已置位：后续 100 条不再尝试 console
     expect(consoleCalls).toBe(afterTrip);
 
-    // 且文件落盘不受影响（该记的一条不少）
+    // 且文件落盘不受影响（该记的一条不少）；info 走异步微批，先同步刷盘再断言。
+    flushLogsSync();
     expect(written.some((w) => w.line.includes('after-99'))).toBe(true);
   });
 

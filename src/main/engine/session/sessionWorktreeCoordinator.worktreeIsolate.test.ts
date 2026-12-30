@@ -174,15 +174,19 @@ function makeHarness(opts?: { realDiskPersistence?: boolean }) {
     resetSessionCloseState(closeResetHost, sessionId, live?.meta.engine);
   });
 
+  // 设置端口独立命名：用例需要注入「持久化抛错」时直接替换 settingsPort.set，
+  // 而非穿透 coordinator 的私有 host（engine-compatibility-guard 禁私有访问）。
+  const settingsPort = {
+    get: () => settings,
+    set: (patch: Partial<AppSettings>) => {
+      settings = { ...settings, ...patch };
+      return settings;
+    },
+  };
+
   const host: WorktreeHost = {
     sessions,
-    settings: {
-      get: () => settings,
-      set: (patch) => {
-        settings = { ...settings, ...patch };
-        return settings;
-      },
-    },
+    settings: settingsPort,
     messageStore: { stamp: vi.fn(() => undefined) },
     changes: tracker,
     dispatchingCount,
@@ -343,6 +347,7 @@ function makeHarness(opts?: { realDiskPersistence?: boolean }) {
     setSettings: (next: AppSettings) => {
       settings = next;
     },
+    settingsPort,
     markPlanImplemented,
     promptMock,
     notifyMetasChanged,
@@ -1033,8 +1038,8 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
         // 后段 settings.set 抛错时，不得污染 entries 且必须清理已建检出
         h.setSettings(makeTestAppSettings({ workspaces: [], engineDefaults: {} }));
         const cleanupSpy = vi.spyOn(worktreeService, 'cleanup').mockResolvedValueOnce(undefined);
-        const origSetSettings = h.coordinator['host'].settings.set;
-        h.coordinator['host'].settings.set = () => {
+        const origSetSettings = h.settingsPort.set;
+        h.settingsPort.set = () => {
           throw new Error('settings persist boom');
         };
         const fakeExtRepo = join(tmpdir(), `cs-rollback-wt-${Date.now()}`);
@@ -1055,7 +1060,7 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
           expect(h.sessions.get(ambigSid)!.meta.worktree!.entries).toHaveLength(1);
           expect(cleanupSpy).toHaveBeenCalledTimes(1);
         } finally {
-          h.coordinator['host'].settings.set = origSetSettings;
+          h.settingsPort.set = origSetSettings;
           cleanupSpy.mockRestore();
           rmSync(fakeExtRepo, { recursive: true, force: true });
         }
