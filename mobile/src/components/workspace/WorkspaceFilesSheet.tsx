@@ -127,6 +127,17 @@ export function WorkspaceFilesSheet({
 
   const [tab, setTab] = useState<'files' | 'changes'>(() => initialTab ?? 'files');
   const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
+  // 重开抽屉（false→true）时在渲染期同步清掉上次退场保留的旧 detail（与 Sheet.tsx 同款派生模式）：
+  // 1) 退场 240ms 内仍不清空，避免滑落时闪回文件树；
+  // 2) 重开首个 commit 保证子详情拦截尚未挂载，杜绝 child useEffect 先于父页 workspace-files 压栈导致返回栈倒置。
+  const [prevSheetOpen, setPrevSheetOpen] = useState(open);
+  if (prevSheetOpen !== open) {
+    setPrevSheetOpen(open);
+    if (open) {
+      setDetail(null);
+      if (initialTab) setTab(initialTab);
+    }
+  }
   // 文件预览编辑态的未保存拦截（FilePreviewView 注册；无 guard 或无脏草稿时直接放行）。
   const leaveGuardRef = useRef<((proceed: () => void) => void) | null>(null);
   const requestLeave = useCallback((proceed: () => void): void => {
@@ -141,10 +152,27 @@ export function WorkspaceFilesSheet({
   const sheetAliveRef = useRef(true);
   const sheetOpenRef = useRef(open);
   const sheetSessionRef = useRef(sessionId);
+  const prevOpenRef = useRef(false);
+  const prevOpenSessionRef = useRef(`${open}|${sessionId}`);
+  const prevInitialTabRef = useRef(initialTab);
+  // 记录在飞的外部 openFile 解析（用于 StrictMode dev 双 setup 时幂等重放，避免 cleanup 递增序号吞掉首挂直达请求）。
+  const activeResolveRef = useRef<{ nonce: number; direct: boolean } | null>(null);
+  // 系统返回触发详情离开并弹出脏草稿确认后置 true；用户取消或保存失败仍停留详情时递增 detailBackRearm 重装拦截帧。
+  const detailBackPoppedRef = useRef(false);
+  const [detailBackRearm, setDetailBackRearm] = useState(0);
+  // 抽屉从关闭态经 openFile 直达并实际提交文件详情后置 true（纯瞬态 ref，零新状态）：
+  // 返回（UI ← / 系统返回 / 文件被删关闭）直接关抽屉回对话，不再先退回文件树；
+  // 正文内链跳转保留该标记（同样一步回对话）；解析失败或从文件树/变更列表点击均复位为 false。
+  const openedDirectRef = useRef(false);
   sheetOpenRef.current = open;
   sheetSessionRef.current = sessionId;
   useEffect(() => {
+    const key = `${open}|${sessionId}`;
+    if (prevOpenSessionRef.current === key) return;
+    prevOpenSessionRef.current = key;
     detailReqSeqRef.current += 1;
+    activeResolveRef.current = null;
+    detailBackPoppedRef.current = false;
   }, [open, sessionId]);
   useEffect(() => {
     sheetAliveRef.current = true;
@@ -153,28 +181,40 @@ export function WorkspaceFilesSheet({
       detailReqSeqRef.current += 1;
     };
   }, []);
-  // 文件/变更详情打开时，系统返回先回到文件树/变更列表，再关整个抽屉。
-  // 先递增请求代次：脏草稿确认框挂起期间，在飞 fs.resolve 不得覆盖待执行的返回/关闭回调。
-  useBackIntercept(
-    !!detail && open,
-    () => {
-      detailReqSeqRef.current += 1;
-      requestLeave(() => {
-        detailReqSeqRef.current += 1;
-        setDetail(null);
-      });
-    },
-    { modal: 'workspace-file-detail' },
-  );
-  // 关闭整个抽屉时同步收起内部详情，避免“父弹层关了、子详情还挂在历史栈”的错位。
+  // 关闭整个抽屉：不在此处先 setDetail(null)，避免 240ms 收起动画期间闪回文件树；
+  // 子详情返回拦截已随 open=false 同步摘除，下次重开时由 prevSheetOpen 渲染期复位。
   const close = (): void => {
     detailReqSeqRef.current += 1;
     requestLeave(() => {
       detailReqSeqRef.current += 1;
-      setDetail(null);
+      detailBackPoppedRef.current = false;
       onClose();
     });
   };
+  // 文件/变更详情返回：直达打开时直接关抽屉回对话；从文件树/变更列表点入时退回列表。
+  // 先递增请求代次：脏草稿确认框挂起期间，在飞 fs.resolve 不得覆盖待执行的返回/关闭回调。
+  const backFromDetail = (): void => {
+    if (openedDirectRef.current) {
+      close();
+      return;
+    }
+    detailReqSeqRef.current += 1;
+    requestLeave(() => {
+      detailReqSeqRef.current += 1;
+      detailBackPoppedRef.current = false;
+      setDetail(null);
+    });
+  };
+  useBackIntercept(
+    !!detail && open,
+    () => {
+      detailBackPoppedRef.current = true;
+      backFromDetail();
+    },
+    { modal: 'workspace-file-detail' },
+    false,
+    detailBackRearm,
+  );
 
   /**
    * 打开文件详情（**相对路径的唯一收口点**）。
@@ -189,9 +229,14 @@ export function WorkspaceFilesSheet({
    * 把英文原因码丢进预览错误条。
    */
   const openDetailFile = useCallback(
-    (raw: string): void => {
+    (raw: string, opts?: { direct?: boolean; nonce?: number }): void => {
       const seq = ++detailReqSeqRef.current;
       const reqSessionId = sessionId;
+      const clearActiveResolve = (): void => {
+        if (opts?.nonce !== undefined && activeResolveRef.current?.nonce === opts.nonce) {
+          activeResolveRef.current = null;
+        }
+      };
       const go = (p: string): void =>
         requestLeave(() => {
           if (
@@ -202,11 +247,17 @@ export function WorkspaceFilesSheet({
           ) {
             return;
           }
+          if (opts?.direct) openedDirectRef.current = true;
+          detailBackPoppedRef.current = false;
           setDetail({ kind: 'file', path: p });
         });
       if (ABS_PATH_RE.test(raw)) {
+        clearActiveResolve();
         go(raw);
         return;
+      }
+      if (opts?.nonce !== undefined) {
+        activeResolveRef.current = { nonce: opts.nonce, direct: Boolean(opts.direct) };
       }
       void (async () => {
         try {
@@ -219,6 +270,7 @@ export function WorkspaceFilesSheet({
           ) {
             return;
           }
+          clearActiveResolve();
           if (!res?.path) {
             showToast(translate('fileOpenNotFound', { path: raw }));
             return;
@@ -233,6 +285,7 @@ export function WorkspaceFilesSheet({
           ) {
             return;
           }
+          clearActiveResolve();
           // 失败提示必须带上**原始引用**：只给一句「找不到该文件」时，用户无从区分
           // 「引用写错了 / 文件被删了」与「解析功能又坏了」——这正是本次实测的困惑点。
           // 主进程在 error.data.path 回带原始串；旧桌面没有该字段时回落调用点已知的 raw。
@@ -245,6 +298,8 @@ export function WorkspaceFilesSheet({
     // translate 是模块级函数（useT 的 t 每次渲染新闭包，进 deps 会打穿 memo 身份）。
     [sessionId, requestLeave, showToast],
   );
+  // 给 FilePreviewView 的稳定内链回调（符合 OpenLocalFile 签名，不传 opts，保留 openedDirectRef）。
+  const openLinkedFile = useCallback((raw: string): void => openDetailFile(raw), [openDetailFile]);
 
   // -------------------------------------------------------------- 文件树
   const [children, setChildren] = useState<Record<string, RemoteFsNode[]>>({});
@@ -389,6 +444,7 @@ export function WorkspaceFilesSheet({
       setDirErrors({});
       setTreeTruncatedDirs(new Set());
       detailReqSeqRef.current += 1;
+      openedDirectRef.current = false;
       setDetail(null);
     }
     const t = setTimeout(() => void latestRefreshTreeRef.current(), 250);
@@ -406,22 +462,42 @@ export function WorkspaceFilesSheet({
     { enabled: open && roots.length > 0 },
   );
 
-  // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂，同时作废此前在飞的 fs.resolve。
+  // 运行期动态切换 initialTab 时回到列表视图并作废在飞 fs.resolve；
+  // false→true 重开复位已由渲染期 prevSheetOpen 独占，避免 StrictMode 首挂双跑清空直达详情。
   useEffect(() => {
-    if (open) {
-      detailReqSeqRef.current += 1;
-      setDetail(null);
-      if (initialTab) setTab(initialTab);
-    }
+    const changed = prevInitialTabRef.current !== initialTab;
+    prevInitialTabRef.current = initialTab;
+    if (!open || !changed) return;
+    detailReqSeqRef.current += 1;
+    activeResolveRef.current = null;
+    openedDirectRef.current = false;
+    detailBackPoppedRef.current = false;
+    setDetail(null);
+    if (initialTab) setTab(initialTab);
   }, [open, initialTab]);
 
   // 外部点名打开文件（气泡魔法贴点击）：抽屉打开后直接进入该文件详情。
-  // nonce 驱动 —— 连点同一文件也重新定位；在编辑态有脏草稿时走既有 leaveGuard 拦截。
+  // nonce 驱动 —— 连点同一文件也重新定位；在编辑态有脏草稿时走既有 leaveGuard 拦截；
+  // StrictMode 首挂双 setup 时若上一轮异步 fs.resolve 被 cleanup 作废，则按 activeResolveRef 幂等重放。
   const openFileNonceRef = useRef(0);
   useEffect(() => {
-    if (!open || !openFile || openFile.nonce === openFileNonceRef.current) return;
-    openFileNonceRef.current = openFile.nonce;
-    openDetailFile(openFile.path);
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) {
+      activeResolveRef.current = null;
+      detailBackPoppedRef.current = false;
+      return;
+    }
+    const replay =
+      openFile && activeResolveRef.current?.nonce === openFile.nonce ? activeResolveRef.current : null;
+    if (openFile && (openFile.nonce !== openFileNonceRef.current || replay)) {
+      const direct = replay ? replay.direct : justOpened;
+      openFileNonceRef.current = openFile.nonce;
+      openDetailFile(openFile.path, { direct, nonce: openFile.nonce });
+    } else if (justOpened) {
+      openedDirectRef.current = false;
+      detailBackPoppedRef.current = false;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, openFile]);
 
@@ -514,6 +590,8 @@ export function WorkspaceFilesSheet({
               if (n.dir) toggleDir(n.path);
               else {
                 detailReqSeqRef.current += 1;
+                openedDirectRef.current = false;
+                detailBackPoppedRef.current = false;
                 setDetail({ kind: 'file', path: n.path });
               }
             }}
@@ -792,13 +870,7 @@ export function WorkspaceFilesSheet({
         <>
           <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">
             <button
-              onClick={() => {
-                detailReqSeqRef.current += 1;
-                requestLeave(() => {
-                  detailReqSeqRef.current += 1;
-                  setDetail(null);
-                });
-              }}
+              onClick={backFromDetail}
               className="flex items-center gap-1 rounded-xl bg-bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
             >
               {translate('backArrow')}
@@ -823,11 +895,24 @@ export function WorkspaceFilesSheet({
                 onAddToDraft={onAddToDraft}
                 onAddFileRef={onAddFileRef}
                 registerLeaveGuard={registerLeaveGuard}
-                // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（复用稳定回调保住 mdComponents memo）。
-                onOpenFile={openDetailFile}
-                // 磁盘文件已确认被删除（无未保存改动）→ 退回文件列表（桌面 onClose 同款）。
+                onLeaveAborted={() => {
+                  if (!detailBackPoppedRef.current) return;
+                  detailBackPoppedRef.current = false;
+                  setDetailBackRearm((n) => n + 1);
+                }}
+                // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（复用稳定回调保住 mdComponents memo）；
+                // 直达打开后跳内链保留 openedDirectRef=true，返回时仍一步回对话。
+                onOpenFile={openLinkedFile}
+                // 磁盘文件已确认被删除（无未保存改动）→ 直达打开时直接关抽屉回对话，否则退回文件列表。
+                // 注意：此处必须直调 onClose() 而非 close() —— 两个调用方（handleConfirmedGone / discardDeletedAndClose）
+                // 已保证干净态且同步清空 ref，而 dirtyRef 在渲染期才更新，走 close() 会误弹未保存确认框。
                 onRequestClose={() => {
                   detailReqSeqRef.current += 1;
+                  detailBackPoppedRef.current = false;
+                  if (openedDirectRef.current) {
+                    onClose();
+                    return;
+                  }
                   setDetail(null);
                 }}
               />
@@ -985,6 +1070,8 @@ export function WorkspaceFilesSheet({
                         haptics.impact('light');
                         // 无影子基线文件（方案 1A .gitignore E2 文件 / git add -f 强跟文件 / 嵌套仓等）：
                         // 与桌面同构直接打开现盘文件预览，绝不打开伪全文 diff。
+                        openedDirectRef.current = false;
+                        detailBackPoppedRef.current = false;
                         if (untracked) openDetailFile(c.path);
                         else {
                           detailReqSeqRef.current += 1;

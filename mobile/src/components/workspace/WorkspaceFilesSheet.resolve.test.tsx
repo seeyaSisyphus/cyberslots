@@ -16,12 +16,12 @@
  * 其余入口照旧报错 —— 这正是「修了一处、另一处仍坏」的高危形态。
  */
 
-import { act } from 'react';
+import { act, StrictMode, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WorkspaceFilesSheet } from './WorkspaceFilesSheet';
-import { resetBackInterceptForTest } from '../../hooks/useBackIntercept';
+import { resetBackInterceptForTest, useBackIntercept } from '../../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { useI18nStore } from '../../i18n';
 import { useThemeStore } from '../../theme';
@@ -397,6 +397,7 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     mountedRoots.push({ root, host });
+    const onClose = vi.fn();
 
     await act(async () => {
       root.render(
@@ -405,7 +406,7 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
           sessionId="s1"
           meta={meta()}
           refreshKey={1}
-          onClose={() => undefined}
+          onClose={onClose}
           openFile={{ path: '/workspace/project/dirty.txt', nonce: 1 }}
         />,
       );
@@ -436,7 +437,7 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
           sessionId="s1"
           meta={meta()}
           refreshKey={1}
-          onClose={() => undefined}
+          onClose={onClose}
           openFile={{ path: 'hijack.txt', nonce: 2 }}
         />,
       );
@@ -452,7 +453,7 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
     });
     expect(document.body.textContent).toContain('放弃修改');
 
-    // hijack.txt 迟到 resolve 后再点「放弃修改」：必须回到文件树，不得跳转打开 hijack.txt
+    // hijack.txt 迟到 resolve 后再点「放弃修改」：直达打开直接关抽屉回对话（调用 onClose），不得跳转打开 hijack.txt
     await act(async () => {
       resolveHijack({ path: '/workspace/project/hijack.txt' });
       await new Promise((r) => setTimeout(r, 0));
@@ -468,6 +469,469 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(document.body.textContent).not.toContain('hijack.txt');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('手机端直达打开文件返回路径（一次返回回对话，不先落文件树）', () => {
+  it('从对话直达打开（UI ← 返回 & 系统返回）：一步关抽屉回对话，不闪回文件树；从文件树点开仍先回树', async () => {
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    const goSpy = vi.spyOn(history, 'go').mockImplementation(() => undefined);
+    stubClient({
+      'fs.tree': () => ({
+        nodes: [{ name: 'demo.md', path: '/workspace/project/demo.md', dir: false }],
+        truncated: false,
+      }),
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: '# Hello Direct',
+        truncated: false,
+        size: 14,
+        ext: 'md',
+      }),
+    });
+
+    function Harness(): JSX.Element {
+      const [open, setOpen] = useState(false);
+      const [nonce, setNonce] = useState(0);
+      const [openFile, setOpenFile] = useState<{ path: string; nonce: number } | null>(null);
+      useBackIntercept(open, () => setOpen(false), { modal: 'workspace-files' });
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="open-direct"
+            onClick={() => {
+              const next = nonce + 1;
+              setNonce(next);
+              setOpenFile({ path: '/workspace/project/demo.md', nonce: next });
+              setOpen(true);
+            }}
+          >
+            open-direct
+          </button>
+          <button
+            type="button"
+            data-testid="open-tree"
+            onClick={() => {
+              setOpenFile(null);
+              setOpen(true);
+            }}
+          >
+            open-tree
+          </button>
+          <span data-testid="sheet-open">{open ? 'open' : 'closed'}</span>
+          <WorkspaceFilesSheet
+            open={open}
+            sessionId="s1"
+            meta={meta()}
+            refreshKey={1}
+            openFile={openFile}
+            onClose={() => setOpen(false)}
+          />
+        </>
+      );
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push({ root, host });
+
+    await act(async () => {
+      root.render(<Harness />);
+    });
+
+    // 1) 直达打开 → 点击 UI「← 返回」：直接关闭抽屉回对话（不退回文件树）
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="open-direct"]')!.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('open');
+    expect(document.body.textContent).toContain('demo.md');
+
+    const backBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('返回'),
+    )!;
+    await act(async () => {
+      backBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('closed');
+    // 关闭瞬间不得先清空 detail 闪回文件树（「变更」标签栏不出现）
+    expect(document.body.textContent).not.toContain('变更');
+    expect(goSpy).toHaveBeenCalledWith(-2);
+
+    // 等退场动画卸载，模拟浏览器历史回退落定
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 280));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    // 2) 直达打开 → 按一次系统返回（popstate）：一步关闭抽屉并自动回退外层 workspace-files 帧
+    backSpy.mockClear();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="open-direct"]')!.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('open');
+    expect(document.body.textContent).toContain('Hello Direct');
+    history.replaceState({ modal: 'workspace-files' }, '');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('closed');
+    expect(document.body.textContent).not.toContain('变更');
+    expect(backSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 280));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    // 3) 关闭后改为从文件树打开 → 点开 demo.md → 返回先回文件树，第二次返回才关抽屉
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="open-tree"]')!.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    const treeItem = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'demo.md',
+    )!;
+    expect(treeItem).toBeTruthy();
+    await act(async () => {
+      treeItem.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('open');
+    // 第一次系统返回：先回到文件树，抽屉保持打开
+    history.replaceState({ modal: 'workspace-files' }, '');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('open');
     expect(document.body.textContent).toContain('变更');
+
+    // 第二次系统返回：关闭抽屉回对话
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="sheet-open"]')?.textContent).toBe('closed');
+  });
+
+  it('直达打开时若文件确认已删除（干净态），直接关闭抽屉回对话而不退回文件树', async () => {
+    vi.useFakeTimers();
+    try {
+      stubClient({
+        'fs.read': () => Promise.reject(new Error('ENOENT')),
+        'fs.exists': (params?: unknown) => ({
+          exists: (params as { path?: string } | undefined)?.path !== '/workspace/project/gone.md',
+        }),
+      });
+      const onClose = vi.fn();
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      mountedRoots.push({ root, host });
+      await act(async () => {
+        root.render(
+          <WorkspaceFilesSheet
+            open
+            sessionId="s1"
+            meta={meta()}
+            refreshKey={1}
+            openFile={{ path: '/workspace/project/gone.md', nonce: 1 }}
+            onClose={onClose}
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // confirmGone 二次探针间隔 300ms + 第 2/3 次 fs.exists 微任务落地
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(350);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fs.resolve 失败后改从文件树点开文件，返回先回列表不误关抽屉；动态切 initialTab 也复位直达标记', async () => {
+    const onClose = vi.fn();
+    stubClient({
+      'fs.resolve': () => Promise.reject(new Error('file_not_found')),
+      'fs.tree': () => ({
+        nodes: [{ name: 'ok.md', path: '/workspace/project/ok.md', dir: false }],
+        truncated: false,
+      }),
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: '# OK',
+        truncated: false,
+        size: 4,
+        ext: 'md',
+      }),
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push({ root, host });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          openFile={{ path: 'missing.md', nonce: 1 }}
+          onClose={onClose}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    const treeItem = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'ok.md',
+    )!;
+    expect(treeItem).toBeTruthy();
+    await act(async () => treeItem.click());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const backBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('返回'),
+    )!;
+    await act(async () => backBtn.click());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('变更');
+
+    // 直达绝对路径打开后再动态切 initialTab='changes' → 回到变更列表，随后点 untracked 条目返回仍留在列表
+    stubClient({
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: '# Direct',
+        truncated: false,
+        size: 8,
+        ext: 'md',
+      }),
+    });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          initialTab="files"
+          openFile={{ path: '/workspace/project/ok.md', nonce: 2 }}
+          onClose={onClose}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          initialTab="changes"
+          openFile={{ path: '/workspace/project/ok.md', nonce: 2 }}
+          onClose={onClose}
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain('变更');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('脏草稿确认框经系统返回弹出后，取消或保存失败会重装详情帧，第二次系统返回仍被拦截', async () => {
+    vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    vi.spyOn(history, 'go').mockImplementation(() => undefined);
+    let failWrite = true;
+    stubClient({
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: 'initial',
+        truncated: false,
+        size: 7,
+        ext: 'txt',
+      }),
+      'fs.write': () => (failWrite ? Promise.reject(new Error('disk full')) : Promise.resolve({})),
+    });
+
+    function DirtyHarness(): JSX.Element {
+      const [open, setOpen] = useState(true);
+      useBackIntercept(open, () => setOpen(false), { modal: 'workspace-files' });
+      return (
+        <>
+          <span data-testid="dirty-open">{open ? 'open' : 'closed'}</span>
+          <WorkspaceFilesSheet
+            open={open}
+            sessionId="s1"
+            meta={meta()}
+            refreshKey={1}
+            openFile={{ path: '/workspace/project/dirty-rearm.txt', nonce: 1 }}
+            onClose={() => setOpen(false)}
+          />
+        </>
+      );
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push({ root, host });
+    await act(async () => {
+      root.render(<DirtyHarness />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const editBtn = document.body.querySelector('button[aria-label="编辑"]') as HTMLButtonElement;
+    await act(async () => editBtn.click());
+    const textarea = document.body.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, 'unsaved edit');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // 1) 系统返回 → 弹确认框 → 点「取消」
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('放弃修改');
+    const cancelBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === '取消',
+    )!;
+    await act(async () => cancelBtn.click());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="dirty-open"]')?.textContent).toBe('open');
+
+    // 2) 第二次系统返回仍必须被详情帧拦截（弹确认框而非直接关抽屉）→ 点「保存并退出」失败后同样重装
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="dirty-open"]')?.textContent).toBe('open');
+    expect(document.body.textContent).toContain('保存并退出');
+    const saveExitBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存并退出'),
+    )!;
+    await act(async () => saveExitBtn.click());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[data-testid="dirty-open"]')?.textContent).toBe('open');
+
+    // 3) 第三次系统返回仍必须拦截
+    failWrite = false;
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-testid="dirty-open"]')?.textContent).toBe('open');
+    expect(document.body.textContent).toContain('放弃修改');
+  });
+
+  it('StrictMode 首挂 open=true + openFile（绝对与相对路径）均能稳定进入详情且返回直接关抽屉；内链跳转保留直达回对话', async () => {
+    for (const target of [
+      { label: 'abs', openPath: '/workspace/project/entry.md', resolved: '/workspace/project/entry.md' },
+      { label: 'rel', openPath: 'entry.md', resolved: '/workspace/project/entry.md' },
+    ]) {
+      const onClose = vi.fn();
+      stubClient({
+        'fs.resolve': () => Promise.resolve({ path: target.resolved }),
+        'fs.read': (params?: { path?: string }) => ({
+          path: String(params?.path ?? ''),
+          text: String(params?.path ?? '').endsWith('linked.md')
+            ? '# Linked Page'
+            : '# Entry\n\n[go](./linked.md)',
+          truncated: false,
+          size: 24,
+          ext: 'md',
+        }),
+      });
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      mountedRoots.push({ root, host });
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <WorkspaceFilesSheet
+              open
+              sessionId={`s-strict-${target.label}`}
+              meta={meta()}
+              refreshKey={1}
+              openFile={{ path: target.openPath, nonce: 1 }}
+              onClose={onClose}
+            />
+          </StrictMode>,
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(document.body.textContent).toContain('Entry');
+
+      // 点击正文内链跳转到 linked.md，按返回仍直接关闭抽屉回对话（用户口径：回对话）
+      const link = Array.from(document.body.querySelectorAll('a')).find((a) =>
+        a.textContent?.includes('go'),
+      );
+      if (target.label === 'abs' && link) {
+        await act(async () => link.click());
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+        expect(document.body.textContent).toContain('Linked Page');
+      }
+
+      const backBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('返回'),
+      )!;
+      expect(backBtn).toBeTruthy();
+      await act(async () => backBtn.click());
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      await act(async () => root.unmount());
+      host.remove();
+      const idx = mountedRoots.findIndex((m) => m.root === root);
+      if (idx >= 0) mountedRoots.splice(idx, 1);
+    }
   });
 });

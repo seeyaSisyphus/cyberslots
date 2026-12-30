@@ -93,6 +93,7 @@ export function FilePreviewView({
   onAddToDraft,
   onAddFileRef,
   registerLeaveGuard,
+  onLeaveAborted,
   onOpenFile,
   onRequestClose,
 }: {
@@ -110,6 +111,8 @@ export function FilePreviewView({
   onAddFileRef?: (ref: { name: string; path: string }) => void;
   /** 父层（返回/关闭/系统返回）注册的离开拦截：有未保存草稿时先弹确认再走 proceed。 */
   registerLeaveGuard?: (guard: ((proceed: () => void) => void) | null) => void;
+  /** 未保存确认框在取消/系统返回/保存失败后关闭且仍停留当前文件时回调（供父层重装返回栈帧）。 */
+  onLeaveAborted?: () => void;
   /** Markdown 正文里的本地文件链接出口（同抽屉内切换预览文件）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
   /** 磁盘文件已确认被删除且无未保存改动 → 请求父层关闭预览（桌面 onClose 同款）。 */
@@ -215,9 +218,11 @@ export function FilePreviewView({
     return (await probe(root)) !== true;
   }, [sessionId, path, root]);
 
-  /** onRequestClose 的稳定引用：探针回调是异步的，可能晚于一次渲染。 */
+  /** onRequestClose / onLeaveAborted 的稳定引用：探针与确认框回调可能是异步的。 */
   const onRequestCloseRef = useRef(onRequestClose);
   onRequestCloseRef.current = onRequestClose;
+  const onLeaveAbortedRef = useRef(onLeaveAborted);
+  onLeaveAbortedRef.current = onLeaveAborted;
 
   /** 确认已删除后的统一收尾：有未保存改动 → 进 orphan 态保留内容；
    *  干净 → 清快照并请求父层关闭（桌面 handleConfirmedGone 同款）。 */
@@ -423,6 +428,7 @@ export function FilePreviewView({
       setUnsavedAsk(false);
       pendingProceedRef.current = null;
       setSaveError(rpcErrorMessage(err, t('saveFailed')));
+      onLeaveAbortedRef.current?.();
     } finally {
       setSaving(false);
     }
@@ -492,7 +498,13 @@ export function FilePreviewView({
 
   // 未保存确认弹层（编辑类：不接遮罩点击关闭；系统返回 = 取消，草稿保留）。
   const { mounted: askMounted, leaving: askLeaving } = useEnterLeave(unsavedAsk, 160);
-  useBackIntercept(unsavedAsk, () => { if (!saving) setUnsavedAsk(false); }, { modal: 'file-unsaved' });
+  const cancelUnsaved = (): void => {
+    if (saving) return;
+    setUnsavedAsk(false);
+    pendingProceedRef.current = null;
+    onLeaveAbortedRef.current?.();
+  };
+  useBackIntercept(unsavedAsk, cancelUnsaved, { modal: 'file-unsaved' });
 
   const openStandaloneLightbox = useCallback((): void => {
     if (!currentData?.imageUrl) return;
@@ -778,7 +790,7 @@ export function FilePreviewView({
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setUnsavedAsk(false)}
+                    onClick={cancelUnsaved}
                     disabled={saving}
                     className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
                     style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
