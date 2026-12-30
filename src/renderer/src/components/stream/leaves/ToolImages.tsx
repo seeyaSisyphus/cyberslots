@@ -7,13 +7,14 @@
  */
 import { useState } from 'react';
 
-import { Lightbox } from '../../attachments';
-import { useChatStore } from '../../../store/chatStore';
+import { useT } from '../../../i18n';
+import { guardComputerLightboxOpen, Lightbox, useComputerLightboxBlocked } from '../../attachments';
 
 export function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
+  const t = useT();
   const [zoom, setZoom] = useState<number | null>(null);
-  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
-  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
+  // 冗余防护（同 ImageThumb）：仅桌面控制真实执行期拦截点击放大并提示。
+  const controlActing = useComputerLightboxBlocked();
   if (!images?.length) return null;
   return (
     <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">
@@ -22,8 +23,9 @@ export function ToolImages({ images }: { images?: string[] }): JSX.Element | nul
           key={i}
           src={src}
           alt=""
-          onClick={() => { if (!controlActive) setZoom(i); }}
-          className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
+          aria-disabled={controlActing || undefined}
+          onClick={() => guardComputerLightboxOpen(t, () => setZoom(i))}
+          className={`h-20 w-20 rounded-md border border-line object-cover ${controlActing ? 'cursor-not-allowed' : 'cursor-zoom-in'}`}
         />
       ))}
       <Lightbox srcs={images} index={zoom} onIndexChange={setZoom} onClose={() => setZoom(null)} />

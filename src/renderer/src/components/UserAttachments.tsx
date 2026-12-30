@@ -15,8 +15,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
 import { useT } from '../i18n';
-import { useChatStore } from '../store/chatStore';
-import { LIGHTBOX_FAILED, Lightbox } from './attachments';
+import { guardComputerLightboxOpen, LIGHTBOX_FAILED, Lightbox, useComputerLightboxBlocked } from './attachments';
 import { BrandSpinner } from './brand';
 import { FileTypeIcon } from './FileTypeIcon';
 import { Tip } from './Tip';
@@ -67,7 +66,7 @@ export function clearAttachmentDataUrlCacheForTest(): void {
 }
 
 /** 用户消息图片附件缩略图：点击灯箱放大；文件缺失时退化为文件 chip。 */
-function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; onOpen: () => void; onLoaded: (path: string, src: string) => void; onFailed: (path: string) => void }): JSX.Element {
+function AttachmentThumb({ path, blocked = false, onOpen, onLoaded, onFailed }: { path: string; blocked?: boolean; onOpen: () => void; onLoaded: (path: string, src: string) => void; onFailed: (path: string) => void }): JSX.Element {
   const name = path.split(/[\\/]/).pop() ?? path;
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -108,7 +107,8 @@ function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; o
       type="button"
       onClick={() => { if (src) onOpen(); }}
       disabled={!src}
-      className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default"
+      aria-disabled={blocked || undefined}
+      className={`flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default ${blocked ? 'cursor-not-allowed' : ''}`}
     >
       {src ? (
         <img src={src} alt={name} draggable={false} className="h-full w-full object-cover" />
@@ -141,11 +141,12 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
 /** 用户消息附件区：仅图片缩略图（点击灯箱预览）。文件引用已由
  *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
 export function UserAttachments({ attachments, bottomMarginClass = '' }: { attachments: string[]; bottomMarginClass?: string }): JSX.Element | null {
+  const t = useT();
   // 受控画廊索引（null = 关闭）+ 已就绪 data URL 表（缩略图异步读盘回填，未就绪槽位在灯箱内显占位）。
   const [zoom, setZoom] = useState<number | null>(null);
   const [srcs, setSrcs] = useState<Record<string, string>>({});
-  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
-  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
+  // 冗余防护（同 ImageThumb）：仅桌面控制真实执行期拦截点击放大并提示。
+  const controlActing = useComputerLightboxBlocked();
   const rememberSrc = useCallback((path: string, src: string): void => {
     setSrcs((prev) => (prev[path] === src ? prev : { ...prev, [path]: src }));
   }, []);
@@ -162,9 +163,10 @@ export function UserAttachments({ attachments, bottomMarginClass = '' }: { attac
         <AttachmentThumb
           key={path}
           path={path}
+          blocked={controlActing}
           onLoaded={rememberSrc}
           onFailed={rememberFailed}
-          onOpen={() => { if (!controlActive) setZoom(i); }}
+          onOpen={() => guardComputerLightboxOpen(t, () => setZoom(i))}
         />
       ))}
       <Lightbox

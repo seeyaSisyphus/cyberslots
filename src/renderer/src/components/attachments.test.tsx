@@ -7,8 +7,12 @@ import { translate } from '../i18n';
 import { resetEscapeOrder } from '../layers/escapeOrder';
 import { reset } from '../layers/layerStore';
 import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
+import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import DialogFrame from './DialogFrame';
-import { LIGHTBOX_FAILED, Lightbox } from './attachments';
+import { ImageThumb, LIGHTBOX_FAILED, Lightbox } from './attachments';
+import { UserAttachments, clearAttachmentDataUrlCacheForTest } from './UserAttachments';
+import { ToolImages } from './stream/leaves/ToolImages';
 
 /** 挂载 Lightbox 到独立宿主，返回**本次**浮层 portal 根与 root。
  *  Lightbox 经 ColumnOverlay → OverlaySurface window 模式 portal 到 document.body；
@@ -344,5 +348,167 @@ describe('Lightbox 画廊切换', () => {
     expect(onDialogClose).toHaveBeenCalledTimes(1);
 
     await h.unmount();
+  });
+});
+
+describe('缩略图放大与电脑控制 acting 拦截', () => {
+  const roots: Root[] = [];
+  const origComputer = useChatStore.getState().computer;
+  const origCyberslots = (window as unknown as { cyberslots?: unknown }).cyberslots;
+
+  function renderNode(node: JSX.Element): HTMLDivElement {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    act(() => {
+      root.render(node);
+    });
+    return host;
+  }
+
+  beforeEach(() => {
+    reset();
+    resetEscapeOrder();
+    clearAttachmentDataUrlCacheForTest();
+    useToastStore.getState().dismiss();
+    useChatStore.setState({
+      computer: { status: 'off', locked: false, actions: [], acting: false },
+    });
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      attachmentDataUrl: vi.fn(async () => 'data:image/png;base64,USER_IMG'),
+    };
+  });
+
+  afterEach(() => {
+    while (roots.length) {
+      const r = roots.pop()!;
+      act(() => r.unmount());
+    }
+    useChatStore.setState({ computer: origComputer });
+    useToastStore.getState().dismiss();
+    if (origCyberslots === undefined) {
+      Reflect.deleteProperty(window, 'cyberslots');
+    } else {
+      (window as unknown as { cyberslots: unknown }).cyberslots = origCyberslots;
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('ImageThumb：仅挂 ownerSessionId（含过期/无 expiry）且 acting=false 时照常放开放大', () => {
+    useChatStore.setState({
+      computer: {
+        status: 'off',
+        locked: false,
+        actions: [],
+        acting: false,
+        ownerSessionId: 'stale-owner',
+      },
+    });
+    const onOpen = vi.fn();
+    const host = renderNode(
+      <ImageThumb
+        att={{ path: '/tmp/a.png', name: 'a.png', isImage: true, preview: 'data:image/png;base64,AAA' }}
+        onOpen={onOpen}
+        onRemove={() => {}}
+      />,
+    );
+    const btn = host.querySelector<HTMLButtonElement>('button[title="a.png"]')!;
+    expect(btn.getAttribute('aria-disabled')).toBeNull();
+    expect(btn.className).toContain('cursor-pointer');
+
+    act(() => {
+      btn.click();
+    });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().active).toBeNull();
+  });
+
+  it('ImageThumb：acting=true 时拦截点击、标 aria-disabled 并弹轻提示，结束后立即恢复', () => {
+    useChatStore.setState({
+      computer: { status: 'running', locked: false, actions: [], acting: true, ownerSessionId: 's1' },
+    });
+    const onOpen = vi.fn();
+    const host = renderNode(
+      <ImageThumb
+        att={{ path: '/tmp/b.png', name: 'b.png', isImage: true, preview: 'data:image/png;base64,BBB' }}
+        onOpen={onOpen}
+        onRemove={() => {}}
+      />,
+    );
+    const btn = host.querySelector<HTMLButtonElement>('button[title="b.png"]')!;
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    expect(btn.className).toContain('cursor-not-allowed');
+
+    act(() => {
+      btn.click();
+    });
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(useToastStore.getState().active?.message).toBe(translate('lightboxBlockedByComputer'));
+    expect(useToastStore.getState().active?.kind).toBe('info');
+
+    act(() => {
+      useToastStore.getState().dismiss();
+      useChatStore.setState({
+        computer: { status: 'running', locked: false, actions: [], acting: false, ownerSessionId: 's1' },
+      });
+    });
+    expect(btn.getAttribute('aria-disabled')).toBeNull();
+    expect(btn.className).toContain('cursor-pointer');
+
+    act(() => {
+      btn.click();
+    });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().active).toBeNull();
+  });
+
+  it('UserAttachments 与 ToolImages 复用同一 acting 拦截语义（ownerSessionId 不误锁，acting=true 拦并提示）', async () => {
+    useChatStore.setState({
+      computer: { status: 'off', locked: false, actions: [], acting: false, ownerSessionId: 'other-session' },
+    });
+
+    const userHost = renderNode(<UserAttachments attachments={['/tmp/u.png']} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const userBtn = userHost.querySelector<HTMLButtonElement>('button')!;
+    expect(userBtn.disabled).toBe(false);
+    expect(userBtn.getAttribute('aria-disabled')).toBeNull();
+    act(() => {
+      userBtn.click();
+    });
+    expect(document.body.querySelector('[data-layer-source="media.lightbox"]')).not.toBeNull();
+
+    // 切到 acting=true 后，ToolImages 拦截并提示，不打开灯箱
+    act(() => {
+      useChatStore.setState({
+        computer: { status: 'running', locked: false, actions: [], acting: true, ownerSessionId: 's1' },
+      });
+    });
+    expect(userBtn.getAttribute('aria-disabled')).toBe('true');
+
+    const toolHost = renderNode(<ToolImages images={['data:image/png;base64,TOOL']} />);
+    const toolImg = toolHost.querySelector<HTMLImageElement>('img')!;
+    expect(toolImg.getAttribute('aria-disabled')).toBe('true');
+    expect(toolImg.className).toContain('cursor-not-allowed');
+    act(() => {
+      toolImg.click();
+    });
+    expect(toolHost.parentElement?.querySelectorAll('[data-layer-source="media.lightbox"]').length).toBe(1);
+    expect(useToastStore.getState().active?.message).toBe(translate('lightboxBlockedByComputer'));
+
+    act(() => {
+      useToastStore.getState().dismiss();
+      useChatStore.setState({
+        computer: { status: 'off', locked: false, actions: [], acting: false },
+      });
+    });
+    expect(toolImg.className).toContain('cursor-zoom-in');
+    act(() => {
+      toolImg.click();
+    });
+    expect(document.body.querySelectorAll('[data-layer-source="media.lightbox"]').length).toBe(2);
   });
 });

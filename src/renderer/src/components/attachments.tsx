@@ -10,8 +10,9 @@ import { ChevronLeft, ChevronRight, CircleHelp, Image as ImageIcon, X } from 'lu
 import { BrandHero } from './brand';
 import { Tip } from './Tip';
 
-import { useT } from '../i18n';
+import { useT, type MsgKey } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { IconButton } from './IconButton';
@@ -36,21 +37,42 @@ export function draftLightboxSlots(
 export const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 
+/**
+ * 桌面控制冗余防护：仅在 `computer.acting === true`（真实执行桌面动作/远程注入）期间
+ * 拦截缩略图点击放大，避免 agent 的点击误触弹出 Lightbox 遮挡桌面；平时（含仅持有
+ * `ownerSessionId` 写占用但未在动作的时段）不拦用户看图。
+ */
+export function useComputerLightboxBlocked(): boolean {
+  return useChatStore((s) => s.computer.acting === true);
+}
+
+/** 拦截期以实时 store 状态复核（防边沿闭包陈旧）并弹瞬态轻提示，避免静默无反应。 */
+export function guardComputerLightboxOpen(
+  t: (key: MsgKey) => string,
+  onOpen: () => void,
+): void {
+  if (useChatStore.getState().computer.acting === true) {
+    showToast({ message: t('lightboxBlockedByComputer'), kind: 'info' });
+    return;
+  }
+  onOpen();
+}
+
 /** 输入框内图片缩略图：点击放大预览，悬停右上角 × 移除。 */
 export function ImageThumb({ att, onOpen, onRemove }: { att: DraftAttachment; onOpen: () => void; onRemove: () => void }): JSX.Element {
   const t = useT();
-  // 冗余防护（防干扰守卫被设置关闭或 suspend 期间本窗仍可点）：桌面控制占用期
-  // 禁用点击放大，防 agent 的 click 触发 Lightbox 弹层打断会话。消息历史截图
-  // 若复用本组件亦一并生效。
-  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
+  // 冗余防护（防干扰守卫被设置关闭或 suspend 期间本窗仍可点）：仅桌面控制真实执行期
+  // 拦截点击放大并提示，避免仅挂 ownerSessionId（含过期残留）时跨会话误锁用户看图。
+  const controlActing = useComputerLightboxBlocked();
   return (
     <div className="group relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-line bg-bg-panel">
       <button
         type="button"
-        onClick={controlActive ? undefined : onOpen}
+        onClick={() => guardComputerLightboxOpen(t, onOpen)}
+        aria-disabled={controlActing || undefined}
         onDragStart={(e) => e.preventDefault()}
         title={att.name}
-        className="h-full w-full cursor-pointer"
+        className={`h-full w-full ${controlActing ? 'cursor-not-allowed' : 'cursor-pointer'}`}
       >
         {att.preview ? (
           <img src={att.preview} alt={att.name} draggable={false} className="h-full w-full object-cover" />
