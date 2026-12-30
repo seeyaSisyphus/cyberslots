@@ -9,6 +9,7 @@ import { validateRaceCreatePreconditions } from './raceReopenSupport';
 import type { RaceCreateRequest, RaceGroup } from '@shared/race';
 import type { SessionQueryPort } from '../app/sessionPort';
 import { writeJsonAtomic } from '../util/atomicFile';
+import { log } from '../log/logger';
 
 vi.mock('../util/atomicFile', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../util/atomicFile')>();
@@ -600,5 +601,148 @@ describe('RaceStagedContextStore & buildAndFreezeStagedInputs', () => {
     expect(prepared.attachmentManifest?.map((item) => item.attFile.slice(0, 3))).toEqual(['01_', '02_', '03_', '04_']);
     expect(prepared.attachmentManifest?.filter((item) => item.kind === 'image')).toHaveLength(1);
     expect(prepared.attachments?.map((path) => path.split(/[\\/]/).at(-1)?.slice(0, 3))).toEqual(['03_', '04_']);
+  });
+
+  it('skips missing inherited attachments with race.stagedInput warn while keeping direct attachments fail-closed', async () => {
+    const srcDir = makeTmp();
+    const aliveImg = join(srcDir, 'alive.png');
+    const missingImg = join(srcDir, 'swept.png');
+    const missingDoc = join(srcDir, 'moved.txt');
+    const missingDirect = join(srcDir, 'direct-missing.png');
+    writeFileSync(aliveImg, 'alive-image');
+    const store = new RaceStagedContextStore(join(makeTmp(), 'race-staged'));
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+
+    try {
+      // 1. full + user-only：缺失的历史图片与文档跳过并记一条 warn，存活图片仍按序冻结并回填
+      const prepared = await buildAndFreezeStagedInputs({
+        preparedId: 'skip-missing-inherited',
+        req: {
+          mode: 'full',
+          prompt: 'run race',
+          cwd: srcDir,
+          parentSessionId: 'host',
+          contextRecipe: { version: 1, mode: 'user-only', includedIds: ['u1', 'u2'] },
+          roles: {
+            racerA: { engine: 'codex', modelId: 'm' },
+            racerB: { engine: 'codex', modelId: 'm' },
+            judge: { engine: 'codex', modelId: 'm' },
+            builder: { engine: 'codex', modelId: 'm' },
+            auditor: { engine: 'codex', modelId: 'm' },
+          },
+        },
+        sessions: {
+          getMessages: () => [
+            { kind: 'user', id: 'u1', turnId: 1, text: 'old turn', createdAt: 1, attachments: [missingImg, missingDoc] },
+            { kind: 'user', id: 'u2', turnId: 2, text: 'recent turn', createdAt: 2, attachments: [aliveImg] },
+          ],
+        } as unknown as SessionQueryPort,
+        stagedStore: store,
+      });
+
+      expect(prepared.attachmentManifest).toHaveLength(1);
+      expect(prepared.attachmentManifest?.[0]).toMatchObject({
+        index: 1,
+        kind: 'image',
+        source: 'inherited',
+        sourceTurnId: 'u2',
+      });
+      expect(prepared.attachments).toHaveLength(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        'race.stagedInput',
+        'skipped missing inherited race attachments',
+        expect.objectContaining({
+          raceId: 'skip-missing-inherited',
+          skippedCount: 2,
+          skippedImages: 1,
+          skippedDocuments: 1,
+          sourceTurnIds: ['u1'],
+        }),
+      );
+
+      // 2. 全部历史附件均已缺失且无直传附件：正常放行，不向规划端透传失效路径
+      warnSpy.mockClear();
+      const allMissing = await buildAndFreezeStagedInputs({
+        preparedId: 'all-missing-inherited',
+        req: {
+          mode: 'full',
+          prompt: 'run race again',
+          cwd: srcDir,
+          parentSessionId: 'host',
+          contextRecipe: { version: 1, mode: 'user-only', includedIds: ['u1'] },
+          roles: {
+            racerA: { engine: 'codex', modelId: 'm' },
+            racerB: { engine: 'codex', modelId: 'm' },
+            judge: { engine: 'codex', modelId: 'm' },
+            builder: { engine: 'codex', modelId: 'm' },
+            auditor: { engine: 'codex', modelId: 'm' },
+          },
+        },
+        sessions: {
+          getMessages: () => [
+            { kind: 'user', id: 'u1', turnId: 1, text: 'old turn', createdAt: 1, attachments: [missingImg] },
+          ],
+        } as unknown as SessionQueryPort,
+        stagedStore: store,
+      });
+      expect(allMissing.attachmentManifest).toEqual([]);
+      expect(allMissing.attachments).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      // 3. 分阶段 build_audit：缺失历史图片不进入 stagedContextBlock 的 [图 N] 编号
+      const staged = await buildAndFreezeStagedInputs({
+        preparedId: 'staged-skip-missing',
+        req: {
+          mode: 'build_audit',
+          prompt: 'build it',
+          cwd: srcDir,
+          parentSessionId: 'host',
+          contextRecipe: { version: 1, mode: 'conversation', includedIds: ['u1', 'u2'] },
+          roles: {
+            racerA: { engine: 'codex', modelId: 'm' },
+            racerB: { engine: 'codex', modelId: 'm' },
+            judge: { engine: 'codex', modelId: 'm' },
+            builder: { engine: 'codex', modelId: 'm' },
+            auditor: { engine: 'codex', modelId: 'm' },
+          },
+        },
+        sessions: {
+          getMessages: () => [
+            { kind: 'user', id: 'u1', turnId: 1, text: 'old turn', createdAt: 1, attachments: [missingImg] },
+            { kind: 'user', id: 'u2', turnId: 2, text: 'recent turn', createdAt: 2, attachments: [aliveImg] },
+          ],
+        } as unknown as SessionQueryPort,
+        stagedStore: store,
+      });
+      const bundle = await store.readStagedBundle('staged-skip-missing');
+      expect(staged.attachmentManifest).toHaveLength(1);
+      expect(bundle?.stagedContextBlock).toContain('[图 1]');
+      expect(bundle?.stagedContextBlock).not.toContain('[图 2]');
+
+      // 4. 本次直传附件缺失：仍保持 fail-closed
+      await expect(
+        buildAndFreezeStagedInputs({
+          preparedId: 'direct-missing',
+          req: {
+            mode: 'full',
+            prompt: 'run race',
+            cwd: srcDir,
+            parentSessionId: 'host',
+            attachments: [missingDirect],
+            roles: {
+              racerA: { engine: 'codex', modelId: 'm' },
+              racerB: { engine: 'codex', modelId: 'm' },
+              judge: { engine: 'codex', modelId: 'm' },
+              builder: { engine: 'codex', modelId: 'm' },
+              auditor: { engine: 'codex', modelId: 'm' },
+            },
+          },
+          sessions: { getMessages: () => [] } as unknown as SessionQueryPort,
+          stagedStore: store,
+        }),
+      ).rejects.toThrow('invalid_params: race_attachment_missing');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

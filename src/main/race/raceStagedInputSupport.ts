@@ -143,6 +143,11 @@ async function computeFileSha256(absPath: string): Promise<string> {
   return createHash('sha256').update(await fsp.readFile(absPath)).digest('hex');
 }
 
+function isMissingAttachmentError(err: unknown): boolean {
+  if (err instanceof Error && err.message === 'invalid_params: race_attachment_missing') return true;
+  return typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'ENOENT';
+}
+
 async function assertFileReadable(absPath: string): Promise<string> {
   if (!absPath) throw new Error('invalid_params: race_attachment_missing');
   let st;
@@ -368,6 +373,7 @@ export async function buildAndFreezeStagedInputs(
   const frozenAbsById = new Map<string, string>();
   const imageIndicesByTurn = new Map<string, number[]>();
   const directImageIndices: number[] = [];
+  const skippedInherited: Array<{ kind: 'image' | 'document'; sourceTurnId?: string }> = [];
   let nextSeq = 1;
   let nextImgIndex = 1;
   let hasManifestWork = false;
@@ -385,7 +391,17 @@ export async function buildAndFreezeStagedInputs(
     sourceTurnId?: string,
   ): Promise<void> => {
     const pk = normalizePathKey(absPath);
-    const sha256 = await assertFileReadable(absPath);
+    const kind = classifyAttachmentKind(absPath);
+    let sha256: string;
+    try {
+      sha256 = await assertFileReadable(absPath);
+    } catch (err) {
+      if (source === 'inherited' && isMissingAttachmentError(err)) {
+        skippedInherited.push({ kind, sourceTurnId });
+        return;
+      }
+      throw err;
+    }
     if (seenShaKeys.has(sha256)) {
       const existingImgIdx = shaToImageIndex.get(sha256);
       if (existingImgIdx !== undefined) {
@@ -395,8 +411,16 @@ export async function buildAndFreezeStagedInputs(
       return;
     }
     if (seenPathKeys.has(pk)) return;
-    const kind = classifyAttachmentKind(absPath);
-    const attFile = await stagedStore.freezeAttachmentFile(preparedId, absPath, nextSeq, sha256);
+    let attFile: string;
+    try {
+      attFile = await stagedStore.freezeAttachmentFile(preparedId, absPath, nextSeq, sha256);
+    } catch (err) {
+      if (source === 'inherited' && isMissingAttachmentError(err)) {
+        skippedInherited.push({ kind, sourceTurnId });
+        return;
+      }
+      throw err;
+    }
     const index = kind === 'image' ? nextImgIndex++ : nextSeq;
     const item: RaceAttachmentManifestItem = {
       id: `${preparedId}:att:${nextSeq}`,
@@ -461,6 +485,18 @@ export async function buildAndFreezeStagedInputs(
       for (const att of m.attachments) {
         await pushFrozenItem(att, 'inherited', m.id);
       }
+    }
+    if (skippedInherited.length > 0) {
+      const skippedImages = skippedInherited.filter((x) => x.kind === 'image').length;
+      const skippedDocuments = skippedInherited.length - skippedImages;
+      const sourceTurnIds = [...new Set(skippedInherited.map((x) => x.sourceTurnId).filter(Boolean))] as string[];
+      log.warn(SCOPE, 'skipped missing inherited race attachments', {
+        raceId: preparedId,
+        skippedCount: skippedInherited.length,
+        skippedImages,
+        skippedDocuments,
+        sourceTurnIds: sourceTurnIds.slice(0, 20),
+      });
     }
   }
 
