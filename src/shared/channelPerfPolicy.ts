@@ -27,6 +27,8 @@ export const CHANNEL_PERF_OVERRIDES: readonly ChannelPerfOverride[] = Object.fre
   { channel: 'session:create', transport: 'ipc', profile: 'long-async', reason: 'session creation may start an engine and persist initial state' },
   { channel: 'session:prompt', transport: 'ipc', profile: 'long-async', reason: 'prompt dispatch may wait on cold engine start, trust/seed prep, or synchronous turn callers' },
   { channel: 'session:warm-up', transport: 'ipc', profile: 'long-async', reason: 'warm-up may wait on engine adapter spawn queue and handshake' },
+  { channel: 'session:changes-list', transport: 'ipc', profile: 'long-async', reason: 'changes list aggregates shadow git diff and real git status probes (2s Phase 2 target budget matching git:session-status)' },
+  { channel: 'title:generate', transport: 'ipc', profile: 'long-async', warnMs: 15_000, reason: 'title generation calls an external OpenAI-compatible HTTP endpoint with a 15s timeout' },
   // 显式逐通道登记全部 17 条 worktree:* 与 4 条 git:* IPC 通道（严禁通配前缀放行新慢通道）。
   { channel: 'worktree:inspect', transport: 'ipc', profile: 'long-async', reason: 'worktree inspect probes real git repos' },
   { channel: 'worktree:delete-precheck', transport: 'ipc', profile: 'long-async', reason: 'worktree delete precheck runs git status and branch checks' },

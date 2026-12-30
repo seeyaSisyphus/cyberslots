@@ -15,9 +15,14 @@ import {
 describe('channelPerfPolicy', () => {
   it('保留旧 IPC 默认与长通道预算，并为 engine-cli:update 配置分钟级升级预算', () => {
     expect(ipcBudgetFor('session:list').budgetMs).toBe(150);
-    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'worktree:merge-apply', 'session:export-logs', 'remote:export-lan-cert']) {
+    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'session:changes-list', 'worktree:merge-apply', 'session:export-logs', 'remote:export-lan-cert']) {
       expect(ipcBudgetFor(channel).budgetMs).toBe(2000);
     }
+    expect(ipcBudgetFor('title:generate').budgetMs).toBe(15_000);
+    expect(channelPerfPolicyFor('ipc', 'title:generate')).toMatchObject({
+      profile: 'long-async',
+      warnMs: 15_000,
+    });
     expect(ipcBudgetFor('engine-cli:update').budgetMs).toBe(180_000);
     expect(channelPerfPolicyFor('ipc', 'engine-cli:update')).toMatchObject({
       profile: 'long-async',
