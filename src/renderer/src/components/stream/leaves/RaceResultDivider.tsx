@@ -9,7 +9,7 @@
  *  - 所有徽标裁决统一委托 `@shared/raceResultReport#resolveRaceResultCardBadges`。
  */
 
-import { ArrowUpRight } from 'lucide-react';
+import { ArrowUpRight, Image as ImageIcon } from 'lucide-react';
 
 import { deriveRaceResultHandoffDisplayState } from '@shared/domain/session';
 import { resolveRaceResultCardBadges } from '@shared/raceResultReport';
@@ -28,6 +28,7 @@ export function RaceResultDivider({
   const t = useT();
   const r = msg.raceResult!;
   const openRace = useRaceStore((s) => s.openRace);
+  const openBattleReport = useRaceStore((s) => s.openBattleReport);
   const badges = resolveRaceResultCardBadges(r);
   const handoffDisplay = msg.kind === 'race_result' ? deriveRaceResultHandoffDisplayState(msg.handoff) : undefined;
 
@@ -129,8 +130,17 @@ export function RaceResultDivider({
       )}
       <button
         type="button"
+        data-testid="race-result-battle-report-btn"
+        onClick={() => openBattleReport(r.raceId)}
+        className="ml-1 inline-flex h-5 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[11px] leading-none text-accent transition hover:bg-accent-soft"
+      >
+        <ImageIcon size={11} className="shrink-0" />
+        <span>{t('raceBattleReportResultBtn')}</span>
+      </button>
+      <button
+        type="button"
         onClick={() => openRace(r.raceId)}
-        className="ml-1 inline-flex h-5 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[11px] leading-none text-ink-soft transition hover:bg-bg-active/50 hover:text-accent"
+        className="inline-flex h-5 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[11px] leading-none text-ink-soft transition hover:bg-bg-active/50 hover:text-accent"
       >
         <span>{t('raceResultViewFull')}</span>
         <ArrowUpRight size={11} className="shrink-0" />

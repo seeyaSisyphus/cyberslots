@@ -36,6 +36,7 @@ import WebAcceptCompareDialog from './components/WebAcceptCompareDialog';
 import WebExternalAnnotateDialog from './components/WebExternalAnnotateDialog';
 import RaceView from './components/race/RaceView';
 import RaceSetup from './components/race/RaceSetup';
+import { RaceBattleReportModalHost } from './components/race/RaceBattleReportModal';
 import MissionControl from './components/mission/MissionControl';
 import NotificationCenterButton from './components/NotificationCenterButton';
 import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
@@ -780,6 +781,7 @@ export default function App(): JSX.Element {
       <GitCommitDialog />
       <ArchivedView />
       <RaceSetup />
+      <RaceBattleReportModalHost />
       <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.getState().setSearchPanelOpen(false, 'dialog')} />
       <TrustDialog />
       {passwordAskGlobal && <WebPasswordSaveDialog anchor="global" />}

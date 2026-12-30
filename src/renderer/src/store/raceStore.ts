@@ -60,6 +60,8 @@ interface RaceState {
   raceCursors: Record<string, RaceSnapshotCursor>;
   /** 当前全屏打开的赛马视图；null = 不在赛马视图。 */
   activeRaceId: string | null;
+  /** 全局战报导出弹窗聚焦的赛马 id（支持在主对话里程碑卡片直接打开，无需离开当前对话）。 */
+  battleReportRaceId: string | null;
   /** 会话 → 该会话最近打开的赛马（切回该会话时恢复；纯内存，不落盘）。 */
   raceViews: Record<string, string | undefined>;
   /** 发起面板（Composer 🏇 入口打开的配置对话框）。 */
@@ -122,6 +124,8 @@ interface RaceState {
   ): Promise<void>;
   openRace(raceId: string): void;
   closeRace(): void;
+  openBattleReport(raceId: string): void;
+  closeBattleReport(): void;
   setRaceView(sessionId: string, raceId: string | undefined): void;
   unlockHostLockOnce(lockKey: string): void;
   adopt(strategy: RaceAdoptStrategy, comment?: string): Promise<void>;
@@ -310,6 +314,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   raceRoleSessionIds: EMPTY_RACE_ROLE_SESSION_IDS,
   raceCursors: {},
   activeRaceId: null,
+  battleReportRaceId: null,
   raceViews: {},
   setupOpen: false,
   setupCloneSource: null,
@@ -448,6 +453,16 @@ export const useRaceStore = create<RaceState>((set, get) => ({
 
   closeRace() {
     set({ activeRaceId: null });
+  },
+
+  openBattleReport(raceId) {
+    if (!raceId) return;
+    set({ battleReportRaceId: raceId });
+    refreshRace(set, raceId);
+  },
+
+  closeBattleReport() {
+    set({ battleReportRaceId: null });
   },
 
   setRaceView(sessionId, raceId) {

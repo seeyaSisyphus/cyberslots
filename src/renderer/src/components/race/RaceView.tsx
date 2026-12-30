@@ -59,7 +59,7 @@ import {
   type RaceViewModel,
 } from '@shared/raceViewModel';
 import RaceStatsCard from './RaceStatsCard';
-import RaceBattleReportModal from './RaceBattleReportModal';
+import BattleReportThumbnail from './BattleReportThumbnail';
 import { LaneZoom } from './LaneZoom';
 import RoleTuneDialog from './RoleTuneDialog';
 
@@ -149,10 +149,9 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const [stagedContextBody, setStagedContextBody] = useState<string>('');
   const [stagedContextError, setStagedContextError] = useState<string>('');
   const stagedFetchRaceIdRef = useRef<string>('');
-  const [battleReportOpen, setBattleReportOpen] = useState(false);
+  const openBattleReport = useRaceStore((s) => s.openBattleReport);
   useEffect(() => {
     stagedFetchRaceIdRef.current = raceId;
-    setBattleReportOpen(false);
     setStagedContextOpen(false);
     setStagedContextBody('');
     setStagedContextError('');
@@ -343,7 +342,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             <button
               type="button"
               data-testid="race-topbar-battle-report-btn"
-              onClick={() => setBattleReportOpen(true)}
+              onClick={() => openBattleReport(race.id)}
               className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[12px] transition ${
                 stage === 'done'
                   ? 'border-accent/35 bg-accent-soft font-medium text-accent hover:border-accent/60 hover:opacity-90'
@@ -589,12 +588,12 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
             {buildish &&
               (stage === 'done' && RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].finalizeAs === 'done_plan' ? (
-                <PlanOnlyDoneSection race={race} onOpenBattleReport={() => setBattleReportOpen(true)} />
+                <PlanOnlyDoneSection race={race} onOpenBattleReport={() => openBattleReport(race.id)} />
               ) : (
                 <BuilderSection
                   race={race}
                   awaitingHighlight={awaitingFocus?.kind === 'undelivered'}
-                  onOpenBattleReport={() => setBattleReportOpen(true)}
+                  onOpenBattleReport={() => openBattleReport(race.id)}
                 />
               ))}
           </>
@@ -602,11 +601,6 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       </div>
 
       <RoleTuneDialog />
-      <RaceBattleReportModal
-        open={battleReportOpen}
-        onClose={() => setBattleReportOpen(false)}
-        race={race}
-      />
     </div>
     </LayerScopeProvider>
   );
@@ -1563,17 +1557,20 @@ export function BuilderSection({
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
         {showBuilderLane && <div className="flex min-h-0 flex-1">{lane}</div>}
         {race.audit && <AuditCard race={race} layout="done" awaitingHighlight={awaitingHighlight} />}
-        <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
-          {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
-            ? t('raceDoneDeliveredOverride')
-            : race.outcomeKind === 'delivered' || race.delivered
-              ? t('raceDoneDelivered')
-              : race.outcomeKind === 'undelivered'
-                // 修复预算耗尽：与「用户中止」必须分开说 —— 前者可放行/可回看，
-                // 后者是用户自己停的。旧实现用一句 raceDoneEnded 把两类都吞了。
-                ? t('raceDoneUndelivered')
-                : t('raceDoneEnded')}
-          <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
+        <div className="flex shrink-0 items-center justify-between gap-4 rounded-2xl border border-line bg-bg-panel px-4 py-3 text-[13px] text-ink">
+          <div className="min-w-0 flex-1">
+            {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
+              ? t('raceDoneDeliveredOverride')
+              : race.outcomeKind === 'delivered' || race.delivered
+                ? t('raceDoneDelivered')
+                : race.outcomeKind === 'undelivered'
+                  // 修复预算耗尽：与「用户中止」必须分开说 —— 前者可放行/可回看，
+                  // 后者是用户自己停的。旧实现用一句 raceDoneEnded 把两类都吞了。
+                  ? t('raceDoneUndelivered')
+                  : t('raceDoneEnded')}
+            <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
+          </div>
+          {onOpenBattleReport && <BattleReportThumbnail race={race} onOpen={onOpenBattleReport} />}
         </div>
         <RaceStatsCard race={race} onOpenBattleReport={onOpenBattleReport} />
         {laneZoom}

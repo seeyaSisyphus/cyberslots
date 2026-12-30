@@ -54,6 +54,7 @@ import {
   svgToPngBlob,
 } from '../../lib/svgExport';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { BrandSpinner } from '../brand';
 import DialogFrame, { DialogFooter, DialogHeader } from '../DialogFrame';
@@ -327,7 +328,7 @@ export default function RaceBattleReportModal({
       closeOnBackdrop={false}
       source="race.battleReport"
       ariaLabel={t('raceBattleReportTitle')}
-      className="flex h-[min(90vh,780px)] w-[min(1100px,94vw)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl"
+      className="flex h-[min(94vh,1180px)] w-[min(1100px,94vw)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl"
     >
       <DialogHeader scrollDivider className="justify-between gap-3 px-5 py-3.5">
         <div className="flex min-w-0 items-baseline gap-2.5">
@@ -372,7 +373,10 @@ export default function RaceBattleReportModal({
               </pre>
             </div>
           ) : svgPreviewSrc && renderedSvg && visibleModel ? (
-            <div className="mx-auto my-auto flex w-full max-w-[780px] flex-col items-center">
+            <div
+              className="mx-auto my-auto flex w-full flex-col items-center"
+              style={{ maxWidth: renderedSvg.width }}
+            >
               <img
                 src={svgPreviewSrc}
                 alt={visibleModel.title}
@@ -643,4 +647,13 @@ export default function RaceBattleReportModal({
       </DialogFooter>
     </DialogFrame>
   );
+}
+
+/** 全局赛马战报弹窗宿主（挂在 App 顶层，允许主对话里程碑卡与赛马页同源直开且无需离开当前对话）。 */
+export function RaceBattleReportModalHost(): JSX.Element | null {
+  const raceId = useRaceStore((s) => s.battleReportRaceId);
+  const race = useRaceStore((s) => (raceId ? s.races[raceId] : undefined));
+  const closeBattleReport = useRaceStore((s) => s.closeBattleReport);
+  if (!raceId || !race) return null;
+  return <RaceBattleReportModal open onClose={closeBattleReport} race={race} />;
 }

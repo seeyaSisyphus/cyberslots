@@ -72,21 +72,31 @@ describe('MessageItem · 赛马完成结果卡（桌面端）', () => {
     expect(text).not.toContain('详细内容');
   });
 
-  it('点击查看完整赛马会调用 openRace', async () => {
+  it('点击查看完整赛马会调用 openRace，点击战报会调用 openBattleReport', async () => {
     const prevOpenRace = useRaceStore.getState().openRace;
+    const prevOpenReport = useRaceStore.getState().openBattleReport;
     const openSpy = vi.fn();
-    useRaceStore.setState({ openRace: openSpy });
+    const reportSpy = vi.fn();
+    useRaceStore.setState({ openRace: openSpy, openBattleReport: reportSpy });
     try {
       const host = await render(raceResultMsg({ raceId: 'race-jump-99' }));
-      const btn = host.querySelector('button');
-      expect(btn).not.toBeNull();
+      const reportBtn = host.querySelector('[data-testid="race-result-battle-report-btn"]') as HTMLButtonElement | null;
+      expect(reportBtn).not.toBeNull();
       await act(async () => {
-        btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        reportBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(reportSpy).toHaveBeenCalledWith('race-jump-99');
+
+      const btns = Array.from(host.querySelectorAll('button'));
+      const fullBtn = btns.find((b) => b.textContent?.includes('查看完整赛马'));
+      expect(fullBtn).toBeDefined();
+      await act(async () => {
+        fullBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
       expect(openSpy).toHaveBeenCalledWith('race-jump-99');
     } finally {
       act(() => {
-        useRaceStore.setState({ openRace: prevOpenRace });
+        useRaceStore.setState({ openRace: prevOpenRace, openBattleReport: prevOpenReport });
       });
     }
   });
@@ -121,7 +131,7 @@ describe('MessageItem · 赛马完成结果卡（桌面端）', () => {
     expect(card.textContent).not.toContain('🏇');
     expect(card.querySelector('svg')).not.toBeNull();
     const children = [...card.children] as HTMLElement[];
-    expect(children).toHaveLength(6);
+    expect(children).toHaveLength(7);
     for (const el of children) {
       expect(el.classList.contains('h-5')).toBe(true);
       expect(el.classList.contains('items-center')).toBe(true);

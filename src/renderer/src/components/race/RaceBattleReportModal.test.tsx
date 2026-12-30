@@ -7,7 +7,9 @@ import type { RaceViewModel } from '@shared/raceViewModel';
 import * as clipboard from '../../lib/clipboard';
 import * as svgExport from '../../lib/svgExport';
 import * as toastStore from '../../store/toastStore';
-import RaceBattleReportModal from './RaceBattleReportModal';
+import { useRaceStore } from '../../store/raceStore';
+import BattleReportThumbnail from './BattleReportThumbnail';
+import RaceBattleReportModal, { RaceBattleReportModalHost } from './RaceBattleReportModal';
 import RaceStatsCard from './RaceStatsCard';
 
 function makeDoneRace(): RaceViewModel {
@@ -119,8 +121,12 @@ describe('RaceBattleReportModal & entry points', () => {
     expect(document.querySelector('[data-testid="battle-theme-onyx-gold"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(document.querySelector('[data-testid="battle-report-note-input"]')).toBeNull();
 
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.className).toContain('h-[min(94vh,1180px)]');
+
     const img = document.querySelector<HTMLImageElement>('[data-testid="battle-report-svg-preview"]');
     expect(img).not.toBeNull();
+    expect(img?.parentElement?.style.maxWidth).toBe(`${img?.width}px`);
     const decodedSvg = decodeURIComponent(img!.src);
     expect(decodedSvg).not.toContain('/home/user/repo');
     expect(decodedSvg).not.toContain('anthropic/');
@@ -304,5 +310,48 @@ describe('RaceBattleReportModal & entry points', () => {
     expect(btn).not.toBeNull();
     act(() => btn!.click());
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders BattleReportThumbnail live preview and mounts global RaceBattleReportModalHost via raceStore', () => {
+    const onOpen = vi.fn();
+    const race = makeDoneRace();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(<BattleReportThumbnail race={race} onOpen={onOpen} />);
+    });
+    const thumbBtn = document.querySelector<HTMLButtonElement>('[data-testid="battle-report-thumbnail"]');
+    expect(thumbBtn).not.toBeNull();
+    const thumbImg = thumbBtn!.querySelector('img');
+    expect(thumbImg?.src).toContain('data:image/svg+xml');
+    act(() => thumbBtn!.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    // 验证全局宿主无需切回 RaceView 即可响应 battleReportRaceId 开关
+    const prevRaces = useRaceStore.getState().races;
+    const prevId = useRaceStore.getState().battleReportRaceId;
+    try {
+      act(() => {
+        useRaceStore.setState({ races: { ...prevRaces, [race.id]: race }, battleReportRaceId: null });
+        root!.render(<RaceBattleReportModalHost />);
+      });
+      expect(document.querySelector('[data-testid="battle-report-svg-preview"]')).toBeNull();
+
+      act(() => {
+        useRaceStore.setState({ battleReportRaceId: race.id });
+      });
+      expect(document.querySelector('[data-testid="battle-report-svg-preview"]')).not.toBeNull();
+
+      act(() => {
+        useRaceStore.getState().closeBattleReport();
+      });
+      expect(document.querySelector('[data-testid="battle-report-svg-preview"]')).toBeNull();
+    } finally {
+      act(() => {
+        useRaceStore.setState({ races: prevRaces, battleReportRaceId: prevId });
+      });
+    }
   });
 });

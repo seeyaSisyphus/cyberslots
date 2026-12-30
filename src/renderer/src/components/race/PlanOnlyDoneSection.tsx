@@ -21,6 +21,7 @@ import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
 import ArtifactZoom from './ArtifactZoom';
+import BattleReportThumbnail from './BattleReportThumbnail';
 import RaceStatsCard from './RaceStatsCard';
 
 export default function PlanOnlyDoneSection({
@@ -132,9 +133,12 @@ export default function PlanOnlyDoneSection({
           </div>
         </div>
       ) : (
-        <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
-          {t('raceDoneEnded')}
-          <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
+        <div className="flex shrink-0 items-center justify-between gap-4 rounded-2xl border border-line bg-bg-panel px-4 py-3 text-[13px] text-ink">
+          <div className="min-w-0 flex-1">
+            {t('raceDoneEnded')}
+            <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
+          </div>
+          {onOpenBattleReport && <BattleReportThumbnail race={race} onOpen={onOpenBattleReport} compact />}
         </div>
       )}
 
@@ -143,7 +147,10 @@ export default function PlanOnlyDoneSection({
           data-testid="plan-only-done-exits"
           className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4"
         >
-          <div className="mb-3 text-[12.5px] text-ink-soft">{t('raceDonePlanFinalized')}</div>
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <span className="min-w-0 flex-1 text-[12.5px] text-ink-soft">{t('raceDonePlanFinalized')}</span>
+            {onOpenBattleReport && <BattleReportThumbnail race={race} onOpen={onOpenBattleReport} compact />}
+          </div>
           {hostAvailable && (
             <>
               <button
