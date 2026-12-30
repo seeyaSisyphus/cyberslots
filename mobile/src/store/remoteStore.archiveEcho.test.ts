@@ -14,6 +14,7 @@ import { beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import { useI18nStore } from '../i18n';
 
 import { client, useRemoteStore, type ToastItem } from './remoteStore';
+import { resetRefreshGate } from './remoteRefreshGate';
 import type { SessionSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 
@@ -39,6 +40,9 @@ function ids(): string[] {
 }
 
 beforeEach(() => {
+  // 刷新闸是模块级状态（单飞 + 2s 冷却跨用例存活），每个用例先归零，避免前一用例
+  // 的冷却窗口把本用例的 refreshSessions 静默吞掉。
+  resetRefreshGate();
   useRemoteStore.setState({
     sessions: [],
     archivedSessions: [],
@@ -180,7 +184,7 @@ describe('墓碑生命周期：撤销 / 还原 / 失败回滚 / 过期', () => {
 });
 
 describe('session.list 请求代次：并发乱序防护', () => {
-  it('两次 refreshSessions 并发：后发先回的新回包不被先发后回的旧回包覆盖', async () => {
+  it('两次并发 refreshSessions 合流为一次 session.list（单飞），不产生可乱序的第二回包', async () => {
     const resolvers: ((v: unknown) => void)[] = [];
     const call = vi.spyOn(client, 'call').mockImplementation((method: string) => {
       if (method === 'session.list') return new Promise((resolve) => { resolvers.push(resolve); });
@@ -188,11 +192,14 @@ describe('session.list 请求代次：并发乱序防护', () => {
     });
     const older = useRemoteStore.getState().refreshSessions();
     const newer = useRemoteStore.getState().refreshSessions();
-    resolvers[1]!([summary('s-epoch-new')]); // 后发的先回
-    await newer;
-    resolvers[0]!([summary('s-epoch-old')]); // 先发的后回：旧快照整表覆盖
-    await older;
+    // 刷新闸单飞：第二次调用复用第一次的在途请求，宿主只收到一次 session.list。
+    // RPC 由刷新闸在微任务里发出，故先等它真正在途再断言。
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    resolvers[0]!([summary('s-epoch-new')]);
+    await Promise.all([older, newer]);
     expect(ids()).toEqual(['s-epoch-new']);
+    // 回包落地后不再冒第二次请求（单飞未退化成两连发）。
+    expect(resolvers).toHaveLength(1);
     call.mockRestore();
   });
 
@@ -216,6 +223,8 @@ describe('session.list 请求代次：并发乱序防护', () => {
     });
     const all = useRemoteStore.getState().refreshAll(); // 先发：session.list 挂起
     const newer = useRemoteStore.getState().refreshSessions(); // 后发
+    // refreshSessions 的 RPC 在刷新闸微任务里发出，等两路请求都在途再回包。
+    await vi.waitFor(() => expect(resolvers).toHaveLength(2));
     resolvers[1]!([summary('s-race-2')]);
     await newer;
     expect(ids()).toEqual(['s-race-2']);

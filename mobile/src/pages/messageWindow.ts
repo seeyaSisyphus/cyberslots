@@ -944,8 +944,13 @@ export async function runSessionOlderRangeLoad(p: SessionOlderRangeLoadParams): 
       return;
     }
     if (!(await p.waitForIdle(snap, 0, range.items, range.start))) {
-      if (p.auto && p.isJumpLocked()) p.onJumpLockedPending();
-      failed = p.isOpActive() && p.getWindow().sessionId === p.sessionId && !(p.auto && p.isJumpLocked());
+      // 定位事务抢占了空闲等待：这是被抢占而非失败，记 pending 交给跳转结束后恢复，
+      // 不进入失败退避（否则一次跳转就会把后台/手动加载打进冷却）。
+      if (p.isJumpLocked()) {
+        p.onJumpLockedPending();
+        return;
+      }
+      failed = p.isOpActive() && p.getWindow().sessionId === p.sessionId;
       return;
     }
     const commit = await commitOlderSlice({

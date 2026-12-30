@@ -1597,7 +1597,9 @@ export const useRemoteStore = create<RemoteStore>()(
           else get().showToast(translate('archiveFailed'));
           // 回滚前先解除墓碑：否则回滚用的 refreshSessions 回包同样被滤掉，卡片回不来。
           reviveSession(sessionId);
-          void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
+          // 强制绕过刷新冷却：回滚是用户可见的纠错路径，若 2s 冷却窗口内已有刷新，
+          // 普通 refreshSessions 会被静默吞掉，卡片要等下一轮推送才回首页。
+          void get().refreshSessions(true); // 回滚乐观移除并与桌面对齐
           void get().refreshArchivedSessions(); // 同步撤回归档投影，避免幽灵归档条目
           return;
         }

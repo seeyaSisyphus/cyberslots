@@ -668,12 +668,14 @@ describe('messageWindow', () => {
   });
 
   it('runSessionOlderRangeLoad 等待空闲因定位锁中止时记录 pending 且不计失败', async () => {
+    // 后台暖加载已收口为「仅补缺口」（auto 由 shouldAutoWarmOlder 在 fetch 前短路），
+    // 故此处走仍然可达的手动整段补全路径验证同一条不变量。
     let win = windowFromTail('s-range-jump', 120, range(80, 120));
     let loading = false;
     let pendingCount = 0;
     const failRefs = { failStreakRef: { current: 0 }, cooldownUntilRef: { current: 0 } };
     await runSessionOlderRangeLoad({
-      auto: true,
+      auto: false,
       sessionId: 's-range-jump',
       fullLoadMaxTotal: 300,
       fullLoadPage: 500,
