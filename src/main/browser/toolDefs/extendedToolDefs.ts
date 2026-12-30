@@ -449,7 +449,7 @@ export const GET_CAPABILITIES_TOOL_DEF: BrowserToolDef = {
 export const DOWNLOADS_TOOL_DEF: BrowserToolDef = {
   name: "downloads",
   tier: "read",
-  description: "List/wait/verify/read owned downloads (<=8KB redacted text, no paths).",
+  description: "List/wait(next or id)/verify/read owned downloads (<=8KB redacted, no paths).",
   inputSchema: {
     type: "object",
     properties: {

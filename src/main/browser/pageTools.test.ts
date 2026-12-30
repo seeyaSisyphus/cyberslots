@@ -46,6 +46,9 @@ afterEach(() => {
 function makeBuiltinNewPageHarness(opts: {
   certError?: { origin: string; host: string; fingerprint: string; error: string; retryUrl: string };
   acceptFingerprint?: string;
+  trustScope?: "tab" | "session";
+  gotoThrows?: Error;
+  gotoDegraded?: boolean;
 }) {
   let curUrl = "about:blank";
   let navAttempt = 0;
@@ -113,7 +116,7 @@ function makeBuiltinNewPageHarness(opts: {
     dropPageCdp: () => undefined,
     applyBuiltinBackgroundViewport: () => undefined,
     certificateError: async () => opts.certError,
-    trustCertificate: async (_sid, origin, fp, id) => {
+    trustCertificate: async (_sid, origin, fp, id, trustOpts) => {
       if (
         opts.acceptFingerprint &&
         fp === opts.acceptFingerprint &&
@@ -121,12 +124,24 @@ function makeBuiltinNewPageHarness(opts: {
         id.tabId === "tab-cert"
       ) {
         trusted = true;
-        return { ok: true, certificate: opts.certError! };
+        return {
+          ok: true,
+          certificate: opts.certError!,
+          scope: opts.trustScope ?? (trustOpts?.sessionScope ? "session" : "tab"),
+        };
       }
+      if (!opts.certError) return { ok: false, reason: "not-found" };
       return { ok: false, reason: "fingerprint-mismatch" };
     },
     gotoResolvingLostLifecycle: async (_p, url) => {
       navAttempt++;
+      if (opts.gotoThrows) {
+        throw opts.gotoThrows;
+      }
+      if (opts.gotoDegraded) {
+        curUrl = "chrome-error://chromewebdata/";
+        return;
+      }
       if (!trusted) {
         curUrl = "chrome-error://chromewebdata/";
         throw new Error("net::ERR_CERT_AUTHORITY_INVALID");
@@ -217,6 +232,60 @@ describe("Step 3.2 — new_page(certificateFingerprint)", () => {
     const payload = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}");
     expect(payload.errorCode).toBe("DEGRADED_PAGE");
     expect(payload.certificate).toMatchObject({ fingerprint: "SHA256:GOODFP", origin: certErr.origin });
+  });
+
+  it("certSessionScope=true 附着 [certTrust=session]；非证书抛错与非抛错 chrome-error:// 均保留真实错误（AG P1-B/P1-C）", async () => {
+    const sessH = makeBuiltinNewPageHarness({
+      certError: certErr,
+      acceptFingerprint: "SHA256:GOODFP",
+      trustScope: "session",
+    });
+    const resSess = await runNewPage(
+      sessH.host,
+      "s1",
+      { url: certErr.retryUrl, certificateFingerprint: "SHA256:GOODFP" },
+      10_000,
+      { width: 1280, height: 800 },
+      5_000,
+      undefined,
+      true,
+    );
+    expect(resSess.isError).toBeUndefined();
+    const sessText = resSess.content[0]?.type === "text" ? resSess.content[0].text : "";
+    expect(sessText).toContain("[certTrust=session]");
+
+    // 非证书网络抛错：原样重抛真实网络错误并关闭新建标签页
+    const throwH = makeBuiltinNewPageHarness({
+      gotoThrows: new Error("net::ERR_CONNECTION_REFUSED"),
+    });
+    await expect(
+      runNewPage(
+        throwH.host,
+        "s1",
+        { url: certErr.retryUrl, certificateFingerprint: "SHA256:GOODFP" },
+        10_000,
+        { width: 1280, height: 800 },
+        5_000,
+      ),
+    ).rejects.toThrow("ERR_CONNECTION_REFUSED");
+    expect(throwH.closedTabs).toEqual(["tab-cert"]);
+
+    // 非抛错 chrome-error:// 降级页：trustCertificate 返 not-found 时必须保留真实 DEGRADED_PAGE，绝不误报 CERTIFICATE_ERROR_NOT_FOUND
+    const degradedH = makeBuiltinNewPageHarness({
+      gotoDegraded: true,
+    });
+    const resDeg = await runNewPage(
+      degradedH.host,
+      "s1",
+      { url: certErr.retryUrl, certificateFingerprint: "SHA256:GOODFP" },
+      10_000,
+      { width: 1280, height: 800 },
+      5_000,
+    );
+    expect(resDeg.isError).toBe(true);
+    expect(degradedH.closedTabs).toEqual(["tab-cert"]);
+    const degPayload = JSON.parse(resDeg.content[0]?.type === "text" ? resDeg.content[0].text : "{}");
+    expect(degPayload.errorCode).toBe("DEGRADED_PAGE");
   });
 });
 

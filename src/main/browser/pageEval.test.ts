@@ -539,6 +539,9 @@ describe("pageEval — Playwright 字符串函数陷阱防护与静态 AST 守�
     });
     expect(JSON.parse(clipTimeout)).toMatchObject({
       errorCode: "EVAL_TIMEOUT",
+      category: "timeout",
+      recoverable: true,
+      retryable: true,
       reason: "document-not-focused",
       timedOut: true,
       pageContextAlive: true,

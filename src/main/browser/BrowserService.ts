@@ -156,6 +156,7 @@ import {
 } from "./pageRuntime";
 import {
   probeActionSensitive,
+  probeActiveElementSensitive,
   probeContextHost,
   probeInspectContext,
   probeSensitiveSelector,
@@ -2091,6 +2092,7 @@ export class BrowserService {
         this.focusSessionId = sessionId;
       },
       uploadRoots: (sessionId) => this.uploadRoots(sessionId),
+      workspaceRoots: (sessionId) => this.workspaceRoots(sessionId),
       downloadsRoot: () => join(app.getPath("downloads"), "CyberSlots"),
       payloadDir: (sessionId) => payloadDirOf(sessionId),
       onChromeGone: () => this.onChromeGone(),
@@ -2117,6 +2119,7 @@ export class BrowserService {
         this.resolveProbePage(sessionId, toolName, args),
       isCertificateTrusted: (sessionId, def, args, explicitTarget) =>
         this.isCertificateTrustedForCall(sessionId, def, args, explicitTarget),
+      captureCertGroupToken: (sessionId) => this.captureCertGroupToken(sessionId),
       requestApproval: (sessionId, def, args, reason, memKey, saveTarget, signal) =>
         this.requestApproval(sessionId, def, args, reason, memKey, saveTarget, signal),
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
@@ -2275,13 +2278,17 @@ export class BrowserService {
     );
   }
 
+  /** 当前会话工作区根目录（供 saveTarget 按最长匹配根区分 workspace 与 downloads）。 */
+  private workspaceRoots(sessionId: string): string[] {
+    const info = this.sessionInfo?.(sessionId);
+    return [info?.root ?? "", info?.hostRoot ?? ""];
+  }
+
   /** 上传授权集（spec §5.8）：会话工作区根 + 应用下载目录（应用自建自写，常量
    *  授权，无需 UI；空串/不存在由准入侧跳过，绝不回落 cwd）。 */
   private uploadRoots(sessionId: string): string[] {
-    const info = this.sessionInfo?.(sessionId);
     return [
-      info?.root ?? "",
-      info?.hostRoot ?? "",
+      ...this.workspaceRoots(sessionId),
       join(app.getPath("downloads"), "CyberSlots"),
     ];
   }
@@ -2382,6 +2389,8 @@ export class BrowserService {
       maybeAppendSnapshot: (ref, page, base, args) =>
         this.maybeAppendSnapshot(ref, page, base, args),
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
+      advanceDocumentSeq: (sessionId, ref, page) =>
+        this.advanceDocumentSeq(sessionId, ref, page),
       pointerCoords: (ref, args) => this.pointerCoords(ref, args),
       rectByUid: (ref, page, uid) => this.rectByUid(ref, page, uid),
       captureJpeg: (ref, page, opts) => this.captureJpeg(ref, page, opts),
@@ -2617,6 +2626,10 @@ export class BrowserService {
     identity: { epoch: number; tabId: string },
   ) {
     return this.builtinWebBrowser()?.agentCertificateError(sessionId, origin, identity);
+  }
+
+  private captureCertGroupToken(sessionId: string): string | undefined {
+    return this.builtinWebBrowser()?.agentCertGroupToken?.(sessionId);
   }
 
   private isCertificateTrustedForCall(
@@ -3347,6 +3360,9 @@ export class BrowserService {
         browserAction: payload.preview,
       },
     };
+    const startCertGroupToken = approvalPolicy.deferGrantCommit
+      ? this.captureCertGroupToken(sessionId)
+      : undefined;
     // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
     return awaitBrokerApprovalWithSignal(
       this.broker,
@@ -3365,7 +3381,10 @@ export class BrowserService {
         startedAt,
         timeoutMs: APPROVAL_TIMEOUT_MS,
         isCancelled: () =>
-          this.sessionGate.epochOf(sessionId) !== startEpoch || !this.pwBrowser?.isConnected(),
+          this.sessionGate.epochOf(sessionId) !== startEpoch ||
+          !this.pwBrowser?.isConnected() ||
+          (startCertGroupToken !== undefined &&
+            this.captureCertGroupToken(sessionId) !== startCertGroupToken),
         onSettled: () =>
           log.info("browser", "approval requested", {
             requestId,
@@ -3382,7 +3401,12 @@ export class BrowserService {
     hint: string | undefined,
     details: ApprovalDenialDetails,
   ): { error: string; result: ToolResult } {
-    const d = approvalDenial(summary, !!this.pwBrowser?.isConnected(), hint);
+    const d = approvalDenial(
+      summary,
+      !!this.pwBrowser?.isConnected(),
+      hint,
+      details.denialReason,
+    );
     return {
       error: d.error,
       result: textResult(JSON.stringify({
@@ -3481,6 +3505,35 @@ export class BrowserService {
     } catch {
       return false;
     }
+  }
+
+  /** press_key 敏感目标探测：只读解析现有页并检查聚焦元素（含 Shadow DOM 与同源 iframe）。 */
+  private async probeSensitiveActiveElement(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<boolean> {
+    try {
+      const page = await this.resolveProbePage(sessionId, toolName, args);
+      return page ? await probeActiveElementSensitive(page) : false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 静态 HTML 注入前显式推进文档代次（内置/Playwright 双后端同口径隔离跨用例日志）。 */
+  private advanceDocumentSeq(
+    sessionId: string,
+    ref: SessionBucket,
+    page: Page,
+  ): void {
+    const driver = resolvePageDriver(this.host);
+    if (driver.isBuiltin) {
+      const meta = ref.builtinPageMeta.get(page);
+      if (meta) driver.advanceDocumentSeq?.(sessionId, meta.epoch, meta.tabId);
+      return;
+    }
+    this.pwDebug.advanceSyntheticDocumentSeq(page);
   }
 
   /** 截图与离屏降级：实现在 screenshot.ts 叶子，测试注入点签名不变。 */

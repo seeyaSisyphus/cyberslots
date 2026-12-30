@@ -242,4 +242,40 @@ describe("buildActionPreview", () => {
     expect(preview.outbound?.captures).toContain("不回传绝对路径");
     expect(preview.outbound?.endpoint).toContain("codex");
   });
+
+  it("get_network(responseFilePath) 未传 includeBody 时预览仍披露正文抓取与落盘（AG P1-C）", async () => {
+    const page = new FakePage("net-save-preview", { url: "https://app.example/api" }) as unknown as Page;
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://app.example/api",
+        title: "API",
+        network: [
+          { id: "n1", url: "https://app.example/data", method: "GET", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 1 },
+        ],
+        netErrors: [],
+        console: [],
+        consoleErrors: [],
+      }),
+    };
+    const host: ActionPreviewHost = {
+      pages: new Map([["s1", makePair(page).bucket]]),
+      screencasts: new Map(),
+      sessionInfo: () => ({ engine: "claude" }),
+      resolveProbePage: async () => page,
+      probeActionSensitive: async () => false,
+      captureJpeg: vi.fn(async () => undefined),
+      builtinWebBrowser: () => wb as never,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const netDef = BROWSER_TOOLS.find((tool) => tool.name === "get_network")!;
+    const preview = await buildActionPreview(
+      host,
+      netDef,
+      { requestId: "n1", responseFilePath: "/ws/out.json" },
+      "保存网络响应",
+      "s1",
+    );
+    expect(preview.dataAccess?.includeBody).toBe(true);
+    expect(preview.outbound?.captures).toMatch(/响应正文.*写入本地文件|response body.*written to a local file/i);
+  });
 });

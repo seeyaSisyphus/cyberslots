@@ -47,7 +47,7 @@ export function requiresPerCallApproval(
  * - 仅 `get_network` / `get_storage` 参与（`get_console` 不按域预授权）；
  * - `get_storage(values=true)` 恒 fail-closed 返回 `false`（任何白名单均不绕过真实键值逐次审批）；
  * - `get_network({ responseFilePath })` 缺 `saveTarget` 或覆写已有文件恒 fail-closed 返回 `false`
- *   （允许根内新建非覆写文件可命中该域白名单）。
+ *   （仅隔离目录内新建非覆写文件可命中该域白名单；工作区/下载目录新建必须走域+目录审批）。
  */
 export function isDevtoolsWhitelisted(
   def: BrowserToolDef,
@@ -123,8 +123,8 @@ function resolveSessionOptionName(
       }
       if (saveTarget.rootKind === "downloads") {
         return L(
-          "本会话允许该域 network 正文写入下载目录（仅新建）",
-          "Allow writing new network body files for this domain to downloads directory",
+          "本会话允许该域 network 正文写入下载目录中的该目录（仅新建）",
+          "Allow writing new network body files for this domain to this downloads directory",
         );
       }
       return L(
@@ -144,12 +144,12 @@ function resolveSessionOptionName(
     if (saveTarget.rootKind === "downloads") {
       return overlayWrite
         ? L(
-            "本会话允许自动关遮罩截图并写入下载目录（仅新建）",
-            "Allow dismissing overlays and saving new screenshots to downloads directory for session",
+            "本会话允许自动关遮罩截图并写入下载目录中的该目录（仅新建）",
+            "Allow dismissing overlays and saving new screenshots to this downloads directory for session",
           )
         : L(
-            "本会话允许写入下载目录（仅新建文件）",
-            "Allow writing new files to downloads directory for session",
+            "本会话允许写入下载目录中的该目录（仅新建文件）",
+            "Allow writing new files to this downloads directory for session",
           );
     }
     return overlayWrite

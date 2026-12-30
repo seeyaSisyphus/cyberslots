@@ -102,4 +102,31 @@ describe("get_capabilities 策略预检", () => {
       ]),
     );
   });
+
+  it("P1-2 / P2-2：披露 approvalPolicyNote、approvalTimeoutMs 与 cs-secret:// 占位符约束", () => {
+    const host = {
+      mode: "builtin",
+      agentDownloadSnapshot: async () => [],
+      agentDownloadVerify: async () => ({ ok: false as const, id: "d", reason: "not-found" as const }),
+    } as unknown as BuiltinBrowserHostLike;
+    const payload = JSON.parse(
+      textOf(
+        runGetCapabilitiesTool({
+          sessionId: "s1",
+          host,
+          browserUse: { agentTabs: true, devtoolsReadPolicy: "ask" },
+          permissionMode: "yolo",
+          approvalChannelAvailable: true,
+        }),
+      ),
+    );
+    expect(payload.approvalTimeoutMs).toBe(120_000);
+    expect(payload.approvalPolicyNote).toContain("auto/yolo does NOT bypass per-call approvals");
+    expect(payload.secretCredentials).toMatchObject({
+      placeholderFormat: "cs-secret://<leaseId>",
+      allowedTarget: "fill.value",
+      requiresIsolatedContext: true,
+      requiresLease: true,
+    });
+  });
 });

@@ -848,8 +848,8 @@ export function validateMockClearArgs(args: Record<string, unknown>): string | u
 /**
  * Mock 规则匹配具体度分值（纯函数）：
  * 请求体 > 请求头 > HTTP 方法 > resourceType > 精确 URL/查询串 > 通配符。
- * dispatchRoute 按 (specificity DESC, 注册序 DESC) 排序，确保具体条件恒优先于同 URL 通用规则，
- * 同等具体度保持后注册优先（LIFO）。
+ * dispatchRoute 按 (priority DESC, specificity DESC, 注册序 DESC) 排序，确保高优先级恒先命中，
+ * 同优先级下具体条件恒优先于通用规则，同等条件保持后注册优先（LIFO）。
  */
 export function mockRuleSpecificity(
   spec: { urlPattern: string; config?: { match: MockRequestMatch }; match?: MockRequestMatch },

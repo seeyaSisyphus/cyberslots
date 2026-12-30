@@ -16,7 +16,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { L } from "../i18n";
 import { buildPageMismatchError, buildTargetIdentity, sanitizeTargetUrl } from "./actionTargetEcho";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
-import { errorEnvelopeResult } from "./errorEnvelope";
+import { buildErrorEnvelope, errorEnvelopeResult } from "./errorEnvelope";
 import type { BrowserHostLike } from "./hostTypes";
 import { resolvePageDriver } from "./pageDriver";
 import type { PageLedger, PageRecord, StaleTombstone } from "./pageIdentity";
@@ -87,17 +87,27 @@ export interface PageTargetExecutionSink {
 
 /** 页面不可用统一文案（不存在 / 他人页同一出口，不泄漏对方 sessionId，I7）。 */
 export function pageUnavailableText(pageId: string): string {
-  return JSON.stringify({
-    ok: false,
-    errorCode: "PAGE_UNAVAILABLE",
-    pageId,
-    lifecycleState: "unavailable",
-    statePreserved: false,
-    error: L(
-      `pageId=${pageId} 不可用（不存在或不属于本会话），请重新 list_pages`,
-      `pageId=${pageId} is unavailable (does not exist or does not belong to this session); call list_pages again`,
-    ),
-  });
+  return JSON.stringify(
+    buildErrorEnvelope({
+      errorCode: "PAGE_UNAVAILABLE",
+      category: "stale",
+      recoverable: false,
+      pageId,
+      error: L(
+        `pageId=${pageId} 不可用（不存在或不属于本会话），请重新 list_pages`,
+        `pageId=${pageId} is unavailable (does not exist or does not belong to this session); call list_pages again`,
+      ),
+      hint: L(
+        "请调用 list_pages 获取当前会话可用的权威 pageId 后重试。",
+        "Call list_pages to obtain an authoritative pageId available to this session.",
+      ),
+      extra: {
+        retryable: false,
+        lifecycleState: "unavailable",
+        statePreserved: false,
+      },
+    }),
+  );
 }
 
 /** 本会话已失效页文案（含 `PageLedger.staleMeta` 墓碑时间戳与冻结原因）。 */
@@ -106,20 +116,30 @@ export function pageStaleText(
   reason: string,
   tombstone?: Pick<StaleTombstone, "freezeReason" | "recycledAt">,
 ): string {
-  return JSON.stringify({
-    ok: false,
-    errorCode: "PAGE_STALE",
-    pageId,
-    lifecycleState: "closed-or-recycled",
-    statePreserved: false,
-    reason,
-    ...(tombstone?.freezeReason ? { freezeReason: tombstone.freezeReason } : {}),
-    ...(tombstone?.recycledAt ? { recycledAt: tombstone.recycledAt } : {}),
-    error: L(
-      `pageId=${pageId} 已失效（${reason}），请重新 list_pages`,
-      `pageId=${pageId} is stale (${reason}); call list_pages again`,
-    ),
-  });
+  return JSON.stringify(
+    buildErrorEnvelope({
+      errorCode: "PAGE_STALE",
+      category: "stale",
+      recoverable: false,
+      pageId,
+      error: L(
+        `pageId=${pageId} 已失效（${reason}），请重新 list_pages`,
+        `pageId=${pageId} is stale (${reason}); call list_pages again`,
+      ),
+      hint: L(
+        "标签页已关闭或被回收；请重新调用 list_pages 或 new_page。",
+        "Tab was closed or recycled; call list_pages or new_page again.",
+      ),
+      extra: {
+        retryable: false,
+        lifecycleState: "closed-or-recycled",
+        statePreserved: false,
+        reason,
+        ...(tombstone?.freezeReason ? { freezeReason: tombstone.freezeReason } : {}),
+        ...(tombstone?.recycledAt ? { recycledAt: tombstone.recycledAt } : {}),
+      },
+    }),
+  );
 }
 
 export function pageBusyText(pageId: string): string {

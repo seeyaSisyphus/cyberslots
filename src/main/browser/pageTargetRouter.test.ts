@@ -566,4 +566,25 @@ describe("Step 2.2: 非粘性 pageId 路由、后台解冻、keepAlive、Mock �
     expect(perfRes.isError).toBeUndefined();
     expect(textOf(perfRes)).toContain("tr-b");
   });
+
+  it("PR-13：pageUnavailableText 与 pageStaleText 携带 category/recoverable/retryable/hint", async () => {
+    const { pageStaleText, pageUnavailableText } = await import("./pageTargetRouter");
+    expect(JSON.parse(pageUnavailableText("p-missing"))).toMatchObject({
+      ok: false,
+      errorCode: "PAGE_UNAVAILABLE",
+      category: "stale",
+      recoverable: false,
+      retryable: false,
+      lifecycleState: "unavailable",
+      statePreserved: false,
+    });
+    expect(JSON.parse(pageStaleText("p-old", "closed"))).toMatchObject({
+      ok: false,
+      errorCode: "PAGE_STALE",
+      category: "stale",
+      recoverable: false,
+      retryable: false,
+      reason: "closed",
+    });
+  });
 });

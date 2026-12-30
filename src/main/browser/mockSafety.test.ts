@@ -184,6 +184,45 @@ describe("mockSafety — 未命中写保护 / method 偏差 / priority / 规则�
     expect(listJson.mocks.find((m) => m.ruleId === "fallback-other")?.shadowedBy).toBeUndefined();
   });
 
+  it("P1-3：负 priority 规则单独生效且排序恒为 priority DESC（10 > 0 > -10）", async () => {
+    const { fake, page, ref } = harness("negative-priority");
+    await runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { ruleId: "neg-only", urlPattern: "/api/neg", priority: -10, body: "neg-winner" },
+      () => true,
+    );
+    const reqNeg = fakeRoute({ url: "https://sit.example/api/neg", method: "GET" });
+    await fake.dispatchRoute(reqNeg.route);
+    expect(reqNeg.calls.fulfill[0]?.body).toBe("neg-winner");
+
+    await runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { ruleId: "zero-rule", urlPattern: "/api/neg", priority: 0, body: "zero-winner" },
+      () => true,
+    );
+    const reqZero = fakeRoute({ url: "https://sit.example/api/neg", method: "GET" });
+    await fake.dispatchRoute(reqZero.route);
+    expect(reqZero.calls.fulfill[0]?.body).toBe("zero-winner");
+
+    await runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { ruleId: "pos-rule", urlPattern: "/api/neg", priority: 10, body: "pos-winner" },
+      () => true,
+    );
+    const reqPos = fakeRoute({ url: "https://sit.example/api/neg", method: "GET" });
+    await fake.dispatchRoute(reqPos.route);
+    expect(reqPos.calls.fulfill[0]?.body).toBe("pos-winner");
+  });
+
   it("活跃判定严格要求 active===true + enabled + runtimeAttached + currentPage", async () => {
     // 变异点：恢复 active!==false / 不查 runtime → detached 与 active=undefined 会误判 true，断言红。
     const { page, ref, ps } = harness("active-helper");

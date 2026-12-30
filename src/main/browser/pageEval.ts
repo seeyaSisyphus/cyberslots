@@ -911,6 +911,9 @@ function buildStructuredEvalError(
     return JSON.stringify({
       ok: false,
       errorCode: "DEGRADED_PAGE",
+      category: "navigation",
+      recoverable: true,
+      retryable: true,
       reason: "error-page",
       ...(opts.pageId ? { pageId: opts.pageId } : {}),
       ...(cleanUrl ? { url: cleanUrl } : {}),
@@ -925,6 +928,9 @@ function buildStructuredEvalError(
     return JSON.stringify({
       ok: false,
       errorCode: "EVAL_SYNTAX_ERROR",
+      category: "arg",
+      recoverable: true,
+      retryable: false,
       ...(opts?.pageId ? { pageId: opts.pageId } : {}),
       error: msg,
       hint: L(
@@ -937,6 +943,9 @@ function buildStructuredEvalError(
     return JSON.stringify({
       ok: false,
       errorCode: "EVAL_SYNTAX_ERROR",
+      category: "arg",
+      recoverable: true,
+      retryable: false,
       ...(opts?.pageId ? { pageId: opts.pageId } : {}),
       error: msg,
       hint: L(
@@ -949,6 +958,9 @@ function buildStructuredEvalError(
     return JSON.stringify({
       ok: false,
       errorCode: "UNSERIALIZABLE_RESULT",
+      category: "runtime",
+      recoverable: true,
+      retryable: false,
       reason: "unserializable",
       ...(opts?.pageId ? { pageId: opts.pageId } : {}),
       error: msg,
@@ -1031,6 +1043,9 @@ export async function buildEvalTimeoutResult(opts: {
   return JSON.stringify({
     ok: false,
     errorCode: "EVAL_TIMEOUT",
+    category: "timeout",
+    recoverable: true,
+    retryable: true,
     error: opts.timeoutText,
     timedOut: true,
     timeoutMs: opts.timeoutMs,

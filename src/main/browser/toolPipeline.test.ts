@@ -686,6 +686,17 @@ describe("ToolPipeline", () => {
       expect(rManaged.isError).toBe(true);
       expect(JSON.parse(firstText(rManaged)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
       expect(managedReq).not.toHaveBeenCalled();
+      expect(hManaged.recordAction).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "navigate_page" }),
+        expect.any(String),
+        expect.any(Number),
+        false,
+        expect.stringContaining("CAPABILITY_UNSUPPORTED"),
+        "s1",
+        expect.any(Boolean),
+        args,
+        undefined,
+      );
 
       // new_page({ isolatedContext: true, certificateFingerprint }) 在审批前直接返 CAPABILITY_UNSUPPORTED
       const isoReq = vi.fn(async () => ({ approved: true, optionId: "allow_session" }));
@@ -709,6 +720,34 @@ describe("ToolPipeline", () => {
       expect(rIso.isError).toBe(true);
       expect(JSON.parse(firstText(rIso)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
       expect(isoReq).not.toHaveBeenCalled();
+
+      // 在途 new_page 证书审批跨组销毁/重建后失效，绝不进入 dispatch 写入新组信任（KM P1-2）
+      let groupToken = "0:0:1";
+      const npDispatch = vi.fn(async () => textResult("created"));
+      const { host: hNpDestroy } = makeHost({
+        host: {
+          mode: "builtin",
+          running: true,
+          setExitHook: vi.fn(),
+          ensure: async () => 0,
+          stop: vi.fn(),
+          agentListTabs: () => [],
+          agentListTargets: () => [],
+        } as unknown as BrowserExecuteHost["host"],
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "yolo", planMode: false }),
+        captureCertGroupToken: () => groupToken,
+        requestApproval: async () => {
+          groupToken = "0:1:2";
+          return { approved: true, optionId: "allow_session" };
+        },
+      });
+      const rNpStale = await new ToolPipeline(hNpDestroy, { dispatch: npDispatch }).execute(
+        "s1",
+        "new_page",
+        args,
+      );
+      expect(rNpStale.isError).toBe(true);
+      expect(npDispatch).not.toHaveBeenCalled();
 
       // navigate_page 目标页为隔离页签时返 CAPABILITY_UNSUPPORTED；但活动页是隔离页签且显式传普通 pageId 时不得误拦
       const normalTarget = fakePage();
@@ -748,6 +787,17 @@ describe("ToolPipeline", () => {
       expect(rActiveIso.isError).toBe(true);
       expect(JSON.parse(firstText(rActiveIso)).errorCode).toBe("CAPABILITY_UNSUPPORTED");
       expect(navIsoReq).not.toHaveBeenCalled();
+      expect(hNavIso.recordAction).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "navigate_page" }),
+        expect.any(String),
+        expect.any(Number),
+        false,
+        expect.stringContaining("CAPABILITY_UNSUPPORTED"),
+        "s1",
+        expect.any(Boolean),
+        args,
+        undefined,
+      );
 
       const normalRec = hNavIso.ledger.bind(normalTarget, { owner: "s1", origin: "browser", ownsPage: true });
       hNavIso.preparePageTarget = async (_sid, _def, _args, execution) => {

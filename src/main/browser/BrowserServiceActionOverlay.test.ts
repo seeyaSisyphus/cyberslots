@@ -175,7 +175,7 @@ describe("BrowserService × ActionOverlay 接线", () => {
       anySvc.runClosePage = vi.fn(async () => okResult());
       anySvc.runNewPageScoped = vi.fn(async () => okResult());
 
-      const r = await svc.execute("s1", tool, { pageId: "p1", url: "https://b.example/" });
+      const r = await svc.execute("s1", tool, { pageId: "pdeadbeef-1", url: "https://b.example/" });
 
       expect(r.isError).toBeUndefined();
       expect(cast.annotate).not.toHaveBeenCalled();

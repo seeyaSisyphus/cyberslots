@@ -152,6 +152,14 @@ export class BuiltinPageDriver implements PageDriver {
     return this.host.agentEvidenceProjection?.(sessionId, epoch, tabId);
   }
 
+  advanceDocumentSeq(
+    sessionId: string,
+    epoch: number,
+    tabId: string,
+  ): number | undefined {
+    return this.host.agentAdvanceDocumentSeq?.(sessionId, epoch, tabId);
+  }
+
   captureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {
     return this.host.agentCaptureDiagnostics?.(sessionId, tabId);
   }

@@ -98,6 +98,11 @@ export interface PageDriver {
     epoch: number,
     tabId: string,
   ): WebEvidenceProjection | undefined;
+  advanceDocumentSeq?(
+    sessionId: string,
+    epoch: number,
+    tabId: string,
+  ): number | undefined;
   captureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
 
   /** 物理绕过 Playwright CRConnection 的原生 `tab.dbg.sendCommand` 直发通道（仅限 `executeSecretFill`）。 */

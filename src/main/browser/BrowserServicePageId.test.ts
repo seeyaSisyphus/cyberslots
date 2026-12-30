@@ -402,8 +402,7 @@ describe("回收（I8）", () => {
 
 
 describe("动作真实终态屏障", () => {
-  it("连续两次真实 new_page：主动关闭旧页不自 abort，第二次创建成功", async () => {
-    // 变异点：newPage scope 继续监听旧页 close → 第二次结果为 AbortError。
+  it("连续两次真实 new_page：P0-1 默认保留已有受管页不静默销毁，第二次创建成功", async () => {
     const initial = new FakePage("initial");
     const { svc, pages, newPage } = harness([initial]);
     await svc.execute("s1", "navigate_page", { url: "https://a.example/" });
@@ -417,7 +416,7 @@ describe("动作真实终态屏障", () => {
     expect(second.isError).toBeUndefined();
     expect(textOf(second)).not.toContain("动作已被中断");
     expect(newPage).toHaveBeenCalledTimes(2);
-    expect(firstReplacement.closeCalls).toBe(1);
+    expect(firstReplacement.closeCalls).toBe(0);
     expect(initial.closeCalls).toBe(0);
     expect(bucket(svc, "s1")?.page).toBe(secondReplacement);
   });

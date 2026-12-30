@@ -9,6 +9,7 @@
 import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
+import { approvalPageChangedText } from "./approvalText";
 import type { BrowserToolDef } from "./toolDefs";
 import type { BrowserHostLike } from "./hostTypes";
 import { resolvePageDriver } from "./pageDriver";
@@ -167,6 +168,25 @@ export function buildCertTrustFailureResult(
     }),
     true,
   );
+}
+
+/** 提取工具错误文本供审计留痕（避免在 toolPipeline.ts 增加分支）。 */
+export function extractToolErrorText(result: PageToolResult, fallback: string): string {
+  const first = result.content[0];
+  return first?.type === "text" ? first.text : fallback;
+}
+
+/** 校验在途证书调用（含 new_page）所属浏览器组在审批至锁内执行期间是否被销毁/重建/全局清零。 */
+export function certGroupChangedResult(
+  expectedToken: string | undefined,
+  currentToken: string | undefined,
+  toolName: string,
+  args: Record<string, unknown>,
+): PageToolResult | undefined {
+  if (expectedToken === undefined || currentToken === expectedToken) return undefined;
+  return BrowserToolResponse.text(approvalPageChangedText(toolName, args), true)
+    .skipEnvProbe()
+    .finalize();
 }
 
 /** 在导航成功回执末尾附着本次证书信任的实际作用域标记（tab vs session）。 */

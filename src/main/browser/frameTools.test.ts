@@ -483,4 +483,14 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
       vi.useRealTimers();
     }
   });
+
+  it("P2-4：appendExtractContentFrameHint 仅在未指定 selector 且存在子帧时追加 iframe 提示", async () => {
+    const { appendExtractContentFrameHint } = await import("./frameTools");
+    const mainOnly = { frames: () => [{}] } as unknown as Page;
+    expect(appendExtractContentFrameHint("HOST", mainOnly, "")).toBe("HOST");
+
+    const withChild = { frames: () => [{}, {}] } as unknown as Page;
+    expect(appendExtractContentFrameHint("HOST", withChild, "")).toContain("1 iframe(s)");
+    expect(appendExtractContentFrameHint("INNER", withChild, "iframe[0] >>> body")).toBe("INNER");
+  });
 });
