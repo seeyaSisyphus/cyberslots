@@ -671,6 +671,13 @@ export async function runNewPage(
   if (newNavErr) return newNavErr;
   await host.refreshPageInfo(npPs, np);
   if (!guard.alive(ref)) return staleResult();
+  if (networkIdlePartial) {
+    return buildNetworkIdlePartialResult(networkIdlePartial, {
+      pageId: rec.id,
+      title: npPs.pageTitle ?? "",
+      note: `${evictedNote}${mockNote}`.trim() || undefined,
+    });
+  }
   const safeNewUrl = redactUrlForTool(np.url());
   return textResult(
     truncate(
