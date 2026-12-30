@@ -396,4 +396,41 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
       rectBrowserByUid({ getPageCdp: async () => cdp }, ref, page, uid),
     ).rejects.toThrow(SnapshotTargetStaleError);
   });
+
+  it("P2-4 / PR-13：formatFrameTreeSummaryHeader 汇总子帧提示，formatSnapshotTargetErrorJson 含统一字段", async () => {
+    const { formatFrameTreeSummaryHeader, formatSnapshotTargetErrorJson } = await import("./snapshotSelector");
+    const noChild = formatFrameTreeSummaryHeader(
+      { frame: { id: "F1", loaderId: "L1", url: "https://a.example/" }, childFrames: [] } as Parameters<typeof formatFrameTreeSummaryHeader>[0],
+      "https://a.example/",
+      (u) => u,
+    );
+    expect(noChild).toBe("");
+
+    const withChild = formatFrameTreeSummaryHeader(
+      {
+        frame: { id: "F1", loaderId: "L1", url: "https://a.example/" },
+        childFrames: [
+          { frame: { id: "F2", loaderId: "L2", name: "pay", url: "https://b.example/frame?token=secret" } },
+          { frame: { id: "F3", loaderId: "L3", name: "sbx", url: "data:text/html,hi" } },
+        ],
+      },
+      "https://a.example/",
+      (u) => u.split("?")[0] ?? u,
+      { frameOrigins: new Map([["F1", "https://a.example"], ["F2", "https://b.example"], ["F3", "null"]]), mainFrameId: "F1" },
+    );
+    expect(withChild).toContain("# frames: 2");
+    expect(withChild).toContain('iframe[name="pay"]');
+    expect(withChild).toContain('iframe[name="sbx"] (data:text/html,hi, cross-origin)');
+    expect(withChild).toContain("cross-origin");
+    expect(withChild).not.toContain("secret");
+
+    expect(
+      JSON.parse(formatSnapshotTargetErrorJson({ requestedUid: 2, pageId: "p1", url: "https://a.example/", message: "stale" })),
+    ).toMatchObject({ ok: false, errorCode: "SNAPSHOT_STALE", category: "stale", recoverable: true, retryable: true, stale: true });
+    expect(
+      JSON.parse(
+        formatSnapshotTargetErrorJson({ requestedUid: 0, requestedSelector: "#x", pageId: "p1", url: "https://a.example/", message: "missing" }),
+      ),
+    ).toMatchObject({ ok: false, errorCode: "SELECTOR_NOT_FOUND", category: "arg", recoverable: true, retryable: false });
+  });
 });

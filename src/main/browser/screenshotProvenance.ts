@@ -90,6 +90,31 @@ export function isDegradedScreenshotUrl(url: string): boolean {
 }
 
 /**
+ * 结合 DOM 统计判定当前文档是否真正空白/降级（消除 `blankDocument`/`env.degraded` 与 `blankFrame` 矛盾）：
+ * - `chrome-error://` 恒为降级错误页（Chromium 错误页本身也含 DOM 文本）；
+ * - 空 URL / `about:blank` 仅在缺乏可渲染 DOM 内容时判为降级，避免注入 HTML 的纯色/动态页被误标空白。
+ */
+export function isDegradedDocument(
+  url: string,
+  dom?: { domNodeCount?: number; bodyTextLength?: number; hasVisibleContent?: boolean },
+): boolean {
+  const trimmed = (url ?? "").trim().toLowerCase();
+  if (trimmed.startsWith("chrome-error://")) return true;
+  if (!trimmed || trimmed === "about:blank") {
+    if (typeof dom?.hasVisibleContent === "boolean") {
+      return !dom.hasVisibleContent;
+    }
+    const hasContent =
+      typeof dom?.domNodeCount === "number" &&
+      dom.domNodeCount > 0 &&
+      typeof dom?.bodyTextLength === "number" &&
+      dom.bodyTextLength > 0;
+    return !hasContent;
+  }
+  return false;
+}
+
+/**
  * 抽样检测解码后 RGBA 位图是否为纯色（纯白/纯黑等空帧）。
  * 容忍 JPEG 有损编码在 ±2 RGB 步长内的量化波动；纯白等退化帧返回 true。
  */
@@ -319,8 +344,20 @@ export function buildScreenshotErrorPayload(params: {
   const fullPageCompositeFailed =
     diag?.fullPageCompositeFailed === true ||
     (screenshotMode === "full" && (code === "CAPTURE_TIMEOUT" || code === "CAPTURE_EMPTY"));
-  const surfaceSize = diag
+  const physicalSurfaceSize = diag
     ? `${diag.bounds.width}x${diag.bounds.height}`
+    : undefined;
+  const zeroPhysical = diag ? diag.bounds.width === 0 || diag.bounds.height === 0 : false;
+  const useVirtual = Boolean(
+    diag &&
+      (zeroPhysical || !diag.tabVisible) &&
+      diag.virtualViewport?.width &&
+      diag.virtualViewport?.height,
+  );
+  const surfaceSize = diag
+    ? useVirtual
+      ? `${diag.virtualViewport!.width}x${diag.virtualViewport!.height}`
+      : `${diag.bounds.width}x${diag.bounds.height}`
     : env?.innerWidth !== undefined && env?.innerHeight !== undefined
       ? `${env.innerWidth}x${env.innerHeight}`
       : undefined;
@@ -331,7 +368,7 @@ export function buildScreenshotErrorPayload(params: {
   return buildErrorEnvelope({
     errorCode: code,
     category: "capture",
-    recoverable: code !== "HOST_LOCKED",
+    recoverable: true,
     error: message,
     pageId,
     ...(url !== undefined ? { url: redactUrlForTool(url) } : {}),
@@ -355,6 +392,9 @@ export function buildScreenshotErrorPayload(params: {
       ...(hostLocked ? { hostLocked: true } : {}),
       ...(fullPageCompositeFailed ? { fullPageCompositeFailed: true } : {}),
       ...(surfaceSize ? { surfaceSize } : {}),
+      ...(physicalSurfaceSize && physicalSurfaceSize !== surfaceSize
+        ? { physicalSurfaceSize }
+        : {}),
       ...(env ? { env } : {}),
       ...(diag ? { diagnostics: diag } : {}),
     },

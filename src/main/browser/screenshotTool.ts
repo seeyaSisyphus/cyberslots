@@ -56,7 +56,7 @@ import {
   buildScreenshotErrorPayload,
   classifyScreenshotMode,
   computeBufferMd5,
-  isDegradedScreenshotUrl,
+  isDegradedDocument,
   isUniformColorBitmap,
   markScreenshotCheckRetried,
   screenshotEvidenceScale,
@@ -852,10 +852,15 @@ export async function runTakeScreenshotTool(
             code,
             message:
               code === "BLANK_FRAME"
-                ? L(
-                    "BLANK_FRAME: 页面有实际 DOM 内容，但一次重拍后仍为纯色帧，已拒绝返回可疑像素证据",
-                    "BLANK_FRAME: Renderable DOM content exists, but the frame remained uniform after one retry; suspicious pixel evidence was rejected",
-                  )
+                ? diag?.hostLocked
+                  ? L(
+                      "BLANK_FRAME: 页面有实际 DOM 内容，但一次重拍后仍为纯色帧（当前宿主处于锁屏态，解锁后重试）",
+                      "BLANK_FRAME: Renderable DOM content exists, but the frame remained uniform after one retry (host desktop is locked; unlock and retry)",
+                    )
+                  : L(
+                      "BLANK_FRAME: 页面有实际 DOM 内容，但一次重拍后仍为纯色帧，已拒绝返回可疑像素证据",
+                      "BLANK_FRAME: Renderable DOM content exists, but the frame remained uniform after one retry; suspicious pixel evidence was rejected",
+                    )
                 : L(
                     "STALE_FRAME: DOM 已变化而一次重拍后的图像 MD5 仍未变化，已拒绝返回陈旧像素证据",
                     "STALE_FRAME: DOM changed while the retried image MD5 remained unchanged; stale pixel evidence was rejected",
@@ -992,7 +997,7 @@ export async function runTakeScreenshotTool(
     diag?.fallbackMethod === "screencast"
       ? "cdp-screencast"
       : (captured.provenance ?? ref.lastScreenshotProvenance);
-  const blankDocument = isDegradedScreenshotUrl(capturedUrl);
+  const blankDocument = isDegradedDocument(capturedUrl, env);
   const downgradedToViewport = Boolean(
     (fullPage || clip || captureBeyondViewport) &&
       (diag?.fallbackToViewportClip || (fullPage && diag?.fallbackMethod === "screencast")),

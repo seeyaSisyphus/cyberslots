@@ -658,6 +658,48 @@ describe("screenshotTool — execution", () => {
       status: "not-applicable",
       reason: "no-renderable-dom-content",
     });
+
+    // PR-02：宿主锁屏态重拍仍为纯色帧时归因 HOST_LOCKED（不误报 BLANK_FRAME），并保留 virtualViewport 尺寸
+    const lockedPage = {
+      url: () => "https://locked.example/",
+      evaluate: async () => ({ pageVisible: false, innerWidth: 1920, innerHeight: 1080, bodyTextLength: 50, domNodeCount: 10, domSignature: "locked-1" }),
+    } as unknown as Page;
+    const lockedHost: TakeScreenshotHost = {
+      cdpSession: async () => ({} as CDPSession),
+      captureJpeg: vi.fn(async () => "aGVsbG8="),
+      captureImage: vi.fn(),
+      decodeImage: () => ({ width: 2, height: 2, bitmap: new Uint8Array(16).fill(255) }),
+      isCurrent: () => true,
+      maxInlineChars: 10_000,
+      captureDiagnostics: () => ({
+        tabId: "tab-2",
+        tabOwner: "agent",
+        tabVisible: false,
+        zeroMounted: true,
+        bounds: { width: 0, height: 0 },
+        virtualViewport: { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false },
+        hostWindow: { exists: true, visible: true, minimized: false, popped: false },
+        usedClip: false,
+        captureBeyondViewport: false,
+        attempts: 1,
+        nudges: 0,
+        fallbackClipTried: false,
+        fallbackClipUsed: false,
+        hostLocked: true,
+        elapsedMs: 10,
+        ok: true,
+        recordedAt: Date.now(),
+      }),
+    };
+    const lockedRes = await runTakeScreenshotTool(lockedHost, makeRef(), lockedPage, {});
+    expect(lockedRes.isError).toBe(true);
+    expect(JSON.parse(resultText(lockedRes))).toMatchObject({
+      errorCode: "BLANK_FRAME",
+      hostLocked: true,
+      recoverable: true,
+      surfaceSize: "1920x1080",
+      physicalSurfaceSize: "0x0",
+    });
   });
 
   it("SHOT-04/05：fullPage 回执回显原始 cssContentSize、取整 clip、实际 imageSize 与像素 scale", async () => {

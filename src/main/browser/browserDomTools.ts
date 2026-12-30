@@ -61,6 +61,7 @@ import {
 import {
   annotateSnapNodesFramePath,
   buildFramePathMap,
+  formatFrameTreeSummaryHeader,
   resolveSnapshotSelectorSubtree,
 } from "./snapshotSelector";
 import { enrichLiveFormStates, verifyResolvedNodeFingerprint } from "./snapshotStateEnrich";
@@ -523,7 +524,11 @@ export async function buildBrowserSnapshot(
   const baseHeader =
     `# url: ${safeSnapUrl}\n` +
     `# title: ${safeSnapTitle}` +
-    (pageId ? `\n# pageId: ${pageId}` : "");
+    (pageId ? `\n# pageId: ${pageId}` : "") +
+    formatFrameTreeSummaryHeader(frameRes.frameTree, ref.pageUrl ?? page.url(), sanitizeTargetUrl, {
+      frameOrigins,
+      mainFrameId,
+    });
   const pageMeta =
     rendered.truncated || offset > 0
       ? `\n# lines: ${rendered.startLine}-${rendered.endLine}/${rendered.totalLines}` +

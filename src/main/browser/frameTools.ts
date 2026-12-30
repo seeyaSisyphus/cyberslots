@@ -436,6 +436,25 @@ export function extractContentInFrames(
   return extractContentInFramesMulti(page, trimmed);
 }
 
+/** 生成 `extract_content` 未传 selector 且页面含子帧时的轻量提示（供截断/spill/空文本后置附着）。 */
+export function getExtractContentFrameHint(page: Page, selector: string): string {
+  if (selector.trim() || typeof page.frames !== "function") return "";
+  const childCount = Math.max(0, pageFrames(page).length - 1);
+  if (childCount === 0) return "";
+  return `[frames] page contains ${childCount} iframe(s); extract_content without selector reads the main document only. Pass a frame-prefixed selector (e.g. "iframe[0] >>> body") or evaluate_script({ frameSelector }) to inspect child frames.`;
+}
+
+/** `extract_content` 未传 selector 且页面含子帧时附带轻量 iframe 提示（不读取子帧正文、不泄露敏感 URL 参数）。 */
+export function appendExtractContentFrameHint(
+  text: string,
+  page: Page,
+  selector: string,
+): string {
+  const hint = getExtractContentFrameHint(page, selector);
+  if (!hint) return text;
+  return text ? `${text}\n\n${hint}` : hint;
+}
+
 async function extractContentInFramesMulti(page: Page, selector: string): Promise<unknown> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
   return evalExtractContent(frame ?? page, leafSelector);

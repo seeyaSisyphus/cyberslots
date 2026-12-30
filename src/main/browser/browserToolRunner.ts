@@ -46,6 +46,7 @@ import {
   evaluateWithArgs,
   extractContentInFrames,
   fillInFrames,
+  getExtractContentFrameHint,
   resolveTargetFrameForEval,
   waitForSelectorInFrames,
   waitForTextInFrames,
@@ -302,6 +303,7 @@ export interface BrowserToolRunHost {
     args: Record<string, unknown>,
   ) => Promise<string>;
   refreshPageInfo: (ref: PageRuntimeSession, page: Page) => Promise<void>;
+  advanceDocumentSeq?: (sessionId: string, ref: SessionBucket, page: Page) => void;
   pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
   rectByUid: (
     ref: PageRuntimeSession,
@@ -880,6 +882,7 @@ async function runBrowserToolBodyDispatch(
               getCdp: (p) => h.cdpSession(psOf(p), p),
               getDroppedMocks: () => ps.droppedPageMockIds ?? [],
               clearSnapshotCaches: () => clearSnapshotCaches(ps),
+              advanceDocumentSeq: () => h.advanceDocumentSeq?.(sessionId, ref, page),
               ...(isReload && (builtinMeta?.pendingUrl || builtinMeta?.lastValidUrl)
                 ? { recoveryUrl: builtinMeta.pendingUrl ?? builtinMeta.lastValidUrl }
                 : {}),
@@ -929,19 +932,23 @@ async function runBrowserToolBodyDispatch(
           : "";
       const maxChars = clampChars(args.maxChars, BUDGET.extractMaxChars);
       try {
-        const text = await extractContentInFrames(page, selector);
-        if (typeof text !== "string")
+        const rawText = await extractContentInFrames(page, selector);
+        if (typeof rawText !== "string")
           return textResult(L("extract_content：未找到目标内容", "extract_content: target content not found"), true);
-        if (!text) return textResult(L("extract_content：目标区域没有可见文本", "extract_content: no visible text in target area"));
+        const frameHint = getExtractContentFrameHint(page, selector);
+        const hintSuffix = frameHint ? `\n\n${frameHint}` : "";
+        if (!rawText) {
+          return textResult(L("extract_content：目标区域没有可见文本", "extract_content: no visible text in target area") + hintSuffix);
+        }
         const spilled = await h.payloadSpill.spillPayloadResult(
           sessionId,
           "extract_content",
-          text,
+          rawText,
           Math.min(maxChars, BUDGET.payloadHeadMaxChars),
           { pageId: h.ledger.idOf(page) },
         );
-        if (spilled) return textResult(spilled);
-        return textResult(truncate(text, maxChars, mainLang()));
+        if (spilled) return textResult(spilled + hintSuffix);
+        return textResult(truncate(rawText, maxChars, mainLang()) + hintSuffix);
       } catch (err) {
         return textResult(
           L(
@@ -1545,7 +1552,7 @@ async function runBrowserToolBodyDispatch(
         args,
       );
     case "press_key":
-      return runPressKeyTool(inputHost, sessionId, ps, page, args, execution);
+      return runPressKeyTool(inputHost, sessionId, ps, page, args, execution, sensitiveApproved);
     case "scroll_to_text": {
       const text = String(args.text ?? "");
       const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));

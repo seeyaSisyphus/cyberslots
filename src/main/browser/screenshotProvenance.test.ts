@@ -122,7 +122,7 @@ function makeCaptureHarness(
 }
 
 describe("screenshotProvenance 纯函数契约", () => {
-  it("computeBufferMd5 / isUniformColorBitmap / detectStaleScreenshot / classifyScreenshotMode / isDegradedScreenshotUrl", () => {
+  it("computeBufferMd5 / isUniformColorBitmap / detectStaleScreenshot / classifyScreenshotMode / isDegradedScreenshotUrl", async () => {
     const a = Buffer.from("frame-a");
     expect(computeBufferMd5(a)).toHaveLength(32);
     expect(computeBufferMd5(a)).toBe(computeBufferMd5(Buffer.from("frame-a")));
@@ -189,6 +189,42 @@ describe("screenshotProvenance 纯函数契约", () => {
     expect(isDegradedScreenshotUrl("about:blank")).toBe(true);
     expect(isDegradedScreenshotUrl("chrome-error://chromewebdata/")).toBe(true);
     expect(isDegradedScreenshotUrl("https://app.example/dashboard")).toBe(false);
+
+    const { isDegradedDocument } = await import("./screenshotProvenance");
+    expect(isDegradedDocument("about:blank")).toBe(true);
+    expect(isDegradedDocument("about:blank", { domNodeCount: 0, bodyTextLength: 0 })).toBe(true);
+    expect(isDegradedDocument("about:blank", { domNodeCount: 5414, bodyTextLength: 133538 })).toBe(false);
+    expect(isDegradedDocument("about:blank", { domNodeCount: 5, bodyTextLength: 20, hasVisibleContent: false })).toBe(true);
+    expect(isDegradedDocument("about:blank", { domNodeCount: 2, bodyTextLength: 0, hasVisibleContent: true })).toBe(false);
+    expect(isDegradedDocument("chrome-error://chromewebdata/", { domNodeCount: 200, bodyTextLength: 500, hasVisibleContent: true })).toBe(true);
+
+    const zeroPhysPayload = buildScreenshotErrorPayload({
+      code: "BLANK_FRAME",
+      message: "blank",
+      screenshotMode: "viewport",
+      diag: {
+        tabId: "tab-2",
+        tabOwner: "agent",
+        tabVisible: false,
+        zeroMounted: true,
+        bounds: { width: 0, height: 0 },
+        virtualViewport: { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false },
+        hostWindow: { exists: true, visible: true, minimized: false, popped: false },
+        usedClip: false,
+        captureBeyondViewport: false,
+        attempts: 1,
+        nudges: 0,
+        fallbackClipTried: false,
+        fallbackClipUsed: false,
+        hostLocked: true,
+        elapsedMs: 10,
+        ok: true,
+        recordedAt: 1,
+      },
+    });
+    expect(zeroPhysPayload.surfaceSize).toBe("1920x1080");
+    expect(zeroPhysPayload.physicalSurfaceSize).toBe("0x0");
+    expect(zeroPhysPayload.hostLocked).toBe(true);
 
     const lockedPayload = buildScreenshotErrorPayload({
       code: "HOST_LOCKED",

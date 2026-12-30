@@ -6,6 +6,7 @@
 
 import type { CDPSession } from "playwright-core";
 
+import { cutText } from "@shared/text";
 import { evaluateCdpObjectHandle } from "./pageEval";
 import type { SnapNode } from "./snapshot";
 import { parseUidKey, type FrameTreeWire } from "./snapshotWire";
@@ -56,6 +57,72 @@ export function annotateSnapNodesFramePath(
     }
   };
   visit(nodes);
+}
+
+const MAX_FRAME_SUMMARY_ITEMS = 8;
+const MAX_FRAME_URL_CHARS = 160;
+
+function isConcreteFrameOrigin(origin: string | undefined): origin is string {
+  return Boolean(origin && origin !== "null" && origin !== "://");
+}
+
+/**
+ * 为 `snapshot` 顶部生成子帧/iframe 提示行（复用 `frameOrigins` 与 `cutText` 限长，opaque origin 标为 cross-origin）。
+ */
+export function formatFrameTreeSummaryHeader(
+  tree: FrameTreeWire | undefined,
+  mainFrameUrl: string,
+  sanitizeUrl: (url: string) => string,
+  opts?: { frameOrigins?: ReadonlyMap<string, string>; mainFrameId?: string },
+): string {
+  if (!tree?.childFrames?.length) return "";
+  const framePaths = buildFramePathMap(tree);
+  const items: string[] = [];
+  const mainOriginFromMap = opts?.mainFrameId ? opts.frameOrigins?.get(opts.mainFrameId) : undefined;
+  let mainOrigin = isConcreteFrameOrigin(mainOriginFromMap) ? mainOriginFromMap : "";
+  if (!mainOrigin) {
+    try {
+      const parsed = mainFrameUrl ? new URL(mainFrameUrl).origin : "";
+      if (isConcreteFrameOrigin(parsed)) mainOrigin = parsed;
+    } catch {
+      mainOrigin = "";
+    }
+  }
+  const collect = (node: FrameTreeWire): void => {
+    for (const child of node.childFrames ?? []) {
+      const fp = framePaths.get(child.frame.id) ?? "iframe";
+      const rawUrl = child.frame.url ?? "";
+      const safeUrl = cutText(sanitizeUrl(rawUrl) || "about:blank", MAX_FRAME_URL_CHARS);
+      const childSecurityOrigin = opts?.frameOrigins?.get(child.frame.id);
+      let crossOrigin = false;
+      if (opts?.frameOrigins && childSecurityOrigin !== undefined) {
+        crossOrigin =
+          !isConcreteFrameOrigin(childSecurityOrigin) ||
+          !mainOrigin ||
+          childSecurityOrigin !== mainOrigin;
+      } else if (rawUrl) {
+        if (/^(?:data|blob):/i.test(rawUrl)) {
+          crossOrigin = true;
+        } else if (mainOrigin && !rawUrl.startsWith("about:")) {
+          try {
+            const co = new URL(rawUrl).origin;
+            crossOrigin = !isConcreteFrameOrigin(co) || co !== mainOrigin;
+          } catch {
+            crossOrigin = true;
+          }
+        }
+      }
+      if (items.length < MAX_FRAME_SUMMARY_ITEMS) {
+        items.push(`${fp} (${safeUrl}${crossOrigin ? ", cross-origin" : ""})`);
+      }
+      collect(child);
+    }
+  };
+  collect(tree);
+  const total = framePaths.size;
+  if (total === 0) return "";
+  const more = total > items.length ? ` (+${total - items.length} more)` : "";
+  return `\n# frames: ${total} — ${items.join("; ")}${more} (child frame DOM is not expanded by default; inspect via evaluate_script({ frameSelector }))`;
 }
 
 /** 通过 CDP `DOM.querySelector`（含深层穿透回退）解析 CSS `selector` 对应的 `backendNodeId`。 */
@@ -199,7 +266,11 @@ export function formatSnapshotTargetErrorJson(params: {
 }): string {
   if (params.requestedSelector) {
     return JSON.stringify({
+      ok: false,
       errorCode: "SELECTOR_NOT_FOUND",
+      category: "arg",
+      recoverable: true,
+      retryable: false,
       selector: params.requestedSelector,
       ...(params.pageId ? { pageId: params.pageId } : {}),
       url: params.url,
@@ -207,6 +278,11 @@ export function formatSnapshotTargetErrorJson(params: {
     });
   }
   return JSON.stringify({
+    ok: false,
+    errorCode: "SNAPSHOT_STALE",
+    category: "stale",
+    recoverable: true,
+    retryable: true,
     stale: true,
     requestedUid: params.requestedUid,
     ...(params.pageId ? { pageId: params.pageId } : {}),
