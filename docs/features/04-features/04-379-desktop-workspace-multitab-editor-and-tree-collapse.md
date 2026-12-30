@@ -127,6 +127,15 @@
 * **移动端提示与首帧守卫**：`FilePreviewView.tsx` 文件信息栏加纯装饰 `Lock`（`aria-hidden`），下方单行中性只读横幅承担读屏文案；`showReadOnlyHint` 要求 `readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl`，新增 `dataKey` 与每次 `setData` 同步更新，避免切文件首帧用旧文本误闪只读提示，并覆盖加载中、错误态、二进制与图片态。
 * **验证与待实测（按契约 417 未跑全量）**：定向 Vitest 6 文件 **64/64** 通过（`FilePreview.toolbarAndDiffOverview.test.tsx` 17、`FilePreview.switchSave.test.tsx` 19、`EditorTabBar.test.tsx` 3、`FilePreviewView.deleted.test.tsx` 4、`FilePreviewView.readOnly.test.tsx` 4、`test/i18nParity.test.ts` 17）；`hooks-guard` / `ui-guard` / `oxlint` 通过，`tsconfig.web.json` 与 `typecheck:mobile` 本会话文件零错。Dev Harness 真实 Electron 实测：工作区外 `plan.md` 显示横幅/徽标/外部打开菜单、`Ctrl+S` 轻提示、标签与全部已开文件锁标识、compact 收进 `···` 菜单，`layout` 扫描 575 元素 0 违规，`fs:write` 调用为 0；截图见 `.dev/test-runs/readonly-hint-desktop.png`。**待用户实测**：移动端 PWA 真机核对只读锁图标与横幅、加载/报错/图片/二进制/切文件不闪现。
 
+### 17. 直达详情默认折起文件树 / 变更列表（2026-12-30 追加，`WorkspacePanel.tsx` / `chatStoreManageActions.ts` / `chatStoreTypes.ts`）
+
+* **背景与判据**：从对话侧进入文件或变更（正文文件 chip、全局搜索命中、Diff「查看完整文件」、底部 `ChangesBar`、编辑工具卡、单轮变更浮层）时，右栏先摆出 240px 文件树 —— 默认 800px 面板下预览只剩 556px；而这类入口的用户意图明确是「看这一个文件」，不是在树里漫游。判据为**交互空间分配收口（功能优化）**：多开标签语义、变更分类与工作区边界全部不动。
+* **规则 A（零新增持久化状态）**：消费 `pendingFilePreview` / `pendingChangePreview` 时按**实时视图**判定 —— files 侧 `openFiles.length === 0`、changes 侧无已开 `diff`，**且** `treeWidth` 达到分栏下限（`FILES_SPLIT_MIN` 384 / `CHANGES_SPLIT_MIN` 404，`treeWidth <= 0` 视为可判）才写 `fileTreeCollapsed` / `changesListCollapsed`；已有打开标签 / diff 或用户已手动展开时尊重现状；关最后一个标签复用既有「自动复位展开」；窄屏单栏只切 `narrowShowList`，不写折叠态。
+* **首帧收口（`pendingHideList` / `deferredHideList`）**：两处 pending 消费由 `useEffect` 改 `useLayoutEffect` 在 paint 前落地，并派生 `pendingHideList`（待消费信号存在时视觉隐藏列表栏：`aria-hidden` + `pointer-events-none` + 与列表宽度同一过渡类），消除窄屏新鲜挂载闪树与多余 `FileTree.refresh()`；`deferredHideList`（`openDiffDeferred` 裁决挂起期且已折叠）保持收起，消除「瞬隐 → 滑入 → 瞬收」跳变。
+* **单轮变更 diff 统一通道**：`requestTurnChangePreview` 不再直改 `workspaceViews[sessionId].diff`，改带 `turn: { messageId }` 写 `pendingChangePreview`（`chatStoreTypes` 扩 `turn?`，缺省即累计 diff），由 `WorkspacePanel` 统一执行规则 A；同时补 `activeSessionId` 守卫（切走后不写陈旧 pending，与 `requestChangePreview` 同口径），且 `pendingChange` 未消费时暂缓三个「按旧 `openDiff` 清理」的 effect，避免覆盖刚写入的单轮 diff。
+* **验证与待实测（按契约 417 未跑全量）**：`WorkspacePanel.multiTab.test.tsx` 由 19 例扩到 **21 例**（宽屏首开折起、已有标签保持展开态、窄屏只切单栏不写折叠态、关最后标签复位、单轮 diff 不被旧清理覆盖、pending 首帧不闪树），`chatStore.changePreview.test.ts` 覆盖单轮信号与切会话守卫；定向 3 文件 **50 例全绿**（文档回合复跑）。**待用户实测**：① 点对话里的文件 chip / 单轮变更浮层 → 右栏直接满宽预览或 diff、无 240px 列表，从文件树点入则列表保持原展开态；② 关掉最后一个标签后列表自动回到展开；③ 已有标签时再从对话点第二个文件 → 当前展开/折叠态不被改写。
+* **行为口诀**：「右栏只给用户要看的那个东西 —— 直达详情就折起列表，用户已展开就别动他；pending 必须在 paint 前落地并遮住列表」。
+
 ## 四、验证与待实测
 
 * **定向单测（按契约 417 未跑全量）**：15 个相关文件 / **170 例全绿**（`workspaceTabs` / `panelPaneWidths` / `fsEventPlan` / `fileSaveCoordinator` / `WorkspacePanel.multiTab` / `WorkspacePanel.committed` / `FilePreview.switchSave` / `FilePreview.toolbarAndDiffOverview` / `FilePreview.deleted` / `FilePreview.gitBase` / `WebBrowserPanel.popupFocus` / `sessionMemoryLifecycle` / i18n parity & purity / `packGate.smoke` 基建自检），零 unhandled error。

@@ -153,4 +153,13 @@
 
 - **背景与判据**：工作区外受管产物文档（如 `.claude/plans/*.md`）按契约 545 写隔离只能只读预览，但移动端此前只静默隐藏编辑铅笔，没有任何「只读」标识或原因说明。判据为**功能设计遗漏补齐**：边界不放宽，补齐提示。
 - **实现（`FilePreviewView.tsx` / `mobile/src/i18n/{types,zh,en}.ts`）**：加载完成且非二进制/非图片时，文件信息栏显示 12px 纯装饰 `Lock`（`aria-hidden`），下方单行中性横幅「工作区外文件，仅支持只读预览」承担读屏文案；`showReadOnlyHint` 需同时满足 `readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl`，新增 `dataKey` 并在每次 `setData` 同步更新，防止切文件首帧用旧文本误闪只读提示。
-- **验证与待实测（按契约 417 未跑全量）**：`mobile/src/components/workspace/FilePreviewView.readOnly.test.tsx` 4 例与 `FilePreviewView.deleted.test.tsx` 4 例、`test/i18nParity.test.ts` 17 例通过，覆盖加载中/冷加载与重读失败错误态、切文件同步首帧旧 `dataKey`、可编辑/二进制/图片不误显、不调用 `fs.gitBase` / `fs.write`；`typecheck:mobile` 本会话文件零错。**待用户实测**：手机端打开区外文档确认锁图标与单行横幅出现，区外图片/二进制/加载报错时不出现。
+## 11. 对话直达文件一步返回对话与返回栈竞态收口（2026-12-30，交互收口 + 纯实现缺陷修复）
+
+- **背景与判据**：手机端从对话直达打开文件（气泡文件胶囊、行内 chip、Markdown 本地链接）后按系统返回或 UI「← 返回」，此前一律先退回文件树再按一次才关抽屉 —— 与用户「从哪来、回哪去」的预期相反。判据为**返回落点收口（功能优化）**：文件树 / 变更列表入口的既有两段式返回、抽屉开合、脏草稿守卫与工作区边界全部保留；同批跨引擎审核发现的返回栈与首挂竞态属**纯实现缺陷修复**（活跃避坑表已满 30 行且为单次实现自纠，按黄金判据未登记）。
+- **① 返回落点按入口分流（`WorkspaceFilesSheet.tsx` 的 `openedDirectRef`，纯瞬态 ref、零新状态）**：从对话直达打开且详情**实际提交**后置位，此时 UI「← 返回」、系统返回与「磁盘文件确认被删关闭」全部**一步关抽屉回对话**；从文件树 / 变更列表点入（`openedDirectRef = false`）仍先回列表再关抽屉；正文内链跳转保留该标记（同样一步回对话）；`fs.resolve` 失败 / 取消与列表入口一律复位，避免失败标记污染后续列表打开的返回行为。
+- **② 返回栈拦截帧重装（`detailBackPoppedRef` / `detailBackRearm`）**：系统返回弹出未保存确认后，用户取消或保存失败仍停留在详情时递增重装键，让 `workspace-file-detail` 拦截帧重新压栈（`useBackIntercept` 新增重装依赖，`FilePreviewView` 经新增的 `onLeaveAborted` 上报中止），杜绝「第二次系统返回直接绕过脏草稿守卫」。
+- **③ 首挂与退场竞态**：`StrictMode` 首挂 `open=true` + `openFile` 时按 `activeResolveRef` 的 nonce 幂等重放被 cleanup 作废的 `fs.resolve`（否则首挂直达请求被吞、抽屉停在列表）；`false→true` 重开改按 `prevSheetOpen` 在渲染期同步清旧 detail，保证父页 `workspace-files` 先压栈，修「子详情拦截先于父页压栈」造成的返回栈倒置；`close()` 不再提前 `setDetail(null)`，消除 240ms 收场动画期间闪回文件树；被删关闭路径直调 `onClose()` 而非 `close()`，避免干净态误弹未保存确认框。
+- **验证与待实测（按契约 417 未跑全量）**：`WorkspaceFilesSheet.resolve.test.tsx` 由 5 例扩到 **13 例**（直达一步回对话、列表入口两段式、失败标记不复用、脏草稿取消后仍拦截、`StrictMode` 双 setup 重放、重开不残留旧 detail），`chatStore.changePreview.test.ts` 补单轮信号用例（16 例）；定向 3 文件（含桌面 `WorkspacePanel.multiTab` 21 例）**50 例全绿**（文档回合复跑）。**待用户实测**：① 对话里点气泡文件胶囊打开文件 → 系统返回 / 「← 返回」一步回到对话；② 从文件树 / 变更列表点入 → 先回列表，再按一次才关抽屉；③ 预览内点 Markdown 内链跳另一个文件后返回 → 仍一步回对话；④ 编辑出脏草稿后按返回出现确认框，点「取消」后再按返回仍会再拦一次；⑤ 打开文件后立刻关闭抽屉，收起动画期间不闪回文件树。
+- **行为口诀**：「返回按入口分流 —— 从对话来的回对话、从列表来的回列表；拦截帧被弹出过就必须重装；重开抽屉要保证父页先压栈」。
+
+> [← 返回总览](../index.md)

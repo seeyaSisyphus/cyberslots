@@ -6983,6 +6983,32 @@
         "scripts/harness/run-e2e-suite.mjs",
         "src/main/devHarness/isolationPolicy.ts"
       ]
+    },
+    "913": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/browserSecretTaintGuard.test.ts",
+        "src/main/browser/actionPreview.test.ts",
+        "src/main/webbrowser/webSecretTaintGuard.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/browserSecretTaintGuard.ts",
+        "src/main/browser/actionPreview.ts",
+        "src/main/browser/toolPipeline.ts",
+        "src/main/webbrowser/webSecretTaintGuard.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts"
+      ]
+    },
+    "914": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/attachments.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/attachments.tsx",
+        "src/renderer/src/components/UserAttachments.tsx",
+        "src/renderer/src/components/stream/leaves/ToolImages.tsx"
+      ]
     }
   }
 }

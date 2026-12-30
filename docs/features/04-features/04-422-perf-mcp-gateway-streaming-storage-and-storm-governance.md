@@ -202,6 +202,29 @@
 
 ---
 
+## 六、终态侧车引用、磁盘身份戳与在途代次复核（2026-12-30 多轮审计收口）
+
+### 6.1 终态大字段与延迟水合的引用边界
+- 工具调用内容寻址引用（`diffRef` / `patchRef` / `textRef` / `inputRef` / `taskPromptRef` / `commandRef`）在 `applyToolCallPatch` 中只在值为渲染层桌面投影哨兵 `__inline__` 时才删除；真实侧车引用与存活的 `additions` / `deletions` 只在 patch 后已无任何 `diff` / `patch` 表示时清理，避免「清哨兵顺手删掉真实外置内容」与「`diff` ↔ `patch` 切换时统计提前丢失」。
+- `projectMessagesForDesktop` 在零外置投影时直接复用入参数组，不再无条件 `slice()`（拷贝契约由各调用方自行持有）。
+- 审批 / 提问延迟水合体（`resolveMessageBodyAsync`）回填 `options`；`TaskCard` 与 `ExecTranscriptModalHost` 用同步 `latestTargetRef`（身份 + 引用 + 消息对象 + 重试计数四重比对）拒绝旧在途响应，一旦发起新拉取立即失效已加载元信息，同 identity 重拉保留旧 entries 防空白闪烁；`UserBubble` 以 `selections === undefined` 判定待水合、富复制失败回退已水合纯文本；赛马泳道 `RaceLane` 同样以 `latestPendingRef` + 身份 / `requestId` / 消息修订护栏同时水合 `ui.messages` 与 `ui.pendingRequest` 并清 `bodyRef`（泳道内延迟审批可直接作答，属功能设计遗漏补齐）。
+
+### 6.2 磁盘身份戳与冷索引 v2
+- `sidecarCommon.formatFileStamp` 统一内容戳为 `m<ms>:<size>:i<ino>`（`FileStatStamp`），`messageStoreRecovery` / `messageJournalBuffer` / `messagePageReader` / `sessionSearchIndex` 全部改用它；冷搜索直接复用 `computeFileStampAsync` 的全量戳，不再二次拼装。
+- `messageColdIndex` 升到 v2：新增 `snapIno` / `snapMtimeNs` 强校验（抗同毫秒同字节的原子替换），仅只读兼容 v1；删除失效索引前按 `ino` + `mtimeNs` 复核，避免删掉并发写入的新鲜索引；切片读取的 `expectedMeta` 同步携带身份字段。
+- `messageStore` 的 `getAsync` / `getForDesktopAsync` 统一走 `messageStoreStats.snapshotStoreMessagesAsync`：驻留态零让出拷贝，冷载后复核 `deleting` / `deleteGen` / `states.get(id) === st`，并发淘汰或删除窗口返回空而不是已删数据。
+
+### 6.3 用量台账代次与在途清理
+- `SessionUsageLedgerCoordinator.dropCacheEntry` 清理该会话前缀的 `usageRowsInFlight`，`clearAll` 全清并 bump `clearGen`；冷缓存命中与写回前一律复核 `clearGen` / `dropGen` / 会话存在性。
+- `SessionUsageAsyncCoordinator` 的 `usageStatsInFlight` 在 `dropCacheEntry` / `clearAll` 时清空并 bump `usageInFlightGen`；`inflightKey` 纳入代次与 `claudeAliasFingerprint()`，别名改价后不再误命中旧算价。
+
+### 6.4 Git / FS / 日志底座
+- `changeTrackerBusyFallback.scheduleUnlockConvergence`：保留 `shadow.whenRepoUnlocked` 方法绑定，30s 有界探针（探针不释放 `notifyKey`，真实解锁再补推一次），`finally` 内 `onUnlocked` 包 `try/catch`；忙态兜底的 `diffUnavailable` 改按 `touchedSize` / `baselineHash` / 引用拒绝原因收紧。
+- `fsService` 把快照已见嵌套 `.gitignore`（cap 32 + 溢出标记）与未跟踪目录直下 `.gitignore` 的 `stat` 戳并入忽略缓存键，写缓存前复核 `epochOf`；`checkoutGitSnapshotService` 增仓级单调计数 + 32 槽环形事件表，只在当前仓受影响时 bump checkout epoch；`sessionGitState` 拆分 `slotRetries` / `epochRetries`。
+- `logger.flushLogsSync` 新增 `processSurvives`：崩溃存活路径跳过已进入 `appendFile` 的在途分片防重复写，真正退出仍补写；`index.ts` 的 `uncaughtException` 传 `processSurvives: true`。
+
+---
+
 ## 1.3.4 卡顿反馈定向治理（2026-12-30 · git 探测异步化 / 快照单飞 / 会话回收 / DSH 瞬态重试）
 
 > 依据 2026-12-30 14:22–16:52 的性能日志反馈逐条复核落地，代码提交 `48ff4cc86` / `030042f62` / `2ddcdb977` / `f21dfa977` / `2847e178b` / `d2917a3c2`。
@@ -259,6 +282,7 @@
 | Git / Worktree / 泄压 | `src/main/engine/{changeTracker,changeTrackerHistorical,changeTrackerList,changeTrackerLedgerCodec,shadowGit,shadowGitFs,shadowGitLock,shadowGitStaging,shadowGitGc,sessionRehome}.ts`、`src/main/engine/session/{historicalRecoveryGate,sessionStartGate,sessionRuntimeLifecycle,sessionWorktreeCoordinator,sessionLifecycleOpsCoordinator,sessionCoordinatorAssembly}.ts`、`src/main/slash/slashService.ts`、`src/main/extension/skillService.ts`、`src/main/system/{perfMonitor,memoryPressureRelief}.ts`、`src/shared/perfBudgets.ts` |
 | 桌面投影与渲染 | `src/renderer/src/store/{chatStoreProjectionTx,desktopEventProjector,fileToolTick,chatStoreHelpers,chatStoreSessionActions,sessionMemoryLifecycle,webAcceptStore}.ts`、`src/renderer/src/components/{MessageList,ChatView,QuestionPin,TurnRail}.tsx`、`src/renderer/src/components/stream/StreamViewport.tsx`、`src/renderer/src/components/workspace/useChangedFiles.ts`、`src/renderer/src/hooks/useStickToBottom.ts` |
 | 移动端 | `mobile/src/services/mobileHostCaches.ts`、`mobile/src/store/{remoteRefreshGate,remoteStore,tailWindowSync,interruptedTasks}.ts`、`mobile/src/pages/{messageWindow,HomePage,SessionPage}.tsx`（`messageWindow.ts`）、`mobile/src/pages/session/{useSessionEngines,useSessionMessages}.ts`、`mobile/src/components/workspace/WorkspaceFilesSheet.tsx` |
+| 身份戳 / 终态侧车 / 底座兜底 | `src/main/engine/{sidecarCommon,messageColdIndex,transcriptSidecar,messageBodySidecar,changeTrackerBusyFallback}.ts`、`src/main/fs/fsService.ts`、`src/main/worktree/{checkoutGitSnapshotService,sessionGitState}.ts`、`src/main/log/logger.ts`、`src/main/engine/session/{sessionUsageLedgerCoordinator,sessionUsageCostAsync}.ts`、`src/renderer/src/components/{TaskCard,ExecTranscriptModalHost}.tsx`、`src/renderer/src/components/race/RaceLane.tsx` |
 
 ## 测试锚点与验证记录
 
@@ -268,11 +292,13 @@
 - **Git / ShadowGit / 斜杠**：`src/main/worktree/gitRunner.test.ts`（只读信号量并发上限 6 与写路径隔离）、`src/main/worktree/WorktreeMerge.test.ts`、`src/main/engine/changeTracker.historicalRecovery.test.ts`、`src/main/engine/changeTracker.test.ts`、`src/main/engine/shadowGit.test.ts`、`src/main/engine/shadowGitLock.test.ts`、`src/main/extension/skillService.proposal.test.ts`、`src/main/slash/slashService.*.test.ts`。
 - **桌面投影与渐进挂载**：`src/renderer/src/store/chatStoreProjectionTx.test.ts`、`src/renderer/src/store/desktopEventProjector*.test.ts`、`src/renderer/src/components/MessageList.progressiveMount.test.tsx`（`200b02276` 新增）、`test/perf/perfBudget.test.ts`（流式 `applyOps` 1 pass/session 预算）、`test/conformance/engineCompatibilityBypass.test.ts`（禁止 `as never`/`as unknown as` 测试类型旁路抬基线）。
 - **移动端缓存与同步**：`mobile/src/store/mobileCacheAndGate.test.ts`（宿主隔离、`host-reset` vs `reconnect`、manual 不复用 automatic、`allowDrain` 缺省不反向复用）、`mobile/src/store/tailWindowSync.test.ts`、`mobile/src/store/remoteStore.approvalsReconcile.test.ts`、`mobile/src/pages/HomePage.pendingMerge.test.tsx`、`mobile/src/pages/SessionPage.onDemandScroll.test.tsx`。
+- **身份戳 / 终态侧车 / 底座兜底**：`src/main/engine/messageStore.test.ts`（含 `m<ms>:<size>:i<ino>` 戳断言）、`src/main/engine/messageStoreColdRead.test.ts`、`src/main/engine/changeTrackerBusyFallback.test.ts`（同步抛错、挂死探针与并发去重的类实例桩）、`src/renderer/src/components/TaskCard.deferredTranscript.test.tsx`、`src/renderer/src/components/race/RaceLane.test.tsx`（延迟审批水合 / 0 选项纯文本 / 旧响应不覆写新修订）、`src/main/engine/SessionManager.usageRowCache.test.ts`、`test/perf/messagePageBudget.test.ts`。
 
 ### 验证结果（按契约 417 未跑全量）
 - **类型与静态门禁（合并终态 `367167fe8`）**：`tsconfig.node.json`、`tsconfig.web.json`、`mobile/tsconfig.json`、`test/tsconfig.json` 四套非增量 `tsc --noEmit` 全部 **0 错误**；提交钩子 `repo-pii` 与 `lint-guard --staged` 正常通过；`hooks-guard`、`check-deps`（0 环、无新增违规）、`arch-budget-guard`、`perf-hygiene-guard`、`rpc-wire-parity-guard`、`arch-hub-guard`、`check-engine-literals` 在各自审查轮次通过。
 - **接缝包回归（`run-seam-tests.mjs`）**：命中 13 个接缝包 / 204 个测试文件，首轮 202/204 文件、3200/3203 用例通过；唯一失败的 `perfBudget.test.ts`（流式合批退化）与 `engineCompatibilityBypass.test.ts`（测试类型旁路）修复后复验 8/8 文件（63/63 用例）全绿。
 - **当前主干复核（写文档时实测）**：`directMcpGateway.test.ts`、`messageStoreColdRead.test.ts`、`chatStoreProjectionTx.test.ts`、`mobileCacheAndGate.test.ts`、`cliSpawnBoundary.test.ts` 5 文件 **43/43 用例全部通过**。
+- **本轮收口（2026-12-30 提交前实测，按契约 417 未跑全量）**：定向 9 文件 **156/156** 用例、外拆 `snapshotStoreMessagesAsync` 后 `messageStore` 两文件 **79/79** 全绿；`hooks-guard` / `arch-budget-guard` / `perf-hygiene-guard` / `git-spawn-boundary-guard` / `check-reuse` 全部 OK；`tsconfig.node.json` / `tsconfig.web.json` / `mobile/tsconfig.json` 非增量 `tsc --noEmit` **0 错误**；`npm run lint` 通过（未新增违规）；`scripts/perf-hygiene-baseline.json` 与 `HEAD` 零差异。
 
 ## 待用户实测（真机 / 真实 CLI 链路）
 
@@ -281,3 +307,4 @@
 3. **高内存/多子进程压力泄压**：同时开启多个大历史会话与多引擎后台任务，观察 `perf.main` 日志中 `child process bloat` / `memory pressure` 触发 `idleAdapters`（含温备池 `drain()`）先于 `sessions` 挂起空闲适配器，主进程 `largeObjectMb` 与 `heapUsed` 不再出现分钟级 +200 MiB 尖峰。
 4. **手机端重连与切宿主**：手机 PWA 断网重连后观察 30~50s 内 RPC 次数显著下降、无后台自动翻页狂拉 `session.getMessages`（仅在存在窗口 `gap` 时补缺口），手动下拉首页立即刷新待合流角标；解绑后重新配对另一台桌面不出现新宿主首轮列表/摘要被旧 2s 冷却吞掉。
 5. **桌面超长会话渐进挂载**：打开 500+ 条消息会话，验证首屏快速上屏、轻微上滚不触发整表同步挂载、`QuestionPin` / `TurnRail` 点击定位准确不漂移、回退消息后上方不出现空屏。
+6. **本轮收口场景**：影子仓忙态下打开变更列表（`git` 子进程持锁）应在锁释放后自动收敛而非停在忙态；反复切回长历史会话与展开 ⤢ 大窗不应闪旧内容或旧转录；打开带 `bodyRef` 的审批 / 提问（含赛马泳道、0 选项纯文本）应可直接作答且有失败 toast；执行 `undo` 与切到用量统计页不应出现旧行回流或空白。
