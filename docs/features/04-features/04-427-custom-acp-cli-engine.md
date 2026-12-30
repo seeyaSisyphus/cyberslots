@@ -1,7 +1,7 @@
 # 4.427 自定义 ACP 本地 CLI 引擎：本机自动发现、动态控制面与通用 ACP 基座
 
 > 关联变更记录：[2026-W53](../changelog/2026-W53.md) · 返回 [模块目录](README.md) / [功能总指引](../index.md)
-> 代码提交（本对话链）：基座 `e94e56d0a`；自动发现与默认模型/思考档 `02ef39275`；Tier1+2 能力与用量 `e6e00c8b2` / `10e3a474a`；防御性修复 `d37b92139`；Node 运行时与退出详情 `3478e4ece`；底座排雷 v2.3 `1c8e20ae8`；设置页错误态与 Harness 隔离 `069b6d890`。
+> 代码提交（本对话链）：基座 `e94e56d0a`；自动发现与默认模型/思考档 `02ef39275`；Tier1+2 能力与用量 `e6e00c8b2` / `10e3a474a`；防御性修复 `d37b92139`；Node 运行时与退出详情 `3478e4ece`；底座排雷 v2.3 `1c8e20ae8`；设置页错误态与 Harness 隔离 `069b6d890`；Meta Muse Code 预设与官方字形 `064fb0efe`；隔离 Worktree 与 CLI 发现增强 `3555968a1`。
 
 ## 1. 定位与产品边界
 
@@ -9,7 +9,8 @@
 
 - **一等公民可见性**：启用后的配置出现在「新建对话」引擎选择器、「切换引擎」菜单、侧栏与消息流引擎徽标、引擎列表与「用量统计」顶栏筛选器中。名称、字母徽章与强调色按 Profile 配置展示（或通用 ACP 图标）。
 - **明确的非目标（Phase 1 安全与能力边界，非缺陷）**：
-  - 不参与**赛马**、**定时任务（Cron）**、**跨引擎子代理 / XAgent**、**Sidechat**、**Worktree 隔离创建**与**手机远程会话**（`sessionCustomAcpGuards.ts` 集中守卫，远端投影仅暴露脱敏只读信息）。
+  - 不参与**赛马**、**定时任务（Cron）**、**跨引擎子代理 / XAgent**、**Sidechat**与**手机远程会话**（`sessionCustomAcpGuards.ts` 集中守卫，远端投影仅暴露脱敏只读信息）。
+- **隔离 Worktree 已放行（一等公民）**：新建、空闲派生、工作区中期并入、隔离迁移与 Plan 实施均支持应用托管 Worktree；信任授权按托管条目物理配对继承（详见 §13），入口资格由 `isCustomAcpReadyForWorktreeIsolate` 统一判定，不会再被 `WorktreeService` 的引擎硬拒绝拦下。
   - 不注入 `mcpServers`（`mcpToolSupport: 'unsupported'`，`builtinMcpTransport: 'none'`），不声明宿主 `fs` / `terminal` 回调代理（`clientCapabilities.fs = false`、`terminal = false`）。
   - **明确不做** `session/list`（发现/导入 CLI 自身历史会话），由用户在设置页手动管理 Profile，历史会话经 CyberSlots 自身会话记录续接。
 
@@ -17,11 +18,12 @@
 
 实现位置：`src/shared/customAcpCatalog.ts` + `src/main/engine/acp-custom/discoverCustomAcp.ts` + 设置页 `src/renderer/src/components/SettingsCustomAcp.tsx`。
 
-1. **两梯队预设目录（43 项）**：预置命令名、别名（如 `qoderclicn`/`qodercli`、`codebuddy`/`cbc`）、启动参数（`--acp`、`acp`、`acp serve`、`agent stdio` 等）、默认安全环境变量（如 Kiro 的 `KIRO_NO_AUTO_UPDATE=1`）与官网链接。内置 8 引擎（`claude`/`codex`/`kimi`/`opencode`/`omp`/`pi`/`dsh`/`antigravity`）命令全部排除，目录内**零 `npx -y` / `uvx` 隐式联网拉包**。
+1. **两梯队预设目录（44 项）**：预置命令名、别名（如 `qoderclicn`/`qodercli`、`codebuddy`/`cbc`）、启动参数（`--acp`、`acp`、`acp serve`、`agent stdio` 等）、默认安全环境变量（如 Kiro 的 `KIRO_NO_AUTO_UPDATE=1`）与官网链接。内置 8 引擎（`claude`/`codex`/`kimi`/`opencode`/`omp`/`pi`/`dsh`/`antigravity`）命令全部排除，目录内**零 `npx -y` / `uvx` 隐式联网拉包**。
 2. **只读并发扫描（零子进程）**：扫描 `PATH`（含登录 Shell PATH 水合）与跨平台常见安装目录（`~/.local/bin`、`~/.grok/bin`、`~/.minimax-code`、npm/pnpm/yarn/bun/volta/fnm/mise、Homebrew、Windows `%LOCALAPPDATA%` 常见 CLI 目录等），并叠加 `*-acp` / `*-acp-server` 命名启发式（标记「疑似 ACP」，提示添加后验证握手）。
-3. **严格可执行入口解析**：统一走 `resolveCliEntry({ strictShimUnwrap: true, unwrappedShimPolicy: 'reject', rejectUnc: true })`。Windows 下复杂 shim 无法安全解包或无法定位真实 `.exe`/`.js` 时，候选如实标 `runnable: false`（显示「选择真实文件」打开预填表单），不拿未解包 `.cmd` 盲启。
-4. **包身份核验（防同名误配）**：预设可声明 `expectedNpmPackages` / `rejectedNpmPackages`。例如 `grok`（Grok Build，`grok agent stdio`）仅接受官方 `@xai-official/grok` 包或独立原生二进制；命中社区包 `@vibe-kit/grok-cli`（不支持 `agent stdio`）时自动跳过并继续扫描后续 `PATH` 候选。
-5. **手动兜底与浏览**：「添加自定义 ACP 引擎」表单支持裸命令名（自动按 `PATH` 解析）、绝对路径或点「浏览…」调原生 `dialog.showOpenDialog` 选择文件。支持默认环境变量合并、图标（字母徽章或通用 ACP 图标）与强调色自定义。
+3. **严格可执行入口解析**：统一走 `resolveCliEntry({ strictShimUnwrap: true, unwrappedShimPolicy: 'reject', rejectUnc: true })`。Windows 下复杂 shim 无法安全解包或无法定位真实 `.exe`/`.js` 时，候选如实标 `runnable: false`（显示「选择真实文件」打开预填表单），不拿未解包 `.cmd` 盲启。JS 入口统一按 `isJsOrNodeShebangEntry` 判定：`.js/.mjs/.cjs` 之外，**无扩展名但首行 `#!...node` 的常规文件**同样视为可直跑入口（`cliNodeShebang.ts` 只读探测，剥 BOM/CRLF、排除 `.asar` 与 UNC）；严格解包对无扩展名目标经 realpath 复核 shebang 后才放行。
+4. **转发器 shim 识别与预填建议**：预设可声明 `deprioritizedPathSegments`（如 Copilot 的 `copilot-shim`）。命中时优先跳过并继续扫描后续真实 CLI，仅当无替代项才回落展示并标 `deprioritizedForwarder` 提示「本机可能只装了编辑器扩展，需安装真实 CLI」；严格解包被拒时由 `extractShimSuggestedTarget` 只读提取首个存在的真实文件填入表单 `suggestedPath`（仅预填，绝不自动执行）。
+5. **包身份核验（防同名误配）**：预设可声明 `expectedNpmPackages` / `rejectedNpmPackages`。例如 `grok`（Grok Build，`grok agent stdio`）仅接受官方 `@xai-official/grok` 包或独立原生二进制；命中社区包 `@vibe-kit/grok-cli`（不支持 `agent stdio`）时自动跳过并继续扫描后续 `PATH` 候选。
+6. **手动兜底与浏览**：「添加自定义 ACP 引擎」表单支持裸命令名（自动按 `PATH` 解析）、绝对路径或点「浏览…」调原生 `dialog.showOpenDialog` 选择文件。支持默认环境变量合并、图标（字母徽章或通用 ACP 图标）与强调色自定义。
 
 ## 3. Node.js 运行时四级解析（修复原生模块 ABI 失配）
 
@@ -56,8 +58,9 @@
   - 思考深度项识别 `category` 为 `thought_level` / `thinking` / `thinking_level` / `reasoning_effort` / `reasoning` 或已知 ID 的项，要求 `type` 为 `select`（或未声明 `type`）且非纯 `true`/`false` 布尔开关（避免误抓 Cursor 的 boolean thinking 开关）；不在 `configOptions` 中存在的 `_meta` 提示档位一律不暴露为可点档位（守契约 334）。
   - `availableModels[].name` / `options[].name` 透传为 `models.update.labels`，模型选择器优先展示友好名称。
 - **切换通道与回执真实性**：
-  - `setModel()` 优先 `session/set_config_option`，无对应配置项时回退 `session/set_model`；成功返回 `'hot'` 并回读响应/最新 `config_option_update` 派生真实当前值刷新 `models.update` 与联动刷新的 `thinking.update`；`-32601`（不支持该方法）时若下轮仍不能确认生效则明确抛错回滚或仅在确实安排了 prompt 前重试时返回 `next-turn`，绝不「只改 meta 假报成功」；`-32602` 等显式拒绝抛错由 `SessionManager` 回滚。控制 RPC 带有限超时（默认 30s 可注入）防止无限悬挂堵塞串行写链。
-  - `setEffort()`（实现 `EffortSyncable`）下发 `session/set_config_option` 并回传 `{ effect: 'hot', effective }`；清空思考档在有默认档选项时真实下发复位，不支持复位时返回 `next-turn` 并在下轮 prompt 前重试，失败发 `session.meta` patch 回写真实档位。`thinkingTier` 能力面声明为 `native`（有锚点单测）。
+  - `setModel()` 优先 `session/set_config_option`，无对应配置项时回退 `session/set_model`；RPC 成功后回读响应/最新 `config_option_update` 派生真实当前值刷新 `models.update` 与联动刷新的 `thinking.update`，**回执统一返回 `'next-turn'`**（ACP v1 未规定该方法是否影响在途回合的后续模型调用，mcode 0.9.4 等在回合开始固化模型快照；回读一致只代表会话级已持久化，故不谎报热切，任务栏提示「下一回合生效」）。`-32601`（不支持该方法）转 unsupported 并抛错；`-32602` 等显式拒绝抛错由 `SessionManager` 回滚。控制 RPC 带有限超时（默认 30s 可注入）防止无限悬挂堵塞串行写链。
+  - `setEffort()`（实现 `EffortSyncable`）下发 `session/set_config_option` 并回传 `{ effect: 'next-turn', effective }`（同口径保守：清空/复位在有默认档时真实下发，回读一致仅清除 `nextTurnEffortRequired` 重发标记）；启动应用 Profile 默认模型/档位时改为按 `!nextTurnModelRequired` / `!nextTurnEffortRequired` 判定是否已落会话级，不再要求 `'hot'`。`thinkingTier` 能力面声明为 `native`（有锚点单测），`scripts/engine-setting-switch-audit.json` 中 acp 的 `model` / `effort` 由 `not-applicable` 改登记 `policy-conservative`。
+  - **模型友好名保留**：运行期 `models` 补丁不带 `labels` 时沿用上一份 `models.labels`（`desktopEventProjector`），切 Profile / 配置刷新后选择器不回退成裸模型 id。
 
 ### 5.2 Profile 自定义默认模型 / 思考深度（替代「新对话记忆上次模型」）
 
@@ -111,18 +114,42 @@
 ## 10. 关键文件与测试
 
 - **共享与清单**：`src/shared/customAcp.ts`、`src/shared/customAcpCatalog.ts`、`src/shared/engines/acp.manifest.ts`、`src/shared/engineCapabilities.ts`、`src/shared/domain/session.ts`。
-- **主进程核心**：`src/main/config/customAcpProfileStore.ts`、`src/main/config/customAcpRuntime.ts`、`src/main/platform/cliExecutable.ts`、`src/main/engine/acp-custom/{CustomAcpAdapter,customAcpControls,customAcpInteractions,ndjsonAcpChannel,probeCustomAcp,discoverCustomAcp,acpWireDecoder}.ts`、`src/main/engine/acp-custom/dialect/{jsonRpc,elicitation}.ts`、`src/main/engine/acp/{acpWire,acpPermission,acpProcess}.ts`、`src/main/engine/plugins/acp.plugin.ts`、`src/main/engine/session/sessionCustomAcpGuards.ts`、`src/main/engine/session/sessionUsageLedgerCoordinator.ts`、`src/main/devHarness/isolationPolicy.ts`。
+- **主进程核心**：`src/main/config/customAcpProfileStore.ts`、`src/main/config/customAcpRuntime.ts`、`src/main/platform/cliExecutable.ts`、`src/main/engine/acp-custom/{CustomAcpAdapter,customAcpControls,customAcpInteractions,ndjsonAcpChannel,probeCustomAcp,discoverCustomAcp,acpWireDecoder}.ts`、`src/main/engine/acp-custom/dialect/{jsonRpc,elicitation}.ts`、`src/main/engine/acp/{acpWire,acpPermission,acpProcess}.ts`、`src/main/engine/plugins/acp.plugin.ts`、`src/main/platform/cliNodeShebang.ts`、`src/main/engine/session/sessionCustomAcpGuards.ts`、`src/main/engine/session/{sessionWorktreeCoordinator,worktreeBranchOut,worktreeIsolatePolicy,sessionSwitchCoordinator,sessionRehome}.ts`、`src/main/engine/session/sessionUsageLedgerCoordinator.ts`、`src/main/trust/trustService.ts`、`src/main/devHarness/isolationPolicy.ts`。
 - **渲染层**：`src/renderer/src/components/SettingsCustomAcp.tsx`、`src/renderer/src/store/customAcpStore.ts`、`src/renderer/src/components/UsageView.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/composer/{useModelPicker,useComposerMenusAndHotkeys}.ts`。
-- **测试锚点**：`customAcp.test.ts`、`acpCustomGates.test.ts`、`acpCustomReview.test.ts`、`customAcpDiscovery.test.ts`、`customAcpRuntime.test.ts`、`customAcpProfileStore.test.ts`、`customAcpProfileStoreTransaction.test.ts`、`cliExecutable.test.ts`、`acpPermission.test.ts`、`acpWire.test.ts`、`acpProcess.test.ts`、`isolationPolicy.test.ts`、`SettingsCustomAcp.test.tsx`、`UsageView.chart.test.tsx`、`SessionManager.usageGrouping.test.ts`、`test/conformance/capability.conformance.test.ts`、`test/engineCapabilityEmitParity.test.ts`、`src/main/engine/turnRetry.engineCodes.test.ts`。
+- **测试锚点**：`customAcp.test.ts`、`acpCustomGates.test.ts`、`acpCustomReview.test.ts`、`customAcpDiscovery.test.ts`、`customAcpRuntime.test.ts`、`customAcpProfileStore.test.ts`、`customAcpProfileStoreTransaction.test.ts`、`cliExecutable.test.ts`、`acpPermission.test.ts`、`acpWire.test.ts`、`acpProcess.test.ts`、`isolationPolicy.test.ts`、`SettingsCustomAcp.test.tsx`、`UsageView.chart.test.tsx`、`SessionManager.usageGrouping.test.ts`、`test/conformance/capability.conformance.test.ts`、`test/engineCapabilityEmitParity.test.ts`、`src/main/engine/turnRetry.engineCodes.test.ts`、`sessionWorktreeCoordinator.worktreeIsolate.test.ts`、`worktreeBranchOut.test.ts`、`sessionRuntimeLifecycle.test.ts`、`usePlanWorktreeIsolate.test.tsx`、`chatStore.mainOwnedOutbox.test.ts`、`desktopEventProjector.sessionMeta.test.ts`、`NewSessionView.test.tsx`。
 
 ## 11. 实测状态
 
 - **已通过**：合并后隔离树 `tsc`（node/web/tests）零报错、自定义 ACP 定向 16 文件 211 用例全绿；Dev Harness 真实非 headless Electron 下设置页自动扫描、手动添加与重启持久化、用量页筛选与停用回落、损坏配置只读保护、Harness 探针禁用降级提示均实测通过，`layout` 0 违规、日志 ACK 无丢批；既有 E2E 场景（isolation/session/prompts/layout 等）与接缝回归通过。
-- **待用户实测**：Windows 桌面真实外部 CLI（MiniMax Code 随附 Node 22 匹配与 `mcode --acp` 会话、官方 Grok Build `grok agent stdio` 或非官方包识别跳过、CodeBuddy/Qoder 等）的真实握手、多轮问答、模型/思考档/权限/Plan 切换、提问表单与分叉，以及非 Harness 模式下 `CustomAcpAdapter` 真进程会话与用量入账。
+- **2026-12-30 增量验证（按契约 417 未跑全量）**：`tsc` 三套增量 0 错误；定向 9 套 **134 例** + `worktreeBranchOut` **24 例**全绿；`oxlint --type-aware` 0 警告 0 错误；`hooks-guard` / `check-deps` / `engine-lifecycle-guard` 通过。
+- **待用户实测**：Windows 桌面真实外部 CLI（MiniMax Code 随附 Node 22 匹配与 `mcode --acp` 会话、官方 Grok Build `grok agent stdio` 或非官方包识别跳过、CodeBuddy/Qoder 等）的真实握手、多轮问答、模型/思考档/权限/Plan 切换、提问表单与分叉，以及非 Harness 模式下 `CustomAcpAdapter` 真进程会话与用量入账；另需实测隔离 Worktree 全链路（新建即隔离、空闲派生、中期并入、隔离迁移、Plan 实施，首次未授信弹框确认后自动续跑且不重复派生）。
 
 ## 12. 共性研发规范沉淀（模块级约束，替代写入满额 `docs/agents/engine.md`）
 
-> 因 `docs/agents/engine.md` 当前已顶在只减不增体积预算上限（169,888 B），且 `commit-then-doc` 禁止放宽基线，本对话的两条共性约束暂沉淀在本节；待后续契约文档治理精简腾出预算后，建议将其迁入 `docs/agents/engine.md` 并配 `scripts/contract-verify.json` 强绑定。
+> 因 `docs/agents/engine.md` 当前已顶在只减不增体积预算上限（169,888 B），且 `commit-then-doc` 禁止放宽基线，本对话的四条共性约束暂沉淀在本节；待后续契约文档治理精简腾出预算后，建议将其迁入 `docs/agents/engine.md` 并配 `scripts/contract-verify.json` 强绑定。
 
-1. **自定义 ACP 控制面回执与 Profile 默认值真实生效约束**：模型与思考深度列表只来自运行期回执/通知（`configOptions` / `availableModels`，跳纯布尔开关），不暴露无写入通道的幽灵档位；`setModel`/`setEffort` 未确认生效不得假报热成功（`next-turn` 仅限已排定下轮 prompt 前重试并验证，显式拒绝须抛错回滚，清空有默认档时下发真实复位）。`defaultModel`/`defaultEffort` 存于 Profile 自身，新建会话仅取 Profile 默认、会话内切换不回写、历史恢复取原 `meta`，失败回退 CLI 默认并发提示且不覆写 Profile。Plan 按运行时真实 `plan`（含 `#plan`）显隐并在退出后同步最新权限档。
+1. **自定义 ACP 控制面回执与 Profile 默认值真实生效约束**：模型与思考深度列表只来自运行期回执/通知（`configOptions` / `availableModels`，跳纯布尔开关），不暴露无写入通道的幽灵档位；`setModel`/`setEffort` 回读一致只算会话级已持久化，生效时机一律按协议保守回执 `next-turn`（禁谎报 `hot`），显式拒绝须抛错回滚，清空有默认档时下发真实复位。`defaultModel`/`defaultEffort` 存于 Profile 自身，新建会话仅取 Profile 默认、会话内切换不回写、历史恢复取原 `meta`，失败回退 CLI 默认并发提示且不覆写 Profile。Plan 按运行时真实 `plan`（含 `#plan`）显隐并在退出后同步最新权限档。
 2. **自定义 ACP 取消/看门狗隔离与审批选择器防误放行约束**：普通取消与看门狗超时使用独立宽限定时器（普通取消保活，看门狗超时必须 `retireRuntime` 杀树并以 `closed` 收口，错误码 `transient: false`），启动完成前断连只走启动报错不发 `engine-exited`。`strictAllowOnceOnly` 下仅恰好 1 个 `allow_once` 才自动批准；多选一选择器在 `yolo` 转人工、在 `unattended` 下取消而不挂起。
+3. **自定义 ACP 预设必须锚定真实 ACP 适配器约束**：预设 `commands` 只许登记真正实现 ACP v1 的可执行入口；CLI 若走私有协议（如 Meta Muse 的 MSP `muse serve`）**严禁直接登记裸命令**，必须锚定其 ACP 适配器并用 `expectedNpmPackages` 核验包身份（放行原生二进制、拦截同名无关 npm 包）。自动发现的默认安装目录需覆盖非 npm 渠道（`~/.cargo/bin` 等，GUI 启动会裁剪 `PATH`）；裸私有协议命令与同名无关包一律不得产出候选。
+4. **托管 Worktree 信任继承与派生事务约束**：自定义 ACP 新建/派生/并入/迁移/切引擎 fork 只有在 `managed` 条目的源路径与目标路径满足 `path + relCwd` 物理配对（拒绝文件系统根与 `..` 越界）、且源路径已对**同一 profile** 显式授信时才可静默继承授权；本次新增授权必须逐条记录并能按 `(profileId, realPath, cwdKey)` 精确撤销，失败回滚只撤销本次新增项（不得误删用户既有授权），并同步回滚 `worktree.entries` / workspace / 会话元数据与新建检出。`UNTRUSTED_WORKSPACE` 重试必须按主进程回报的 `engine/profileId/cwd` 定向授权（禁本地猜测），重放不可幂等操作（Plan 实施派生）须复投既有子会话而非重新派生。
+
+## 2026-12-30 预设增量（Meta Muse Code `muse` —— 只锚定真实 ACP 适配器 · `~/.cargo/bin` 回退发现 · 官方丝带 M 字形覆盖 19/20）
+
+- **判据：新增功能（第一梯队预设扩容）+ 自动发现目录面的功能设计遗漏补齐**。官方 CLI `muse` 只说私有 MSP 协议（`muse serve`），登记裸命令会在 ACP 握手阶段直接失败，因此 Muse Code 只能经其 ACP 适配器接入。
+- **预设（`src/shared/customAcpCatalog.ts`）**：`id: 'muse'` / `label: 'Muse Code'` / `tier: 'popular'`，`commands: ['muse-acp', 'muse-code-acp']`、`args: []`、`colorToken: 'blue'`；`expectedNpmPackages: ['@brokkai/muse-acp', '@bex-co/muse-code-acp']` 让 `cargo install` 的原生二进制通过包身份核验，同时拒收同名无关 npm 包；`note` 注明前置 `muse >= 1.4.25` 与 `muse login` 登录态。预设目录 43 → 44 项（popular 20 项）。
+- **自动发现（`src/main/engine/acp-custom/discoverCustomAcp.ts`）**：`defaultInstallDirs` 的 POSIX 与 Windows 分支各补 `~/.cargo/bin`（`%USERPROFILE%\.cargo\bin`），解决 GUI 启动裁剪 `PATH` 时漏扫 `cargo install` 产物的问题；发现顺序与去重语义不变。
+- **官方单色字形（`src/shared/customAcpGlyphs.ts`，守契约 478）**：原样内联官方单条丝带 `M`（`viewBox: 0 0 100 100`、`scale: 0.96`），popular 字形覆盖 **19/20**，不并入 `ENGINE_GLYPH_PATHS`。`mimo`（Xiaomi MiMo Code）官方 SVG 为两行堆叠文字，14/18px 下拥挤不可读，经 14/18/28px × 暗/亮渲染对比后**不收录**，继续沿用 `MC` 字母徽章；`customAcpGlyphs.test.ts` 同步断言 `hasCustomAcpPresetGlyph('muse') === true` 与 `hasCustomAcpPresetGlyph('mimo') === false`。
+- **测试锚点（`src/main/engine/acp-custom/customAcpDiscovery.test.ts`）**：新增用例覆盖 ① 裸 `muse` 不产出候选 ② `~/.cargo/bin` 下原生 `muse-acp` 经回退目录命中 ③ 同名无关 npm 包 `muse-acp` 被跳过 ④ `@brokkai/muse-acp` 与 `@bex-co/muse-code-acp` 均正常命中且 `commandName` 分别为 `muse-acp` / `muse-code-acp`。
+- **验证（按契约 417 未跑全量）**：定向 `customAcpDiscovery.test.ts` / `customAcpGlyphs.test.ts` / `engineGlyphs.test.ts` / `SettingsCustomAcp.test.tsx` / `customAcpProfileStore.test.ts` **5 文件 43 例全绿**；3 个改动生产文件 `oxlint --type-aware` 0 警告 0 错误；Node / Web / tests 三套 `tsc` 0 报错；接缝包回归 30 文件 655 例全绿。
+- **待用户实测**：本机未安装 `muse` / `muse-acp` / `muse-code-acp`，端到端协议链路需在已安装环境验证 —— 设置 › 自定义 ACP 点「重新扫描」应有 **Muse Code** 候选（丝带 M 图标、启动参数为空）；只装裸 `muse` 时不应出现；一键添加后握手测试通过，新建会话可加载模型与思考档并完成回合与 `per-turn` 用量入账。
+
+## 2026-12-30 增量（隔离 Worktree 放行 · CLI 发现增强 · 信任重试定向 · 模型/思考档回执保守化）
+
+- **判据：功能设计遗漏补齐（Worktree 引擎硬拒绝）+ 实现缺陷修复（信任重试目标错位与不可幂等重放、Node shebang 入口误判、回执谎报热切）**。隔离 Worktree 是用户明确要求放开的 Phase 1 收紧面，业务语义（派生/并入/迁移）全部沿用宿主实现，不新增 ACP 协议能力。
+- **① 放开隔离 Worktree**：删除 `WorktreeService.create` / `forkFrom` 的引擎硬拒绝、`resolveCustomAcpProfileForCreate` 的 `worktree.mode === 'new'` 抛错，以及 `ChatView` / `NewSessionView` / 侧栏快速新建 / 引擎子菜单里的 `!isCustomAcp` 条件；资格改由 `isCustomAcpReadyForWorktreeIsolate` 统一判定（配置失活/删除/需重绑/无活进程且不可恢复 → 预检 `not-eligible`），迁移入口补 `assertCustomAcpReadyForRuntime`。
+- **② 信任授权继承与事务回滚**：新增 `inheritCustomAcpWorktreeTrust`，只在 `managed && sourceRepo && path` 条目按 `path + relCwd` 物理配对成功（`create` 绑 `sourceRepo ↔ path`，`forkFrom` 绑父条目 `pe.path`，同 `repoRoot` + `relCwd`；拒绝 `/`、`C:\`、UNC 根与 `..` 越界），且源路径已对同一 profile 授信、目标未授信时静默写入精确授权；`CustomAcpProfileStore.removeTrustedGrant` + `TrustService.revoke` + `customAcpTrustBridge.revoke` 支持按 `(profileId, realPath, cwdKey)` 精确撤销。会话新建、派生隔离（`worktreeBranchOut`）、中期并入与隔离迁移（`sessionWorktreeCoordinator`，含先建后落 workspace 与 `entries`/`cwd`/`chatMode`/`engineSessionCwd` 回滚、新建检出 `cleanup`）、切引擎 fork（`sessionSwitchCoordinator`）均在失败时撤销本次新增授权。
+- **③ 信任重试定向与 Plan 实施不重复派生**：`parseUntrustedWorkspaceError`（共享解析，兼容 Windows 盘符冒号）从主进程 `UNTRUSTED_WORKSPACE` 文案解析真实 `engine/profileId/cwd`；创建预查、发送投递、outbox 投递、steer 排队、切引擎 fork 与 Plan 实施失败重试统一按回报目标弹信任，不再用本地猜测的 cwd/profile。启动期信任闸改为逐根校验 `cwd + workspaceRoots`，多根工作区预查逐目录。`WorktreeImplementPlanRequest.resumeChildSessionId` 让 Plan 实施在 `prompt-failed`（未授信）恢复时只复投既有子会话（校验 `parentId` / `worktree` / `engine` 一致）并补完源侧收尾，**绝不重新派生**。
+- **④ CLI 发现与探针诊断增强**：入口判定统一 `isJsOrNodeShebangEntry`（`cliNodeShebang.ts` 只读探测首行 `#!...node`，剥 BOM/CRLF、排除 `.asar` 与 UNC），Profile 校验与自动发现同口径；严格解包对无扩展名目标经 realpath 复核 shebang 放行；预设可声明 `deprioritizedPathSegments`（Copilot `copilot-shim`）优先跳过并继续扫描真实 CLI，仅无替代项回落并标 `deprioritizedForwarder`；解包被拒时 `extractShimSuggestedTarget` 只读提取真实文件供表单预填（`suggestedPath`，仅提示不自动执行）；探针失败文案追加 stderr 首行（≤240 字）并对 `exit 127 + GitHub Copilot CLI was not found` 给安装指引。设置页补重扫成功态（`已扫描`，卸载后不再回写）、删除改 `useArmedConfirm` 二次确认、安全提示卡改中性盾牌样式。
+- **⑤ 生效时机保守化与预热加固**：`setModel` / `setEffort` 回读一致仅确认会话级已持久化，回执统一 `next-turn` 并由 `nextTurnModelRequired` / `nextTurnEffortRequired` 驱动「下一回合生效」提示（见 §5.1）；`scripts/engine-setting-switch-audit.json` 的 acp `model` / `effort` 由 `not-applicable` 改登记 `policy-conservative`；运行期 `models` 补丁缺 `labels` 时保留上一份友好名。新增 `canWarmUpCustomAcp`：active + 已信任 + 可恢复的会话允许后台预热（切引擎后可预拉模型目录），未信任/不可恢复/停用仍跳过，且预热前复核 `runtimeGen` / profile / 会话存活。`sessionRehome` 对 `acpResumable === false` 且有 `engineSessionId` 的会话在换目录时清 `engineSessionId` 并同步 `engineSessionCwd`，避免拿失效会话 id 续接。
+- **⑥ 验证（按契约 417 未跑全量）**：`tsc` 三套增量 0 错误；定向回归 9 套 **134 例** + `worktreeBranchOut` **24 例**全绿；`oxlint --type-aware` 0 警告 0 错误；`hooks-guard` / `check-deps` / `engine-lifecycle-guard` 通过。避坑表未新增：活跃表已顶 30 行硬上限，本轮「信任重试重放非幂等派生」类问题沉淀为 §12 第 4 条模块级约束。
+- **行为口诀**：**「隔离 Worktree 只按托管条目物理配对继承授权，本次新增授权必须能精确撤销；未授信的失败目标以主进程回报为准，重放只能复投既有子会话；协议没规定的生效时机一律保守回报，绝不谎报热切」**。
