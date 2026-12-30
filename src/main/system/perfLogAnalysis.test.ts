@@ -115,6 +115,7 @@ describe('perfLogAnalysis', () => {
       event('2026-12-28T15:59:17.818+08:00', 'perf.mobile', 'refreshAll slow', { ms: 6976.2 }),
       event('2026-12-28T07:21:56.001+08:00', 'remote', 'relay connection error', {}),
       event('2026-12-28T17:51:14.880+08:00', 'perf.store', 'large known subfields observed', { estimatedBytes: 67636 }),
+      event('2026-12-30T14:38:20.833+08:00', 'perf.renderer', 'input latency slow', { latencyMs: 208, eventType: 'keydown', activeView: 'session' }),
     ]);
     expect(result.unmappedSignatures).toEqual([]);
     expect(result.hotPaths.recurrent.map((item) => item.scenario)).toEqual(
@@ -124,8 +125,30 @@ describe('perfLogAnalysis', () => {
         'mobile-refresh-budget',
         'relay-connectivity',
         'known-large-field-sidecar',
+        'renderer-input-latency',
       ]),
     );
+    expect(result.rendererMobile.renderer.inputLatencySlowCount).toBe(1);
+    expect(result.rendererMobile.renderer.maxInputLatencyMs).toBe(208);
+    expect(result.hotPaths.recurrent.find((item) => item.scenario === 'renderer-input-latency')?.max).toBe(208);
+
+    const extra = analyzePerfEvents([
+      event('2026-12-30T14:38:21.000+08:00', 'perf.renderer', 'composer.expand slow', { overrunMs: 150 }),
+      event('2026-12-30T14:38:22.000+08:00', 'perf.renderer', 'quick-zoom-stream-summary', { maxTaskMs: 80 }),
+      event('2026-12-30T14:38:23.000+08:00', 'perf.renderer', 'searchHighlight-end', { ms: 90 }),
+      event('2026-12-30T14:38:24.000+08:00', 'perf.main', 'event loop stall profile', { maxLagMs: 400 }),
+      event('2026-12-30T14:38:25.000+08:00', 'perf.main', 'managed interval failed', { owner: 'x' }),
+      event('2026-12-30T14:38:26.000+08:00', 'perf.main', 'managed child cleanup failed', { owner: 'x' }),
+      event('2026-12-30T14:38:27.000+08:00', 'perf.main', 'child process bloat', { managedChildCount: 14 }),
+      event('2026-12-30T14:38:28.000+08:00', 'perf.renderer', 'input latency slow', { latencyMs: 'bad' }),
+      event('2026-12-30T14:38:29.000+08:00', 'perf.renderer', 'input latency slow', { latencyMs: -10 }),
+      event('2026-12-30T14:38:30.000+08:00', 'perf.renderer', 'input latency slow', {}),
+    ]);
+    expect(extra.unmappedSignatures).toEqual([]);
+    expect(extra.incidents.some((inc) => inc.labels.includes('process-bloat'))).toBe(true);
+    expect(extra.rendererMobile.renderer.inputLatencySlowCount).toBe(3);
+    expect(extra.rendererMobile.renderer.maxInputLatencyMs).toBe(0);
+    expect(analyzePerfEvents([]).rendererMobile.renderer.maxInputLatencyMs).toBe(0);
   });
 
   it('parses old and new event shapes, rejects bad lines and avoids normal-window incidents', () => {

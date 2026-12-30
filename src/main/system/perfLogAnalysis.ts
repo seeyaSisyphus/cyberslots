@@ -107,9 +107,13 @@ function scenarioOf(entry: PerfLogEntry): string {
   if (entry.msg === 'cold load slow') return 'sidecar-cold-load';
   if (entry.msg === 'projector storm') return 'multi-session-projector';
   if (entry.msg === 'renderer jank') return 'renderer-jank-budget';
+  if (entry.msg === 'input latency slow') return 'renderer-input-latency';
+  if (entry.msg === 'composer.expand slow') return 'renderer-composer-expand';
+  if (entry.msg === 'quick-zoom-stream-summary' || entry.msg === 'searchHighlight-end') return 'renderer-jank-budget';
   if (entry.msg === 'session switch slow') return 'session-switch-budget';
   if (entry.msg === 'resident thrash') return 'resident-cap-and-cold-load';
-  if (entry.msg === 'event loop stall') return 'main-event-loop-budget';
+  if (entry.msg === 'event loop stall' || entry.msg === 'event loop stall profile') return 'main-event-loop-budget';
+  if (entry.msg === 'managed interval failed' || entry.msg === 'managed child cleanup failed') return 'managed-runtime-resources';
   if (entry.msg === 'memory pressure') return 'main-memory-budget';
   if (entry.msg === 'memory pressure relief' || entry.msg === 'memory pressure reclaimer failed') return 'main-memory-budget';
   if (entry.msg === 'process bloat' || entry.msg === 'child process bloat') return 'managed-runtime-resources';
@@ -184,7 +188,7 @@ function buildHotPaths(entries: PerfLogEntry[], top: number) {
   }
   const recurrent = [...groups.entries()].map(([signature, group]) => ({
     signature,
-    ...summarize(group, (entry) => numberOf(entry.data, 'ms', 'writeMs', 'maxSnapshotMs', 'switchMs', 'maxTaskMs'), (entry) => numberOf(entry.data, 'bytes', 'snapshotBytes', 'coldLoadBytes', 'estimatedBytes'), scenarioOf(group[0]!)),
+    ...summarize(group, (entry) => numberOf(entry.data, 'ms', 'writeMs', 'maxSnapshotMs', 'switchMs', 'maxTaskMs', 'latencyMs'), (entry) => numberOf(entry.data, 'bytes', 'snapshotBytes', 'coldLoadBytes', 'estimatedBytes'), scenarioOf(group[0]!)),
   })).sort((a, b) => b.count - a.count || b.max - a.max || a.signature.localeCompare(b.signature)).slice(0, top);
   const snapshots = entries.filter((entry) => entry.msg === SLOW_SNAPSHOT_MSG);
   const resident = entries.filter((entry) => entry.msg === RESIDENT_ELEVATED_MSG);
@@ -213,6 +217,8 @@ function buildRendererMobile(entries: PerfLogEntry[]) {
   return {
     renderer: {
       jankCount: renderer.filter((entry) => entry.msg === 'renderer jank').length,
+      inputLatencySlowCount: renderer.filter((entry) => entry.msg === 'input latency slow').length,
+      maxInputLatencyMs: Math.max(0, ...renderer.filter((entry) => entry.msg === 'input latency slow').map((entry) => numberOf(entry.data, 'latencyMs'))),
       sessionSwitchSlowCount: renderer.filter((entry) => entry.msg === 'session switch slow').length,
       projectorStormCount: renderer.filter((entry) => entry.msg === 'projector storm').length,
       residentThrashCount: renderer.filter((entry) => entry.msg === 'resident thrash').length,
@@ -282,9 +288,9 @@ function buildIncidents(entries: PerfLogEntry[]): IncidentTimelineCard[] {
         evidence.add(entry.msg);
         score += 2;
       }
-      if (entry.msg === 'process bloat' || processes >= PERF_BUDGETS['main.processCount'].warnCount) {
+      if (entry.msg === 'process bloat' || entry.msg === 'child process bloat' || processes >= PERF_BUDGETS['main.processCount'].warnCount) {
         labels.add('process-bloat');
-        evidence.add(`processCount=${processes}`);
+        evidence.add(entry.msg === 'child process bloat' ? 'child process bloat' : `processCount=${processes}`);
         score += 3;
       }
       if (entry.scope === 'perf.ipc' || entry.scope === 'remote' || entry.msg === 'usage pricing slow' || entry.msg === 'cold load slow') {
