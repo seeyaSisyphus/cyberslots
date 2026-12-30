@@ -19,7 +19,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import { BoundedLruCache } from '@shared/boundedCache';
 
 import { parsePorcelainV1Z, type PorcelainV1ZRecord } from '../util/gitPathspec';
-import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { canonicalWorkspaceRoot, canonicalWorkspaceRootAsync, workspacePathKey } from '../workspace/workspacePaths';
 import { gitReadExact, gitReadRaw, NOT_GIT_REPO_RE, probeRepoHead } from './gitRunner';
 
 const SNAPSHOT_TTL_MS = 2_000;
@@ -110,6 +110,14 @@ interface SnapshotInflightEntry {
 function normalizeDirKey(dir: string): string {
   try {
     return workspacePathKey(canonicalWorkspaceRoot(dir));
+  } catch {
+    return workspacePathKey(dir);
+  }
+}
+
+async function normalizeDirKeyAsync(dir: string): Promise<string> {
+  try {
+    return workspacePathKey(await canonicalWorkspaceRootAsync(dir));
   } catch {
     return workspacePathKey(dir);
   }
@@ -391,13 +399,13 @@ export class CheckoutGitSnapshotService {
       if (!rawTop) {
         return { kind: 'error', code: -1, stderr: 'incomplete rev-parse output' };
       }
-      const canonicalTop = canonicalWorkspaceRoot(rawTop);
+      const canonicalTop = await canonicalWorkspaceRootAsync(rawTop);
       const checkoutKey = workspacePathKey(canonicalTop);
       const rawGitDir = lines[1] ?? join(canonicalTop, '.git');
       const rawCommonDir = lines[2] ?? rawGitDir;
       const gitDir = resolvePath(dir, rawGitDir);
       const commonDir = resolvePath(dir, rawCommonDir);
-      const repoLockKey = normalizeDirKey(commonDir);
+      const repoLockKey = await normalizeDirKeyAsync(commonDir);
       const identity: CheckoutIdentity = {
         rawTop,
         canonicalTop,

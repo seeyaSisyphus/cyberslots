@@ -43,7 +43,35 @@ import type {
 import { isSafeShortBranchInput, isUrlLikeRemote } from '@shared/gitShip';
 import type { SessionWorktree } from '@shared/types';
 import { parsePorcelainV1Z, type PorcelainV1ZRecord } from '../util/gitPathspec';
-import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { canonicalWorkspaceRoot, canonicalWorkspaceRootAsync, workspacePathKey } from '../workspace/workspacePaths';
+
+async function canonicalWorkspaceKeyAsync(raw: string): Promise<string> {
+  return workspacePathKey(await canonicalWorkspaceRootAsync(raw));
+}
+
+function createWorkspaceKeyMemo(): (raw: string) => Promise<string> {
+  const cache = new Map<string, Promise<string>>();
+  return (raw: string): Promise<string> => {
+    const existing = cache.get(raw);
+    if (existing) return existing;
+    const p = canonicalWorkspaceKeyAsync(raw);
+    cache.set(raw, p);
+    return p;
+  };
+}
+
+/** 保持旧 `.find()` 命中即停短路语义（排在匹配项之后的非法路径不会提前 reject 整次探测），并复用单次调用键缓存。 */
+async function findWorktreeEntryByCheckoutKey(
+  entries: SessionWorktree['entries'] | undefined,
+  checkoutKey: string,
+  keyFor: (raw: string) => Promise<string>,
+): Promise<SessionWorktree['entries'][number] | undefined> {
+  if (!entries) return undefined;
+  for (const entry of entries) {
+    if ((await keyFor(entry.path)) === checkoutKey) return entry;
+  }
+  return undefined;
+}
 import { checkoutGitSnapshotService, statToken } from './checkoutGitSnapshotService';
 import { gitReadRaw, LIT, probeRepoHead } from './gitRunner';
 import { isSharedDepLinkCandidate, isUnderSharedDepLinks, listSharedDepLinks } from './sharedDeps';
@@ -817,7 +845,7 @@ export async function probeCheckoutGitStatus(
   const { snapshot } = snapRes;
   const checkoutKey = snapshot.identity.checkoutKey;
   const repoLockKey = snapshot.identity.repoLockKey;
-  const isLinkedWorktree = workspacePathKey(canonicalWorkspaceRoot(repoRoot)) !== checkoutKey;
+  const isLinkedWorktree = (await canonicalWorkspaceKeyAsync(repoRoot)) !== checkoutKey;
   const hasLocalCommit = snapshot.head.kind === 'sha';
   const headSha = snapshot.head.kind === 'sha' ? snapshot.head.sha : undefined;
   const branch = snapshot.branch;
@@ -1000,8 +1028,9 @@ export async function probeSessionGitStatusWithPorcelain(
   const seenCheckouts = new Map<string, { checkoutTop: string; repoRoot: string; folder: string }>();
   const nonGitRoots: string[] = [];
   const probeFailures: GitProbeFailure[] = [];
+  const keyFor = createWorkspaceKeyMemo();
   let activeCheckoutKey: string | undefined;
-  const activeKey = activeCwd ? workspacePathKey(canonicalWorkspaceRoot(activeCwd)) : '';
+  const activeKey = activeCwd ? await keyFor(activeCwd) : '';
 
   const probes = await Promise.all(roots.map((folder) => probeRepoInfo(folder)));
   for (let i = 0; i < roots.length; i += 1) {
@@ -1016,7 +1045,7 @@ export async function probeSessionGitStatusWithPorcelain(
       probeFailures.push({ root: folder, code, detail: probed.reason });
       continue;
     }
-    const checkoutKey = workspacePathKey(canonicalWorkspaceRoot(probed.checkoutTop));
+    const checkoutKey = workspacePathKey(probed.checkoutTop);
     if (!seenCheckouts.has(checkoutKey)) {
       seenCheckouts.set(checkoutKey, {
         checkoutTop: probed.checkoutTop,
@@ -1024,7 +1053,7 @@ export async function probeSessionGitStatusWithPorcelain(
         folder,
       });
     }
-    if (activeKey && workspacePathKey(canonicalWorkspaceRoot(folder)) === activeKey) {
+    if (activeKey && (await keyFor(folder)) === activeKey) {
       activeCheckoutKey = checkoutKey;
     }
   }
@@ -1032,9 +1061,7 @@ export async function probeSessionGitStatusWithPorcelain(
   const porcelainByCheckout = new Map<string, ExpandedPorcelainResult>();
   const settled = await Promise.all(
     [...seenCheckouts.entries()].map(async ([checkoutKey, entry]) => {
-      const wtEntry = worktree?.entries.find(
-        (e) => workspacePathKey(canonicalWorkspaceRoot(e.path)) === checkoutKey,
-      );
+      const wtEntry = await findWorktreeEntryByCheckoutKey(worktree?.entries, checkoutKey, keyFor);
       try {
         const probed = await probeCheckoutGitStatus(entry.checkoutTop, entry.repoRoot, {
           ...(wtEntry ? { worktreeEntry: { branch: wtEntry.branch, baseCommit: wtEntry.baseCommit } } : {}),
@@ -1092,8 +1119,9 @@ export async function probeSessionGitStatus(
   const seenCheckouts = new Map<string, { checkoutTop: string; repoRoot: string; folder: string }>();
   const nonGitRoots: string[] = [];
   const probeFailures: GitProbeFailure[] = [];
+  const keyFor = createWorkspaceKeyMemo();
   let activeCheckoutKey: string | undefined;
-  const activeKey = activeCwd ? workspacePathKey(canonicalWorkspaceRoot(activeCwd)) : '';
+  const activeKey = activeCwd ? await keyFor(activeCwd) : '';
 
   const probes = await Promise.all(roots.map((folder) => probeRepoInfo(folder)));
   for (let i = 0; i < roots.length; i += 1) {
@@ -1108,7 +1136,7 @@ export async function probeSessionGitStatus(
       probeFailures.push({ root: folder, code, detail: probed.reason });
       continue;
     }
-    const checkoutKey = workspacePathKey(canonicalWorkspaceRoot(probed.checkoutTop));
+    const checkoutKey = workspacePathKey(probed.checkoutTop);
     if (!seenCheckouts.has(checkoutKey)) {
       seenCheckouts.set(checkoutKey, {
         checkoutTop: probed.checkoutTop,
@@ -1116,16 +1144,14 @@ export async function probeSessionGitStatus(
         folder,
       });
     }
-    if (activeKey && workspacePathKey(canonicalWorkspaceRoot(folder)) === activeKey) {
+    if (activeKey && (await keyFor(folder)) === activeKey) {
       activeCheckoutKey = checkoutKey;
     }
   }
 
   const repos: GitRepoStatus[] = [];
   for (const [checkoutKey, entry] of seenCheckouts) {
-    const wtEntry = worktree?.entries.find(
-      (e) => workspacePathKey(canonicalWorkspaceRoot(e.path)) === checkoutKey,
-    );
+    const wtEntry = await findWorktreeEntryByCheckoutKey(worktree?.entries, checkoutKey, keyFor);
     try {
       const probed = await probeCheckoutGitStatus(entry.checkoutTop, entry.repoRoot, {
         ...(wtEntry ? { worktreeEntry: { branch: wtEntry.branch, baseCommit: wtEntry.baseCommit } } : {}),

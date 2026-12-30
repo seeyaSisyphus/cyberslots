@@ -13,9 +13,13 @@
  * 失败策略：realpath 失败（路径不存在 / 权限 / 跨平台路径）时回落到词法
  * `resolve`，与既有调用点一致 —— 身份比较不能在悬空路径上抛错。
  */
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpath as realpathCb, realpathSync, statSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+
+const realpathNativeAsync =
+  typeof realpathCb?.native === 'function' ? promisify(realpathCb.native) : realpath;
 
 import {
   isPathWithin,
@@ -49,14 +53,19 @@ export function canonicalPathKey(p: string): string {
   return pathIdentityKey(canonicalPathOf(p));
 }
 
-/** 物理路径身份键的异步形式（realpath + 词法键）。 */
-export async function canonicalPathKeyAsync(p: string): Promise<string> {
+/** 规范化到物理路径的异步形式（优先 realpath.native 保持与 canonicalPathOf Windows junction/大小写口径一致）。 */
+export async function canonicalPathOfAsync(p: string): Promise<string> {
   const stripped = stripExtendedPathPrefix(p);
   try {
-    return pathIdentityKey(stripExtendedPathPrefix(await realpath(stripped)));
+    return stripExtendedPathPrefix(await realpathNativeAsync(stripped));
   } catch {
-    return pathIdentityKey(pathOps(stripped).resolve(stripped));
+    return pathOps(stripped).resolve(stripped);
   }
+}
+
+/** 物理路径身份键的异步形式（realpath.native + 词法键）。 */
+export async function canonicalPathKeyAsync(p: string): Promise<string> {
+  return pathIdentityKey(await canonicalPathOfAsync(p));
 }
 
 /** child 是否等于 root 或位于 root 之下（物理身份口径；realpath 由调用方按需

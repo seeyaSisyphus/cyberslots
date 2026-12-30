@@ -103,6 +103,8 @@ describe('pathIdentity realpath', () => {
     const missing = 'Z:/No/../Work';
     expect(await canonicalPathKeyAsync(missing)).toBe(canonicalPathKey(missing));
     expect(await canonicalPathKeyAsync(missing)).toBe('z:/work');
+    // \\?\ extended-length 前缀等价
+    expect(await canonicalPathKeyAsync('\\\\?\\C:\\Foo\\Bar')).toBe(canonicalPathKey('c:/foo/bar'));
   });
 
   it('POSIX 词法键保留大小写，物理身份按卷策略处理大小写别名', () => {

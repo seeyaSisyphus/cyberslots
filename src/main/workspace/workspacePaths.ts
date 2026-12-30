@@ -14,7 +14,7 @@ import { workspaceDisplayName } from '@shared/workspaceName';
 
 import { L } from '../i18n';
 import { isPathWithin, isSamePath, pathKeyOf, pathOps } from '../util/pathFlavor';
-import { canonicalPathOf } from '../util/pathIdentity';
+import { canonicalPathOf, canonicalPathOfAsync } from '../util/pathIdentity';
 
 /** 跨平台路径比较键：resolve + 正斜杠 + 去尾 slash；Windows 语义不区分大小写。
  *  语义按**路径形态**选（见 util/pathFlavor）：`D:\…` 在 Linux 宿主上也按 win32
@@ -40,6 +40,18 @@ export function canonicalWorkspaceRoot(raw: string): string {
     throw new Error(L('工作区目录必须是绝对路径', 'Workspace folders must be absolute paths'));
   }
   return canonicalPathOf(trimmed);
+}
+
+/** 异步规范化工作区根目录（校验与回落语义同 `canonicalWorkspaceRoot`，底层走 libuv `realpath.native` 不阻塞主线程）。 */
+export async function canonicalWorkspaceRootAsync(raw: string): Promise<string> {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(L('工作区目录不能为空', 'Workspace folder must not be empty'));
+  }
+  const trimmed = raw.trim();
+  if (!isAbsolute(trimmed)) {
+    throw new Error(L('工作区目录必须是绝对路径', 'Workspace folders must be absolute paths'));
+  }
+  return canonicalPathOfAsync(trimmed);
 }
 
 /** 规范目录集合：绝对化/realpath → 去重 → 拒绝嵌套根。 */

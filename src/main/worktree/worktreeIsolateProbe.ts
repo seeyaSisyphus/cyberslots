@@ -8,7 +8,7 @@
 
 import { log } from '../log/logger';
 import { createScopedDirRealpathCache } from '../util/pathIdentity';
-import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { canonicalWorkspaceRoot, canonicalWorkspaceRootAsync, workspacePathKey } from '../workspace/workspacePaths';
 import {
   dirtyFilesFor,
   gitErrTail,
@@ -87,10 +87,14 @@ export async function probeRepoInfo(folder: string): Promise<RepoProbeResult> {
   }
   const first = listRes.stdout.split(/\r?\n/).find((l) => l.startsWith('worktree '));
   const rawRepoRoot = first ? first.slice('worktree '.length).trim() : rawTop;
+  const [repoRoot, checkoutTop] = await Promise.all([
+    canonicalWorkspaceRootAsync(rawRepoRoot),
+    canonicalWorkspaceRootAsync(rawTop),
+  ]);
   return {
     kind: 'git',
-    repoRoot: canonicalWorkspaceRoot(rawRepoRoot),
-    checkoutTop: canonicalWorkspaceRoot(rawTop),
+    repoRoot,
+    checkoutTop,
   };
 }
 

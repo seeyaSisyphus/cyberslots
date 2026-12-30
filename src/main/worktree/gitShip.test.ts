@@ -17,6 +17,7 @@ import {
   expandPorcelainEntries,
   listGitRemotes,
   probeCheckoutGitStatus,
+  probeSessionGitStatus,
   resolvePushTarget,
 } from './gitShipProbe';
 import { acquirePushBranch, resolveRepoLockKey } from './repoWriteGate';
@@ -531,5 +532,36 @@ describe('gitShip 真 Git 临时仓回归', () => {
     git(repo, ['rebase', '--abort']);
     expect(existsSync(join(repo, '.git', 'rebase-apply'))).toBe(false);
     expect(await detectRepoOpInProgress(repo)).toBeUndefined();
+  }, 60_000);
+
+  it('probeSessionGitStatus 保持 worktree.entries 命中即停短路语义且符号链接与源路径等价', async (ctx) => {
+    const repo = makeTemp('cs-gs-probe-wt-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 't']);
+    git(repo, ['config', 'user.email', 't@t']);
+    writeFileSync(join(repo, 'a.txt'), 'hi\n');
+    git(repo, ['add', 'a.txt']);
+    git(repo, ['commit', '-m', 'init']);
+
+    const link = join(makeTemp('cs-gs-probe-link-'), 'repo-link');
+    try {
+      symlinkSync(repo, link, 'dir');
+    } catch {
+      ctx.skip('当前环境不允许创建 symlink（Windows 权限）');
+      return;
+    }
+
+    const headSha = git(repo, ['rev-parse', 'HEAD']);
+    // 第二条为非法相对路径：旧 .find 命中第一条即停，不会 throw；新实现必须保持一致。
+    const status = await probeSessionGitStatus([link], link, {
+      branch: 'main',
+      entries: [
+        { repoRoot: repo, sourceRepo: repo, path: repo, branch: 'main', baseBranch: 'main', baseCommit: headSha, managed: true },
+        { repoRoot: repo, sourceRepo: repo, path: 'relative/invalid-path', branch: 'bad', baseBranch: 'main', baseCommit: headSha, managed: true },
+      ],
+    });
+    expect(status.probeFailures).toEqual([]);
+    expect(status.repos).toHaveLength(1);
+    expect(status.activeCheckoutKey).toBe(status.repos[0]!.checkoutKey);
   }, 60_000);
 });

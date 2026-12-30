@@ -107,6 +107,67 @@ export function gitEnv(
   return { ...env, ...extra };
 }
 
+const GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--exec-path',
+  '--super-prefix',
+  '--config-env',
+  '--attr-source',
+]);
+const CONFIG_READ_FLAGS = new Set(['--get', '--get-all', '--get-regexp']);
+const CONFIG_WRITE_FLAGS = new Set([
+  '--add',
+  '--unset',
+  '--unset-all',
+  '--replace-all',
+  '--rename-section',
+  '--remove-section',
+  '--edit',
+  '-e',
+]);
+
+function isExpectedGitMissExit(
+  args: readonly string[],
+  code: number | undefined,
+  stderr: string,
+  timedOut: boolean,
+): boolean {
+  if (timedOut || code !== 1 || stderr.trim().length > 0) return false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === '--') return false;
+    if (GLOBAL_VALUE_FLAGS.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    let sawConfigRead = false;
+    for (let j = i + 1; j < args.length; j += 1) {
+      const tok = args[j]!;
+      if (tok === '--') break;
+      if (a === 'config') {
+        if (CONFIG_WRITE_FLAGS.has(tok)) return false;
+        if (CONFIG_READ_FLAGS.has(tok)) sawConfigRead = true;
+        else if (!tok.startsWith('-')) break;
+      } else if (a === 'rev-parse') {
+        if (tok === '--verify') return true;
+      } else if (a === 'check-ignore') {
+        return true;
+      } else {
+        return false;
+      }
+    }
+    if (a === 'config') return sawConfigRead;
+    if (a === 'check-ignore') return true;
+    return false;
+  }
+  return false;
+}
+
 async function execGit(
   cwd: string,
   args: string[],
@@ -125,10 +186,13 @@ async function execGit(
     recordGitCall('gitRunner', args, perfNow() - start, { ok: true });
     return res;
   } catch (err) {
-    const e = err as { killed?: boolean; signal?: string };
+    const e = err as { code?: unknown; stderr?: unknown; killed?: boolean; signal?: string };
+    const timedOut = Boolean(e?.killed || e?.signal === 'SIGTERM');
+    const code = typeof e?.code === 'number' ? e.code : undefined;
+    const stderr = typeof e?.stderr === 'string' ? e.stderr : '';
     recordGitCall('gitRunner', args, perfNow() - start, {
-      ok: false,
-      timedOut: Boolean(e?.killed || e?.signal === 'SIGTERM'),
+      ok: isExpectedGitMissExit(args, code, stderr, timedOut),
+      timedOut,
     });
     throw err;
   } finally {
@@ -245,7 +309,12 @@ export function gitRawWithInput(
           const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
           const fallbackErr =
             e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
-          recordGitCall('gitRunner', args, perfNow() - start, { ok: !e, timedOut: Boolean(e?.killed) });
+          const timedOut = Boolean(e?.killed);
+          const code = typeof e?.code === 'number' ? e.code : undefined;
+          recordGitCall('gitRunner', args, perfNow() - start, {
+            ok: !e || isExpectedGitMissExit(args, code, errStr, timedOut),
+            timedOut,
+          });
           resolve({
             code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
             stdout: outStr,

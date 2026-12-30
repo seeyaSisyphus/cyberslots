@@ -24,6 +24,7 @@ vi.mock('node:child_process', () => ({
       (res) => cb?.(null, res),
       (err) => cb?.(err instanceof Error ? err : new Error(String(err)), { stdout: '', stderr: '' }),
     );
+    return { stdin: { on: () => undefined, end: () => undefined } };
   },
 }));
 
@@ -31,6 +32,7 @@ vi.mock('./sharedDeps', () => ({
   listSharedDepLinks: async () => state.depLinks,
 }));
 
+import { drainGitTelemetryWindow, resetGitTelemetry } from '../system/gitTelemetry';
 import { resetMainActivity, takeActivitySummary } from '../system/mainActivity';
 import {
   dirtyFilesFor,
@@ -39,6 +41,7 @@ import {
   gitExact,
   gitOk,
   gitRaw,
+  gitRawWithInput,
   gitRead,
   gitReadExact,
   gitReadRaw,
@@ -195,5 +198,41 @@ describe('gitRunner', () => {
       top: [{ kind: 'git', count: 7 }],
     });
     expect(summary?.other).toBeUndefined();
+  });
+
+  it('正常缺失类 git 退出码 1（空 stderr）不计入 gitTelemetry.errors，真错误与边界反例仍计入', async () => {
+    resetGitTelemetry();
+    const failWith = (code: number, stderr = '', extra: Record<string, unknown> = {}) => {
+      const err = Object.assign(new Error(stderr || `exit ${code}`), { code, stderr, stdout: '', ...extra });
+      return Promise.reject(err);
+    };
+
+    try {
+      // 预期未命中（exit 1 + 空 stderr）
+      state.execImpl = () => failWith(1, '');
+      await gitReadRaw('/repo', ['config', '--get-all', 'branch.main.remote']);
+      await gitReadRaw('/repo', ['--namespace', 'ns', 'rev-parse', '--verify', '-q', 'HEAD']);
+      await gitReadRaw('/repo', ['check-ignore', '-q', 'foo.ts']);
+      await gitRawWithInput('/repo', ['check-ignore', '--stdin'], 'foo.ts\n');
+
+      // 非预期失败：有 stderr / 非 1 退出码 / 普通子命令 exit 1 / -- 截断 / config 写选项 / 超时
+      state.execImpl = () => failWith(1, 'fatal: bad config');
+      await gitReadRaw('/repo', ['config', '--get-all', 'branch.main.remote']);
+      state.execImpl = () => failWith(128, 'fatal: Needed a single revision');
+      await gitReadRaw('/repo', ['rev-parse', '--verify', 'HEAD']);
+      state.execImpl = () => failWith(1, '');
+      await gitReadRaw('/repo', ['status', '--porcelain']);
+      await gitReadRaw('/repo', ['rev-parse', '--', '--verify']);
+      await gitReadRaw('/repo', ['config', '--unset', 'k', '--get']);
+      state.execImpl = () => failWith(1, '', { killed: true, signal: 'SIGTERM' });
+      await gitReadRaw('/repo', ['config', '--get', 'a.b']);
+
+      const telemetry = drainGitTelemetryWindow();
+      expect(telemetry).not.toBeNull();
+      expect(telemetry?.bySource.gitRunner.calls).toBe(10);
+      expect(telemetry?.bySource.gitRunner.errors).toBe(6);
+    } finally {
+      resetGitTelemetry();
+    }
   });
 });
