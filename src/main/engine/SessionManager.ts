@@ -182,6 +182,7 @@ import { retainTowerSessionHint } from '../tower/towerMigration';
 import type { RetryCancelReason, RetryChain, RetryRecord } from './lifecycle/retryChain';
 import { type SeedStats } from './historySeed';
 import { type NativeCodec, type NativeCodecStats } from './codec';
+import { IDLE_CAP_MIN_GRACE_MS, runtimePolicyOf } from './session/sessionStartGate';
 import { type CwdRehomeHost } from './sessionRehome';
 import {
   type EngineHostRefs,
@@ -1021,11 +1022,16 @@ export class SessionManager implements SessionPort {
   ): { suspended: number } {
     const idle = [...this.sessions.values()].filter((s) => this.runtimeLifecycle.canSuspendAdapter(s));
     const maxSuspend = level === 'critical' ? Number.POSITIVE_INFINITY : 2;
-    idle.sort((a, b) => a.adapterLastUsedAt - b.adapterLastUsedAt);
+    idle.sort((a, b) => {
+      const costDiff = runtimePolicyOf(a.meta.engine).restartCost - runtimePolicyOf(b.meta.engine).restartCost;
+      if (costDiff !== 0) return costDiff;
+      return a.adapterLastUsedAt - b.adapterLastUsedAt;
+    });
+    const minIdleMs = level === 'critical' ? 0 : IDLE_CAP_MIN_GRACE_MS;
     let suspended = 0;
     for (let i = 0; i < idle.length && suspended < maxSuspend; i += 1) {
       const s = idle[i]!;
-      if (Date.now() - s.adapterLastUsedAt < (level === 'critical' ? 0 : 15_000)) continue;
+      if (Date.now() - s.adapterLastUsedAt < minIdleMs) continue;
       this.runtimeLifecycle.suspendAdapter(s, reason, { evictMode: 'none' });
       suspended += 1;
     }

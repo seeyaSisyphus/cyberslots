@@ -1697,9 +1697,9 @@ function startApp(): void {
     const memoryPressureRelief = createMemoryPressureRelief({
       collectSample: () => collectMainPerfSample(),
       reclaimers: [
-        { name: 'webBrowser', reclaim: (level) => webBrowser?.reclaimMemory(level === 'critical') },
-        { name: 'browser', reclaim: (level) => browser?.reclaimMemory(level === 'critical') },
-        { name: 'computer', reclaim: (level) => computer?.reclaimMemory(level === 'critical') },
+        { name: 'webBrowser', scopes: ['memory pressure', 'child process bloat'], reclaim: (level) => webBrowser?.reclaimMemory(level === 'critical') },
+        { name: 'browser', scopes: ['memory pressure', 'child process bloat'], reclaim: (level) => browser?.reclaimMemory(level === 'critical') },
+        { name: 'computer', scopes: ['memory pressure', 'child process bloat'], reclaim: (level) => computer?.reclaimMemory(level === 'critical') },
         {
           name: 'idleAdapters',
           scopes: ['memory pressure', 'child process bloat'],

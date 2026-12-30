@@ -439,4 +439,30 @@ describe('SessionManager 恢复会话用量种子', () => {
       seam.persistMetasTimer = null;
     }
   });
+
+  it('usageSnapshotFor 双戳缓存：冷态读入驻留后（diskStamp -> r0）及再次驱逐回冷态均零重复冷载', async () => {
+    const sm = makeSM();
+    const seam = sessionManagerSeam(sm);
+    injectSession(sm, 'dual', 'codex', { contextWindow: 200000 });
+    await sm.saveMessages('dual', [turnEnd(45000, 1)]);
+    seam.lastUsageSnapshot.delete('dual');
+    await seam.messageStore.evict('dual');
+    expect(seam.messageStore.isResident('dual')).toBe(false);
+
+    const spy = vi.spyOn(sm, 'getMessages');
+    try {
+      expect(sm.usageSnapshotFor('dual')).toEqual({ used: 45000, size: 200000 });
+      expect(spy).toHaveBeenCalledTimes(1);
+      // 刚冷加载完已处于驻留态（stamp 变为 r0），再次调用必须命中 stampB
+      expect(sm.usageSnapshotFor('dual')).toEqual({ used: 45000, size: 200000 });
+      expect(spy).toHaveBeenCalledTimes(1);
+      // 再次驱逐回磁盘态（stamp 回到 diskStamp），必须仍命中 stamp
+      await seam.messageStore.evict('dual');
+      expect(seam.messageStore.isResident('dual')).toBe(false);
+      expect(sm.usageSnapshotFor('dual')).toEqual({ used: 45000, size: 200000 });
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

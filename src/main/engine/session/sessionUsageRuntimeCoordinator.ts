@@ -137,7 +137,7 @@ export interface UsageRuntimeHost {
   readonly deferredCompletion: Set<string>;
   readonly deferredRealizeTimers: Map<string, ReturnType<typeof setTimeout>>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly usageSeedCache: Map<string, { stamp: string; stampB?: string; used: number | undefined }>;
   readonly inFlightTurn: InFlightTurnStore;
   policyOf: (meta: SessionMeta) => SessionPolicy;
   messageRevisionStamp: (sessionId: string) => string | undefined;
@@ -236,11 +236,16 @@ export class SessionUsageRuntimeCoordinator {
     const stamp = this.host.messageRevisionStamp(sessionId) ?? `${meta.updatedAt}`;
     const hit = this.host.usageSeedCache.get(sessionId);
     let used: number | undefined;
-    if (hit && hit.stamp === stamp) {
+    if (hit && (hit.stamp === stamp || (hit.stampB !== undefined && hit.stampB === stamp))) {
       used = hit.used;
     } else {
       used = usageSeedFromMessages(this.host.getMessages(sessionId), meta.contextWindow, meta.branchSeedTokens)?.used;
-      this.host.usageSeedCache.set(sessionId, { stamp, used });
+      const postStamp = this.host.messageRevisionStamp(sessionId) ?? stamp;
+      this.host.usageSeedCache.set(sessionId, {
+        stamp,
+        ...(postStamp !== stamp ? { stampB: postStamp } : {}),
+        used,
+      });
       if (this.host.usageSeedCache.size > 256) {
         const oldest = this.host.usageSeedCache.keys().next().value;
         if (oldest) this.host.usageSeedCache.delete(oldest);

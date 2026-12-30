@@ -126,13 +126,67 @@ describe('SessionManager.create · 赛马历史预置', () => {
     expect(meta.engineSessionId).toBe('native-1');
   });
 
-  it('活动摘要不回读继承正文，只读角色新产出', async () => {
+  it('活动摘要不回读继承正文，只读角色新产出，且未驻留会话零同步冷载', async () => {
     const { sm } = setup();
     const meta = await createWithHandover(sm, 'text', { engine: 'kimi', cwd: '', modelId: 'm', raceId: 'r' });
     expect(sm.getLiveSnippet(meta.id)).toBeUndefined();
     const fresh: UnifiedMessage = { kind: 'text', id: 'new', turnId: 2, text: 'new output', streaming: false, createdAt: 3 };
     await sm.saveMessages(meta.id, [...messages, fresh]);
     expect(sm.getLiveSnippet(meta.id)).toBe('new output');
+
+    // 淘汰后 getLiveSnippet 必须直接返回 undefined，不得触发 messageStore.get 同步冷加载
+    const store = sessionManagerSeam(sm).messageStore;
+    await store.evict(meta.id);
+    expect(store.isResident(meta.id)).toBe(false);
+    const getSpy = vi.spyOn(store, 'get');
+    expect(sm.getLiveSnippet(meta.id)).toBeUndefined();
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it('普通用户冷会话 prompt 不为 preAnnouncedTail / 原生切号预读全量 getMessages（且正常完成投递）', async () => {
+    const { sm } = setup();
+    const created = await sm.create({ engine: 'kimi', cwd: state.dir });
+    const store = sessionManagerSeam(sm).messageStore;
+    await sm.saveMessages(created.id, [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'old', createdAt: 1 },
+      { kind: 'text', id: 't1', turnId: 1, text: 'reply', streaming: false, createdAt: 2 },
+    ]);
+    await store.evict(created.id);
+    expect(store.isResident(created.id)).toBe(false);
+
+    const promptMock = vi.fn(async () => undefined);
+    const adapter = makeFakeEngineAdapter({ prompt: promptMock });
+    sessionManagerSeam(sm).setStartRuntime(async (live) => {
+      live.adapter = adapter;
+      live.meta.status = 'idle';
+    });
+    const getSpy = vi.spyOn(store, 'get');
+    const result = await sm.prompt(created.id, 'hello', undefined, undefined, 'u2', 'user');
+    expect(result).toBeDefined();
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it('赛马自动续发冷会话 prompt（needRaceTailCheck）仍读取 preAnnouncedTail', async () => {
+    const { sm } = setup();
+    const created = await sm.create({ engine: 'kimi', cwd: state.dir, raceId: 'race-1' });
+    const store = sessionManagerSeam(sm).messageStore;
+    await sm.saveMessages(created.id, [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'tail-user', createdAt: 1 },
+    ]);
+    await store.evict(created.id);
+    expect(store.isResident(created.id)).toBe(false);
+
+    const promptMock = vi.fn(async () => undefined);
+    const adapter = makeFakeEngineAdapter({ prompt: promptMock });
+    sessionManagerSeam(sm).setStartRuntime(async (live) => {
+      live.adapter = adapter;
+      live.meta.status = 'idle';
+    });
+    const getSpy = vi.spyOn(store, 'get');
+    await sm.prompt(created.id, 'auto-continue', undefined, undefined, undefined, 'auto');
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledWith(created.id);
   });
 
   it('全局搜索不重复索引赛马角色的宿主副本', async () => {

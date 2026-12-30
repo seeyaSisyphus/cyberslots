@@ -120,7 +120,7 @@ export interface SessionStateBags {
   /** 最近一次 usage.update 的 {used,size} 快照。 */
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
   /** usageSnapshotFor 的种子记忆化。 */
-  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly usageSeedCache: Map<string, { stamp: string; stampB?: string; used: number | undefined }>;
   /** 合流裁剪预检按消息版本记忆化。 */
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
   /** 本回合带着种子发出、尚未判定是否保留。 */

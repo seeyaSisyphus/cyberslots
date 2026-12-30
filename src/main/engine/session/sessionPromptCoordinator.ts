@@ -175,7 +175,7 @@ export interface PromptHost {
   readonly seedPreserve: Set<string>;
   readonly seedErroredTurns: Set<string>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
-  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly usageSeedCache: Map<string, { stamp: string; stampB?: string; used: number | undefined }>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
   readonly runtimeSnaps: Map<string, RuntimeSnap>;
   readonly retryPromptMarkers: Map<string, string>;
@@ -759,13 +759,16 @@ export class SessionPromptCoordinator {
     const unattendedAuto = origin === 'cron';
     const recoveryExtras = buildRecoveryReplayExtras(userMsgExtras);
     const dispatchKind = userMsgExtras?.dispatchKind ?? 'external';
-    const msgsBeforePrompt = this.host.getMessages(sessionId);
-    const preAnnouncedTail =
+    const needRaceTailCheck =
       !userMessageId &&
       dispatchKind === 'external' &&
       origin === 'auto' &&
-      Boolean(s.meta.raceId) &&
-      msgsBeforePrompt.at(-1)?.kind === 'user';
+      Boolean(s.meta.raceId);
+    const hasNativeRecovery =
+      !unattendedAuto && this.host.hasNativeAccountRecovery(s.meta.engine);
+    const msgsBeforePrompt =
+      needRaceTailCheck || hasNativeRecovery ? this.host.getMessages(sessionId) : [];
+    const preAnnouncedTail = needRaceTailCheck && msgsBeforePrompt.at(-1)?.kind === 'user';
     this.host.agyRecovery.notePrompt(sessionId, {
       text,
       attachments,
@@ -838,8 +841,7 @@ export class SessionPromptCoordinator {
     }
     if (
       !skipAccountRecoveryWait &&
-      !unattendedAuto &&
-      this.host.hasNativeAccountRecovery(s.meta.engine) &&
+      hasNativeRecovery &&
       this.host.agyRecovery.recoverCooledSlotBeforeTurn &&
       this.canPreTurnAccountSwitch(s, sessionId)
     ) {
@@ -1032,8 +1034,7 @@ export class SessionPromptCoordinator {
           cleanupPreparedPrompt();
           if (
             attempt === 0 &&
-            !unattendedAuto &&
-            this.host.hasNativeAccountRecovery(s.meta.engine) &&
+            hasNativeRecovery &&
             isAntigravityModelUnavailableError(err) &&
             this.host.agyRecovery.recoverModelUnavailableBeforeTurn
           ) {

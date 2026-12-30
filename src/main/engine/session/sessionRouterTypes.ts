@@ -66,7 +66,7 @@ export interface EventRouterHost {
   readonly foldPrevPlanMode: Map<string, boolean>;
   readonly runtimeSnaps: Map<string, RuntimeSnap>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly usageSeedCache: Map<string, { stamp: string; stampB?: string; used: number | undefined }>;
   readonly seedPreserve: Set<string>;
   readonly seedErroredTurns: Set<string>;
   readonly seedInflight: Map<string, Promise<unknown>>;

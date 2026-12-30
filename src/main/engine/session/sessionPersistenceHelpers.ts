@@ -817,6 +817,7 @@ export class SessionPersistenceCoordinator {
   getLiveSnippet(sessionId: string): string | undefined {
     const live = this.host.liveSnippets.get(sessionId);
     if (live) return live;
+    if (!this.host.messageStore.isResident(sessionId)) return undefined;
     try {
       const meta = this.host.sessions.get(sessionId)?.meta;
       const all = this.host.messageStore.get(sessionId);
