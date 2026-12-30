@@ -1,6 +1,6 @@
 # Bug Pattern Registry（历史归档）
 
-> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 148 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
+> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 153 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
 > 活跃模式见 [index.md](index.md)；维护规则见 [README.md](README.md)。
 > 单文件预算 ≤ 256 KB（超限后按年切分 `archive-YYYY.md`）。
 
@@ -9,6 +9,8 @@
 
 | ID | 症状 | 次数 | 域 | 修复模式 | 归档日期 | 备注 |
 |---|---|---:|---|---|---|---|
+| BP-ENG-056 | Electron 下 stat/realpath 命中 `.asar` 子路径：归档句柄永久泄漏且 mtime 失真 | 2 | engine | `.asar` 子路径跳过 stat，指纹只锚外层归档本体；探测缓存键纳入最终解析来源 | 2026-12-30 | 原状态：✅ 单测锚点（`cliVersionProbe.test.ts` / `resolveDsh.node.test.ts` / `cliExecutable.test.ts`）；最后出现 2026-12-24；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-054 | 目录缓存用完成时新 revision/代次给旧快照背书 | 2 | engine | 入口快照定 revision/代次，回调复核同源再写缓存；无快照回退入口起点 revision | 2026-12-30 | 原状态：✅ 契约 872 + 单测（`engineCatalogFacade` / `KapServerHost`）；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |
 | BP-UI-029 | 自写 CSS 类接手 Tailwind 网格时丢掉 `items-stretch`，同排卡片高度参差、卡内贴底动作区错位 | 1 | ui | 自定义网格类必须显式声明 `align-items: stretch` 并在单测里读 CSS 断言禁退回 start/center；禁假定 Grid 默认语义 | 2026-12-26 | 原状态：✅ 契约 562 + 单测锚点（`MissionControl.layout.test.tsx` CSS 静态断言 + 离屏 Electron 几何探针）；最后出现 2026-12-20；为守活跃表 ≤30 迁入归档 |
 | BP-UI-025 | 独立窗自建 Tailwind 入口漏 base 默认值与动画，`.border` 全失效、backdrop/transform 静默失效 | 1 | ui | 仅 utilities 时作用域内补 `--tw-*` 默认值 + `border-style: solid` + 缺失 keyframes，禁引全局 Preflight | 2026-12-26 | 原状态：⚠️ 观察中；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
 | BP-UI-029 |
@@ -159,3 +161,4 @@
 | BP-BROWSER-018 | 白帧/冻结旧帧/截断签名被当正常截图证据 | 1 | browser | 二次仍 blank/stale 必 fail-closed，重拍走真实 invalidate；视觉签名只取视口可见直接文本节点，截断标 skipped | 2026-12-29 | 原状态：✅ 契约 867 + 单测锚点（screenshotTool / screenshotProvenance / pageEnvironment.visualSignature）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-052 | 后台账本 pending 永久卡死与未登记任务假计数、无标题公告 | 1 | engine | TTL 早醒重排最近 deadline；keyed 结算必传 key 禁匿名补偿，清 alive 迁墓碑 | 2026-12-29 | 原状态：✅ 单测锚点（`backgroundLedger.test.ts` 等）+ 契约 654；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-055 | 异步链路嵌同步探测，配置页冻结主进程 | 1 | engine | 命令解析与版本门一并异步化；用禁 spawnSync 回归守住计划与快照 | 2026-12-29 | 原状态：✅ 契约 860 + 单测回归；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |
+| BP-UI-031 | 捕获 drop 清 state 卸载落区，React onDrop 静默失效 | 1 | ui | 捕获 drop 清理延后下一宏任务（setTimeout 0），新拖入/drop/dragend 取消挂起；复用共享守卫 | 2026-12-30 | 原状态：✅ 单测锚点（`sessionLinkUi.test.tsx`）；最后出现 2026-12-25；为守活跃表 ≤30 迁入归档（BP-BROWSER-021 复发迁回活跃表） |

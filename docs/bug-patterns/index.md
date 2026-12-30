@@ -25,11 +25,7 @@
 | BP-MOBILE-001 | 触屏手势 2→1 错峰抬指/touchcancel 误提交关闭，异步回包无代次串会话 | 1 | mobile | 续接手势标 `fromPinch` 只抑制合成 click；`touchcancel` 仅回弹；一律单调请求序号 + 会话/存活复核 | ✅ 契约 888 + 单测锚点（`Lightbox.test.tsx` / `ImageFileLightbox.test.tsx` / `SessionPage.imageLightbox.test.tsx`） | 2026-12-25 |
 | BP-ENG-057 | OMP 恢复预检只认首行 session，title-first 会话误判缺失 | 1 | engine | 预检与分叉共用头部解析，允许首行定宽 title 槽后定位 session 头；真实 title-first 夹具锚定 | ✅ 契约 876 + 单测锚点（`compactionHistory.test.ts` / `SessionManager.seedDowngrade.test.ts`） | 2026-12-25 |
 | BP-UI-035 | 编辑卡把 `[绝对路径]` 标题按末段截取，文件名留尾括号且图标退化 | 1 | ui | 优先取 locations/diff.path，缺失时用 unwrapReadTitle 拆信封再取基名 | ✅ 单测锚点（`EditCard.align.test.tsx` / `TurnParts.edit.test.tsx`） | 2026-12-29 |
-| BP-UI-031 | 捕获 drop 清 state 卸载落区，React onDrop 静默失效 | 1 | ui | 捕获 drop 清理延后下一宏任务（setTimeout 0），新拖入/drop/dragend 取消挂起；复用共享守卫 | ✅ 单测锚点（`sessionLinkUi.test.tsx`） | 2026-12-25 |
-| BP-BROWSER-021 | 探测失败缓存 password:false 且敏感 UID 收集过早，密码框漏审批闸 | 1 | browser | 瞬态探测失败不写判定缓存；敏感标记在 enrich 完成后统一收集再提交 | ✅ 契约 879 + 单测锚点（`snapshotJournal.test.ts`） | 2026-12-24 |
 | BP-BROWSER-020 | 隐藏/弹出未清 dockRect，后台切 tab、重建或回嵌按旧矩形把已隐藏网页重弹 | 2 | browser | 隐藏、popOut/popIn 与换窗迁移统一清 dockRect/dockCssRect（留 lastKnownDockCssRect）、跳过 popped、dom-ready/did-navigate 清孤儿 | ✅ 契约 877 + 单测锚点（`webBounds.test.ts`） | 2026-12-25 |
-| BP-ENG-056 | Electron 下 stat/realpath 命中 `.asar` 子路径：归档句柄永久泄漏且 mtime 失真 | 2 | engine | `.asar` 子路径跳过 stat，指纹只锚外层归档本体；探测缓存键纳入最终解析来源 | ✅ 单测锚点（`cliVersionProbe.test.ts` / `resolveDsh.node.test.ts` / `cliExecutable.test.ts`） | 2026-12-24 |
-| BP-ENG-054 | 目录缓存用完成时新 revision/代次给旧快照背书 | 2 | engine | 入口快照定 revision/代次，回调复核同源再写缓存；无快照回退入口起点 revision | ✅ 契约 872 + 单测（`engineCatalogFacade` / `KapServerHost`） | 2026-12-23 |
 | BP-UI-032 | 销毁 xterm 后 Viewport/IME 裸 setTimeout 与 rAF 读空 renderer 抛 TypeError | 1 | ui | 销毁前调 `disposeXtermSafely`：置空 `syncScrollArea`、以 window 为 receiver 取消 `_refreshAnimationFrame`、复位组字双标志 | ✅ 契约 891 + 单测锚点（`terminalTheme.test.ts` / `TerminalPanel.keepAlive.test.tsx`） | 2026-12-26 |
 | BP-ENG-019 | 测试断言钉死随权威数据演进的字面版本/录制值，认证清单或录制换代即假红 | 4 | engine | 断言只钉语义不变量：版本/用量从权威清单或录制取，或用例内临时覆盖清单并 finally 还原；禁字面录制值 | ✅ 单测锚点（codex replay / `engineCliUpdate.test.ts`） | 2026-12-16 |
 | BP-UI-026 | 多层浮层 z-index 与 Esc/焦点各自为政：视觉顶层与键盘顶层相反、发送中 Esc 穿透、挂载顺序定优先级 | 3 | ui | 语义档位 dialog/confirm/critical 封顶 + 三端层带真源与 `<main isolate>` + Esc 归属仲裁与 Z5 门禁 | ✅ 单测锚点（`crossTreeConfirm` / `useEscClose` / `zIndex` / `layerContract`）+ `z-layer-guard` Z5 | 2026-12-22 |
@@ -45,6 +41,10 @@
 | BP-ENG-062 | stdout EOF 早于 stderr 排空即收尾探针，退出码与错误详情丢失 | 1 | engine | 退出结算等 close/退出排水且带超时与持管兜底，stderr/退出码脱敏落盘，非 JSON stdout 禁落正文 | ✅ 单测锚点（`acpProcess.test.ts` / `customAcpProfileStore.test.ts`） | 2026-12-29 |
 | BP-ENG-063 | 取消与看门狗共用宽限定时器互相抢占，强杀不可达或慢取消误杀 | 1 | engine | 普通取消与看门狗各自独立定时器（3s < 4s 宿主窗），看门狗超时走幂等 retireRuntime 而非只 finishTurn | ✅ 单测锚点（`acpCustomReview.test.ts` / `turnRetry.engineCodes.test.ts`） | 2026-12-29 |
 | BP-ENG-064 | 在途异步收尾按陈旧对象引用清态，跨代误删运行中 Attempt 致切号静默退出 | 1 | engine | 换代新建 Attempt 并在在途态记录 resumedAttempt；收尾只清确属自身代次的 Attempt，取消/迟到帧凭身份复核 | ✅ 单测锚点（`antigravityRecovery.test.ts` / `xagentAntigravityFailover.test.ts`） | 2026-12-29 |
+| BP-BROWSER-022 | 审批脱敏/结果净化用错目标上下文，敏感页信息经审批卡与 LLM 泄漏 | 1 | browser | 上下文解析单一真源：显式目标优先活动页，isolatedContext 仅 new_page，多弹窗优先 taint 页；await 后复核，歧义 fail-closed | ✅ 契约 913 + 单测锚点（`browserSecretTaintGuard.test.ts` / `actionPreview.test.ts` / `webSecretTaintGuard.test.ts`）+ E2E `C15g` | 2026-12-30 |
+| BP-SESSION-005 | 在途异步结果只凭取消标志写回，旧响应覆写同 id 新修订或回灌已失效缓存 | 3 | session | 写回前同步维护 latest 引用（身份 + 引用 + 修订 + 重试计数）四重比对；缓存命中与回写一律复核 clearGen/dropGen/驻留态与删除代次 | ✅ 单测锚点（`RaceLane.test.tsx` / `TaskCard.deferredTranscript.test.tsx` / `messageStore.test.ts`） | 2026-12-30 |
+| BP-ENG-065 | 额度刷新与空串路径比较共触全局作废，温备池代际被推进致 agy ACP 启动中止 | 1 | engine | 失效分两级：只读刷新仅清存在性缓存，全局作废带 reason 并留痕；可选路径比较前先归一化 | ✅ 单测锚点（`resolveAntigravity.test.ts` / `antigravityAcpStandbyPool.test.ts` / `accountPool.test.ts`） | 2026-12-30 |
+| BP-BROWSER-021 | 探测失败/不可读被当作安全：敏感聚焦漏审批闸，密码与凭据输入绕过审批 | 2 | browser | 探测改三态（sensitive/not-sensitive/unknown），不可读、异常与跨域 opaque origin 一律 unknown → 强制审批；补可编辑态校验抑制 aria-label 假阳性；瞬态失败不写判定缓存 | ✅ 契约 879 + 单测锚点（`snapshotJournal.test.ts` / `probePage.test.ts` / `keyAlias.test.ts`） | 2026-12-30 |
 ## 历史归档入口
 
-> 已归档模式（共 149 条）独立存放于 [archive.md](archive.md)，默认不加载；按需 grep 检索。
+> 已归档模式（共 153 条）独立存放于 [archive.md](archive.md)，默认不加载；按需 grep 检索。
