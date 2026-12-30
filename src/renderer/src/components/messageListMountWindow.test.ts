@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  canEvictTailPinnedWindow,
   computeAnchorWindow,
   createInitialMountWindow,
   evictTailPinnedTop,
@@ -271,5 +272,20 @@ describe('messageListMountWindow', () => {
     const guarded = evictTailPinnedTop(60, null, 200, { protectedMin: 80 });
     expect(guarded.evictedTop).toBe(true);
     expect(guarded.start).toBe(80);
+  });
+
+  it('never tail-evicts while a restore-ratio full mount is in effect', () => {
+    const base = {
+      progressiveMount: true,
+      hydrated: true,
+      jumpSettling: false,
+      shouldLoadPrefix: false,
+      endPinned: true,
+      itemsLength: 200,
+      effectiveStart: 0,
+    };
+    // 比例恢复全挂：200 项整挂，超触发上限也不得回收，保证首帧 scrollHeight 完整。
+    expect(canEvictTailPinnedWindow({ ...base, hasRestoreRatio: true })).toBe(false);
+    expect(canEvictTailPinnedWindow({ ...base, hasRestoreRatio: false })).toBe(true);
   });
 });

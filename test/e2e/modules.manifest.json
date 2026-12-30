@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Dev Harness E2E 18 场景基线与模块能力单源清单（支持 status: active|paused 与 pauseReason，改版期模块可暂挂）",
+  "description": "Dev Harness E2E 19 场景基线与模块能力单源清单（支持 status: active|paused 与 pauseReason，改版期模块可暂挂）",
   "scenarios": [
     {
       "id": "smoke.benchmark",
@@ -139,6 +139,25 @@
       "os": ["win32", "linux", "darwin"],
       "timeoutMs": 600000,
       "patterns": ["scripts/lib/layoutLintCore.mjs", "src/renderer/src/index.css", "src/renderer/src/styles/**"]
+    },
+    {
+      "id": "worktree.multiroot-isolate",
+      "status": "active",
+      "file": "test/e2e/scenarios/multirootWorktree.scenario.ts",
+      "module": "worktree",
+      "owner": "session",
+      "capability": "desktop-isolated",
+      "criticality": "feature",
+      "statePolicy": "mutates-git-worktree",
+      "os": ["win32", "linux", "darwin"],
+      "timeoutMs": 600000,
+      "patterns": [
+        "src/main/worktree/**",
+        "src/shared/worktreeIsolate.ts",
+        "src/main/engine/session/contextSeedStore.ts",
+        "src/renderer/src/components/git/**",
+        "mobile/src/pages/**"
+      ]
     },
     {
       "id": "mobile-remote.prompts",

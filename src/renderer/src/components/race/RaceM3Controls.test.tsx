@@ -125,6 +125,8 @@ beforeEach(() => {
     dshCatalogGet: async () => ({ models: [] }),
     trustCheck: async () => ({ trusted: true }),
     raceGet: async () => null,
+    // useChangedFiles 会 await 后直接 setState，必须回数组；Proxy 兜底会回 undefined 并在渲染期读 .length 崩掉。
+    sessionChangesList: async () => [],
   };
   (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(base, {
     get: (target, prop: string) => target[prop] ?? (() => Promise.resolve(undefined)),

@@ -72,7 +72,7 @@ describe.skipIf(process.platform === 'win32')('resolveNpmCliJs — PATH 顺序�
   });
 
   it.skipIf(process.platform === 'win32')('POSIX symlink 经 realpath 直接得到 npm-cli.js', () => {
-    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'npm-exec-link-')));
+    const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'npm-exec-link-')));
     try {
       const cli = join(tmp, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
       mkdirSync(dirname(cli), { recursive: true });

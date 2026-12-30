@@ -7,8 +7,9 @@
  * 判定时必须先过 realpathResolved，防 symlink/.. 逃逸）。
  */
 
-import { realpathSync } from 'node:fs';
+import { realpath as realpathCb, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 
 import type { FsGuardRule } from '@shared/types';
 // 注意：这里用相对路径而非 '@shared/fsGuard' —— vitest 不读 electron-vite 的
@@ -18,13 +19,15 @@ import { L } from '../i18n';
 
 /** realpath 兜底：目标存在直接 realpath；不存在则向上找最近已存在祖先
  *  realpath 后拼回剩余段（防「父目录是指向别处的 symlink」逃逸）。
- *  一路到根都不存在则原样返回 resolve 结果。 */
+ *  一路到根都不存在则原样返回 resolve 结果。
+ *  用 `realpathSync.native`：非 native 实现不会展开 Windows 8.3 短名（RUNNER~1），
+ *  与本模块之外的 `fs/promises.realpath` 口径不一致，会把同一目录判成两个路径。 */
 export function realpathResolved(p: string): string {
   let cur = resolve(p);
   const tail: string[] = [];
   for (;;) {
     try {
-      const real = realpathSync(cur);
+      const real = realpathSync.native(cur);
       return tail.length ? join(real, ...tail) : real;
     } catch {
       const parent = dirname(cur);
@@ -33,6 +36,17 @@ export function realpathResolved(p: string): string {
       cur = parent;
     }
   }
+}
+
+/** `realpath` 的异步 native 口径（与 `realpathResolved` 同一实现）。
+ *  非 native 的 `fs/promises.realpath` 不展开 Windows 8.3 短名（`RUNNER~1`），
+ *  与 `realpathResolved` 混用时同一目录会算出两个字符串 —— 隔离根包含判定会把
+ *  「自己的子目录」误判成越界。失败语义与 `fs/promises.realpath` 一致（抛原始
+ *  errno），调用方仍可依赖 ENOENT 等分支。 */
+const realpathNativeAsync = promisify(realpathCb.native) as (p: string) => Promise<string>;
+
+export async function realpathResolvedAsync(p: string): Promise<string> {
+  return realpathNativeAsync(p);
 }
 
 /** fsGuard 写闸口（纯函数）：targetPath 须已过 realpathResolved。

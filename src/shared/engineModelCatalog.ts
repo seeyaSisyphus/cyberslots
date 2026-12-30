@@ -862,3 +862,41 @@ export function engineModelKnown(engine: EngineId, modelId: string, src: EngineM
   };
   return knownBySource[source]();
 }
+
+/** 本地目录是否已带该模型的**真实** `displayName`（区别于「目录里只有裸 slug」）。
+ *  展示位据此决定：本地别名压过宿主预投影的陈旧标签，还是让位给预投影。 */
+export function engineModelCatalogHasDisplayName(
+  engine: EngineId,
+  modelId: string,
+  ctx: {
+    codexCatalog?: readonly CodexCatalogModel[];
+    ompCatalog?: OmpCatalog | null;
+    opencodeCatalog?: OpencodeCatalog | null;
+    dshCatalog?: DshCatalog | null;
+    piModels?: readonly PiConfigModelView[];
+    antigravityModels?: readonly AntigravityCatalogModelView[];
+    kimiCatalog?: readonly KimiCatalogModel[];
+    claudeLabels?: Record<string, string> | null;
+    customAcpModelLabels?: Record<string, string>;
+  },
+): boolean {
+  const source = engineManifest(engine)?.modelCatalogSource;
+  if (!source) return false;
+  const piModels = ctx.piModels ?? [];
+  const antigravityModels = ctx.antigravityModels ?? [];
+  const bySource: Record<EngineModelCatalogSource, () => boolean> = {
+    'claude-aliases': () => Boolean(ctx.claudeLabels?.[modelId]),
+    'codex-config': () => ctx.codexCatalog?.some((m) => m.slug === modelId && Boolean(m.displayName)) === true,
+    'kimi-catalog': () => ctx.kimiCatalog?.some((m) => m.model === modelId && Boolean(m.displayName)) === true,
+    'opencode-catalog': () => ctx.opencodeCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)) === true,
+    'omp-catalog': () => ctx.ompCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)) === true,
+    'dsh-catalog': () => ctx.dshCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)) === true,
+    'pi-probe': () => piModels.some((m) => m.slug === modelId && Boolean(m.displayName)),
+    'antigravity-probe': () => {
+      const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
+      return antigravityModels.some((m) => m.slug === canonical && Boolean(m.displayName));
+    },
+    'acp-custom': () => Boolean(ctx.customAcpModelLabels?.[modelId]),
+  };
+  return bySource[source]();
+}

@@ -154,7 +154,7 @@ describe('SessionManager 回合自动重试状态机', () => {
       undefined,
       undefined,
       'auto',
-      { displayText: '自动重试：纠正伪工具转录' },
+      { displayText: '自动重试：纠正伪工具转录', dispatchKind: 'transient-retry' },
     );
   });
 
@@ -437,14 +437,14 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBe(true);
 
     await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
-    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', undefined);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', { dispatchKind: 'transient-retry' });
 
     // 模拟重试第 1 次再次瞬时失败（attempt 2）：仍保留 unattendedAuto=true，第二次重放继续走 'cron'
     seedError(sm, 's-cron-retry', 2, '502 Bad Gateway');
     endTurn(sm, 's-cron-retry', 2, 'error');
     expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBe(true);
     await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * 2 * (1 + ERROR_RETRY.jitterRatio) + 1);
-    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', undefined);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', { dispatchKind: 'transient-retry' });
 
     // 收尾该链
     endTurn(sm, 's-cron-retry', 3, 'end_turn');
@@ -458,7 +458,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBeUndefined();
 
     await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
-    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'auto', undefined);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'auto', { dispatchKind: 'transient-retry' });
   });
 });
 

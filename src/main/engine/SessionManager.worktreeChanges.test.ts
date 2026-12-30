@@ -39,7 +39,7 @@ function makeWorkDir(parent: string, name: string, file = 'a.txt'): string {
 }
 
 beforeEach(() => {
-  state.dir = realpathSync(mkdtempSync(join(tmpdir(), 'sm-wt-changes-')));
+  state.dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'sm-wt-changes-')));
   dirs.push(state.dir);
 });
 
@@ -79,7 +79,7 @@ function shadowRepoDir(root: string): string {
 describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
   it('1. worktreeMergeFinalize(removed) 在 session.meta 广播前清理旧台账并销毁隔离影子库', async () => {
     const { sm, seam } = setupSM();
-    const rootBase = realpathSync(mkdtempSync(join(tmpdir(), 'wt-merge-')));
+    const rootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'wt-merge-')));
     dirs.push(rootBase);
     const sourceRepo = makeWorkDir(rootBase, 'repo');
     const wtPath = makeWorkDir(rootBase, 'wt-cs-1118');
@@ -121,7 +121,7 @@ describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
 
   it('2. worktreeMergeFinalize 检出因脏保留(kept)时仍清理旧台账，但保留该检出的影子库', async () => {
     const { sm, seam } = setupSM();
-    const rootBase = realpathSync(mkdtempSync(join(tmpdir(), 'wt-kept-')));
+    const rootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'wt-kept-')));
     dirs.push(rootBase);
     const sourceRepo = makeWorkDir(rootBase, 'repo');
     const wtPath = makeWorkDir(rootBase, 'wt-cs-kept');
@@ -148,7 +148,7 @@ describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
 
   it('3. worktreeMigrate 迁入隔离区在 session.meta 前清掉源目录旧台账且保留源目录影子库', async () => {
     const { sm, seam } = setupSM();
-    const rootBase = realpathSync(mkdtempSync(join(tmpdir(), 'wt-mig-')));
+    const rootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'wt-mig-')));
     dirs.push(rootBase);
     const sourceRepo = makeWorkDir(rootBase, 'repo');
     const wtPath = makeWorkDir(rootBase, 'wt-cs-mig');

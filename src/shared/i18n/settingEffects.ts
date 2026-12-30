@@ -32,7 +32,7 @@ export const settingEffectsEn: Record<SettingEffectsI18nKey, string> = {
   settingEffectPermLive:
     'Active immediately: later approvals follow the new permission mode, and pending approval cards are auto-approved.',
   settingEffectPermAcp:
-    'Active immediately: only agent-reported approvals explicitly marked allow_once are auto-approved (including pending cards); others still require manual confirmation, and the CLI’s own auto-allow policies are unchanged.',
+    'Active immediately: only agent-reported approvals explicitly marked allow_once are auto-approved (including pending cards); others still require manual confirmation, and the CLI\'s own auto-allow policies are unchanged.',
   settingEffectPermLivePending:
     'Active immediately: later approvals follow the new permission mode; already-open approval cards still need manual confirmation.',
   settingEffectPermOmpYolo:

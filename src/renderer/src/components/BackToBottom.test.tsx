@@ -67,7 +67,11 @@ describe('BackToBottom · 显示门禁与胶囊几何', () => {
 
   it('消息内容根建立独立层叠上下文（isolate），内部任意 z-index 不得与视口控件竞争（契约 480）', async () => {
     const sid = 's-isolate-check';
-    window.cyberslots = new Proxy({}, { get: () => () => Promise.resolve([]) }) as unknown as typeof window.cyberslots;
+    // 通用桩对列表类 IPC 返回 [] 即可；gitSessionStatus 是对象形状（repos/probeFailures），
+    // 必须回 null，否则 GitBranchChip 的 pickPrimaryGitRepo 会读到 undefined.repos。
+    window.cyberslots = new Proxy({}, {
+      get: (_t, prop) => (prop === 'gitSessionStatus' ? () => Promise.resolve(null) : () => Promise.resolve([])),
+    }) as unknown as typeof window.cyberslots;
     useChatStore.setState({
       sessions: [{ id: sid, engine: 'codex', title: 't', cwd: '/ws', chatMode: 'work', status: 'idle', createdAt: 0, updatedAt: 0 } as SessionMeta],
     });

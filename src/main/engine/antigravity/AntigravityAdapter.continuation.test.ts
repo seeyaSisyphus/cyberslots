@@ -2697,7 +2697,8 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await recovery.pending('s-quota-race');
 
     expect(cancelProbe).not.toHaveBeenCalled();
-    expect(handover).toHaveBeenCalledWith('s-quota-race', 6, false);
+    // 第 4 参是接续播种信息（failedTurnId/syntheticOrigin），与本用例关注的「切号目标」无关，按存在性断言。
+    expect(handover).toHaveBeenCalledWith('s-quota-race', 6, false, expect.anything());
     expect(resume).toHaveBeenCalledTimes(1);
     expect(of(events, 'turn.started')).toHaveLength(1);
     expect(of(events, 'text.delta').some((e) => e.text.includes('STRAY_TEXT_DURING_FAILOVER'))).toBe(false);

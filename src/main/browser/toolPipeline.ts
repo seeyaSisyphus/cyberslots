@@ -289,6 +289,9 @@ export interface BrowserExecuteHost {
     hint: string | undefined,
     details: ApprovalDenialDetails,
   ) => { error: string; result: PageToolResult };
+  /** 浏览器连接是否仍在线：断连时审批结算必须映射成「连接已断开，审批未作答（可重试）」
+   *  （见 approvalText.ts），不能被统一 stale 文案吞掉。 */
+  isConnectionAlive?: () => boolean;
   /** 显式 pageId 在审批探测前绑定真实目标；成功继续原动作，失败返回结构化页错误。 */
   preparePageTarget?: (
     sessionId: string,
@@ -1161,7 +1164,9 @@ export class ToolPipeline {
             abortCtl.signal,
           );
           if (!approval.approved) {
-            if (isSessionStale()) {
+            // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
+            // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
+            if (isSessionStale() && h.isConnectionAlive?.() !== false) {
               error = staleSessionText();
               return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
             }
@@ -1202,7 +1207,9 @@ export class ToolPipeline {
             abortCtl.signal,
           );
           if (!approval.approved) {
-            if (isSessionStale()) {
+            // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
+            // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
+            if (isSessionStale() && h.isConnectionAlive?.() !== false) {
               error = staleSessionText();
               return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
             }
@@ -1768,7 +1775,9 @@ export class ToolPipeline {
             abortCtl.signal,
           );
           if (!approval.approved) {
-            if (isSessionStale()) {
+            // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
+            // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
+            if (isSessionStale() && h.isConnectionAlive?.() !== false) {
               error = staleSessionText();
               return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
             }

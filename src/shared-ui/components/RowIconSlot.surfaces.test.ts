@@ -50,7 +50,7 @@ const SURFACES: readonly Surface[] = [
   {
     label: '桌面 ToolLine',
     file: 'src/renderer/src/components/stream/leaves/ToolLine.tsx',
-    marker: 'export function ToolLine({ msg, repeat }',
+    marker: 'export function ToolLine({',
   },
   {
     label: '桌面流尾 Working…',

@@ -15,6 +15,7 @@ import {
   createEngineModelGroupResolver,
   engineDefaultEfforts,
   engineHasModelProvider,
+  engineModelCatalogHasDisplayName,
   engineModelCatalogKnown,
   engineModelDefault,
   engineModelDefaultEffort,
@@ -653,6 +654,48 @@ describe('engineModelCatalogKnown · 目录就绪判断', () => {
     expect(engineModelCatalogKnown('dsh', populated)).toBe(true);
     expect(engineModelCatalogKnown('pi', populated)).toBe(true);
     expect(engineModelCatalogKnown('antigravity', populated)).toBe(true);
+  });
+});
+
+describe('engineModelCatalogHasDisplayName · 本地别名是否带真实 displayName', () => {
+  it('逐源看本地目录里该模型是否有非空 displayName；裸 slug 与缺省目录一律 false', () => {
+    const claudeLabels = { opus: 'Opus 5' };
+    expect(engineModelCatalogHasDisplayName('claude', 'opus', { claudeLabels })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('claude', 'sonnet', { claudeLabels })).toBe(false);
+    expect(engineModelCatalogHasDisplayName('claude', 'opus', {})).toBe(false);
+
+    expect(
+      engineModelCatalogHasDisplayName('codex', 'gpt-5', { codexCatalog: [{ slug: 'gpt-5', displayName: 'GPT-5' }] as never }),
+    ).toBe(true);
+    expect(engineModelCatalogHasDisplayName('codex', 'gpt-5', { codexCatalog: [{ slug: 'gpt-5' }] as never })).toBe(false);
+
+    expect(engineModelCatalogHasDisplayName('kimi', 'k3', { kimiCatalog: [{ model: 'k3', displayName: 'K3' }] as never })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('kimi', 'k3', { kimiCatalog: [{ model: 'k3' }] as never })).toBe(false);
+
+    expect(
+      engineModelCatalogHasDisplayName('opencode', 'p/m', { opencodeCatalog: { models: [{ slug: 'p/m', displayName: 'M' }] } as never }),
+    ).toBe(true);
+    expect(engineModelCatalogHasDisplayName('opencode', 'p/m', { opencodeCatalog: { models: [{ slug: 'p/m' }] } as never })).toBe(false);
+
+    expect(engineModelCatalogHasDisplayName('omp', 'p/m', { ompCatalog: { models: [{ slug: 'p/m', displayName: 'M' }] } as never })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('omp', 'p/m', { ompCatalog: { models: [{ slug: 'p/m' }] } as never })).toBe(false);
+
+    expect(engineModelCatalogHasDisplayName('dsh', 'p/m', { dshCatalog: { models: [{ slug: 'p/m', displayName: 'M' }] } as never })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('dsh', 'p/m', { dshCatalog: { models: [{ slug: 'p/m' }] } as never })).toBe(false);
+
+    expect(engineModelCatalogHasDisplayName('pi', 'p/m', { piModels: [{ slug: 'p/m', displayName: 'M' }] as never })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('pi', 'p/m', { piModels: [{ slug: 'p/m', displayName: '' }] as never })).toBe(false);
+
+    expect(
+      engineModelCatalogHasDisplayName('antigravity', 'gemini', { antigravityModels: [{ slug: 'gemini', displayName: 'Gemini' }] as never }),
+    ).toBe(true);
+    expect(engineModelCatalogHasDisplayName('antigravity', 'gemini', { antigravityModels: [{ slug: 'gemini' }] as never })).toBe(false);
+
+    expect(engineModelCatalogHasDisplayName('acp', 'claude-x', { customAcpModelLabels: { 'claude-x': 'Claude X' } })).toBe(true);
+    expect(engineModelCatalogHasDisplayName('acp', 'claude-x', { customAcpModelLabels: {} })).toBe(false);
+
+    // 目录尚未拉取（上下文缺省）不得抛错，一律 false —— 展示位据此让位给宿主预投影。
+    expect(engineModelCatalogHasDisplayName('pi', 'p/m', {})).toBe(false);
   });
 });
 

@@ -78,9 +78,13 @@ export function createDesktopTargetResolver(
   };
 }
 
-/** 订阅 `settings.engineDefaults` 并为桌面各面板提供稳定缓存的目录与目标解析器。 */
-export function useEngineTargetResolver(active = true): UseEngineTargetResolverResult {
-  const catalogs = useEngineCatalogs(active);
+/** 订阅 `settings.engineDefaults` 并为桌面各面板提供稳定缓存的目录与目标解析器。
+ *  `engines` 收窄本次目录拉取范围（pi 探针等只对真正参战的引擎发起）。 */
+export function useEngineTargetResolver(
+  active = true,
+  engines?: readonly EngineId[],
+): UseEngineTargetResolverResult {
+  const catalogs = useEngineCatalogs(active, engines);
   const engineDefaults = useChatStore((s) => s.settings?.engineDefaults);
   const resolveTarget = useMemo(
     () => createDesktopTargetResolver(catalogs, engineDefaults),

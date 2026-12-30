@@ -19,6 +19,7 @@ vi.mock('../../hooks/useAutoUpdate', () => ({ useAutoUpdate: () => ({ checking: 
 vi.mock('../PushSettings', () => ({ PushSettings: () => null }));
 vi.mock('../PushDeviceManager', () => ({ PushDeviceManager: () => null }));
 
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS, type EngineId } from '@shared/types';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import { isCallerEngineSupportedForXAgent } from '@shared/xagentResolve';
@@ -130,11 +131,12 @@ describe('mobile XAgentSettings', () => {
       xagent: { ...DEFAULT_XAGENT_SETTINGS, waitTimeoutSec: 5 },
     });
 
-    // 4. 引擎矩阵完整反映当前 ENGINE_IDS 与 caller 支持表
+    // 4. 引擎矩阵完整反映当前「内置引擎」名单与 caller 支持表
+    // （自定义 ACP 是用户自建 profile，不属内置引擎，矩阵刻意不列它 —— 与组件真源一致）
     const text = host.textContent ?? '';
     const callers = ALL_ENGINES.filter((e) => isCallerEngineSupportedForXAgent(e));
     expect(callers.length).toBeGreaterThan(0);
-    for (const engine of ALL_ENGINES) {
+    for (const engine of BUILT_IN_ENGINE_IDS) {
       expect(text).toContain(ENGINE_LABELS[engine]);
     }
   });

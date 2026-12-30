@@ -2123,6 +2123,7 @@ export class BrowserService {
       requestApproval: (sessionId, def, args, reason, memKey, saveTarget, signal) =>
         this.requestApproval(sessionId, def, args, reason, memKey, saveTarget, signal),
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
+      isConnectionAlive: () => this.pwBrowser?.isConnected() === true,
       preparePageTarget: (sid, def, args, execution, signal) =>
         this.prepareExplicitPageTarget(sid, def, args, execution, signal),
       recordAction: (def, summary, ms, ok, error, sessionId, turnStale, args, taintOpts) =>

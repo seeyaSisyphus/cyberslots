@@ -38,6 +38,7 @@ import {
   worktreeService,
 } from './WorktreeService';
 import { linkSharedDeps } from './sharedDeps';
+import { checkoutGitSnapshotService } from './checkoutGitSnapshotService';
 import { filterDepLinks, porcelainFiles } from './gitRunner';
 import { probeRepoInfo } from './worktreeIsolateProbe';
 
@@ -703,6 +704,8 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
 
     // (d) core.ignorecase=true 下大小写不一致路径（未提交修改 & 未提交删除）均必须拦截
     git(repo, ['config', 'core.ignorecase', 'true']);
+    // 该配置按 checkoutKey 长缓存（生产侧视为静态），用例中途改动必须显式失效，否则读到旧口径。
+    checkoutGitSnapshotService.invalidate();
     writeFileSync(join(repo, 'App.tsx'), 'export const a = 2;');
     rmSync(join(repo, 'DeleteCase.tsx'));
     const icaseRes = await worktreeService.inspectForIsolate([repo], {

@@ -299,6 +299,12 @@ describe("RaceLaneSheet 执行过程渲染", () => {
           effort: "minimal",
         },
       },
+      // 模型位优先采用主进程预投影的 displayModelLabel，换角色时必须同步投影，
+      // 否则会沿用旧角色的标签（kimi-k2）而不体现本次断言目标模型。
+      roleViews: {
+        ...RACE.roleViews,
+        racerB: { ...RACE.roleViews.racerB!, displayModelLabel: "deepseek-official/deepseek-flash" },
+      },
     };
     const r = await renderSheet(CLOSED_MSGS, { role: "racerB", race: raceWithEffort });
     root = r.root;

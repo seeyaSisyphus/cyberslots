@@ -101,9 +101,9 @@ describe('K2 TurnSettlement shadow parity (codex + opencode -> all 8 engines)', 
     expect(sum.pendingKernel).toBe(0);
   });
 
-  it('all 8 engines produce turn.started with explicit origin and 0 shadow mismatches on basic + cancel', () => {
+  it('all 9 engines produce turn.started with explicit origin and 0 shadow mismatches on basic + cancel', () => {
     const ids = Object.keys(ENGINE_PLUGINS) as EngineId[];
-    expect(ids).toHaveLength(8);
+    expect(ids).toHaveLength(9);
     for (const id of ids) {
       let clock = 5_000;
       const emitted: EngineEvent[] = [];

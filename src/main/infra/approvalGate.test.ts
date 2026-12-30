@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 import {
   GrantMemory,
@@ -58,19 +60,28 @@ describe('approvalGate', () => {
 
     // Step 1.1 + policy UX: 6-arg saveTarget & createBrowserGrantKey invariants
     // （工作区新建文件按父目录归键、覆写已有文件与缺 saveTarget 恒 fail-closed 禁归键；证书按 origin+指纹归键）
-    const wsTarget: SaveTargetLike = { canonicalRealPath: '/ws/out.png', isolated: false, exists: false };
-    const wsExists: SaveTargetLike = { canonicalRealPath: '/ws/out.png', isolated: false, exists: true };
-    const isoTarget: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: false };
-    const isoExists: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: true };
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsTarget)).toBe('s1|save:take_screenshot:dir:/ws');
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsExists)).toBeUndefined();
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' })).toBeUndefined();
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoExists)).toBeUndefined();
-    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoTarget)).toBe('s1|save:take_screenshot:isolated');
-    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: '/ws/b.json' }, 'Api.Example.COM', wsTarget)).toBe(
-      's1|inspect:get_network_body:api.example.com:dir:/ws',
+    // dir 桶键由 pathFlavor 按**平台**实解析：Windows 上必须带盘符，
+    // 否则 `/ws` 会按当前盘符补前缀（c:/ws 或 d:/ws），断言会随工作目录漂移。
+    const wsDir = process.platform === 'win32' ? 'C:\\ws' : '/ws';
+    const wsDirKey = process.platform === 'win32' ? 'c:/ws' : '/ws';
+    const isoDir = process.platform === 'win32' ? 'C:\\iso' : '/iso';
+    const wsPath = join(wsDir, 'out.png');
+    const isoPath = join(isoDir, 'out.png');
+    const wsTarget: SaveTargetLike = { canonicalRealPath: wsPath, isolated: false, exists: false };
+    const wsExists: SaveTargetLike = { canonicalRealPath: wsPath, isolated: false, exists: true };
+    const isoTarget: SaveTargetLike = { canonicalRealPath: isoPath, isolated: true, exists: false };
+    const isoExists: SaveTargetLike = { canonicalRealPath: isoPath, isolated: true, exists: true };
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: wsPath }, undefined, wsTarget)).toBe(
+      `s1|save:take_screenshot:dir:${wsDirKey}`,
     );
-    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: '/iso/b.json' }, 'Api.Example.COM', isoTarget)).toBe(
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: wsPath }, undefined, wsExists)).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: wsPath })).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: isoPath }, undefined, isoExists)).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: isoPath }, undefined, isoTarget)).toBe('s1|save:take_screenshot:isolated');
+    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: join(wsDir, 'b.json') }, 'Api.Example.COM', wsTarget)).toBe(
+      `s1|inspect:get_network_body:api.example.com:dir:${wsDirKey}`,
+    );
+    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: join(isoDir, 'b.json') }, 'Api.Example.COM', isoTarget)).toBe(
       's1|inspect:get_network_body:api.example.com:isolated',
     );
     expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'https://A.Example:8443/p', certificateFingerprint: 'sha256/AbCd' })).toBe(

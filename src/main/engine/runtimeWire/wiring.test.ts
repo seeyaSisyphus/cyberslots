@@ -1,5 +1,5 @@
 /**
- * 运行期 wire 采集的**接线**守卫（8/8 引擎）。
+ * 运行期 wire 采集的**接线**守卫（8 台接线 + acp 按安全红线豁免）。
  *
  * 为什么需要它：`runtimeWire/*Tap.ts` 各自的单测只能证明「包一层通道能落帧」，
  * 证明不了「SessionManager 真的把它挂到该引擎的适配器上」。后者只有两条检测路径：
@@ -58,6 +58,15 @@ const INJECTIONS: ReadonlyArray<readonly [EngineId, RegExp]> = [
   ['antigravity', /createAntigravityRuntimeTap\(runtimeWire\)/],
 ] as const;
 
+/**
+ * **按安全红线豁免**的引擎（不是「还没做」）：命中它的源码里必须留着这条红线的原文，
+ * 且**确实没有**挂任何 tap —— 红线被删或被悄悄放开，本守卫都红。
+ */
+const WIRE_EXEMPT: ReadonlyArray<readonly [EngineId, RegExp]> = [
+  // acp（自定义 ACP）：用户自带 CLI 的原始流量里有环境变量与敏感输出，Phase 1 不落 wire。
+  ['acp', /安全红线：Phase 1 禁用自定义 ACP 的 runtimeWire 录制/],
+] as const;
+
 
 /** 该注入点是否**受门控**：匹配位置之前的窗口里必须出现 `runtimeWire` 的条件判断。 */
 function gatedBefore(haystack: string, index: number): boolean {
@@ -69,12 +78,21 @@ function gatedBefore(haystack: string, index: number): boolean {
 const ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 /** 注入形态按引擎索引（数组 → Map；完备性由 `ENGINE_IDS` 逐台核对）。 */
 const INJECTION = new Map<EngineId, RegExp>(INJECTIONS);
+const EXEMPT = new Map<EngineId, RegExp>(WIRE_EXEMPT);
+const TAP_CALL = /create\w*RuntimeTap\(|createRuntimeRecording\w*\(/;
 
-describe('运行期 wire 采集 · 8 台引擎的接线守卫', () => {
+describe('运行期 wire 采集 · 逐台引擎的接线守卫', () => {
   it('★ 每台引擎都有显式注入点（漏一台 = 该引擎导出包里静默没有 wire）', () => {
     expect(ENGINE_IDS.length, '引擎名单必须有意义').toBeGreaterThanOrEqual(8);
     const sourceFor = (engine: EngineId) => (engine === 'dsh' ? SESSION_MANAGER : pluginSource(engine));
-    const missing = ENGINE_IDS.filter((engine) => !INJECTION.get(engine)!.test(sourceFor(engine)));
+    const missing = ENGINE_IDS.filter((engine) => {
+      const participant = INJECTION.get(engine);
+      if (participant) return !participant.test(sourceFor(engine));
+      // 未登记的引擎只有「有红线原文、且真没挂 tap」才算合规豁免。
+      const redLine = EXEMPT.get(engine);
+      const src = sourceFor(engine);
+      return !redLine || !redLine.test(src) || TAP_CALL.test(src);
+    });
     expect(missing, `以下引擎没有挂载运行期 wire tap：${missing.join(', ')}`).toEqual([]);
     // codex / claude 共用同一份注入器：`createRuntimeRecordingProcess(spawn, runtimeWire)`
     // 必须在两台插件里各自出现一次（总共两次），缺一 = 有一台漏挂。
@@ -87,7 +105,8 @@ describe('运行期 wire 采集 · 8 台引擎的接线守卫', () => {
     for (const engine of ENGINE_IDS) {
       if (engine === 'dsh') continue;
       const src = pluginSource(engine);
-      const pattern = INJECTION.get(engine)!;
+      const pattern = INJECTION.get(engine);
+      if (!pattern) continue; // 豁免引擎由上面那条用例逐条核红线
       const match = pattern.exec(src);
       expect(match, `${engine} 注入点必须存在`).toBeTruthy();
       const occurrences = [...src.matchAll(new RegExp(pattern.source, 'g'))];

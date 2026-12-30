@@ -19,6 +19,7 @@ export default defineConfig({
       'test/e2e/scenarios/layout.scenario.ts',
       'test/e2e/scenarios/terminal.scenario.ts',
       'test/e2e/scenarios/visualMatrix.scenario.ts',
+      'test/e2e/scenarios/multirootWorktree.scenario.ts',
       'test/e2e/scenarios/mobilePrompts.scenario.ts',
       'test/e2e/scenarios/mobilePages.scenario.ts',
     ],

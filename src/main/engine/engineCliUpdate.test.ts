@@ -60,7 +60,9 @@ import type { SpawnProbeProgressOptions } from './spawnProbe';
 import { NPM_INSTALL_STALL_TIMEOUT_MS, NPM_INSTALL_TIMEOUT_MS } from './cliUpdateState';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { log } from '../log/logger';
-import { ENGINE_LABELS, type EngineCliUpdateProgress, type PartialEngineMap } from '@shared/types';
+import { ENGINE_IDS } from '@shared/engines';
+import { type EngineCliUpdateProgress, type PartialEngineMap } from '@shared/types';
+import { ENGINE_PLUGINS } from './plugins';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
 const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
@@ -675,7 +677,10 @@ describe('computeEngineCliPlan — 状态判定', () => {
       antigravity: { installed: false },
     };
     const plans = await computeAllEngineCliPlans(settings, readings, false);
-    expect(plans).toHaveLength(Object.keys(ENGINE_LABELS).length);
+    // 自定义 ACP（acp）的 CLI 由用户自管、无 cliSpec，不进 CLI 升级面；其余 8 台逐台出计划。
+    const cliEngines = ENGINE_IDS.filter((id) => ENGINE_PLUGINS[id].cliSpec !== undefined);
+    expect(cliEngines).toHaveLength(8);
+    expect(plans).toHaveLength(cliEngines.length);
     for (const plan of plans) expect(plan.state).toBe('not-installed');
     expectNoLatestLookup();
   });

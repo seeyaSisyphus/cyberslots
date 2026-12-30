@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -49,7 +50,9 @@ import {
 const MIN = BUDGET.payloadSpillMinChars;
 
 beforeEach(() => {
-  state.userDataDir = mkdtempSync(join(tmpdir(), 'cyberslots-payload-spill-'));
+  // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），产品侧落盘前必然实解析，
+  // 不先归一化会让「产品输出 vs 测试期望」在同一目录上判成两个字符串。
+  state.userDataDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-payload-spill-')));
   vi.clearAllMocks();
 });
 

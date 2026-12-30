@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 
@@ -78,7 +78,9 @@ afterEach(() => {
 });
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'cs-claude-path-'));
+  // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），解析侧会实解析，
+  // 不先归一化会让「产品输出 vs 测试期望」在同一目录上判成两个字符串。
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-claude-path-')));
   dirs.push(dir);
   return dir;
 }

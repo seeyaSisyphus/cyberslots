@@ -35,11 +35,15 @@ afterEach(() => {
 });
 
 describe('useEngineRoleSelection', () => {
-  it('选中 pi 且目录为空时仅在 enabled=true 后懒拉取一次 loadPiCatalog', () => {
+  it('pi 目录探针只在 enabled=true 且确有 pi 参战时发起一次（不随目录门面重复触发）', () => {
     const loadPiCatalog = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ piModels: [], loadPiCatalog });
 
     act(() => root.render(<Probe enabled={false} engines={['codex', 'pi']} />));
+    expect(loadPiCatalog).not.toHaveBeenCalled();
+
+    // 启用但无 pi 参战：目录门面收敛到 codex，pi 探针不得发起（冷启动不白跑一次 CLI 探针）。
+    act(() => root.render(<Probe enabled engines={['codex']} />));
     expect(loadPiCatalog).not.toHaveBeenCalled();
 
     act(() => root.render(<Probe enabled engines={['codex', 'pi']} />));

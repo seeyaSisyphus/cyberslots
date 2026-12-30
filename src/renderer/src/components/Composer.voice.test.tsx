@@ -310,7 +310,9 @@ describe('Composer · 桌面端语音输入与窄宽退避', () => {
     await act(async () => {
       queueBtn.click();
     });
-    expect(enqueueTo).toHaveBeenCalledWith(SID, '排队语音消息', undefined, undefined);
+    expect(enqueueTo).toHaveBeenCalledWith(SID, '排队语音消息', undefined, undefined, {
+      raceHandoffEligible: true,
+    });
     act(() => root.unmount());
     roots.splice(roots.indexOf(root), 1);
 

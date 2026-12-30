@@ -151,7 +151,9 @@ describe('buildAdapter 单点 MCP 切断与只读注入', () => {
       const normalMeta = metaOf('n-adapter', 'claude', { sidechat: false });
       seam.sessions.set('n-adapter', createTestLiveSession(normalMeta));
       await seam.buildAdapter(normalMeta);
-      expect(isEnabled).toHaveBeenCalledTimes(1);
+      // 不钉次数：普通会话有两条求值路径（启动期 collectBuiltinMcp + 网关租约 resolveLiveMcpAccess），
+      // claude 两条都会走；钉死 1 次会把合法新增路径打成假红。「sidechat 一次都不许调」由上一条钉住。
+      expect(isEnabled).toHaveBeenCalled();
     } finally {
       disposeProvider();
     }

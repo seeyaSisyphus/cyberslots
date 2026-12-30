@@ -12,7 +12,7 @@
  * 「探测成功」（装了但探测抖动/超时也要如实显示为已安装）。
  */
 
-import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, posix, resolve, win32 } from 'node:path';
 
@@ -128,7 +128,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
   });
 
   it('install script 落点（~/.opencode/bin/opencode）→ native，不再落到 PATH 兜底', () => {
-    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-opencode-home-')));
     setHome(home);
     const bin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
     mkdirSync(dirname(bin), { recursive: true });
@@ -139,7 +139,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
   });
 
   it('npm 全局 exe 优先于 install script 落点 → npm', () => {
-    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-opencode-home-')));
     setHome(home);
     const nativeBin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
     mkdirSync(dirname(nativeBin), { recursive: true });
@@ -157,7 +157,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
   });
 
   it('显式原生路径 → native；裸命令名 → path；缺失显式路径不回落自动探测', () => {
-    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-opencode-home-')));
     setHome(home);
     const nativeBin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
     mkdirSync(dirname(nativeBin), { recursive: true });
@@ -177,7 +177,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
   });
 
   it('JS 入口优先系统 Node 并清除 ELECTRON_RUN_AS_NODE，无系统 Node 回退 process.execPath 时注入 ELECTRON_RUN_AS_NODE=1', () => {
-    home = mkdtempSync(join(tmpdir(), 'cs-opencode-js-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-opencode-js-')));
     setHome(home);
     const jsEntry = join(home, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.js');
     mkdirSync(dirname(jsEntry), { recursive: true });
@@ -248,7 +248,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
       installType: 'path',
     });
 
-    home = mkdtempSync(join(tmpdir(), 'cs-opencode-snap-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-opencode-snap-')));
     setHome(home);
     const binDir = join(home, 'bin');
     mkdirSync(binDir, { recursive: true });

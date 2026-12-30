@@ -28,7 +28,7 @@ const created: string[] = [];
 
 /** 临时目录（已 realpath：macOS `os.tmpdir()` 在 `/var → /private/var` 下）。 */
 function tmpDir(tag: string): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), `cs-upload-${tag}-`)));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), `cs-upload-${tag}-`)));
   created.push(dir);
   return dir;
 }

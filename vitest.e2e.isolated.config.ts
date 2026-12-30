@@ -18,6 +18,7 @@ export default defineConfig({
       'test/e2e/scenarios/layout.scenario.ts',
       'test/e2e/scenarios/terminal.scenario.ts',
       'test/e2e/scenarios/visualMatrix.scenario.ts',
+      'test/e2e/scenarios/multirootWorktree.scenario.ts',
     ],
     globalSetup: ['test/e2e/globalSetup.isolated.ts'],
     setupFiles: ['test/e2e/setup.evidence.ts'],

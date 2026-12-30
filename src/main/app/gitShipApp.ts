@@ -25,7 +25,8 @@ import {
   type SessionGitStatus,
 } from '@shared/gitShip';
 import type { SessionChangeEntry } from '@shared/ipc';
-import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { canonicalPathOrAncestorOf } from '../util/pathIdentity';
+import { workspacePathKey } from '../workspace/workspacePaths';
 import { commitCheckout, pushBranch } from '../worktree/gitShipOps';
 import {
   computePathSignature,
@@ -52,11 +53,9 @@ export interface GitShipAppDeps {
 }
 
 function normKey(p: string): string {
-  try {
-    return workspacePathKey(canonicalWorkspaceRoot(p));
-  } catch {
-    return workspacePathKey(p);
-  }
+  // 已删除文件 realpath 必然失败，退回词法会保留 Windows 8.3 短名（RUNNER~1）与根的
+  // 长名（runneradmin）判成两个身份；改按「最深存在祖先」归一，尾部段原样拼回。
+  return workspacePathKey(canonicalPathOrAncestorOf(p));
 }
 
 function isUnderRoot(root: string, absPath: string): boolean {

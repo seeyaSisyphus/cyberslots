@@ -22,6 +22,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 );
 
 import SessionPage from './SessionPage';
+import { clearMobileHostCaches } from '../services/mobileHostCaches';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
@@ -174,6 +175,9 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     window.location.hash = '#session/main-sess-1';
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({ engines: [] });
+    // 引擎清单是模块级 TTL 缓存：不在这里清，前一用例写入的 codex/kimi/opencode
+    // 会让后续用例的补拉全部短路（listCalls 恒为 0、DSH 按钮缺失）。
+    clearMobileHostCaches('host-reset');
     callMock = vi.spyOn(client, 'call');
     // vitest 4 起 vi.restoreAllMocks() 不再重置 automock 的状态，且对**已是 mock** 的
     // 方法再 spyOn 会返回同一个实例（实测 spy === client.call 为 true）。两者叠加

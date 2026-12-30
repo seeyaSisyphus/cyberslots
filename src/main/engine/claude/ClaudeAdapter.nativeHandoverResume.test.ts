@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
@@ -37,7 +37,9 @@ const previousPath = process.env.PATH;
 const previousPathKey = process.env.Path;
 
 beforeEach(() => {
-  const dir = mkdtempSync(join(tmpdir(), 'cs-claude-native-handover-'));
+  // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），适配器侧会实解析，
+  // 不先归一化会让「产品输出 vs 测试期望」在同一目录上判成两个字符串。
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-claude-native-handover-')));
   dirs.push(dir);
   testState.dir = dir;
   mkdirSync(join(dir, 'logs'), { recursive: true });

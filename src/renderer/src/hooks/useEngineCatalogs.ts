@@ -11,7 +11,6 @@
 
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 
-import { antigravityCanonicalModelId } from '@shared/antigravity';
 import type { CodexProviderCatalog } from '@shared/codexProvider';
 import type { DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import {
@@ -22,6 +21,7 @@ import {
   engineModelDefault,
   engineModelDefaultEffort,
   engineModelEfforts,
+  engineModelCatalogHasDisplayName,
   engineModelKnown,
   enumerateEngineModelOptions,
   enumerateEngineVisibilityRows,
@@ -363,30 +363,17 @@ export function useEngineModelLabel(): (
         }
         return fromCatalog;
       }
-      const hasLocalDisplayName = (() => {
-        switch (engine) {
-          case 'codex':
-            return codexCatalog.some((m) => m.slug === modelId && Boolean(m.displayName));
-          case 'omp':
-            return Boolean(ompCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
-          case 'opencode':
-            return Boolean(ocCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
-          case 'dsh':
-            return Boolean(dshCatalog?.models?.some((m) => m.slug === modelId && Boolean(m.displayName)));
-          case 'pi':
-            return piModels.some((m) => m.slug === modelId && Boolean(m.displayName));
-          case 'antigravity': {
-            const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
-            return antigravityModels.some((m) => m.slug === canonical && Boolean(m.displayName));
-          }
-          case 'kimi':
-            return Boolean(kimiCatalog?.some((m) => m.model === modelId && Boolean(m.displayName)));
-          case 'acp':
-            return Boolean(customAcpModelLabels?.[modelId]);
-          default:
-            return false;
-        }
-      })();
+      const hasLocalDisplayName = engineModelCatalogHasDisplayName(engine, modelId, {
+        codexCatalog,
+        ompCatalog,
+        opencodeCatalog: ocCatalog,
+        dshCatalog,
+        piModels,
+        antigravityModels,
+        kimiCatalog,
+        claudeLabels,
+        customAcpModelLabels,
+      });
       if (hasLocalDisplayName) return fromCatalog;
       if (trimmedProjected && trimmedProjected !== modelId) {
         const prefixFree = stripSlugPrefix(modelId);

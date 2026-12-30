@@ -61,6 +61,16 @@ function probesAfterSnapshot(
 let customAcpLoadSeq = 0;
 let customAcpDiscoverSeq = 0;
 
+/**
+ * 桥接层返回的快照形状校验：旧宿主 / 未注入的 IPC 会回 `undefined`，
+ * 直接 `set({ snapshot })` 会把单一真相源冲成 undefined，随后所有读取
+ * `snapshot.profiles` 的选择器（UsageView、SidebarMenus）当场崩溃。
+ */
+function isAdminSnapshot(value: unknown): value is AdminCustomAcpStoreSnapshot {
+  const snapshot = value as AdminCustomAcpStoreSnapshot | null | undefined;
+  return !!snapshot && Array.isArray(snapshot.profiles);
+}
+
 export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
   snapshot: EMPTY_SNAPSHOT,
   loaded: false,
@@ -82,6 +92,10 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
       const snapshot = await window.cyberslots.customAcpList();
       if (requestId !== customAcpLoadSeq) {
         set({ loading: false });
+        return;
+      }
+      if (!isAdminSnapshot(snapshot)) {
+        set({ loading: false, loaded: true, loadError: null });
         return;
       }
       set((s) => ({
@@ -142,6 +156,7 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
       return () => undefined;
     }
     return window.cyberslots.onCustomAcpUpdated((snapshot) => {
+      if (!isAdminSnapshot(snapshot)) return;
       customAcpLoadSeq += 1;
       set((s) => ({
         snapshot,

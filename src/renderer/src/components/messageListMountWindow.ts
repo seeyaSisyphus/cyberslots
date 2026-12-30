@@ -381,6 +381,8 @@ export function canEvictTailPinnedWindow(params: {
   endPinned: boolean;
   itemsLength: number;
   effectiveStart: number;
+  /** 比例恢复全挂态：首帧必须保留完整历史供 `useStickToBottom` 按比例定位，回收会把落点算歪。 */
+  hasRestoreRatio: boolean;
 }): boolean {
   return (
     params.progressiveMount &&
@@ -388,6 +390,7 @@ export function canEvictTailPinnedWindow(params: {
     !params.jumpSettling &&
     !params.shouldLoadPrefix &&
     params.endPinned &&
+    !params.hasRestoreRatio &&
     params.itemsLength - params.effectiveStart > PROGRESSIVE_EVICT_TRIGGER
   );
 }

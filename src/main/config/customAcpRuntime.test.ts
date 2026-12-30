@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,7 +21,9 @@ describe('customAcpRuntime 随附 / 显式 / 系统 Node.js 运行时解析', ()
   let rootDir: string;
 
   beforeEach(() => {
-    rootDir = mkdtempSync(join(tmpdir(), 'cyberslots-acp-runtime-'));
+    // realpath：Windows 的 tmpdir() 可能给 8.3 短名（RUNNER~1），运行时解析侧会实解析，
+    // 不先归一化会让「产品输出 vs 测试期望」在同一目录上判成两个字符串。
+    rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-acp-runtime-')));
   });
 
   afterEach(() => {

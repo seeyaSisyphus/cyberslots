@@ -27,7 +27,6 @@ import {
   mkdir,
   open,
   readdir,
-  realpath,
   rename,
   rm,
 } from "node:fs/promises";
@@ -38,7 +37,7 @@ import { app } from "electron";
 import { cutDetachedText } from "@shared/text";
 import type { FsGuardRule } from "@shared/types";
 
-import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
+import { assertFsEditAllowed, realpathResolved, realpathResolvedAsync } from "../fs/guard";
 import { L } from "../i18n";
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { log } from "../log/logger";
@@ -46,6 +45,12 @@ import { sleep } from "../util/async";
 import { isPathWithin } from "../util/pathFlavor";
 import { BUDGET } from "./budget";
 import { decodeInlineUploadBase64, validateInlineFileName } from "./inlineUploadArgs";
+
+/** 落盘路径一律走 native realpath（与 `realpathResolved` 同口径）。
+ *  非 native 的 `fs/promises.realpath` 不展开 Windows 8.3 短名（`RUNNER~1`），
+ *  与 `realpathResolved(opts.isolatedRoot)` 混算会把隔离目录自己的子路径判成
+ *  「越出隔离根」而拒绝写入。 */
+const realpath = realpathResolvedAsync;
 
 /** 每会话落盘目录保留份数（超量按 mtime 淘汰最旧，防无限堆积）。 */
 export const PAYLOAD_KEEP_PER_SESSION = 20;

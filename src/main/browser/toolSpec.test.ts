@@ -1,3 +1,5 @@
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -26,14 +28,20 @@ import {
 } from "./toolSpec";
 import { mcpInjectedToolHint } from "../engine/mcpToolHints";
 
+// dir 桶键由 pathFlavor 按**平台**实解析：Windows 上必须是带盘符的绝对路径，
+// 否则 `/ws` 会按当前盘符补前缀（c:/ws 或 d:/ws），断言会随工作目录漂移。
+const WS_DIR = process.platform === "win32" ? "C:\\ws" : "/ws";
+const WS_FILE = join(WS_DIR, "out.bin");
+const WS_DIR_KEY = process.platform === "win32" ? "c:/ws" : "/ws";
+
 const WS_FRESH: SaveTargetLike = {
-  canonicalRealPath: "/ws/out.bin",
+  canonicalRealPath: WS_FILE,
   isolated: false,
   exists: false,
 };
 
 const WS_EXISTING: SaveTargetLike = {
-  canonicalRealPath: "/ws/out.bin",
+  canonicalRealPath: WS_FILE,
   isolated: false,
   exists: true,
 };
@@ -265,7 +273,7 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     // get_network(responseFilePath) binds contextHost + dir/isolated and does NOT bypass domain gate in yolo without grant/whitelist
     const netDef = toolDef("get_network")!;
     expect(grantKey("s1", netDef, { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, "Api.Example.COM", WS_FRESH)).toBe(
-      "s1|inspect:get_network_body:api.example.com:dir:/ws",
+      `s1|inspect:get_network_body:api.example.com:dir:${WS_DIR_KEY}`,
     );
     expect(grantKey("s1", netDef, { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, "Api.Example.COM", ISO_FRESH)).toBe(
       "s1|inspect:get_network_body:api.example.com:isolated",
@@ -293,7 +301,7 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
 
     // Workspace NEW file: directory-scoped grantKey shows allow_session with dir label, grantOnAllow stays false
     const wsKey = grantKey("s1", shotDef, { filePath: WS_FRESH.canonicalRealPath }, undefined, WS_FRESH);
-    expect(wsKey).toBe("s1|save:take_screenshot:dir:/ws");
+    expect(wsKey).toBe(`s1|save:take_screenshot:dir:${WS_DIR_KEY}`);
     const wsNewPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_FRESH.canonicalRealPath }, wsKey, "session", WS_FRESH);
     expect(wsNewPol.hideSessionOption).toBe(false);
     expect(wsNewPol.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);

@@ -18,7 +18,7 @@ function createTestAllocator(): NativeTraceTempAllocator {
   let seq = 0;
   return {
     async allocate(sessionId: string): Promise<AllocatedTraceTempFile> {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), `cs-test-trace-${sessionId}-`)));
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), `cs-test-trace-${sessionId}-`)));
       tempDirs.push(root);
       return {
         filePath: join(root, `trace-${++seq}.json`),

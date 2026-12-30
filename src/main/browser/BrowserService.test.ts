@@ -2402,8 +2402,8 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('memory_snapshot(mode=heap) 在 yolo 档下依然每次强制审批且不写入会话记忆；savePath 越界在锁前被拦截', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-ws-')));
-    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-out-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-ws-')));
+    const outside = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-out-')));
     const { svc, send } = harness({
       browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' },
     });
@@ -2450,7 +2450,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('Batch 3 全链路执行：screencast、performance、audit_page、get_issues、memory_snapshot 与 SourceMap', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-e2e-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-e2e-')));
     const { svc, send } = harness({
       browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
     });
@@ -2618,7 +2618,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('stop/insight 不触发 sessionPage、pendingDialog 不阻塞 performance_analyze_insight，且换页清 recording/perfTrace/cdpIssues/lastPerfReport', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-switch-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-switch-')));
     const { svc } = harness({
       browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
     });
@@ -2693,7 +2693,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('code_coverage 与 get_storage(indexeddb) 端到端：devtoolsReadPolicy=off 隐藏、values=true 逐次审批、换页清理 coverage', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-cov-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-cov-')));
     const { svc, send } = harness({
       browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
     });
@@ -2771,7 +2771,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('C-B1/C-M1: get_storage 审批与白名单排队期间跨源导航被拦截；releaseSession 先停域释放 coverage 再关页', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-toctou-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-b3-toctou-')));
     const { svc, send } = harness({
       browserUse: {
         enabled: true,
@@ -2868,7 +2868,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
   });
 
   it('A-M1/A-M2/A-M3 无初始页跳源拦截、非 yolo 放行按同源+白名单滤除、yolo 免审全量通过与 dropPageCdp 并发隔离', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-am123-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-am123-')));
     const mixedNet = [
       { id: 'n-same', method: 'GET', url: 'https://b3.example/api', type: 'XHR', status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
       { id: 'n-wl', method: 'GET', url: 'https://cdn.b3.example/a.js', type: 'Script', status: 200, reqHeaders: {}, resHeaders: {}, ts: 20 },
@@ -3468,7 +3468,7 @@ describe("公司真机可视化测试反馈回归", () => {
   });
 
   it('YOLO 下 get_network(responseFilePath) 命中 A 域+目录授权后不得导出第三方 B 域响应正文', async () => {
-    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-yolo-net-dir-')));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-yolo-net-dir-')));
     const mixedNet = [
       { id: 'n-a', method: 'GET', url: 'https://a.example/api', type: 'XHR', status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
       { id: 'n-b', method: 'GET', url: 'https://b.example/secret', type: 'Fetch', status: 200, reqHeaders: {}, resHeaders: {}, ts: 20 },

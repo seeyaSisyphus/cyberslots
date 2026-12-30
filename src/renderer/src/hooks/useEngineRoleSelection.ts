@@ -8,7 +8,7 @@
  *  - `followDefault` 语义（`SettingsRace`）：切换引擎/模型清为空串哨兵 + `sanitizeRaceRoleAgentPreset` 归一
  */
 
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 
 import {
   materializeTargetOverride,
@@ -40,7 +40,7 @@ export interface ConcreteRoleTransitionOptions {
 
 export interface UseEngineRoleSelectionOptions {
   readonly enabled: boolean;
-  /** 当前关注的角色/目标引擎集合；任一为 `pi` 且目录为空时触发只读探针懒加载。 */
+  /** 当前关注的角色/目标引擎集合；目录懒加载（含 pi 只读探针）只对这些引擎发起。 */
   readonly engines: ReadonlyArray<EngineId | undefined>;
 }
 
@@ -86,9 +86,12 @@ export function usePiCatalogLazyLoad(
 }
 
 export function useEngineRoleSelection({ enabled, engines }: UseEngineRoleSelectionOptions) {
-  const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(enabled);
+  // 目录懒加载统一由 `useEngineCatalogs` 发起，并按参战引擎收窄；本 hook 只订阅 pi 结果，
+  // 不再自带第二套探针（同一帧双触发会让 loader 收到两次请求，契约就是单次）。
+  const scope = useMemo(() => engines.filter((e): e is EngineId => !!e), [engines]);
+  const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(enabled, scope);
   const { effortOptions } = catalogs;
-  const { piModels } = usePiCatalogLazyLoad(enabled, engines);
+  const piModels = useChatStore((s) => s.piModels);
 
   const resolveConcrete = useCallback(
     (engine: EngineId, draft: EngineTargetSelectionLike): EngineResolvedTargetFields =>

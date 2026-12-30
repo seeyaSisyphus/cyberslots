@@ -8,7 +8,7 @@
  *  ④ 失败：短 TTL 冷却 + `force` 绕过，避免设置页每次重开都白起进程。
  */
 
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -129,42 +129,35 @@ describe('warmPiCatalog', () => {
     expect(getPiCatalog()).toBeUndefined();
   });
 
-  it('★ 总 deadline 覆盖初始 Node 版本探测：600ms 慢 Node + timeout 60ms 必须按时失败且不发 RPC', async () => {
-    const slowNode = join(cwd, 'slow-node.sh');
-    writeFileSync(slowNode, '#!/bin/sh\nsleep 0.6\necho v22.19.0\n', 'utf8');
-    chmodSync(slowNode, 0o755);
+  it('★ 总 deadline 覆盖初始 Node 版本探测：身份解析吃满预算后必须按时失败且不发 RPC', async () => {
+    // 预算取 1ms：身份解析（含 system Node 版本探测）在任何平台上都必然吃满。
+    // 不用「慢速可执行文件」做夹具 —— POSIX 的 #!/bin/sh 脚本在 Windows 上根本
+    // spawn 不起来，探针会瞬间失败并落到 PATH 上的真 Node，用例就失去鉴别力。
     const piJs = join(cwd, 'pi.js');
     writeFileSync(piJs, '// fake pi entry; identity resolution must fail before spawn\n', 'utf8');
-    const oldNode = process.env.PI_NODE;
-    process.env.PI_NODE = slowNode;
     let spawned = false;
     let versionProbed = false;
-    try {
-      const started = Date.now();
-      const result = await warmPiCatalog({
-        cwd,
-        explicitPath: piJs,
-        timeoutMs: 60,
-        probeVersion: async () => {
-          versionProbed = true;
-          return '1.6.0';
-        },
-        resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
-        createChannel: () => {
-          spawned = true;
-          return new FakePiChannel();
-        },
-      });
-      expect(Date.now() - started).toBeLessThan(500);
-      expect(result.ok).toBe(false);
-      expect(result.skipped).toBe('timeout');
-      expect(result.error).toContain('identity timed out');
-      expect(spawned).toBe(false);
-      expect(versionProbed).toBe(false);
-    } finally {
-      if (oldNode === undefined) delete process.env.PI_NODE;
-      else process.env.PI_NODE = oldNode;
-    }
+    const started = Date.now();
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: piJs,
+      timeoutMs: 1,
+      probeVersion: async () => {
+        versionProbed = true;
+        return '1.6.0';
+      },
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: () => {
+        spawned = true;
+        return new FakePiChannel();
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(result.ok).toBe(false);
+    expect(result.skipped).toBe('timeout');
+    expect(result.error).toContain('identity timed out');
+    expect(spawned).toBe(false);
+    expect(versionProbed).toBe(false);
   });
 
   it('★ 总 deadline 覆盖版本门：版本探测 hanging 时也在上界内返回（不 spawn）', async () => {
@@ -430,35 +423,27 @@ describe('piCatalogSnapshotFromProbe', () => {
     // 快照投影必须自证身份：无 identity 时绝不回落权威目录。
     expect(piModelViews()).toEqual([]);
 
-    // B 的初始 Node 探测慢于总预算：结果没有 cliIdentity（不是「B 的目录为空」）。
-    const slowNode = join(cwd, 'slow-node.sh');
-    writeFileSync(slowNode, '#!/bin/sh\nsleep 0.6\necho v22.19.0\n', 'utf8');
-    chmodSync(slowNode, 0o755);
+    // B 的身份解析吃满总预算（1ms）：结果没有 cliIdentity（不是「B 的目录为空」）。
+    // 同样不依赖 POSIX 慢脚本夹具 —— Windows 上那种脚本 spawn 不起来，
+    // 探针会瞬间失败并落到 PATH 上的真 Node。
     const piJs = join(cwd, 'pi.js');
     writeFileSync(piJs, '// fake pi entry; identity resolution must fail before spawn\n', 'utf8');
-    const oldNode = process.env.PI_NODE;
-    process.env.PI_NODE = slowNode;
-    try {
-      const result = await warmPiCatalog({
-        cwd,
-        explicitPath: piJs,
-        timeoutMs: 60,
-        probeVersion: okVersion,
-        resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
-        createChannel: () => new FakePiChannel(),
-      });
-      expect(result.ok).toBe(false);
-      expect(result.cliIdentity).toBeUndefined();
-      const snap = piCatalogSnapshotFromProbe(result);
-      expect(snap.models).toEqual([]);
-      expect(snap.cliIdentity).toBeUndefined();
-      expect(snap.error).toContain('identity timed out');
-      // 旧 A 的目录仍在缓存里，但不得冒充本次请求路径的结果。
-      expect(getPiCatalog(piCliIdentity('/opt/pi-a'))?.models.length).toBe(PI_TEST_MODELS.length);
-    } finally {
-      if (oldNode === undefined) delete process.env.PI_NODE;
-      else process.env.PI_NODE = oldNode;
-    }
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: piJs,
+      timeoutMs: 1,
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: () => new FakePiChannel(),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.cliIdentity).toBeUndefined();
+    const snap = piCatalogSnapshotFromProbe(result);
+    expect(snap.models).toEqual([]);
+    expect(snap.cliIdentity).toBeUndefined();
+    expect(snap.error).toContain('identity timed out');
+    // 旧 A 的目录仍在缓存里，但不得冒充本次请求路径的结果。
+    expect(getPiCatalog(piCliIdentity('/opt/pi-a'))?.models.length).toBe(PI_TEST_MODELS.length);
   });
 
   it('★ 已解析同一 CLI 的旧可靠目录：失败时快照仍带目录与 error（revision 一并下发）', async () => {

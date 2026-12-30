@@ -990,7 +990,7 @@ function MessageList({
 
   // 尾挂态实时追加有界顶部回收：当常规直播/多轮流式输出使尾挂区间超过 PROGRESSIVE_EVICT_TRIGGER (112) 时，
   // 推进 start 向 items.length - PROGRESSIVE_MAX_MOUNTED (96) 回收，受选区/高亮与非贴底视口首项保护，
-  // 并由同帧 WindowAnchorGuard 补偿 scrollTop。
+  // 并由同帧 WindowAnchorGuard 补偿 scrollTop；比例恢复全挂期间不回收（否则首帧落点失真）。
   useEffect(() => {
     if (
       !canEvictTailPinnedWindow({
@@ -1001,6 +1001,7 @@ function MessageList({
         endPinned: effectiveWindow.endPinned,
         itemsLength: items.length,
         effectiveStart,
+        hasRestoreRatio,
       })
     ) {
       return;
@@ -1035,6 +1036,7 @@ function MessageList({
     items.length,
     atBottom,
     highlightIndex,
+    hasRestoreRatio,
     sessionId,
     scrollRef,
     contentRef,

@@ -25,6 +25,7 @@ import { log } from '../log/logger';
 
 import {
   buildSkillExpansionText,
+  invalidateSlashScanCache,
   isNativeSlashText,
   listAllGlobalSkills,
   listSlashItems,
@@ -810,6 +811,8 @@ describe('全引擎文件型技能交接矩阵 · 技能语义与 seed 同轮交
       const brokenCmdPath = join(CWD, '.opencode', 'commands', 'unreadable-cmd.md');
       writeFileSync(brokenCmdPath, '---\ndescription: unreadable\n---\nSECRET_BODY\n', 'utf8');
       chmodSync(brokenCmdPath, 0o000);
+      // 直接落盘绕过了产品侧的文件监听，显式失效扫描缓存，避免同名扫描快照跨用例串味。
+      invalidateSlashScanCache();
       const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
       try {
         // 前提：该文件真实进入了 scanCommands（避免空目录占位假绿）
