@@ -1220,9 +1220,11 @@ describe('思考深度（effort）全 8 引擎编排层契约与真实热切回�
         sm.outboxEnqueue({ sessionId: sid, text: 'queued next turn' });
         sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
         sessionManagerSeam(sm).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
-        // 出队派发链路含真实 I/O（引擎配置 / 工作区探测）：Windows CI 慢盘上固定 10 次微任务
-        // 不足以让整条 promise 链落地，改为有界「真实事件循环让渡 + 假定时器推进」等到真正 prompt。
-        for (let i = 0; i < 20 && promptEfforts.length === 0; i += 1) {
+        // 出队派发链路含真实 I/O（引擎配置 / 工作区探测）：固定轮询次数会在 Windows CI 慢盘上
+        // 把「慢」误判成「没发生」。假定时器只接管定时器与 Date（见 vitest.config toFake），
+        // `performance.now` 仍是真实时钟，故上界用真实耗时；每轮推进假时钟以唤醒排期定时器。
+        const outboxDeadline = performance.now() + 10_000;
+        while (promptEfforts.length === 0 && performance.now() < outboxDeadline) {
           await vi.advanceTimersByTimeAsync(600);
           await new Promise<void>((resolve) => realSetImmediate(resolve));
         }
@@ -1241,7 +1243,8 @@ describe('思考深度（effort）全 8 引擎编排层契约与真实热切回�
         });
         expect(sm.retryChainFor(sid)?.get()?.phase).toBe('waiting');
         await expect(sm.setEffort(sid, 'medium')).resolves.toBe('next-turn');
-        for (let i = 0; i < 5 && promptEfforts.length < 2; i += 1) {
+        const retryDeadline = performance.now() + 10_000;
+        while (promptEfforts.length < 2 && performance.now() < retryDeadline) {
           await vi.advanceTimersByTimeAsync(1_100);
           await new Promise<void>((resolve) => realSetImmediate(resolve));
         }
