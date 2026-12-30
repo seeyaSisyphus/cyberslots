@@ -36,14 +36,21 @@ describe('permissionModes 单一能力真源', () => {
     expect(normalizePermissionMode('pi', undefined)).toBe('default');
   });
 
-  it('其他引擎保持三档：normalize 不改变受支持的档（对照）', () => {
-    for (const engine of ALL_ENGINES.filter((e) => e !== 'pi')) {
+  it('Pi 与自定义 ACP 只有两档以内的下限，其余引擎保持三档（对照）', () => {
+    for (const engine of ALL_ENGINES.filter((e) => e !== 'pi' && e !== 'acp')) {
       expect(permissionModesFor(engine)).toEqual(['default', 'auto', 'yolo']);
       for (const mode of ['default', 'auto', 'yolo'] as const) {
         expect(isPermissionModeSupported(engine, mode)).toBe(true);
         expect(normalizePermissionMode(engine, mode)).toBe(mode);
       }
     }
+  });
+
+  it('自定义 ACP 只有 default/yolo：auto 判不支持并收敛为 default', () => {
+    expect(permissionModesFor('acp')).toEqual(['default', 'yolo']);
+    expect(isPermissionModeSupported('acp', 'auto')).toBe(false);
+    expect(normalizePermissionMode('acp', 'auto')).toBe('default');
+    expect(normalizePermissionMode('acp', 'yolo')).toBe('yolo');
   });
 
   it('未知/已退役引擎按 default-only 兜底，不让脏存量数据抛错', () => {

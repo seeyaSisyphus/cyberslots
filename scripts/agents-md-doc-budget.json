@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 169888,
-      "updatedAt": "2026-12-28",
-      "reason": "新增契约 902（命令卡卡面标题/工具行/展开区三处等价 cd 前缀判定必须同源且走 strict 口径、复制恒用原文、查看原文开关按 canHideCd 显隐）：2026-12-27 实测同一命令在标题已隐藏而展开区仍显示 cd 前缀，且各引擎清洗入口分散，属跨引擎 + 双端共性约束；已压缩为单条最小表述，按需 +929B，绑定 shellCardCommand / shellCommand / MessageItem.shellCard / TurnParts.shellCard 四个测试"
+      "max": 171159,
+      "updatedAt": "2026-12-30",
+      "reason": "契约 268 于 2026-12-29 修订：dsh chat 档仅允许纯聊天会话、四类入口展示过滤与主进程消毒改用 isDshChatOnlyPreset/filterDshPresetsForContext/sanitizeDshPresetForContext 单一真源、模式清单统一 sortDshPresets 排序；该约束并入既有契约而未新增条目，按真实增量放宽 engine.md 预算"
     }
   },
   "history": [
@@ -210,6 +210,13 @@
       "from": 168964,
       "to": 169888,
       "reason": "新增契约 902（命令卡卡面标题/工具行/展开区三处等价 cd 前缀判定必须同源且走 strict 口径、复制恒用原文、查看原文开关按 canHideCd 显隐）：2026-12-27 实测同一命令在标题已隐藏而展开区仍显示 cd 前缀，且各引擎清洗入口分散，属跨引擎 + 双端共性约束；已压缩为单条最小表述，按需 +929B，绑定 shellCardCommand / shellCommand / MessageItem.shellCard / TurnParts.shellCard 四个测试"
+    },
+    {
+      "at": "2026-12-30",
+      "file": "engine.md",
+      "from": 169888,
+      "to": 171159,
+      "reason": "契约 268 于 2026-12-29 修订：dsh chat 档仅允许纯聊天会话、四类入口展示过滤与主进程消毒改用 isDshChatOnlyPreset/filterDshPresetsForContext/sanitizeDshPresetForContext 单一真源、模式清单统一 sortDshPresets 排序；该约束并入既有契约而未新增条目，按真实增量放宽 engine.md 预算"
     }
   ]
 }

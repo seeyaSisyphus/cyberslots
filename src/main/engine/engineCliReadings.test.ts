@@ -93,9 +93,9 @@ describe('engineCliReadingFromSnapshot — installed 口径', () => {
     ).toMatchObject({ installed: true, version: '1.0.0' });
   });
 
-  it('全引擎映射覆盖 8 个引擎（EngineManifest 编译期穷举）', () => {
+  it('全引擎映射覆盖 9 个引擎（EngineManifest 编译期穷举）', () => {
     expect(Object.keys(engineCliReadingsFromSnapshot(snapshot())).sort()).toEqual(
-      ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi'].sort(),
+      ['acp', 'antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi'].sort(),
     );
   });
 });

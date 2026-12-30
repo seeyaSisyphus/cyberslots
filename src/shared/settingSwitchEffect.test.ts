@@ -24,6 +24,7 @@ describe('settingSwitchEffect 统一生效判定门面', () => {
       codex: 'next-turn',
       kimi: 'next-turn',
       antigravity: 'next-turn',
+      acp: 'next-turn',
     });
     for (const engine of ENGINE_IDS) {
       expect(resolveStaticSettingEffect({ axis: 'effort', engine }), engine).toEqual({

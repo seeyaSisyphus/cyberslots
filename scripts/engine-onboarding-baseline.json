@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-28T15:38:49.680Z",
+  "generatedAt": "2026-12-30T14:40:37.444Z",
   "recordEngineIdFiles": [
     "src/main/config/engineProbeStore.ts",
     "src/main/devHarness/engineIsolation.ts",
@@ -14,6 +14,7 @@
     "src/shared/engineTiers.ts",
     "src/shared/engines/index.ts",
     "src/shared/engines/readOnlySpec.ts",
+    "src/shared/raceBattleReportBroadcastSvg.ts",
     "src/shared/raceBattleReportTheme.ts",
     "test/conformance/engineCompatibilityEffortSwitch.test.ts",
     "test/conformance/engineCompatibilityModelSwitch.test.ts",

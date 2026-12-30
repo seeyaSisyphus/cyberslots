@@ -119,6 +119,12 @@ const EXPECTED: Record<string, ExpectedContract> = {
     consumer: 'store',
     replayKind: 'entity-latest',
   },
+  'race.distill': {
+    delivery: 'broadcast',
+    payloadKind: 'entity',
+    consumer: 'store',
+    replayKind: 'entity-latest',
+  },
   'screencast.frame': {
     delivery: 'unicast',
     payloadKind: 'ephemeral',
@@ -282,10 +288,10 @@ const EXPECTED: Record<string, ExpectedContract> = {
 const ALL_METHODS = Object.keys(EXPECTED);
 
 describe('REMOTE_EVENT_CONTRACTS · 全量契约表', () => {
-  it('恰好 36 条事件，方法与期望表一一对应且列表冻结', () => {
-    expect(REMOTE_EVENT_METHODS).toHaveLength(36);
-    expect(ALL_METHODS).toHaveLength(36);
-    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(36);
+  it('恰好 37 条事件，方法与期望表一一对应且列表冻结', () => {
+    expect(REMOTE_EVENT_METHODS).toHaveLength(37);
+    expect(ALL_METHODS).toHaveLength(37);
+    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(37);
     expect(Object.isFrozen(REMOTE_EVENT_METHODS)).toBe(true);
     expect([...REMOTE_EVENT_METHODS].sort()).toEqual([...ALL_METHODS].sort());
     expect(Object.keys(REMOTE_EVENT_CONTRACTS).sort()).toEqual([...ALL_METHODS].sort());
