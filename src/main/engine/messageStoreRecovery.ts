@@ -637,6 +637,8 @@ export async function recoverSnapshotAndJournalAsync(opts: {
     snapMtimeMs: number;
     latestMtimeMs: number;
     degraded: boolean;
+    /** 快照或 journal 存在非 ENOENT 的 IO 读错（供调用方区分坏尾自愈与 IO/快照损坏）。 */
+    ioErr: boolean;
   }
 > {
   const retainEvidence = opts.retainEvidence !== false;
@@ -658,13 +660,15 @@ export async function recoverSnapshotAndJournalAsync(opts: {
       reconcile: opts.reconcile,
       retainEvidence,
     });
+    const ioErr = raw.snapReadErr !== undefined || raw.jrnReadErr !== undefined;
     return {
       ...rec,
       snapStamp: raw.snapStamp,
       jrnStamp: raw.jrnStamp,
       snapMtimeMs: raw.snapMtimeMs,
       latestMtimeMs: raw.latestMtimeMs,
-      degraded: raw.snapReadErr !== undefined || raw.jrnReadErr !== undefined || rec.snapshotCorrupt || rec.badTail,
+      degraded: ioErr || rec.snapshotCorrupt || rec.badTail,
+      ioErr,
     };
   }
 
@@ -716,6 +720,7 @@ export async function recoverSnapshotAndJournalAsync(opts: {
     }
   }
   const reconciledClean = !snapshotCorrupt && !badTail && !replayedJournal && !reconciled && jrnRes.err === undefined;
+  const ioErr = jrnRes.err !== undefined;
   return {
     messages,
     snapshotBytes: streamed.snapshotBytes,
@@ -729,7 +734,8 @@ export async function recoverSnapshotAndJournalAsync(opts: {
     jrnStamp: jrnMeta.stamp,
     snapMtimeMs: snapMeta.mtimeMs,
     latestMtimeMs: Math.max(snapMeta.mtimeMs, jrnMeta.size > 0 ? jrnMeta.mtimeMs : 0),
-    degraded: snapshotCorrupt || jrnRes.err !== undefined || badTail,
+    degraded: snapshotCorrupt || ioErr || badTail,
+    ioErr,
   };
 }
 

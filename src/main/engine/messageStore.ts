@@ -48,17 +48,22 @@ import {
   canEvictCleanly,
   canFlushJournalNow,
   clearAllSnapshotTimers,
+  clearDegradedAfterReset,
   clearStateForDelete,
   clearTimerHandle,
+  classifyRecoveryDegradation,
+  degradedStateFields,
   executeJournalFlushTask,
   invalidateMetaIndexIfPersistent,
   isSessionUnsettled,
   pushPendingJournalOps,
   resetJournalFileWithRetry,
   resetJournalRetryDelayMs,
+  scheduleBadTailHealTask,
   sealPendingJournalEntries,
   serializePendingJournalBatch,
   shouldArmJournalFlushTimer,
+  shouldMarkInitialDirty,
   shouldQueueJournalOps,
   SNAPSHOT_QUIET_COMPACT_DELAY_MS,
   sweepStaleUndoBackups,
@@ -186,6 +191,8 @@ interface SessionState {
   messages: UnifiedMessage[];
   /** 读取/恢复存在损坏证据时置位；派生用量缓存不得据此写成健康空结果。 */
   degraded?: boolean;
+  /** 仅因 journal 坏尾/锚点异常降级（快照完好且无 IO 读错）；新快照落盘且 journal 重置成功后可解除 `degraded`。 */
+  degradedFromBadTailOnly?: boolean;
   /** 修订号：每次变更 +1（缓存失效与对账的单调键）。 */
   rev: number;
   /** 内容最后变更的墙钟时间（用量聚合按时间短路等消费方用——不能把 rev 当时间用）。 */
@@ -1564,6 +1571,7 @@ export class MessageStore {
       st.journalResetPending = false;
       st.resetJournalRetryCount = 0;
       this.clearResetJournalRetryTimer(st);
+      clearDegradedAfterReset(st);
       if (st.rev !== epoch || st.pendingOps.length > 0 || st.replaceAllRev > st.lastSnapshotRev) {
         st.dirty = true;
         if (st.pendingOps.length > 0) {
@@ -1637,6 +1645,7 @@ export class MessageStore {
     this.bumpStateGen(sessionId);
     this.evictCleanForBudget(sessionId);
     this.scheduleLegacyTranscriptOffload(sessionId, st);
+    this.scheduleBadTailHealSnapshot(sessionId, st);
     return st;
   }
 
@@ -1702,7 +1711,19 @@ export class MessageStore {
           if (this.loadingStates.get(sessionId) === p) this.loadingStates.delete(sessionId);
           return attempt < 4 ? this.stateAsync(sessionId, attempt + 1) : this.state(sessionId);
         }
-        const loaded = this.stateFromRecovery(sessionId, rec, rec.snapMtimeMs);
+        const deg = classifyRecoveryDegradation({
+          badTail: rec.badTail,
+          snapshotCorrupt: rec.snapshotCorrupt,
+          ioErr: rec.ioErr,
+          degraded: rec.degraded,
+        });
+        const loaded = this.stateFromRecovery(
+          sessionId,
+          rec,
+          rec.snapMtimeMs,
+          deg.degraded,
+          deg.badTailOnly,
+        );
         this.noteColdLoad(sessionId, startedAt, loaded);
         loaded.lastUsedAt = Date.now();
         this.pendingGenPrune.delete(sessionId);
@@ -1710,6 +1731,7 @@ export class MessageStore {
         this.bumpStateGen(sessionId);
         this.evictCleanForBudget(sessionId);
         this.scheduleLegacyTranscriptOffload(sessionId, loaded);
+        this.scheduleBadTailHealSnapshot(sessionId, loaded);
         return loaded;
       })
       .finally(() => {
@@ -2025,17 +2047,18 @@ export class MessageStore {
     rec: RecoveryResult & { snapStamp?: string },
     snapMtimeMs: number,
     degraded = rec.snapshotCorrupt || rec.badTail,
+    degradedFromBadTailOnly = false,
   ): SessionState {
     const rev = this.revFloor.get(sessionId) ?? 0;
     backfillMetaIndexIfClean({ metaIndex: this.metaIndex, sessionId, rec });
     return {
       messages: rec.messages,
-      ...(degraded ? { degraded: true } : {}),
+      ...degradedStateFields(degraded, degradedFromBadTailOnly),
       rev,
       lastMutatedAt: Date.now(),
       lastUsedAt: Date.now(),
       bytes: rec.snapshotBytes + rec.journalBytes,
-      dirty: rec.reconciled || rec.replayedJournal,
+      dirty: shouldMarkInitialDirty(rec, degraded, degradedFromBadTailOnly),
       digestAcc: new MessageDigestAccumulator(rec.messages),
       unsettledIds: buildUnsettledIndex(rec.messages),
       pendingOps: [],
@@ -2079,11 +2102,34 @@ export class MessageStore {
       reconcile: this.reconcile,
       retainEvidence: true,
     });
+    const deg = classifyRecoveryDegradation({
+      badTail: rec.badTail,
+      snapshotCorrupt: rec.snapshotCorrupt,
+      ioErr: snapReadErr !== undefined || jrnReadErr !== undefined,
+    });
     return this.stateFromRecovery(
       sessionId,
       rec,
       snapMtimeMs,
-      snapReadErr !== undefined || jrnReadErr !== undefined || rec.snapshotCorrupt || rec.badTail,
+      deg.degraded,
+      deg.badTailOnly,
+    );
+  }
+
+  /** 仅针对 badTail 恢复态：在下一微任务补一次快照压平坏 journal（避免 replaceAll 同拍双写，无残留定时器句柄）。 */
+  private scheduleBadTailHealSnapshot(sessionId: string, st: SessionState): void {
+    scheduleBadTailHealTask(
+      Boolean(st.degradedFromBadTailOnly),
+      () =>
+        !this.shuttingDown &&
+        !this.deleting.has(sessionId) &&
+        !this.isEphemeral(sessionId) &&
+        this.states.get(sessionId) === st &&
+        !st.snapInFlight &&
+        Boolean(st.degradedFromBadTailOnly),
+      () => {
+        void this.snapshot(sessionId, { reason: 'quiet-compact' }).catch(() => undefined);
+      },
     );
   }
 

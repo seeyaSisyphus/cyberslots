@@ -3,7 +3,7 @@ import { translate } from '../../i18n';
 import { useForeground } from '../../hooks/useForeground';
 import type { RemoteMessage, RemoteQueuedItem, RemoteToolActivitySnapshot } from '../../rpc/protocol';
 import { buildSyncEntityKey } from '@shared/remoteEventContracts';
-import { readRpcSync } from '../../rpc/client';
+import { RpcError, readRpcSync } from '../../rpc/client';
 import { remoteSyncGate } from '../../store/syncRequestGate';
 import { reconcileToolActivitiesSnapshot } from '../../store/taskProgressOverlay';
 import { useDispatchAbortedEffect } from '../../store/dispatchAborted';
@@ -94,6 +94,7 @@ export interface UseSessionMessagesResult {
   messages: RemoteMessage[];
   prependFreshIds: Set<string>;
   tailLoaded: boolean;
+  initialLoadError: 'degraded' | 'unstable' | null;
   loadingOlder: boolean;
   syncState: 'idle' | 'syncing' | 'error';
   shownSyncState: 'syncing' | 'error';
@@ -240,6 +241,8 @@ export function useSessionMessages({
   /** 首次消息拉取是否成功完成：区分「加载中」与「空会话」——新会话零消息，
    *  只看 items.length === 0 会把空会话永远画成加载态。 */
   const [tailLoaded, setTailLoaded] = useState(false);
+  /** 首屏拉取撞到确定性 5001 错误（storage degraded / 连续戳漂移）时记录原因，供页面显式报错与手动重试。 */
+  const [initialLoadError, setInitialLoadError] = useState<'degraded' | 'unstable' | null>(null);
   /** 回前台对账同步状态：syncing=正在拉最新；error=超时/失败可点击重试。 */
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle');
   const lastSyncStateRef = useRef<'syncing' | 'error'>('syncing');
@@ -522,6 +525,7 @@ export function useSessionMessages({
       }
       setTailLoaded(true);
       tailLoadedRef.current = true;
+      setInitialLoadError(null);
       if (shouldAutoWarmOlder(windowRef.current)) {
         autoLoadTimerRef.current = setTimeout(() => {
           autoLoadTimerRef.current = null;
@@ -532,7 +536,10 @@ export function useSessionMessages({
           void loadAllOlder({ auto: true });
         }, AUTO_LOAD_START_DELAY_MS);
       }
-    } catch {
+    } catch (err) {
+      if (gen === sessionGenRef.current && err instanceof RpcError && err.code === 5001) {
+        setInitialLoadError(err.message === 'session_messages_degraded' ? 'degraded' : 'unstable');
+      }
       /* 初始失败由下方 2.5s 韧性补拉接管 */
     } finally {
       if (initialLoadGenRef.current === gen) initialLoadGenRef.current = null;
@@ -574,6 +581,7 @@ export function useSessionMessages({
           st.reconcileThinkingSnapshot?.(sessionId, r.thinking, safeItems, seedOpts);
           setTailLoaded(true);
           tailLoadedRef.current = true;
+          setInitialLoadError(null);
           if (
             !loadingOlderRef.current &&
             olderFailStreakRef.current < OLDER_FAIL_AUTO_MAX &&
@@ -714,6 +722,7 @@ export function useSessionMessages({
     setMsgWindow(nextWindow);
     tailLoadedRef.current = false;
     setTailLoaded(false);
+    setInitialLoadError(null);
     setPrependFreshIds(new Set());
     prependSnapRef.current = null;
     gapAnchorKeyRef.current = null;
@@ -1039,6 +1048,7 @@ export function useSessionMessages({
     messages,
     prependFreshIds,
     tailLoaded,
+    initialLoadError,
     loadingOlder,
     syncState,
     shownSyncState,

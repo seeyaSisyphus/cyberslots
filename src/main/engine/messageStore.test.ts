@@ -1890,4 +1890,88 @@ describe('messageStore', () => {
 
     await store.delete('s-deadline');
   }, 60000);
+
+  it('badTail 恢复后经快照写平与 journal 重置自动解除内存 degraded 粘锁；snapshotCorrupt 与 resetJournal 失败均不得解除', async () => {
+    const { store, dir } = mkStore();
+    const { readdirSync } = await import('node:fs');
+
+    // 1. 快照完好 + journal 尾含 NUL 坏字节（前面含 1 条合法 op）
+    const sid = 's-badtail-heal';
+    writeFileSync(snapFile(dir, sid), JSON.stringify([textMsg('m1', 'base', 1)]), 'utf8');
+    const validOp = JSON.stringify({ op: 'appendText', id: 'm1', text: '+ok' });
+    writeFileSync(jrnlFile(dir, sid), `${validOp}\n${'\0'.repeat(64)}`, 'utf8');
+
+    // 冷读（非驻留、只读）仍必须诚实报 degraded: true 且不删 journal
+    const coldBefore = await store.readMessagesColdAsync(sid);
+    expect(coldBefore.degraded).toBe(true);
+    expect(store.isResident(sid)).toBe(false);
+    expect(existsSync(jrnlFile(dir, sid))).toBe(true);
+
+    // 首次同步加载进内存：同步时刻 degradedOf=true，坏证据已保留
+    const loaded = store.get(sid);
+    expect(store.degradedOf(sid)).toBe(true);
+    expect((loaded[0] as Extract<UnifiedMessage, { kind: 'text' }>).text).toBe('base+ok');
+    expect(readdirSync(dir).some((f) => f.startsWith(`${sid}.journal.jsonl.corrupt-`))).toBe(true);
+
+    // 让出微任务触发 badTail 自愈快照，等待写链落盘
+    await new Promise((r) => setTimeout(r, 0));
+    await store.whenIdle(sid);
+    expect(store.degradedOf(sid)).toBe(false);
+    expect(existsSync(jrnlFile(dir, sid))).toBe(false);
+    const coldAfter = await store.readMessagesColdAsync(sid);
+    expect(coldAfter.degraded).toBeUndefined();
+    expect((coldAfter.messages[0] as Extract<UnifiedMessage, { kind: 'text' }>).text).toBe('base+ok');
+
+    // 2. 纯 NUL 坏 journal（0 条合法 op）也必须标脏并在自愈后清掉坏 journal 与 degraded
+    const sidZero = 's-badtail-zero-ops';
+    writeFileSync(snapFile(dir, sidZero), JSON.stringify([textMsg('m1', 'clean', 1)]), 'utf8');
+    writeFileSync(jrnlFile(dir, sidZero), '\0'.repeat(32), 'utf8');
+    store.get(sidZero);
+    expect(store.degradedOf(sidZero)).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    await store.whenIdle(sidZero);
+    expect(store.degradedOf(sidZero)).toBe(false);
+    expect(existsSync(jrnlFile(dir, sidZero))).toBe(false);
+
+    // 3. resetJournal 失败时绝不能解除 degraded；后续快照重置成功后才解除
+    const sidResetFail = 's-badtail-reset-fail';
+    writeFileSync(snapFile(dir, sidResetFail), JSON.stringify([textMsg('m1', 'v1', 1)]), 'utf8');
+    writeFileSync(jrnlFile(dir, sidResetFail), `${JSON.stringify({ op: 'appendText', id: 'm1', text: '+v2' })}\n\0\0\0`, 'utf8');
+    const origReset = Reflect.get(store, 'resetJournal') as (id: string) => Promise<void>;
+    let failResetOnce = true;
+    Reflect.set(store, 'resetJournal', async (id: string) => {
+      if (id === sidResetFail && failResetOnce) {
+        failResetOnce = false;
+        throw new Error('simulated resetJournal failure');
+      }
+      return origReset.call(store, id);
+    });
+    store.get(sidResetFail);
+    expect(store.degradedOf(sidResetFail)).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    await store.whenIdle(sidResetFail).catch(() => undefined);
+    expect(store.degradedOf(sidResetFail)).toBe(true);
+    await store.snapshot(sidResetFail, { awaitFresh: true });
+    expect(store.degradedOf(sidResetFail)).toBe(false);
+
+    // 4. snapshotCorrupt 即使后续 snapshot 成功也不得解除内存 degraded（守契约 862）
+    const sidSnapCorrupt = 's-snap-corrupt-sticky';
+    writeFileSync(snapFile(dir, sidSnapCorrupt), '{broken-json', 'utf8');
+    store.get(sidSnapCorrupt);
+    expect(store.degradedOf(sidSnapCorrupt)).toBe(true);
+    await store.snapshot(sidSnapCorrupt, { awaitFresh: true });
+    expect(store.degradedOf(sidSnapCorrupt)).toBe(true);
+
+    // 5. 异步加载路径（stateAsync）同样传播 badTailOnly 并在写平重置后解除；ioReadErr 语义不被误清
+    const sidAsync = 's-badtail-async';
+    writeFileSync(snapFile(dir, sidAsync), JSON.stringify([textMsg('m1', 'async-base', 1)]), 'utf8');
+    writeFileSync(jrnlFile(dir, sidAsync), `${JSON.stringify({ op: 'appendText', id: 'm1', text: '+tail' })}\n\0\0`, 'utf8');
+    const stateAsync = Reflect.get(store, 'stateAsync') as (id: string) => Promise<unknown>;
+    await stateAsync.call(store, sidAsync);
+    expect(store.degradedOf(sidAsync)).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    await store.whenIdle(sidAsync);
+    expect(store.degradedOf(sidAsync)).toBe(false);
+    expect(existsSync(jrnlFile(dir, sidAsync))).toBe(false);
+  }, 60000);
 });

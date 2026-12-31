@@ -7,6 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { AlertTriangle, RotateCw } from 'lucide-react';
 
 import { useQueueDrag } from '../hooks/useQueueDrag';
 import { PERF_BUDGETS } from '@shared/perfBudgets';
@@ -506,6 +507,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     messages,
     prependFreshIds,
     tailLoaded,
+    initialLoadError,
     loadingOlder,
     syncState,
     shownSyncState,
@@ -519,6 +521,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     clearOlderAutoRetry,
     queueAutoLoad,
     loadOlder,
+    startInitialLoad,
     refetch,
     syncForeground,
     refetchLadder,
@@ -2140,6 +2143,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         {session.status === 'starting' ? (isZh ? '就绪后自动投递，可先输入内容' : 'Will deliver once ready') : isZh ? '手机发送 · 桌面同步执行' : 'Sent from mobile · Executed on desktop'}
                       </span>
                     </div>
+                  </div>
+                ) : initialLoadError ? (
+                  <div
+                    role="alert"
+                    data-testid="session-initial-load-error"
+                    className="flex max-w-[300px] flex-col items-center justify-center gap-3 px-6 py-8 text-center"
+                  >
+                    <AlertTriangle size={24} className="text-warn" aria-hidden="true" />
+                    <div className="flex flex-col items-center gap-1">
+                      <span className="text-[14px] font-medium leading-[20px] text-ink">
+                        {t('messagesLoadDegradedTitle')}
+                      </span>
+                      <span className="text-[12px] leading-[18px] text-ink-soft">
+                        {t(initialLoadError === 'degraded' ? 'messagesLoadDegradedHint' : 'messagesLoadUnstableHint')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void startInitialLoad()}
+                      className="flex h-8 items-center gap-1.5 rounded-full bg-bg-panel px-4 text-[12px] font-medium text-ink transition-colors active:bg-bg-hover"
+                    >
+                      <RotateCw size={12} aria-hidden="true" />
+                      <span>{t('retry')}</span>
+                    </button>
                   </div>
                 ) : (
                   <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>

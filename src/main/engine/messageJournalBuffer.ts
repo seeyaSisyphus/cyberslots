@@ -418,3 +418,56 @@ export function clearStateForDelete(st: FlushJournalRunnerState): void {
   st.dirty = false;
   clearAllSnapshotTimers(st);
 }
+
+/** 判定恢复态降级标志与是否仅因 journal 坏尾/锚点异常所致（快照完好且无 IO 读错）。 */
+export function classifyRecoveryDegradation(opts: {
+  badTail: boolean;
+  snapshotCorrupt: boolean;
+  ioErr?: boolean;
+  degraded?: boolean;
+}): { degraded: boolean; badTailOnly: boolean } {
+  const snapshotOrIo = Boolean(opts.ioErr) || opts.snapshotCorrupt;
+  const degraded = Boolean(opts.degraded) || snapshotOrIo || opts.badTail;
+  return { degraded, badTailOnly: degraded && opts.badTail && !snapshotOrIo };
+}
+
+export function degradedStateFields(
+  degraded: boolean,
+  badTailOnly: boolean,
+): { degraded?: true; degradedFromBadTailOnly?: true } {
+  return {
+    ...(degraded ? { degraded: true as const } : {}),
+    ...(degraded && badTailOnly ? { degradedFromBadTailOnly: true as const } : {}),
+  };
+}
+
+export function shouldMarkInitialDirty(
+  rec: { reconciled: boolean; replayedJournal: boolean },
+  degraded: boolean,
+  badTailOnly: boolean,
+): boolean {
+  return rec.reconciled || rec.replayedJournal || (degraded && badTailOnly);
+}
+
+export function clearDegradedAfterReset(st: {
+  degraded?: boolean;
+  degradedFromBadTailOnly?: boolean;
+}): void {
+  if (st.degradedFromBadTailOnly) {
+    st.degraded = undefined;
+    st.degradedFromBadTailOnly = undefined;
+  }
+}
+
+/** 仅针对 badTail 恢复态在下一微任务补一次静默压缩快照（避开 replaceAll 同拍双写，零残留定时器句柄）。 */
+export function scheduleBadTailHealTask(
+  enabled: boolean,
+  canRunNow: () => boolean,
+  run: () => void,
+): void {
+  if (!enabled || !canRunNow()) return;
+  queueMicrotask(() => {
+    if (!canRunNow()) return;
+    run();
+  });
+}

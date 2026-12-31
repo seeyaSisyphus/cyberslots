@@ -1690,6 +1690,9 @@ export interface MobileOnlyTranslations {
   imageFullscreen: string;
   openInWorkspaceFiles: string;
   loading: string;
+  messagesLoadDegradedTitle: string;
+  messagesLoadDegradedHint: string;
+  messagesLoadUnstableHint: string;
   retry: string;
   success: string;
   failed: string;
