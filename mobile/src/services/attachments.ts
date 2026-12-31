@@ -213,6 +213,22 @@ export function documentIssueText(issue: AttachmentDraftIssue): string {
   return translate('attachmentTypeUnsupported');
 }
 
+/** 按 identity 去重追加草稿项：保留现有项在前，重复项不重复入草稿。 */
+export function appendUniqueDraftItems<T>(
+  current: readonly T[],
+  incoming: readonly T[],
+  identity: (item: T) => string,
+): T[] {
+  const seen = new Set(current.map(identity));
+  const appended = incoming.filter((item) => {
+    const key = identity(item);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return [...current, ...appended];
+}
+
 /**
  * 队列补发 / 撤销回填：`RemoteUserAttachment` → 输入框草稿。
  *

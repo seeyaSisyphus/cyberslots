@@ -104,6 +104,22 @@ export function cutDetachedText(text: string, max: number): string {
 }
 
 /**
+ * 把「自动带入」的文本追加到现有草稿末尾（现有内容在前）。
+ * 空 / 纯空白带入不改动现有草稿；dedupe 时当前内容已含该片段则幂等跳过（如「带入对话标题」连点）。
+ */
+export function appendDraftText(
+  current: string,
+  incoming: string,
+  separator = '\n\n',
+  options?: { dedupe?: boolean },
+): string {
+  if (!incoming.trim()) return current;
+  if (options?.dedupe && current.includes(incoming)) return current;
+  if (!current.trim()) return incoming;
+  return `${current.replace(/\s+$/, '')}${separator}${incoming}`;
+}
+
+/**
  * 维护有界滚动尾窗（至多保留 maxUnits 码元），入参自身先做尾段裁剪并剥离父串引用，
  * 避免上游长串（如数 MB 工具输出或 JSON 行）通过 ConsString/SlicedString 留在缓冲区内。
  */

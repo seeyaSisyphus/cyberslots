@@ -194,10 +194,15 @@ describe('SideChatOverlay 非图片附件', () => {
     expect(useRemoteStore.getState().draftImages[BRANCH]).toEqual([]);
   });
 
-  it('发送失败 → 撤乐观气泡并恢复文档草稿（不丢用户内容）', async () => {
+  it('发送失败 → 撤乐观气泡并恢复文档草稿，请求期间续写的内容也保留', async () => {
     seedDrafts([DOC]);
+    let rejectSend!: (err: unknown) => void;
     callMock.mockImplementation((method: string) => {
-      if (method === 'session.send') return Promise.reject(new RpcError(0, 'boom'));
+      if (method === 'session.send') {
+        return new Promise((_, reject) => {
+          rejectSend = reject;
+        });
+      }
       return defaultCall(method);
     });
     const host = await renderOverlay();
@@ -206,7 +211,9 @@ describe('SideChatOverlay 非图片附件', () => {
     await act(async () => {
       sendButton(host).click();
     });
+    await typeText(host, '等待期间续写');
     await act(async () => {
+      rejectSend(new RpcError(0, 'boom'));
       await new Promise((r) => setTimeout(r, 20));
     });
 
@@ -214,9 +221,9 @@ describe('SideChatOverlay 非图片附件', () => {
     const restored = useRemoteStore.getState().draftDocs[BRANCH] ?? [];
     expect(restored).toHaveLength(1);
     expect(restored[0]).toMatchObject({ key: 'doc-1', name: '需求说明.pdf', mime: 'application/pdf' });
-    // 输入框正文也恢复
+    // 失败正文追加到等待期间的新草稿后面，不覆盖续写内容
     const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
-    expect(textarea.value).toBe('这条会失败');
+    expect(textarea.value).toBe('等待期间续写\n\n这条会失败');
     // 走了 catch 的通用失败出口（能红：删掉 catch 恢复分支会先炸草稿断言）
     expect(toasts).toContain('发送失败，请重试');
   });

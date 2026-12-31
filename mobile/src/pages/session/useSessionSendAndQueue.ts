@@ -37,6 +37,7 @@ import type {
   SessionSummary,
 } from '../../rpc/protocol';
 import {
+  appendUniqueDraftItems,
   attachmentSendErrorMessage,
   attachmentTotalIssue,
   blockOnAttachmentTotal,
@@ -310,16 +311,12 @@ export function useSessionSendAndQueue({
     const onSameSession =
       activeSessionIdRef.current === submittedSessionId &&
       liveDraftRef.current.sessionId === submittedSessionId;
-    const seenImg = new Set(submittedImgs.map((x) => x.previewUrl));
-    const seenFile = new Set(submittedFiles.map((x) => x.path));
     const docKey = (x: RemoteUserAttachment) =>
       `${x.name ?? ''}:${x.mime}:${x.dataBase64.length}:${x.dataBase64.slice(0, 24)}`;
-    const seenDoc = new Set(submittedDocs.map(docKey));
-    const seenSel = new Set(submittedSels.map((x) => x.id));
     const failedLinks = goal ? [] : [...(submittedLinks ?? [])];
-    const seenLink = new Set(failedLinks.map((x) => x.id));
+    const liveLinkIds = new Set(liveLinks.map((x) => x.id));
     const mergedLinks = sanitizeSessionLinkDraftItems(
-      [...failedLinks, ...liveLinks.filter((x) => !seenLink.has(x.id))].slice(0, MAX_SESSION_LINK_DRAFT_ITEMS),
+      [...liveLinks, ...failedLinks.filter((x) => !liveLinkIds.has(x.id))].slice(0, MAX_SESSION_LINK_DRAFT_ITEMS),
       slStore.settings.defaultReadScope,
     );
 
@@ -329,7 +326,7 @@ export function useSessionSendAndQueue({
       const liveStoreFiles = store.draftFiles[submittedSessionId] ?? [];
       const liveStoreDocs = store.draftDocs[submittedSessionId] ?? [];
       const liveStoreSels = store.draftSelections[submittedSessionId] ?? [];
-      const mergedText = [cleanFailed, liveText].filter((s) => s.trim().length > 0).join('\n');
+      const mergedText = [liveText, cleanFailed].filter((s) => s.trim().length > 0).join('\n\n');
       const restoredDocs: DraftDocument[] = submittedDocs.map((d, i) => ({
         key: `sl_restored_${Date.now()}_${i}`,
         name: d.name || `document_${i + 1}`,
@@ -338,22 +335,22 @@ export function useSessionSendAndQueue({
         dataBase64: d.dataBase64,
       }));
       store.setDraft(submittedSessionId, mergedText);
-      store.setDraftImages(submittedSessionId, [
-        ...submittedImgs,
-        ...liveStoreImgs.filter((x) => !seenImg.has(x.previewUrl)),
-      ]);
-      store.setDraftFiles(submittedSessionId, [
-        ...submittedFiles,
-        ...liveStoreFiles.filter((x) => !seenFile.has(x.path)),
-      ]);
-      store.setDraftDocs(submittedSessionId, [
-        ...restoredDocs,
-        ...liveStoreDocs.filter((x) => !seenDoc.has(docKey(x))),
-      ]);
-      store.setDraftSelections(submittedSessionId, [
-        ...submittedSels,
-        ...liveStoreSels.filter((x) => !seenSel.has(x.id)),
-      ]);
+      store.setDraftImages(
+        submittedSessionId,
+        appendUniqueDraftItems(liveStoreImgs, submittedImgs, (x) => x.previewUrl),
+      );
+      store.setDraftFiles(
+        submittedSessionId,
+        appendUniqueDraftItems(liveStoreFiles, submittedFiles, (x) => x.path),
+      );
+      store.setDraftDocs(
+        submittedSessionId,
+        appendUniqueDraftItems(liveStoreDocs, restoredDocs, docKey),
+      );
+      store.setDraftSelections(
+        submittedSessionId,
+        appendUniqueDraftItems(liveStoreSels, submittedSels, (x) => x.id),
+      );
       store.setDraftXAgent(
         submittedSessionId,
         goal ? withoutXAgentDispatchId(liveXAgent) : withoutXAgentDispatchId(liveXAgent ?? submittedXAgent),
@@ -373,19 +370,19 @@ export function useSessionSendAndQueue({
         liveXAgent?.targets?.length,
     );
     const mergedText = hasInFlightEdits
-      ? [cleanFailed, live.input].filter((s) => s.trim().length > 0).join('\n')
+      ? [live.input, cleanFailed].filter((s) => s.trim().length > 0).join('\n\n')
       : cleanFailed;
     const mergedImgs = hasInFlightEdits
-      ? [...submittedImgs, ...live.images.filter((x) => !seenImg.has(x.previewUrl))]
+      ? appendUniqueDraftItems(live.images, submittedImgs, (x) => x.previewUrl)
       : submittedImgs;
     const mergedFiles = hasInFlightEdits
-      ? [...submittedFiles, ...live.fileChips.filter((x) => !seenFile.has(x.path))]
+      ? appendUniqueDraftItems(live.fileChips, submittedFiles, (x) => x.path)
       : submittedFiles;
     const mergedDocs = hasInFlightEdits
-      ? [...submittedDocs, ...live.docPayload.filter((x) => !seenDoc.has(docKey(x)))]
+      ? appendUniqueDraftItems(live.docPayload, submittedDocs, docKey)
       : submittedDocs;
     const mergedSels = hasInFlightEdits
-      ? [...submittedSels, ...live.selectionChips.filter((x) => !seenSel.has(x.id))]
+      ? appendUniqueDraftItems(live.selectionChips, submittedSels, (x) => x.id)
       : submittedSels;
     const nextXAgent = goal
       ? withoutXAgentDispatchId(liveXAgent ?? live.xagentDispatch)

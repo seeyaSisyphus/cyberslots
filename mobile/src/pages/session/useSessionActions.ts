@@ -17,13 +17,14 @@ import { extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { extractSelections, isRaceArtifactSelection, selectionChipLabeler } from '@shared/selectionChips';
 import { sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
+import { appendDraftText } from '@shared/text';
 import { engineDisplayLabel, type RaceArtifactSelection } from '@shared/types';
 import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
 import { describeTowerFailure } from '../../components/SessionToolbar';
 import type { SelectionViewTarget } from '../../components/SelectionViewSheet';
 import { focusInputAtEnd, makeUndoTimeoutMs, stopLossOnUndoTimeout } from '../../hooks/useDocumentDrafts';
 import { runAfterBackInterceptSettled } from '../../hooks/useBackIntercept';
-import { draftDocumentsFromPayload } from '../../services/attachments';
+import { appendUniqueDraftItems, draftDocumentsFromPayload } from '../../services/attachments';
 import { translate, useT } from '../../i18n';
 import type {
   ForkChatResult,
@@ -44,9 +45,6 @@ import {
   client,
   loadRuntime,
   useRemoteStore,
-  type DraftDocument,
-  type DraftFileRef,
-  type LocalImage as DraftImage,
 } from '../../store/remoteStore';
 import { getRuntimePushGen } from '../../store/remoteRuntimePush';
 import type { MessageWindow } from '../messageWindow';
@@ -80,9 +78,6 @@ export interface UseSessionActionsParams {
   refs: SessionSharedRefs;
   inputRef: RefObject<HTMLTextAreaElement>;
   setInput: (value: string) => void;
-  setImages: (update: DraftImage[] | ((prev: DraftImage[]) => DraftImage[])) => void;
-  setDraftFiles: (sessionId: string, files: DraftFileRef[]) => void;
-  setDocs: Dispatch<SetStateAction<DraftDocument[]>>;
   commitWindow: (next: MessageWindow) => void;
   syncForeground: () => Promise<boolean>;
   refreshQueuedSnapshot: () => Promise<void>;
@@ -211,9 +206,6 @@ export function useSessionActions({
   refs,
   inputRef,
   setInput,
-  setImages,
-  setDraftFiles,
-  setDocs,
   commitWindow,
   syncForeground,
   refreshQueuedSnapshot,
@@ -920,24 +912,42 @@ export function useSessionActions({
       );
       const undoSessionLinks = res.sentAsGoal ? undefined : sanitizeSessionLinkDraftItems(res.sessionLinks);
       const restoredCleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
+      const linkStore = useMobileSessionLinkStore.getState();
+      const existingLinks = linkStore.getDraftLinks(reqSessionId);
+      const existingLinkIds = new Set(existingLinks.map((link) => link.id));
+      const restoredDraftLinks = undoSessionLinks
+        ? [...existingLinks, ...undoSessionLinks.filter((link) => !existingLinkIds.has(link.id))]
+        : existingLinks;
+      const restoredImages = (res.images ?? []).map((url) => {
+        const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
+        return { mime, dataBase64: url.slice(url.indexOf(',') + 1), previewUrl: url };
+      });
+      const restoredDocs = res.documents?.length ? draftDocumentsFromPayload(res.documents) : [];
+      if (restored.chips.length) {
+        store.setDraftFiles(reqSessionId, (current) => appendUniqueDraftItems(current, restored.chips, (item) => item.path));
+      }
+      if (restoredSels.selections.length) {
+        store.setDraftSelections(reqSessionId, (current) =>
+          appendUniqueDraftItems(current, restoredSels.selections, (item) => item.id),
+        );
+      }
+      if (restoredImages.length) {
+        store.setDraftImages(reqSessionId, (current) => appendUniqueDraftItems(current, restoredImages, (item) => item.previewUrl));
+      }
+      if (restoredDocs.length) {
+        store.setDraftDocs(reqSessionId, (current) =>
+          appendUniqueDraftItems(current, restoredDocs, (item) => `${item.name}\0${item.mime}\0${item.dataBase64}`),
+        );
+      }
+      const appendRestoredText = (): string =>
+        appendDraftText(useRemoteStore.getState().drafts[reqSessionId] ?? '', restoredCleanText);
 
       // 切走后再回来时先使目标会话缓存失效，仅回填目标会话的草稿槽，避免污染当前会话窗口/输入态。
       if (activeSessionIdRef.current !== reqSessionId) {
         store.invalidateMessages(reqSessionId);
         store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
-        useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, undoSessionLinks);
-        if (restoredCleanText) store.setDraft(reqSessionId, restoredCleanText);
-        if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
-        if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
-        if (res.images?.length) {
-          store.setDraftImages(
-            reqSessionId,
-            res.images.map((url) => {
-              const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
-              return { mime, dataBase64: url.slice(url.indexOf(',') + 1), previewUrl: url };
-            }),
-          );
-        }
+        linkStore.setDraftLinks(reqSessionId, restoredDraftLinks);
+        if (restoredCleanText) store.setDraft(reqSessionId, appendRestoredText());
         showToast(t('undoSuccess'));
         return;
       }
@@ -957,24 +967,14 @@ export function useSessionActions({
       }
 
       store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
-      useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, undoSessionLinks);
+      linkStore.setDraftLinks(reqSessionId, restoredDraftLinks);
       if (res.sentAsGoal) setXagentOpen(false);
       setGoalMode(!!res.sentAsGoal && goalCapable);
       if (restoredCleanText) {
-        setInput(restoredCleanText);
-        focusInputAtEnd(inputRef, restoredCleanText.length);
+        const nextText = appendRestoredText();
+        setInput(nextText);
+        focusInputAtEnd(inputRef, nextText.length);
       }
-      if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
-      if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
-      if (res.images?.length) {
-        setImages(
-          res.images.map((url) => {
-            const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
-            return { mime, dataBase64: url.slice(url.indexOf(',') + 1), previewUrl: url };
-          }),
-        );
-      }
-      if (res.documents?.length) setDocs(draftDocumentsFromPayload(res.documents));
 
       showToast(t('undoSuccess'));
       setUndoTarget(null);
@@ -990,6 +990,7 @@ export function useSessionActions({
           err,
           promptText: target.text,
           setInput: switched ? (text) => useRemoteStore.getState().setDraft(reqSessionId, text) : setInput,
+          getInput: () => useRemoteStore.getState().drafts[reqSessionId] ?? '',
           inputRef: switched ? ({ current: null } as RefObject<HTMLTextAreaElement>) : inputRef,
           close: switched
             ? () => undefined

@@ -126,7 +126,7 @@ describe('SideChatPanel · 回退提问回填分支输入框', () => {
     expect(useChatStore.getState().composerDrafts['s-other-main']).toBeTruthy();
   });
 
-  it('连续两次回退：第二次（新 nonce）仍然回填', () => {
+  it('连续两次回退：第二次（新 nonce）追加到现有草稿，不再覆盖', () => {
     for (const [nonce, text] of [
       [1, '第一版提问'],
       [2, '改过的第二版'],
@@ -136,7 +136,7 @@ describe('SideChatPanel · 回退提问回填分支输入框', () => {
           composerDrafts: { ...s.composerDrafts, [SID]: { text, nonce } },
         }));
       });
-      expect(textarea().value).toBe(text);
+      expect(textarea().value).toBe(nonce === 1 ? text : `第一版提问\n\n${text}`);
       expect(useChatStore.getState().composerDrafts[SID]).toBeUndefined();
     }
   });

@@ -18,6 +18,7 @@ import type { DraftDocument, LocalImage } from '../store/remoteStore';
 import { translate } from '../i18n';
 import {
   addDocumentFiles,
+  appendUniqueDraftItems,
   attachmentTotalIssue,
   DRAFT_DOCUMENT_ACCEPT,
   documentDraftIssue,
@@ -61,6 +62,17 @@ describe('DRAFT_DOCUMENT_ACCEPT', () => {
   it('去重后无重复 token', () => {
     const tokens = DRAFT_DOCUMENT_ACCEPT.split(',');
     expect(new Set(tokens).size).toBe(tokens.length);
+  });
+});
+
+describe('appendUniqueDraftItems', () => {
+  it('保留现有项并按身份追加新项，重复项不重复入草稿', () => {
+    const current = [{ id: 'existing' }];
+    const incoming = [{ id: 'restored' }, { id: 'existing' }, { id: 'restored' }];
+    expect(appendUniqueDraftItems(current, incoming, (item) => item.id)).toEqual([
+      { id: 'existing' },
+      { id: 'restored' },
+    ]);
   });
 });
 

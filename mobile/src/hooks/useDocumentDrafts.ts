@@ -12,6 +12,7 @@
 import { useCallback, useRef, type RefObject } from 'react';
 
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
+import { appendDraftText } from '@shared/text';
 import type { RaceArtifactSelection } from '@shared/types';
 import type { RemoteUserAttachment } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -20,6 +21,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { translate } from '../i18n';
 import {
   addDocumentFiles,
+  appendUniqueDraftItems,
   documentDraftIssue,
   documentIssueText,
   draftDocumentsFromPayload,
@@ -89,10 +91,12 @@ export function restoreQueuedDocuments(
   toast: (msg: string) => void,
 ): void {
   if (docs?.length) {
-    setDocs(draftDocumentsFromPayload(docs));
+    const restored = draftDocumentsFromPayload(docs);
+    setDocs((current) =>
+      appendUniqueDraftItems(current, restored, (item) => `${item.name}\0${item.mime}\0${item.dataBase64}`),
+    );
     return;
   }
-  setDocs([]);
   if (count) toast(translate('documentsQueuedOnDesktop'));
 }
 
@@ -158,6 +162,7 @@ export function stopLossOnUndoTimeout(options: {
   err: unknown;
   promptText: string | undefined;
   setInput: (text: string) => void;
+  getInput?: () => string;
   inputRef: RefObject<HTMLTextAreaElement>;
   close: () => void;
   toast: (msg: string) => void;
@@ -165,8 +170,10 @@ export function stopLossOnUndoTimeout(options: {
   if (!isRpcTimeoutError(options.err)) return false;
   const text = options.promptText ?? '';
   if (text) {
-    options.setInput(text);
-    focusInputAtEnd(options.inputRef, text.length);
+    const current = options.getInput?.() ?? options.inputRef.current?.value ?? '';
+    const next = appendDraftText(current, text);
+    options.setInput(next);
+    focusInputAtEnd(options.inputRef, next.length);
   }
   options.close();
   options.toast(translate('undoTimeoutRestored'));

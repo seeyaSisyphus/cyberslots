@@ -205,6 +205,7 @@ describe('SessionPage 回退提问整链路', () => {
       return Promise.resolve({});
     });
 
+    useRemoteStore.setState({ drafts: { 's-undo': '正在编辑的草稿' } });
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -268,6 +269,7 @@ describe('SessionPage 回退提问整链路', () => {
       expect(document.body.textContent).not.toContain('后来的回答');
       expect(document.body.textContent).toContain('较早的回答');
       expect(useRemoteStore.getState().streamBySession['s-undo']).toBeUndefined();
+      expect(useRemoteStore.getState().drafts['s-undo']).toBe('正在编辑的草稿\n\n后来的提问');
       expect(errors).toEqual([]);
     } finally {
       console.error = origError;
@@ -285,6 +287,7 @@ describe('SessionPage 回退提问整链路', () => {
       um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }),
     ];
     seedSession('s-undo-timeout', msgs);
+    useRemoteStore.setState({ drafts: { 's-undo-timeout': '超时前正在编辑' } });
     callMock.mockImplementation((method: string) => {
       if (method === 'session.undo') return Promise.reject(new RpcError(-32000, 'timeout'));
       if (method === 'session.undoPreview') return Promise.resolve({ files: [], unattributed: 0 });
@@ -335,7 +338,7 @@ describe('SessionPage 回退提问整链路', () => {
       expect(callMock.mock.calls.some((c) => c[0] === 'session.undo')).toBe(true);
       // 超时止损：正文回到输入框（至少不让用户已输入的内容凭空消失）。
       const textarea = document.querySelector('textarea') as HTMLTextAreaElement | null;
-      expect(textarea?.value).toBe('超时回填的提问');
+      expect(textarea?.value).toBe('超时前正在编辑\n\n超时回填的提问');
       expect(useRemoteStore.getState().toast?.message).toContain('回退回包超时');
       // 确认框已关闭：再次回退必然 4000 not found，不能把用户困在重试里。
       expect(

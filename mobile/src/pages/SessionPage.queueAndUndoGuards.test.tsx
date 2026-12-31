@@ -21,6 +21,8 @@ import { useI18nStore } from '../i18n';
 import { useSessionSharedRefs } from './session/sessionSharedRefs';
 import { useSessionActions, type UseSessionActionsResult } from './session/useSessionActions';
 import { useSessionSendAndQueue, type UseSessionSendAndQueueResult } from './session/useSessionSendAndQueue';
+import { editQueuedItemAction, type SessionQueueActionsHost } from './session/sessionQueueActions';
+import { selectionChipLabeler } from '@shared/selectionChips';
 
 const callMock = vi.spyOn(client, 'call');
 const roots: Root[] = [];
@@ -294,9 +296,6 @@ describe('F9 · 移动端回退切会话竞态隔离', () => {
         refs,
         inputRef,
         setInput: (v) => inputCalls.push(`${sid}:${v}`),
-        setImages: () => undefined,
-        setDraftFiles: (targetSid, files) => useRemoteStore.getState().setDraftFiles(targetSid, files),
-        setDocs: (v) => docCalls.push(v),
         commitWindow: (w) => windowCommits.push(w.sessionId),
         syncForeground: async () => true,
         refreshQueuedSnapshot: async () => undefined,
@@ -398,6 +397,44 @@ describe('F9 · 移动端回退切会话竞态隔离', () => {
     });
 
     expect(h.inputCalls).toEqual([]);
-    expect(useRemoteStore.getState().drafts['s-a']).toBe('fallback-a');
+    expect(useRemoteStore.getState().drafts['s-a']).toBe('restored-for-a\n\nfallback-a');
+  });
+});
+
+describe('移动端队列编辑草稿追加', () => {
+  it('队列正文与图片追加到现有草稿，不覆盖用户已有内容', () => {
+    const setInput = vi.fn();
+    const host = {
+      sessionId: 's-q',
+      connState: 'ready',
+      goalCapable: false,
+      selLabelT: selectionChipLabeler('zh'),
+      t: (key: string) => key,
+      showToast: vi.fn(),
+      setInput,
+      setDocs: vi.fn(),
+      setXagentOpen: vi.fn(),
+      setGoalMode: vi.fn(),
+      deleteQueuedItem: vi.fn(async () => undefined),
+      inputRef: { current: null },
+    } as unknown as SessionQueueActionsHost;
+    useRemoteStore.setState({
+      drafts: { 's-q': '正在编辑的草稿' },
+      draftImages: {
+        's-q': [{ mime: 'image/png', dataBase64: 'QQ==', previewUrl: 'data:image/png;base64,QQ==' }],
+      },
+    });
+    const q: QueuedMessage = {
+      id: 'q-edit',
+      text: '队列里的提问',
+      createdAt: 1,
+      synced: false,
+      imageDatas: [{ mime: 'image/jpeg', dataBase64: 'Qg==' }],
+    };
+
+    editQueuedItemAction(host, q);
+
+    expect(setInput).toHaveBeenCalledWith('正在编辑的草稿\n\n队列里的提问');
+    expect(useRemoteStore.getState().draftImages['s-q']?.map((image) => image.dataBase64)).toEqual(['QQ==', 'Qg==']);
   });
 });

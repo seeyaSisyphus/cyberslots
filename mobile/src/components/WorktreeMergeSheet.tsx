@@ -30,6 +30,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { baseName } from '@shared/format';
+import { appendDraftText } from '@shared/text';
 import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
 import { BrandHero } from './BrandHero';
 import { useWorktreeMergeController, worktreeEntryKey } from '@shared-ui/hooks/useWorktreeMergeController';
@@ -724,7 +725,7 @@ export default function WorktreeMergeSheet(props: {
                 type="button"
                 onClick={() => {
                   haptics.impact('light');
-                  setCommitTitle(chatTitle!);
+                  setCommitTitle((current) => appendDraftText(current, chatTitle!, ' ', { dedupe: true }));
                 }}
                 className="shrink-0 self-stretch rounded-full px-2.5 text-[11.5px] font-medium transition active:scale-95 active:bg-bg-hover"
                 style={{ color: 'var(--ink-soft)' }}

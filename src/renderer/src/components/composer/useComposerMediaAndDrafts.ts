@@ -3,6 +3,7 @@ import { selectionChipMarker } from '@shared/selectionChips';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { ChatSelection } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import { appendDraftText } from '@shared/text';
 import type { ChipDraftSnapshot, ChipSegment } from '../../chipMarkers';
 import { escapeAttr, splitChipMarkers } from '../../chipMarkers';
 import type { MsgKey, TParams } from '../../i18n';
@@ -75,18 +76,69 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
   const appendDraft = useChatStore((s) => s.composerAppends[sessionId]);
   const pendingComposerFiles = useChatStore((s) => s.pendingComposerFiles[sessionId]);
 
+  const hasDraftContent = (segments: ChipSegment[]): boolean =>
+    segments.some((seg) => seg.type !== 'text' || seg.text.trim().length > 0);
+  const draftSegmentKey = (seg: ChipSegment): string | null =>
+    seg.type === 'file'
+      ? `file:${seg.path}`
+      : seg.type === 'sel' || seg.type === 'ann'
+        ? `${seg.type}:${seg.id}`
+        : seg.type === 'sessionLink'
+          ? `sessionLink:${seg.id}`
+          : null;
+
   /** 回退路径列表（回退/队列编辑）：先按 path 去重进附件并回填图片预览，非图片按 insertChips 插行内胶囊。 */
   const restorePaths = (paths: string[], insertChips = true): void => {
     if (!paths.length) return;
     restoreAttachmentPaths(paths);
     if (insertChips) {
+      const known = new Set(
+        (chipRef.current?.getDraftSnapshot().segments ?? []).flatMap((seg) =>
+          seg.type === 'file' ? [seg.path] : [],
+        ),
+      );
       for (const p of paths) {
-        if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
+        if (IMAGE_RE.test(p) || known.has(p)) continue;
+        known.add(p);
+        chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
       }
     }
   };
 
-  /** 按消息全文原位回填输入框（回退/队列编辑共用）。 */
+  const appendSegments = (incoming: ChipSegment[]): void => {
+    const chip = chipRef.current;
+    if (!chip) return;
+    const existing = chip.getDraftSnapshot().segments;
+    const seen = new Set<string>();
+    for (const seg of existing) {
+      const key = draftSegmentKey(seg);
+      if (key) seen.add(key);
+    }
+    const filtered: ChipSegment[] = [];
+    for (const seg of incoming) {
+      const key = draftSegmentKey(seg);
+      if (key) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      filtered.push(seg);
+    }
+    if (!hasDraftContent(filtered)) return;
+    if (!hasDraftContent(existing)) {
+      chip.setSegments(filtered);
+      return;
+    }
+    const base = [...existing];
+    const last = base[base.length - 1];
+    if (last?.type === 'text') {
+      const trimmed = last.text.replace(/\s+$/, '');
+      if (trimmed) base[base.length - 1] = { ...last, text: trimmed };
+      else base.pop();
+    }
+    chip.setSegments([...base, { type: 'text', text: '\n\n' }, ...filtered]);
+  };
+
+  /** 按消息全文追加回填输入框（回退/队列编辑共用），保留现有正文与胶囊。 */
   const restoreMessage = (
     msgText: string,
     msgAttachments?: string[],
@@ -97,7 +149,14 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     // 回填时从普通附件列表里剔除，避免重发附件翻倍或删胶囊后留孤儿图。
     const annPathSet = new Set(annotationAttachmentPaths(msgSelections ?? []));
     const extraAttachments = (msgAttachments ?? []).filter((p) => !annPathSet.has(p));
-    useSessionLinkStore.getState().setDraftLinks(sessionId, msgSessionLinks);
+    const linkStore = useSessionLinkStore.getState();
+    const existingLinks = linkStore.getDraftLinks(sessionId);
+    const existingLinkIds = new Set(existingLinks.map((link) => link.id));
+    linkStore.setDraftLinks(sessionId, [
+      ...existingLinks,
+      ...(msgSessionLinks ?? []).filter((link) => !existingLinkIds.has(link.id)),
+    ]);
+    const cleanText = extraAttachments.length ? stripChipRefs(msgText, extraAttachments) : msgText;
     const parts =
       extraAttachments.length || msgSelections?.length || msgSessionLinks?.length
         ? splitChipMarkers(msgText, extraAttachments, msgSelections, t, msgSessionLinks)
@@ -108,8 +167,25 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     const presentLinkIds = new Set(
       (parts ?? []).flatMap((seg) => (seg.type === 'sessionLink' ? [seg.id] : [])),
     );
-    const missingSels = (msgSelections ?? []).filter((s) => !presentSelIds.has(s.id));
-    const missingLinks = (msgSessionLinks ?? []).filter((l) => !presentLinkIds.has(l.id));
+    const existingSegments = chipRef.current?.getDraftSnapshot().segments ?? [];
+    const existingKeys = new Set(
+      existingSegments.flatMap((seg) => {
+        const key = draftSegmentKey(seg);
+        return key ? [key] : [];
+      }),
+    );
+    const missingSels = (msgSelections ?? []).filter(
+      (s) =>
+        !presentSelIds.has(s.id) &&
+        !existingKeys.has(`sel:${s.id}`) &&
+        !existingKeys.has(`ann:${s.id}`),
+    );
+    const missingLinks = (msgSessionLinks ?? []).filter(
+      (l) =>
+        !presentLinkIds.has(l.id) &&
+        !existingLinkIds.has(l.id) &&
+        !existingKeys.has(`sessionLink:${l.id}`),
+    );
     const missingSegs: ChipSegment[] = [];
     for (let i = 0; i < missingSels.length; i += 1) {
       if (i > 0) missingSegs.push({ type: 'text', text: ' ' });
@@ -140,28 +216,26 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
       const actuallyAdded = afterSels.some((s) => !knownSelIds.current.has(s.id) && !beforeIds.has(s.id));
       if (willSetSegments && actuallyAdded) skipSelInsert.current = true;
     }
-    if (willSetSegments && chipRef.current) {
-      let nextSegments: ChipSegment[];
-      if (parts) {
-        nextSegments = missingSegs.length ? [...missingSegs, { type: 'text', text: ' ' }, ...parts] : parts;
-        restorePaths(extraAttachments, false);
-        chipRef.current.setSegments(nextSegments);
-      } else {
-        const cleanText = extraAttachments.length ? stripChipRefs(msgText, extraAttachments) : msgText;
-        nextSegments = cleanText
-          ? [...missingSegs, { type: 'text', text: ` ${cleanText}` }]
+    if (willSetSegments) {
+      const restoredSegments = parts
+        ? missingSegs.length
+          ? [...missingSegs, { type: 'text' as const, text: ' ' }, ...parts]
+          : parts
+        : cleanText
+          ? [...missingSegs, { type: 'text' as const, text: ` ${cleanText}` }]
           : missingSegs;
-        chipRef.current.setSegments(nextSegments);
-        restorePaths(extraAttachments, true);
-      }
+      appendSegments(restoredSegments);
+      restorePaths(extraAttachments, !parts);
+    } else if (chipRef.current) {
+      appendSegments(cleanText ? [{ type: 'text', text: cleanText }] : []);
+      restorePaths(extraAttachments);
     } else {
-      const cleanText = extraAttachments.length ? stripChipRefs(msgText, extraAttachments) : msgText;
-      setText(cleanText);
+      setText(appendDraftText(text, cleanText));
       restorePaths(extraAttachments);
     }
   };
 
-  // 回退后把被移除的提问回填输入框（nonce 驱动，消费即清）。
+  // 回退后把被移除的提问追加到输入框末尾（nonce 驱动，消费即清）。
   useEffect(() => {
     if (!undoDraft) return;
     if (archived) {

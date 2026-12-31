@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { GitCommitHorizontal, RefreshCw, Upload, X } from 'lucide-react';
 
 import { baseName } from '@shared/format';
+import { appendDraftText } from '@shared/text';
 import {
   getCommitAndPushDisableReason,
   usableChatTitleForCommit,
@@ -386,9 +387,10 @@ export default function GitCommitDialog(): JSX.Element {
                   type="button"
                   disabled={isLocked}
                   onClick={() => {
-                    ctrl.setUnifiedMessage(chatTitleFill);
+                    const nextMessage = appendDraftText(ctrl.unifiedMessage, chatTitleFill, ' ', { dedupe: true });
+                    ctrl.setUnifiedMessage(nextMessage);
                     if (textareaRef.current) {
-                      textareaRef.current.value = chatTitleFill;
+                      textareaRef.current.value = nextMessage;
                       autoGrowTextarea(textareaRef.current);
                     }
                   }}

@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { appendBoundedTailWindow, cutDetachedText, cutText, cutTail, detachDisplayText, truncate, truncateOneLine } from './text';
+import { appendBoundedTailWindow, appendDraftText, cutDetachedText, cutText, cutTail, detachDisplayText, truncate, truncateOneLine } from './text';
 
 // 😀 = U+1F600，代理对占 2 码元；整串 6 码元。
 const EMOJI = 'ab😀cd';
@@ -84,6 +84,33 @@ describe('detachDisplayText / cutDetachedText：剥离 SlicedString 引用与代
     expect(cutDetachedText(EMOJI, 3)).toBe('ab');
     expect(cutDetachedText(EMOJI, 4)).toBe('ab😀');
     expect(cutDetachedText(EMOJI, 0)).toBe('');
+  });
+});
+
+describe('appendDraftText：自动带入内容追加', () => {
+  it('保留现有正文并以空行追加恢复内容', () => {
+    expect(appendDraftText('未发送的草稿', '回退的提问')).toBe('未发送的草稿\n\n回退的提问');
+    expect(appendDraftText('未发送的草稿\n', '回退的提问')).toBe('未发送的草稿\n\n回退的提问');
+  });
+
+  it('空草稿直接使用带入内容，空带入不改动草稿', () => {
+    expect(appendDraftText('', '回退的提问')).toBe('回退的提问');
+    expect(appendDraftText('  ', '回退的提问')).toBe('回退的提问');
+    expect(appendDraftText('未发送的草稿', '')).toBe('未发送的草稿');
+  });
+
+  it('单行标题使用空格分隔', () => {
+    expect(appendDraftText('fix: existing', 'chat title', ' ')).toBe('fix: existing chat title');
+  });
+
+  it('纯空白带入视为空；dedupe 时已包含的片段不重复追加', () => {
+    expect(appendDraftText('未发送的草稿', '   ')).toBe('未发送的草稿');
+    expect(appendDraftText('fix: existing chat title', 'chat title', ' ', { dedupe: true })).toBe(
+      'fix: existing chat title',
+    );
+    expect(appendDraftText('fix: existing', 'chat title', ' ', { dedupe: true })).toBe(
+      'fix: existing chat title',
+    );
   });
 });
 

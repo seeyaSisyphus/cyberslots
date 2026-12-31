@@ -1883,9 +1883,6 @@ describe('sessionLink mobile components & store sync', () => {
           refs,
           inputRef: { current: null },
           setInput: (v) => useRemoteStore.getState().setDraft(sid, v),
-          setImages: () => {},
-          setDraftFiles: () => {},
-          setDocs: () => {},
           commitWindow: () => {},
           syncForeground: async () => true,
           refreshQueuedSnapshot: async () => {},
@@ -1972,7 +1969,7 @@ describe('sessionLink mobile components & store sync', () => {
       expect(useRemoteStore.getState().drafts.s1).toBe('Typing M2');
       expect(useMobileSessionLinkStore.getState().getDraftLinks('s1')).toEqual([m2Link]);
 
-      // 4009 failure while M2 is typed -> merges M1 before M2 and preserves M2 link
+      // 4009 failure while M2 is typed -> 现有 M2 在前、失败原文 M1 追加在后，并保留 M2 link
       act(() => {
         useRemoteStore.getState().setDraft('s1', 'Retry M1');
         useMobileSessionLinkStore.getState().clearDraftLinks('s1');
@@ -1991,7 +1988,7 @@ describe('sessionLink mobile components & store sync', () => {
         await enqPromise;
         await Promise.resolve();
       });
-      expect(useRemoteStore.getState().drafts.s1).toBe('Retry M1\nFresh M2');
+      expect(useRemoteStore.getState().drafts.s1).toBe('Fresh M2\n\nRetry M1');
       expect(useMobileSessionLinkStore.getState().getDraftLinks('s1')).toEqual([m2Link]);
     } finally {
       vi.useRealTimers();

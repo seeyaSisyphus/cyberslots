@@ -205,4 +205,107 @@ describe('useComposerMediaAndDrafts — 纯批注回填（P0-2）', () => {
       root = createRoot(host);
     }
   });
+
+  it('恢复消息追加到现有草稿末尾，保留已有文字与文件胶囊', () => {
+    const setSegments = vi.fn(() => true);
+    const existing: ChipSegment[] = [
+      { type: 'text', text: '已有草稿' },
+      { type: 'file', name: 'a.ts', path: '/tmp/a.ts', dir: false },
+    ];
+    const fakeChip: Partial<ChipInputHandle> = {
+      setSegments,
+      insertAnnotationChip: vi.fn(),
+      insertSelectionChip: vi.fn(),
+      insertFileChip: vi.fn(),
+      focus: vi.fn(),
+      getDraftSnapshot: () => ({ text: '已有草稿', segments: existing }),
+    };
+    let api: ReturnType<typeof useComposerMediaAndDrafts> | null = null;
+
+    function Harness() {
+      const selections = useChatStore((s) => s.selections[SID] ?? NO_SELECTIONS);
+      api = useComposerMediaAndDrafts({
+        sessionId: SID,
+        archived: false,
+        goalCapable: false,
+        text: '已有草稿',
+        attachments: [],
+        selections,
+        setText: vi.fn(),
+        setAttachments: vi.fn(),
+        restoreAttachmentPaths: vi.fn(),
+        setGoalMode: vi.fn(),
+        setXagentOpen: vi.fn(),
+        onXAgentSpecChange: vi.fn(),
+        chipRef: { current: fakeChip as ChipInputHandle },
+        draftSnapshotRef: { current: null as ChipDraftSnapshot | null },
+        restoredDraft: { current: true },
+        t: (k, p) => translate(k, p),
+      });
+      return null;
+    }
+
+    act(() => root.render(<Harness />));
+    act(() => api!.restoreMessage('回退的提问'));
+
+    expect(setSegments).toHaveBeenCalledWith([
+      ...existing,
+      { type: 'text', text: '\n\n' },
+      { type: 'text', text: '回退的提问' },
+    ]);
+  });
+
+  it('重复回填同一条带批注消息不会重复追加胶囊（按 id 去重）', () => {
+    let snapshot: ChipDraftSnapshot = { text: '', segments: [] };
+    const setSegments = vi.fn((segments: ChipSegment[]) => {
+      snapshot = { text: '', segments };
+      return true;
+    });
+    const fakeChip: Partial<ChipInputHandle> = {
+      setSegments,
+      insertAnnotationChip: vi.fn(),
+      insertSelectionChip: vi.fn(),
+      insertFileChip: vi.fn(),
+      focus: vi.fn(),
+      getDraftSnapshot: () => snapshot,
+    };
+    let api: ReturnType<typeof useComposerMediaAndDrafts> | null = null;
+
+    function Harness() {
+      const selections = useChatStore((s) => s.selections[SID] ?? NO_SELECTIONS);
+      api = useComposerMediaAndDrafts({
+        sessionId: SID,
+        archived: false,
+        goalCapable: false,
+        text: '',
+        attachments: [],
+        selections,
+        setText: vi.fn(),
+        setAttachments: vi.fn(),
+        restoreAttachmentPaths: vi.fn(),
+        setGoalMode: vi.fn(),
+        setXagentOpen: vi.fn(),
+        onXAgentSpecChange: vi.fn(),
+        chipRef: { current: fakeChip as ChipInputHandle },
+        draftSnapshotRef: { current: null as ChipDraftSnapshot | null },
+        restoredDraft: { current: true },
+        t: (k, p) => translate(k, p),
+      });
+      return null;
+    }
+
+    const ann: AnnotationSelection = {
+      id: 'ann-dup-1',
+      kind: 'annotation',
+      instruction: '重复回填的批注',
+      url: 'http://localhost:5173',
+    };
+
+    act(() => root.render(<Harness />));
+    act(() => api!.restoreMessage('', [], [ann as ChatSelection]));
+    act(() => api!.restoreMessage('', [], [ann as ChatSelection]));
+
+    expect(snapshot.segments.filter((seg) => 'id' in seg && seg.id === ann.id)).toHaveLength(1);
+    expect(setSegments).toHaveBeenCalledTimes(1);
+  });
 });

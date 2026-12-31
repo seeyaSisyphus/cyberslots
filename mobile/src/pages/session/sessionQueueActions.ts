@@ -10,6 +10,7 @@ import {
 } from '@shared/selectionChips';
 import { sanitizeSessionLinkDraftItems, type SessionLinkDraftItem } from '@shared/sessionLink';
 import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
+import { appendDraftText } from '@shared/text';
 import type { RaceArtifactSelection, SteerCancelResult } from '@shared/types';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
@@ -20,6 +21,7 @@ import type { MobileMsgKey } from '../../i18n';
 import { RpcError } from '../../rpc/client';
 import type { RemoteSteerQueuedResult, RemoteUserAttachment, SessionRuntimeView, SessionSummary } from '../../rpc/protocol';
 import {
+  appendUniqueDraftItems,
   attachmentTotalIssue,
   documentDraftIssue,
   draftDocumentsFromPayload,
@@ -123,6 +125,22 @@ export interface SessionQueueActionsHost {
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
 }
 
+function appendTextToDraft(host: SessionQueueActionsHost, targetSessionId: string, text: string, active: boolean): void {
+  const store = useRemoteStore.getState();
+  const next = appendDraftText(store.drafts[targetSessionId] ?? '', text);
+  if (active) host.setInput(next);
+  else store.setDraft(targetSessionId, next);
+}
+
+function appendSessionLinks(targetSessionId: string, links: SessionLinkDraftItem[] | undefined): void {
+  if (!links) return;
+  const store = useMobileSessionLinkStore.getState();
+  store.setDraftLinks(
+    targetSessionId,
+    appendUniqueDraftItems(store.getDraftLinks(targetSessionId), links, (item) => item.id),
+  );
+}
+
 /** 派发本机队列队首项（含超时兜底对账、不可逆错误回填与失败重试退避）。 */
 export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: QueuedMessage): void {
   const { sessionId, session } = host;
@@ -140,21 +158,25 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
     const restored = extractFileChips(head.text, head.fileAttachments ?? []);
     const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
     const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
-    host.setInput(cleanText);
-    if (restored.chips.length) host.setDraftFiles(sessionId, restored.chips);
-    if (restoredSels.selections.length) host.setDraftSelections?.(sessionId, restoredSels.selections);
-    useRemoteStore.getState().setDraftXAgent(sessionId, withoutXAgentDispatchId(head.xagentDispatch));
-    useMobileSessionLinkStore
-      .getState()
-      .setDraftLinks(sessionId, head.goal ? undefined : sanitizeSessionLinkDraftItems(head.sessionLinks));
-    if (head.imageDatas?.length) {
-      host.setImages(
-        head.imageDatas.map((im) => ({
-          mime: im.mime,
-          dataBase64: im.dataBase64,
-          previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-        })),
+    appendTextToDraft(host, sessionId, cleanText, true);
+    const store = useRemoteStore.getState();
+    if (restored.chips.length) {
+      store.setDraftFiles(sessionId, (current) => appendUniqueDraftItems(current, restored.chips, (item) => item.path));
+    }
+    if (restoredSels.selections.length) {
+      store.setDraftSelections(sessionId, (current) =>
+        appendUniqueDraftItems(current, restoredSels.selections, (item) => item.id),
       );
+    }
+    store.setDraftXAgent(sessionId, withoutXAgentDispatchId(head.xagentDispatch));
+    appendSessionLinks(sessionId, head.goal ? undefined : sanitizeSessionLinkDraftItems(head.sessionLinks));
+    if (head.imageDatas?.length) {
+      const restoredImages = head.imageDatas.map((im) => ({
+        mime: im.mime,
+        dataBase64: im.dataBase64,
+        previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+      }));
+      store.setDraftImages(sessionId, (current) => appendUniqueDraftItems(current, restoredImages, (item) => item.previewUrl));
     }
     host.removeQueued(sessionId, head.id);
     host.showToast(host.t('attachmentQueueDocsLost'));
@@ -208,37 +230,31 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
         const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
         const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
         const st = useRemoteStore.getState();
-        if (host.activeSessionIdRef.current === reqSessionId) {
-          host.setInput(cleanText);
-          if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
-          if (restoredSels.selections.length) host.setDraftSelections?.(reqSessionId, restoredSels.selections);
-          if (head.imageDatas?.length) {
-            host.setImages(
-              head.imageDatas.map((im) => ({
-                mime: im.mime,
-                dataBase64: im.dataBase64,
-                previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-              })),
-            );
-          }
-          if (head.documentDatas?.length) host.setDocs(draftDocumentsFromPayload(head.documentDatas));
-        } else {
-          st.setDraft(reqSessionId, cleanText);
-          if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
-          if (restoredSels.selections.length) st.setDraftSelections(reqSessionId, restoredSels.selections);
-          if (head.imageDatas?.length) {
-            st.setDraftImages(
-              reqSessionId,
-              head.imageDatas.map((im) => ({
-                mime: im.mime,
-                dataBase64: im.dataBase64,
-                previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-              })),
-            );
-          }
+        appendTextToDraft(host, reqSessionId, cleanText, host.activeSessionIdRef.current === reqSessionId);
+        if (restored.chips.length) {
+          st.setDraftFiles(reqSessionId, (current) => appendUniqueDraftItems(current, restored.chips, (item) => item.path));
+        }
+        if (restoredSels.selections.length) {
+          st.setDraftSelections(reqSessionId, (current) =>
+            appendUniqueDraftItems(current, restoredSels.selections, (item) => item.id),
+          );
+        }
+        if (head.imageDatas?.length) {
+          const restoredImages = head.imageDatas.map((im) => ({
+            mime: im.mime,
+            dataBase64: im.dataBase64,
+            previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+          }));
+          st.setDraftImages(reqSessionId, (current) => appendUniqueDraftItems(current, restoredImages, (item) => item.previewUrl));
+        }
+        if (head.documentDatas?.length) {
+          const restoredDocs = draftDocumentsFromPayload(head.documentDatas);
+          st.setDraftDocs(reqSessionId, (current) =>
+            appendUniqueDraftItems(current, restoredDocs, (item) => `${item.name}\0${item.mime}\0${item.dataBase64}`),
+          );
         }
         st.setDraftXAgent(reqSessionId, head.goal ? undefined : withoutXAgentDispatchId(head.xagentDispatch));
-        useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, head.goal ? undefined : head.sessionLinks);
+        appendSessionLinks(reqSessionId, head.goal ? undefined : sanitizeSessionLinkDraftItems(head.sessionLinks));
         host.showToast(r.code === 4003 ? host.t('closedDraftRestored') : host.t('attachmentResendBlocked'));
         return;
       }
@@ -295,25 +311,30 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
   const raceSels = resolveQueueRaceSelections(q);
   const restoredSels = extractSelections(restored.text, raceSels, host.selLabelT);
   const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
-  host.setInput(cleanText);
-  host.setDraftFiles(sessionId, restored.chips);
-  host.setDraftSelections?.(sessionId, restoredSels.selections);
-  useRemoteStore.getState().setDraftXAgent(sessionId, q.goal ? undefined : withoutXAgentDispatchId(q.xagentDispatch));
-  useMobileSessionLinkStore.getState().setDraftLinks(sessionId, q.goal ? undefined : sanitizeSessionLinkDraftItems(q.sessionLinks));
+  appendTextToDraft(host, sessionId, cleanText, true);
+  const store = useRemoteStore.getState();
+  if (restored.chips.length) {
+    store.setDraftFiles(sessionId, (current) => appendUniqueDraftItems(current, restored.chips, (item) => item.path));
+  }
+  if (restoredSels.selections.length) {
+    store.setDraftSelections(sessionId, (current) =>
+      appendUniqueDraftItems(current, restoredSels.selections, (item) => item.id),
+    );
+  }
+  store.setDraftXAgent(sessionId, q.goal ? undefined : withoutXAgentDispatchId(q.xagentDispatch));
+  appendSessionLinks(sessionId, q.goal ? undefined : sanitizeSessionLinkDraftItems(q.sessionLinks));
   if (q.goal) host.setXagentOpen(false);
   host.setGoalMode(!!q.goal && host.goalCapable);
   if (fileRefs.length > restored.chips.length) host.showToast(host.t('documentsQueuedOnDesktop'));
   if (q.imageDatas?.length) {
-    host.setImages(
-      q.imageDatas.map((im) => ({
-        mime: im.mime,
-        dataBase64: im.dataBase64,
-        previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-      })),
-    );
-  } else {
-    host.setImages([]);
-    if (q.imageCount) host.showToast(host.t('imageKeptInQueue'));
+    const restoredImages = q.imageDatas.map((im) => ({
+      mime: im.mime,
+      dataBase64: im.dataBase64,
+      previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+    }));
+    store.setDraftImages(sessionId, (current) => appendUniqueDraftItems(current, restoredImages, (item) => item.previewUrl));
+  } else if (q.imageCount) {
+    host.showToast(host.t('imageKeptInQueue'));
   }
   restoreQueuedDocuments(q.documentDatas, q.documentCount, host.setDocs, host.showToast);
   void host.deleteQueuedItem(q);

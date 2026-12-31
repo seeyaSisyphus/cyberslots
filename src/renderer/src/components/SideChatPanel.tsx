@@ -19,6 +19,7 @@ import {
   type ComposerBarLayoutResult as SharedComposerBarLayoutResult,
 } from '@shared/composerLayout';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { appendDraftText } from '@shared/text';
 import { hasSubstantiveSidechatMessages } from '@shared/sidechatMessages';
 import { readOnlyDisclosureKeys, sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import { useLang, useT } from '../i18n';
@@ -128,7 +129,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
     // 归档态只消费不回填（同主 Composer：只读会话不改输入框）。
     if (useChatStore.getState().sessions.find((m) => m.id === sessionId)?.archived) return;
-    setText(undoDraft.text);
+    setText(appendDraftText(text, undoDraft.text));
     restoreAttachmentPaths(undoDraft.attachments ?? []);
     textareaRef.current?.focus();
   }, [undoDraft, sessionId]);

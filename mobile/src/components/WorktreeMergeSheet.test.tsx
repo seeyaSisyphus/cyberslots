@@ -340,14 +340,18 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(onChanged).toHaveBeenCalled();
   });
 
-  it('dirty 标题为空时「立即提交」禁用；「带入对话标题」填入会话标题', async () => {
+  it('dirty 标题为空时「立即提交」禁用；「带入对话标题」追加到已有标题', async () => {
     useRemoteStore.setState({ sessions: [makeSession(SID, '修 worktree 合流')] });
     precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
     await mount();
 
     expect(btnByText('立即提交')!.disabled).toBe(true);
+    await typeTitle('已有提交标题');
     await click(btnByText('带入对话标题'));
-    expect(inputValue()).toBe('修 worktree 合流');
+    expect(inputValue()).toBe('已有提交标题 修 worktree 合流');
+    // 连点幂等：已包含的标题片段不再重复追加
+    await click(btnByText('带入对话标题'));
+    expect(inputValue()).toBe('已有提交标题 修 worktree 合流');
     expect(btnByText('立即提交')!.disabled).toBe(false);
   });
 

@@ -744,8 +744,8 @@ function Composer({
       mxClass={columnLayout.topRailsMx}
       onEditGoal={(goalText) => {
         if (archived) return;
-        // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
-        setText(goalText);
+        // 编辑 = 追加目标到输入框并进入目标模式，改完点发送即 UpdateGoal
+        media.restoreMessage(goalText);
         onXAgentSpecChange(undefined);
         setXagentOpen(false);
         setGoalMode(true);

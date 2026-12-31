@@ -31,7 +31,7 @@ export interface PlanAnnotationController {
   setInputValue: (v: string) => void;
   /** 底部默认展开的自由附言。 */
   footInput: string;
-  setFootInput: (v: string) => void;
+  setFootInput: React.Dispatch<React.SetStateAction<string>>;
   highlights: PlanAnnotationHighlight[];
   /** 正文滚动容器（高亮/弹窗定位的坐标系）。 */
   scrollBodyRef: React.RefObject<HTMLDivElement>;

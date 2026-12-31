@@ -186,4 +186,31 @@ describe('GitCommitDialog 底部输入框固定布局', () => {
     expect(footer.hasAttribute('data-scroll-divider')).toBe(true);
     expect(footer.classList.contains('border-t')).toBe(true);
   });
+
+  it('带入对话标题：追加到已有提交信息，不清空用户已写内容', async () => {
+    window.cyberslots = {
+      ...window.cyberslots,
+      gitCommitPlan: vi.fn(async () => samplePlan),
+      gitSessionStatus: vi.fn(async () => baseStatus),
+    };
+    useChatStore.setState({ gitCommitDialog: { sessionId: 's-dlg', mode: 'commit' } });
+    await renderDialog();
+
+    const textarea = document.body.querySelector('[data-testid="git-commit-message-pinned"] textarea') as HTMLTextAreaElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(textarea, 'fix: existing');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const fillButton = Array.from(document.body.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('带入对话标题'),
+    );
+    expect(fillButton).toBeTruthy();
+    await act(async () => fillButton!.click());
+    expect(textarea.value).toBe('fix: existing Fix scroll layout');
+
+    // 连点幂等：已包含的标题片段不再重复追加
+    await act(async () => fillButton!.click());
+    expect(textarea.value).toBe('fix: existing Fix scroll layout');
+  });
 });

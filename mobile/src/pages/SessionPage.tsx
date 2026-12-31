@@ -73,6 +73,7 @@ import {
   type SessionLinkMode,
 } from '@shared/sessionLink';
 import { insertPromptText, type PromptItem } from '@shared/prompts';
+import { appendDraftText } from '@shared/text';
 import { SessionLinkPickerSheet } from '../components/AtSessionSheet';
 import { PromptPickerSheet } from '../components/PromptPickerSheet';
 import { useMobilePromptsStore } from '../store/promptsStore';
@@ -271,7 +272,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const appendDraftSnippet = useCallback(
     (snippet: string): void => {
       const cur = useRemoteStore.getState().drafts[sessionId] ?? '';
-      setDraft(sessionId, cur ? `${cur}\n\n${snippet}` : snippet);
+      setDraft(sessionId, appendDraftText(cur, snippet));
       showToast(isZh ? '已添加到输入框' : 'Added to draft');
     },
     [sessionId, setDraft, showToast, isZh],
@@ -823,9 +824,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     refs,
     inputRef,
     setInput,
-    setImages,
-    setDraftFiles,
-    setDocs,
     commitWindow,
     syncForeground,
     refreshQueuedSnapshot,
@@ -1859,7 +1857,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           sessionId={sessionId}
           separator={separator}
           onEdit={(objective) => {
-            setInput(objective);
+            setInput(appendDraftText(useRemoteStore.getState().drafts[sessionId] ?? '', objective));
             onXAgentSpecChange(undefined);
             setXagentOpen(false);
             if (goalCapable) setGoalMode(true);

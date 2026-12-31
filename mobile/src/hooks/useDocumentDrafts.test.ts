@@ -8,9 +8,10 @@
  * 「张数越多预算越大 + 有硬上限」的口径，把实现改回固定值即红。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { makeUndoTimeoutMs, UNDO_TIMEOUT_MS } from './useDocumentDrafts';
+import { RpcError } from '../rpc/client';
+import { makeUndoTimeoutMs, stopLossOnUndoTimeout, UNDO_TIMEOUT_MS } from './useDocumentDrafts';
 
 describe('makeUndoTimeoutMs —— 回退回包超时按文档张数放大', () => {
   it('无文档 / 缺省：等于基线（旧行为不变）', () => {
@@ -35,5 +36,25 @@ describe('makeUndoTimeoutMs —— 回退回包超时按文档张数放大', () 
     expect(makeUndoTimeoutMs(-5)).toBe(UNDO_TIMEOUT_MS);
     expect(makeUndoTimeoutMs(1.9)).toBe(makeUndoTimeoutMs(1));
     expect(makeUndoTimeoutMs(Number.NaN)).toBe(UNDO_TIMEOUT_MS);
+  });
+});
+
+describe('stopLossOnUndoTimeout', () => {
+  it('超时恢复追加到当前草稿，不覆盖仍在编辑的内容', () => {
+    const setInput = vi.fn();
+    const close = vi.fn();
+    const handled = stopLossOnUndoTimeout({
+      err: new RpcError(-32000, 'timeout'),
+      promptText: '回退的提问',
+      getInput: () => '正在编辑的草稿',
+      setInput,
+      inputRef: { current: null },
+      close,
+      toast: vi.fn(),
+    });
+
+    expect(handled).toBe(true);
+    expect(setInput).toHaveBeenCalledWith('正在编辑的草稿\n\n回退的提问');
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });

@@ -303,14 +303,14 @@ export interface ChatState {
   undoing: Record<string, boolean>;
   /** 正在转正为正式对话的 sidechat 会话 id 映射（跨 tab 卸载/重挂保持 UI 门禁）。 */
   promotingSidechats: Record<string, boolean>;
-  /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
+  /** 回退后待追加到输入框的提问（nonce 驱动 Composer 侧 effect，保留现有草稿与胶囊）。
    *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
   composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; nonce: number } | undefined>;
   /** 每个会话下一次发送挂载的单次 XAgent 委派草稿（纯内存）。 */
   draftXAgent: Record<string, XAgentDispatchSpec | undefined>;
   /**
    * 录制复核「放入输入框」的**追加载荷**（非破坏性）：文本插到当前光标、图片并进
-   * 附件行；与 composerDrafts（整体回填，会覆盖现有草稿与胶囊）刻意分开 ——
+   * 附件行；与 composerDrafts（恢复回退/队列/失败消息并追加到草稿末尾）分开 ——
    * 交付一段录制不能把用户已写了一半的输入框清掉。Composer 消费即清。
    */
   composerAppends: Record<string, { text?: string; images?: string[]; nonce: number } | undefined>;

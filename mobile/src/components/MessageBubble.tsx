@@ -33,6 +33,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
 import { errorCardView, retryCountdownSeconds } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
+import { appendDraftText } from '@shared/text';
 import type { RaceAuditStatus, RaceDeliveryKind } from '@shared/raceFlow';
 import {
   parseRaceResultDeliveryBadges,
@@ -719,8 +720,9 @@ function PlanDocCard({
       showToast(t('planReviewSent'));
     } catch (err) {
       const restored = pendingText || buildAnnotationList(all, locale);
-      useRemoteStore.getState().setDraft(sessionId, restored);
-      setFootInput(restored);
+      const store = useRemoteStore.getState();
+      store.setDraft(sessionId, appendDraftText(store.drafts[sessionId] ?? '', restored));
+      setFootInput((prev) => (prev.trim() === pendingText ? restored : appendDraftText(prev, restored)));
       showToast(err instanceof RpcError && err.code === 4009 ? t('planReviewBusy') : t('planReviewFailed'));
     } finally {
       setSending(false);

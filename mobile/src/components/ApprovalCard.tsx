@@ -11,6 +11,7 @@ import { useT, useI18nStore } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
 import { KIND_MAIN, isRejectKind, isRejectOption } from '@shared/approvalOptions';
+import { appendDraftText } from '@shared/text';
 import { cardSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import {
   buildAnnotationList,
@@ -239,8 +240,9 @@ export function ApprovalCard({
       // 不静默：批注原文落回会话草稿（卡片可能已随应答卸载，故写全局草稿而非组件
       // 局部 state），用户回输入框可直接重发；并如实告知失败原因。
       const restored = pendingText || buildAnnotationList(all, locale);
-      useRemoteStore.getState().setDraft(card.sessionId, restored);
-      setFootInput(restored);
+      const store = useRemoteStore.getState();
+      store.setDraft(card.sessionId, appendDraftText(store.drafts[card.sessionId] ?? '', restored));
+      setFootInput((prev) => appendDraftText(prev, restored));
       showToast(
         err instanceof RpcError && err.code === 4009
           ? t('planReviewBusy')

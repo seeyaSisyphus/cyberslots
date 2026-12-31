@@ -88,8 +88,10 @@ import {
   documentIssueText,
   draftDocumentsToPayload,
   mergeAttachmentPayload,
+  appendUniqueDraftItems,
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
+import { appendDraftText } from '@shared/text';
 import {
   OLDER_ERROR_DELAY_MS,
   emptyWindow,
@@ -945,9 +947,13 @@ export default function SideChatOverlay({
         delete next[localId];
         return next;
       });
-      setInput(text); // 失败恢复输入框、图片与文档，不丢用户内容
-      if (imgs?.length) setImages(imgs);
-      if (docDrafts?.length) setDocs(docDrafts);
+      setInput((current) => appendDraftText(current, text));
+      if (imgs?.length) setImages((current) => appendUniqueDraftItems(current, imgs, (item) => item.previewUrl));
+      if (docDrafts?.length) {
+        setDocs((current) =>
+          appendUniqueDraftItems(current, docDrafts, (item) => `${item.name}\0${item.mime}\0${item.dataBase64}`),
+        );
+      }
       const code = err instanceof RpcError ? err.code : 0;
       // busy（4009）不转排队（session.enqueue 未对分支放行），只提示。
       if (code === 4009) toast(isZh ? 'Sidechat 执行中，请稍候' : 'Sidechat is busy');
