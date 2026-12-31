@@ -140,4 +140,21 @@ describe('SettingsView 工具菜单排序', () => {
     });
     expect(container.querySelector('h1[data-settings-title]')?.textContent).toBe('跨引擎子代理');
   });
+
+  it('左侧栏「赛马」紧随「引擎」组之后、「工具」组之前（与手机端同序）', async () => {
+    await act(async () => {
+      root.render(<SettingsView />);
+    });
+
+    const asideLabels = Array.from(container.querySelectorAll('aside button')).map(
+      (b) => b.textContent?.trim() ?? '',
+    );
+    const enginesIdx = asideLabels.indexOf('引擎');
+    const raceIdx = asideLabels.indexOf('赛马');
+    const toolsIdx = asideLabels.indexOf('工具');
+
+    expect(enginesIdx).toBeGreaterThan(-1);
+    expect(raceIdx).toBeGreaterThan(enginesIdx);
+    expect(toolsIdx).toBe(raceIdx + 1);
+  });
 });

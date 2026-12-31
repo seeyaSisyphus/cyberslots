@@ -1,6 +1,6 @@
 /**
  * SettingsView — full-page settings with a category rail (通用 / 外观 / 权限 / 引擎 /
- * 工具 / 赛马 / 通知 / 快捷键 / 存储 / 费率 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
+ * 赛马 / 工具 / 通知 / 快捷键 / 存储 / 费率 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）— 本程序
  * 不提供任何配置文件修改功能。
@@ -494,9 +494,10 @@ export default function SettingsView(): JSX.Element | null {
     }
     return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
   };
-  // 前三个固定页（通用 / 外观 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
+  // 前三个固定页（通用 / 外观 / 权限）置于顶部；「赛马」紧随引擎分组（与手机端同序），其余固定页排在工具分组之后。
   const fixedTop = CATEGORIES.slice(0, 3).filter((c) => categoryVisible(c.id));
-  const fixedBottom = CATEGORIES.slice(3).filter((c) => categoryVisible(c.id));
+  const fixedAfterEngines = CATEGORIES.slice(3, 4).filter((c) => categoryVisible(c.id));
+  const fixedBottom = CATEGORIES.slice(4).filter((c) => categoryVisible(c.id));
   const engineMatches = engineOrder.filter((id) => categoryVisible(id));
   const customAcpVisible = categoryVisible(ACP_MANIFEST.id);
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
@@ -510,12 +511,14 @@ export default function SettingsView(): JSX.Element | null {
     engineMatches[0] ??
     (customAcpVisible ? ACP_MANIFEST.id : null) ??
     (categoryVisible('engines') ? 'engines' : null) ??
+    fixedAfterEngines[0]?.id ??
     toolMatches[0]?.id ??
     (categoryVisible('tools') ? 'tools' : null) ??
     fixedBottom[0]?.id ??
     null;
   const anyNavMatch =
     fixedTop.length > 0 ||
+    fixedAfterEngines.length > 0 ||
     fixedBottom.length > 0 ||
     enginesGroupVisible ||
     toolsGroupVisible;
@@ -634,6 +637,12 @@ export default function SettingsView(): JSX.Element | null {
           )}
           </>
           )}
+          {fixedAfterEngines.length > 0 && <div className="mt-2" />}
+          {fixedAfterEngines.map((c) => (
+            <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
+              {c.icon} {t(c.key)}
+            </button>
+          ))}
           {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
           {toolsGroupVisible && (
           <>
