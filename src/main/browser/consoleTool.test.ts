@@ -449,6 +449,7 @@ describe("console 默认窗口与文档隔离", () => {
     expect(p1Res.isError).toBeUndefined();
     const p1 = JSON.parse((p1Res.content[0] as { text: string }).text) as {
       nextCursor?: string;
+      nextOffset?: number;
       entries: Array<Record<string, unknown>>;
     };
     expect(p1.entries).toEqual([
@@ -456,6 +457,7 @@ describe("console 默认窗口与文档隔离", () => {
       { id: 4, text: "m4" },
     ]);
     expect(p1.nextCursor).toBeTruthy();
+    expect(p1.nextOffset).toBe(2);
 
     const p2Res = await runConsoleTool(
       host,
@@ -468,6 +470,7 @@ describe("console 默认窗口与文档隔离", () => {
     expect(p2Res.isError).toBeUndefined();
     const p2 = JSON.parse((p2Res.content[0] as { text: string }).text) as {
       nextCursor?: string;
+      nextOffset?: number;
       entries: Array<Record<string, unknown>>;
     };
     expect(p2.entries).toEqual([
@@ -475,6 +478,7 @@ describe("console 默认窗口与文档隔离", () => {
       { id: 2, level: "warn" },
     ]);
     expect(p2.nextCursor).toBeUndefined();
+    expect(p2.nextOffset).toBeUndefined();
 
     // 跨 navigationId 复投旧 cursor 必须报错 INVALID_CURSOR
     navId = 2;

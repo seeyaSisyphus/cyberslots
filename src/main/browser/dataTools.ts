@@ -521,7 +521,9 @@ export function formatConsoleResult(
         returned: entries.length,
         omitted,
         truncated: omitted > 0,
-        ...(windowSlice.nextCursor ? { nextCursor: windowSlice.nextCursor } : {}),
+        ...(windowSlice.nextCursor
+          ? { nextCursor: windowSlice.nextCursor, nextOffset: windowSlice.omitted }
+          : {}),
         ...(Object.keys(sourceSummary).length > 0 ? { sourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         entries,
@@ -918,7 +920,9 @@ export function formatNetworkResult(
         returned: entries.length,
         omitted,
         truncated: omitted > 0,
-        ...(windowSlice.nextCursor ? { nextCursor: windowSlice.nextCursor } : {}),
+        ...(windowSlice.nextCursor
+          ? { nextCursor: windowSlice.nextCursor, nextOffset: windowSlice.omitted }
+          : {}),
         ...(Object.keys(netSourceSummary).length > 0 ? { sourceSummary: netSourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         ...(meta?.crossOriginFilteredCount

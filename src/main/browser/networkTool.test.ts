@@ -557,6 +557,7 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     expect(p1Res.isError).toBeUndefined();
     const p1 = JSON.parse((p1Res.content[0] as { text: string }).text) as {
       nextCursor?: string;
+      nextOffset?: number;
       evidenceWarnings?: string[];
       entries: Array<Record<string, unknown>>;
     };
@@ -566,6 +567,7 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     ]);
     expect(p1.evidenceWarnings?.some((w) => w.includes("body"))).toBe(true);
     expect(p1.nextCursor).toBeTruthy();
+    expect(p1.nextOffset).toBe(1);
 
     // 使用 nextCursor 翻页并开启 includeBody + maxBodyBytes，仅拉取 r1 的 body 且按字节安全截断
     const p2Res = await runNetworkTool(
