@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Share2, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Share2, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { LayerScopeProvider } from '../../layers/LayerScope';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -1061,14 +1061,6 @@ export function RepairRoundView({
   );
 }
 
-/** 打开 Builder 会话（先刷新会话列表 —— 角色会话由主进程创建，
- *  renderer 列表未必已收录）；selectSession 会自动退出赛马视图。 */
-async function openBuilderSession(sessionId: string): Promise<void> {
-  const sessions = await window.cyberslots.sessionList();
-  useChatStore.setState({ sessions });
-  useChatStore.getState().selectSession(sessionId);
-}
-
 /** 审计正文：完整 markdown 报告，缺省退化为 issue 列表。 */
 function AuditBody({ audit, body }: { audit: NonNullable<RaceViewModel['audit']>; body?: string }): JSX.Element {
   if (body) {
@@ -1693,18 +1685,6 @@ export function BuilderSection({
       }),
     ),
   );
-  const openBuilderHeaderBtn = race.sessions.builder ? (
-    <Tip content={t('raceOpenBuilder')}>
-      <button
-        type="button"
-        onClick={() => void openBuilderSession(race.sessions.builder!)}
-        aria-label={t('raceOpenBuilderLabel')}
-        className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-      >
-        <ArrowUpRight size={13} />
-      </button>
-    </Tip>
-  ) : undefined;
   const showBuilderLane =
     Boolean(race.sessions.builder) || RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].entryStage !== 'auditing';
   const showAudit = !hideAudit && Boolean(race.audit || race.stage === 'auditing');
@@ -1722,7 +1702,6 @@ export function BuilderSection({
       finishedLabel={builderFinishedLabel}
       fill
       panelShell={Boolean(showAudit && showBuilderLane && (review || race.stage !== 'done'))}
-      headerExtra={openBuilderHeaderBtn}
       stopBusy={builderStopping}
       onStop={race.sessions.builder ? () => void stopRole('builder') : undefined}
       stopTitle={t('raceStopBuilderTitle')}

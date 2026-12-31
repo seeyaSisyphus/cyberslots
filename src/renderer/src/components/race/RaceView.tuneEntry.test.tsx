@@ -313,11 +313,11 @@ describe('RaceView · 调整角色按钮图标统一为 SlidersHorizontal', () =
   });
 });
 
-describe('BuilderSection · 泳道头打开执行会话入口与底栏去重', () => {
+describe('BuilderSection · 已移除打开执行会话入口与底栏去重', () => {
   const openBuilderBtn = (c: HTMLElement): HTMLButtonElement | null =>
     c.querySelector('button[aria-label="打开执行会话"]') as HTMLButtonElement | null;
 
-  it('building / repairing / done 有执行会话时在泳道头渲染 ↗ 图标按钮，不再渲染底部长文字链与重复计时', async () => {
+  it('building / repairing / done 即使存在执行会话，也不再渲染打开执行会话按钮、底部长文字链或重复「调整角色」', async () => {
     for (const stage of ['building', 'repairing', 'done'] as const) {
       const c = await mount(
         race({
@@ -326,33 +326,13 @@ describe('BuilderSection · 泳道头打开执行会话入口与底栏去重', (
           ...(stage === 'done' ? { delivered: true } : {}),
         }),
       );
-      const btn = openBuilderBtn(c);
-      expect(btn, stage).not.toBeNull();
-      expect(btn!.querySelector('svg.lucide-arrow-up-right'), stage).not.toBeNull();
-      // 底部长教学句链接与重复「调整角色」底栏已移除
+      expect(openBuilderBtn(c), stage).toBeNull();
+      const nonReportJumpIcons = Array.from(c.querySelectorAll('svg.lucide-arrow-up-right')).filter(
+        (el) => !(el.closest('button')?.textContent ?? '').includes('战报'),
+      );
+      expect(nonReportJumpIcons, stage).toHaveLength(0);
       expect(c.textContent ?? '', stage).not.toContain('右侧「变更」面板');
       expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('调整角色'))).toHaveLength(0);
-    }
-  });
-
-  it('无执行会话时不渲染 ↗ 打开执行会话按钮', async () => {
-    const c = await mount(race({ stage: 'building', sessions: {} }));
-    expect(openBuilderBtn(c)).toBeNull();
-  });
-
-  it('点击泳道头 ↗ 刷新会话列表并跳转到执行会话', async () => {
-    const selectSpy = vi.spyOn(useChatStore.getState(), 'selectSession').mockImplementation(() => undefined);
-    const sessionList = vi.fn().mockResolvedValue([]);
-    window.cyberslots = { ...window.cyberslots, sessionList };
-    try {
-      const c = await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } }));
-      await act(async () => {
-        openBuilderBtn(c)!.click();
-      });
-      expect(sessionList).toHaveBeenCalledTimes(1);
-      expect(selectSpy).toHaveBeenCalledWith('sess-builder');
-    } finally {
-      selectSpy.mockRestore();
     }
   });
 });
