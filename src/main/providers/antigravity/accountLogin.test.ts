@@ -51,6 +51,21 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
   }
 }
 
+// fake CLI 先创建 pids.json 再写入内容：Windows 上 existsSync 可早于写入完成观察到空文件，
+// 直接 readFileSync + JSON.parse 会撞 `Unexpected end of JSON input`（CI 分片 4/4 实证）。
+async function waitForJson<T>(filePath: string, timeoutMs = 3_000): Promise<T> {
+  let parsed: T | undefined;
+  await waitFor(() => {
+    try {
+      parsed = JSON.parse(readFileSync(filePath, 'utf8')) as T;
+      return true;
+    } catch {
+      return false;
+    }
+  }, timeoutMs);
+  return parsed as T;
+}
+
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -160,8 +175,7 @@ describe('startAntigravityLogin（真实 Node fake CLI 子进程）', () => {
     const cli = fakeCli({ spawnGrandchild: true, exitAfterCode: false });
     const login = start(cli);
     await login.ready;
-    await waitFor(() => existsSync(cli.pidsFile));
-    const pids = JSON.parse(readFileSync(cli.pidsFile, 'utf8')) as { self: number; grandchild: number };
+    const pids = await waitForJson<{ self: number; grandchild: number }>(cli.pidsFile);
     try {
       await login.cancel();
       await waitFor(() => !isAlive(pids.self), 60_000);
