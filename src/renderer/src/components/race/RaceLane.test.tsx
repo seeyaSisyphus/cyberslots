@@ -784,10 +784,21 @@ describe('RaceLane · 泳道内容区底部留白', () => {
       trigger.click();
     });
 
+    const dockCard = container.querySelector('[data-race-steer-card]') as HTMLDivElement | null;
+    expect(dockCard).not.toBeNull();
+    // 禁 Tailwind v3 无效透明度类（ring-accent/12 失效会让 focus-within:ring-2 回落默认蓝框）与重焦点环
+    expect(dockCard?.className).toContain('border-line/70');
+    expect(dockCard?.className).toContain('focus-within:border-accent/40');
+    expect(dockCard?.className).not.toContain('focus-within:ring-2');
+    expect(dockCard?.className).not.toContain('ring-accent/12');
+    expect(dockCard?.innerHTML).not.toContain('bg-warn/18');
+    expect(dockCard?.innerHTML).not.toContain('shadow-xs');
+
     const toolbar = container.querySelector('[data-race-steer-toolbar]');
     expect(toolbar).not.toBeNull();
     expect(toolbar?.className).not.toContain('flex-wrap');
-    expect(container.querySelector('[data-race-steer-dock] button[aria-label="收起输入框"]')).toBeNull();
+    const collapseBtn = container.querySelector('[data-race-steer-dock] button[aria-label="收起输入框"]') as HTMLButtonElement | null;
+    expect(collapseBtn).not.toBeNull();
 
     const steerRadio = container.querySelector('[data-steer-mode="steer"]') as HTMLButtonElement | null;
     const afterRadio = container.querySelector('[data-steer-mode="after_turn"]') as HTMLButtonElement | null;
@@ -814,6 +825,16 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     expect(submitBtn?.getAttribute('aria-label')).toBe('打断发送');
     expect(submitBtn?.querySelector('svg.lucide-zap')).not.toBeNull();
+    expect(dockCard?.className).toContain('border-warn/45');
+    expect(dockCard?.className).not.toContain('focus-within:ring-2');
+    expect(dockCard?.innerHTML).toContain('bg-warn/15');
+
+    // 点击底栏收起按钮可原地收起回触发条
+    await act(async () => {
+      collapseBtn!.click();
+    });
+    expect(container.querySelector('[data-race-steer-dock]')).toBeNull();
+    expect(container.querySelector('[data-race-steer-dock-trigger]')).not.toBeNull();
   });
 
   it('Round-7 P0：无 onZoom 时（LaneZoom 场景）延迟审批自动水合并可点击作答', async () => {

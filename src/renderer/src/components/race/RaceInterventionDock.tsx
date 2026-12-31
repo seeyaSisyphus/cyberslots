@@ -1,5 +1,5 @@
 import { type ChangeEvent, type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Clock, CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
+import { ChevronDown, Clock, CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
 import { raceInterventionModes, type RaceInterventionMode } from '@shared/race';
 import { MOBILE_DOCUMENT_EXTENSIONS } from '@shared/mobileAttachmentPolicy';
 import { useT } from '../../i18n';
@@ -57,7 +57,7 @@ function ModeGlyph({
 /**
  * 桌面端泳道底部一体式介入坞（Unified Intervention Dock）：
  * - 收起态：贴底 36px 极简引导条，点击原地展开，同时展示当前引擎默认模式微标
- * - 展开态：rounded-modal 单层焦点容器（零嵌套边框）+ 无框自适应 textarea + 单行不折行工具栏（幽灵附件钮 + 实测滑动分段胶囊 + 圆形模式发送钮）
+ * - 展开态：rounded-modal 单层轻量边框容器（对齐主 Composer，零厚环嵌套）+ 无框自适应 textarea + 单行不折行工具栏（幽灵附件钮 + 收起钮 + 实测滑动分段胶囊 + 圆形模式发送钮）
  */
 export default function RaceInterventionDock({
   open,
@@ -161,7 +161,7 @@ export default function RaceInterventionDock({
         className={
           borderless
             ? 'mt-2 shrink-0'
-            : 'shrink-0 border-t border-line/70 bg-bg-surface/40 px-2.5 py-1.5'
+            : 'shrink-0 border-t border-line/70 px-2.5 py-1.5'
         }
       >
         <button
@@ -182,7 +182,7 @@ export default function RaceInterventionDock({
           <span
             className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
               activeOption.warn
-                ? 'bg-warn/12 text-warn'
+                ? 'bg-warn/10 text-warn'
                 : 'bg-accent-soft/80 text-accent'
             }`}
           >
@@ -202,14 +202,15 @@ export default function RaceInterventionDock({
       className={
         borderless
           ? 'mt-2 shrink-0'
-          : 'shrink-0 border-t border-line/70 bg-bg-surface/45 px-2.5 py-2'
+          : 'shrink-0 border-t border-line/70 px-2.5 py-2'
       }
     >
       <div
-        className={`rounded-modal border bg-bg-input/90 transition-all ${
+        data-race-steer-card=""
+        className={`rounded-modal border bg-bg-input shadow-sm transition-colors ${
           isInterrupt
-            ? 'border-warn/55 focus-within:border-warn focus-within:ring-2 focus-within:ring-warn/15'
-            : 'border-line focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/12'
+            ? 'border-warn/45 focus-within:border-warn/70'
+            : 'border-line/70 focus-within:border-accent/40'
         }`}
       >
         <textarea
@@ -299,6 +300,19 @@ export default function RaceInterventionDock({
 
           <div className="min-w-0 flex-1" />
 
+          <Tip content={t('raceSteerDockClose')}>
+            <button
+              type="button"
+              data-race-steer-collapse=""
+              aria-label={t('raceSteerDockClose')}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onOpenChange(false)}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ChevronDown size={14} />
+            </button>
+          </Tip>
+
           {/* 分段胶囊：外层 rounded-xl p-0.5 + 内层 rounded-[10px] 严格同心；
               纯文字标签保持单行不折行，模式图标由右侧圆形发送钮呈现以防图标撞车。 */}
           <div
@@ -309,7 +323,7 @@ export default function RaceInterventionDock({
             {pill && (
               <div
                 className={`pointer-events-none absolute rounded-[10px] transition-all duration-200 ease-spring ${
-                  isInterrupt ? 'bg-warn/18 ring-1 ring-inset ring-warn/35' : 'bg-bg shadow-xs'
+                  isInterrupt ? 'bg-warn/15 ring-1 ring-inset ring-warn/35' : 'bg-bg shadow-sm'
                 }`}
                 style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
               />
