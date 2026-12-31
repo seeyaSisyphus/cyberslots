@@ -10,7 +10,12 @@ import {
   resolveScopedOptionLabel,
   sensitiveOriginGrantKey,
 } from "./scopedGrant";
-import { resolveScopedApprovalMemKey, resolveSensitiveOriginMemKey } from "./scopedGrantResolver";
+import { GrantMemory } from "../infra/approvalGate";
+import {
+  requestApprovalCoalesced,
+  resolveScopedApprovalMemKey,
+  resolveSensitiveOriginMemKey,
+} from "./scopedGrantResolver";
 import { toolDef } from "./policy";
 
 function fakePage(url: string, activeState: Record<string, unknown> = { state: "ok", editable: true, attrs: { type: "password" } }): Page {
@@ -256,5 +261,57 @@ describe("scopedGrant — origin-scoped allow_session grants", () => {
         sensitive: true,
       }),
     ).toBe(true);
+  });
+
+  it("F1/N-01: requestApprovalCoalesced prevents concurrent split-brain on shared memKey", async () => {
+    const key = sensitiveOriginGrantKey("s1", "https://app.example")!;
+
+    // 1) Leader writes allow_session -> follower shares grant without second prompt or explicitlyApproved
+    const g1 = new GrantMemory();
+    let resolve1!: (v: { approved: boolean; optionId?: string; denialReason?: "timeout" }) => void;
+    const run1 = vi.fn(
+      () => new Promise<{ approved: boolean; optionId?: string; denialReason?: "timeout" }>((r) => { resolve1 = r; }),
+    );
+    const p1a = requestApprovalCoalesced({ grants: g1, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run1 });
+    const p1b = requestApprovalCoalesced({ grants: g1, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run1 });
+    expect(run1).toHaveBeenCalledTimes(1);
+    g1.add(key);
+    resolve1({ approved: true, optionId: "allow_session" });
+    const [r1a, r1b] = await Promise.all([p1a, p1b]);
+    expect(r1a).toMatchObject({ approved: true, optionId: "allow_session" });
+    expect(r1a.sharedGrant).toBeUndefined();
+    expect(r1b).toMatchObject({ approved: true, optionId: "allow_session", sharedGrant: true });
+
+    // 2) Leader times out -> follower gets exact same timeout denial (no split-brain)
+    const g2 = new GrantMemory();
+    let resolve2!: (v: { approved: boolean; optionId?: string; denialReason?: "timeout" }) => void;
+    const run2 = vi.fn(
+      () => new Promise<{ approved: boolean; optionId?: string; denialReason?: "timeout" }>((r) => { resolve2 = r; }),
+    );
+    const p2a = requestApprovalCoalesced({ grants: g2, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run2 });
+    const p2b = requestApprovalCoalesced({ grants: g2, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run2 });
+    expect(run2).toHaveBeenCalledTimes(1);
+    resolve2({ approved: false, denialReason: "timeout" });
+    expect(await Promise.all([p2a, p2b])).toEqual([
+      { approved: false, denialReason: "timeout" },
+      { approved: false, denialReason: "timeout" },
+    ]);
+
+    // 3) Leader gets one-shot allow -> follower MUST prompt separately (never piggyback one-shot)
+    const g3 = new GrantMemory();
+    let calls3 = 0;
+    let resolve3a!: (v: { approved: boolean; optionId?: string }) => void;
+    const run3 = vi.fn(() => {
+      calls3++;
+      if (calls3 === 1) return new Promise<{ approved: boolean; optionId?: string }>((r) => { resolve3a = r; });
+      return Promise.resolve({ approved: false, denialReason: "denied" as const });
+    });
+    const p3a = requestApprovalCoalesced({ grants: g3, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run3 });
+    const p3b = requestApprovalCoalesced({ grants: g3, sessionId: "s1", memKey: key, coalesce: true, signal: undefined, run: run3 });
+    resolve3a({ approved: true, optionId: "allow" });
+    const [r3a, r3b] = await Promise.all([p3a, p3b]);
+    expect(run3).toHaveBeenCalledTimes(2);
+    expect(r3a.approved).toBe(true);
+    expect(r3b).toEqual({ approved: false, denialReason: "denied" });
   });
 });

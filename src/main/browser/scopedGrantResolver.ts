@@ -26,6 +26,7 @@ import {
   sensitiveOriginGrantKey,
 } from "./scopedGrant";
 import type { BrowserToolDef } from "./toolDefs";
+import type { BrowserApprovalResult } from "./toolPipeline";
 
 function safePageOrigin(page: Page | undefined): string | undefined {
   if (!page || page.isClosed()) return undefined;
@@ -486,4 +487,97 @@ export async function resolveSensitiveBypassOrKey(input: {
     return { memKey, bypassed: true, activeAutoBypass: autoRes.bypass };
   }
   return { memKey, bypassed: false };
+}
+
+export interface CoalescedApprovalResult extends BrowserApprovalResult {
+  /** true 表示复用并发前导调用写入的会话/全部授权（调用方不得置 explicitlyApproved=true）。 */
+  sharedGrant?: boolean;
+  /** 若前导调用写入了 allow_session_all，返回锁内复核所需令牌。 */
+  sharedAutoBypass?: ActiveAutoOrAllBypass;
+}
+
+const inFlightApprovalsByGrants = new WeakMap<
+  object,
+  Map<string, Promise<BrowserApprovalResult>>
+>();
+
+function awaitWithFollowerSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (!signal) return promise.then((value) => ({ aborted: false, value }));
+  if (signal.aborted) return Promise.resolve({ aborted: true });
+  return new Promise((resolve) => {
+    const onAbort = (): void => resolve({ aborted: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value });
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value: { approved: false, denialReason: "unavailable" } as T });
+      },
+    );
+  });
+}
+
+/**
+ * 并发审批归并（闭合 F1/N-01「并发两次 fill(#pw) 一拒一放」）：
+ * - 仅在 `memKey` 非空且非证书审批、非 tainted、非强制逐次审批时按 `(grants实例, memKey)` 归并；
+ * - 前导调用写入 `allow_session` / `allow_session_all` 后，跟随者复用记忆放行且不置 `explicitlyApproved`；
+ * - 前导调用被拒/超时/不可用时，同波跟随者直接共享相同否定裁决，杜绝分叉与重复弹卡；
+ * - 前导调用若仅获单次 `allow` 或自身 `cancelled`，跟随者绝不偷搭便车，独立重新发起审批。
+ */
+export async function requestApprovalCoalesced(params: {
+  grants: Pick<GrantMemory, "has">;
+  sessionId: string;
+  memKey: string | undefined;
+  coalesce: boolean;
+  signal: AbortSignal | undefined;
+  run: () => Promise<BrowserApprovalResult>;
+}): Promise<CoalescedApprovalResult> {
+  const { grants, sessionId, memKey, coalesce, signal, run } = params;
+  if (!coalesce || !memKey) {
+    return await run();
+  }
+  let map = inFlightApprovalsByGrants.get(grants);
+  if (!map) {
+    map = new Map();
+    inFlightApprovalsByGrants.set(grants, map);
+  }
+  const existing = map.get(memKey);
+  if (existing) {
+    const waited = await awaitWithFollowerSignal(existing, signal);
+    if (waited.aborted) {
+      return { approved: false, denialReason: "cancelled" };
+    }
+    if (grants.has(memKey)) {
+      return { approved: true, optionId: "allow_session", sharedGrant: true };
+    }
+    if (hasBrowserAllWriteGrant(grants, sessionId)) {
+      return {
+        approved: true,
+        optionId: "allow_session_all",
+        sharedGrant: true,
+        sharedAutoBypass: { kind: "all", isWhitelist: false },
+      };
+    }
+    const res = waited.value;
+    if (!res.approved && res.denialReason !== "cancelled") {
+      return res;
+    }
+    // 前导仅获单次 allow 或自身已 cancelled → 跟随者不得偷用单次许可，重新独立竞选。
+    return await requestApprovalCoalesced(params);
+  }
+  const leaderPromise = run();
+  map.set(memKey, leaderPromise);
+  try {
+    return await leaderPromise;
+  } finally {
+    if (map.get(memKey) === leaderPromise) {
+      map.delete(memKey);
+    }
+  }
 }

@@ -108,6 +108,7 @@ import type { InspectContextSnapshot } from "./probePage";
 import { shouldPinTargetBeforeApproval } from "./scopedGrant";
 import {
   isAutoOrAllBypassStillValid,
+  requestApprovalCoalesced,
   resolveApproveBranchDecision,
   resolveSensitiveBypassOrKey,
   type ActiveAutoOrAllBypass,
@@ -1180,15 +1181,23 @@ export class ToolPipeline {
           });
         } else {
           if (certTrustCall) certGroupToken = h.captureCertGroupToken?.(sessionId);
-          const approval = await h.requestApproval(
+          const approval = await requestApprovalCoalesced({
+            grants: h.grants,
             sessionId,
-            def,
-            args,
-            gate.reason,
             memKey,
-            saveTarget,
-            abortCtl.signal,
-          );
+            coalesce: !certTrustCall && !forcedApproval && !taintedCall && !execution.preparedSecretFill,
+            signal: abortCtl.signal,
+            run: () =>
+              h.requestApproval(
+                sessionId,
+                def,
+                args,
+                gate.reason,
+                memKey,
+                saveTarget,
+                abortCtl.signal,
+              ),
+          });
           if (!approval.approved) {
             // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
             // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
@@ -1214,7 +1223,8 @@ export class ToolPipeline {
             return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
           }
           sensitiveApproved = sensitive;
-          execution.explicitlyApproved = true;
+          if (approval.sharedAutoBypass) activeAutoBypass = approval.sharedAutoBypass;
+          if (!approval.sharedGrant) execution.explicitlyApproved = true;
           if (certTrustCall) {
             execution.approvedCertSessionScope = approval.optionId === "allow_session";
           }
@@ -1243,15 +1253,23 @@ export class ToolPipeline {
               "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
               "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
             );
-            const approval = await h.requestApproval(
+            const approval = await requestApprovalCoalesced({
+              grants: h.grants,
               sessionId,
-              def,
-              args,
-              sensReason,
-              sensRes.memKey,
-              saveTarget,
-              abortCtl.signal,
-            );
+              memKey: sensRes.memKey,
+              coalesce: !taintedCall && !execution.preparedSecretFill,
+              signal: abortCtl.signal,
+              run: () =>
+                h.requestApproval(
+                  sessionId,
+                  def,
+                  args,
+                  sensReason,
+                  sensRes.memKey,
+                  saveTarget,
+                  abortCtl.signal,
+                ),
+            });
             if (!approval.approved) {
               // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
               // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
@@ -1268,7 +1286,8 @@ export class ToolPipeline {
               return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }
             sensitiveApproved = true;
-            execution.explicitlyApproved = true;
+            if (approval.sharedAutoBypass) activeAutoBypass = approval.sharedAutoBypass;
+            if (!approval.sharedGrant) execution.explicitlyApproved = true;
           }
         }
       }
@@ -1846,15 +1865,23 @@ export class ToolPipeline {
               "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
               "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
             );
-            const approval = await h.requestApproval(
+            const approval = await requestApprovalCoalesced({
+              grants: h.grants,
               sessionId,
-              def,
-              args,
-              sensReason,
-              sensRes.memKey,
-              saveTarget,
-              abortCtl.signal,
-            );
+              memKey: sensRes.memKey,
+              coalesce: !taintedCall && !execution.preparedSecretFill,
+              signal: abortCtl.signal,
+              run: () =>
+                h.requestApproval(
+                  sessionId,
+                  def,
+                  args,
+                  sensReason,
+                  sensRes.memKey,
+                  saveTarget,
+                  abortCtl.signal,
+                ),
+            });
             if (!approval.approved) {
               // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
               // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
@@ -1870,7 +1897,8 @@ export class ToolPipeline {
               error = denied.error;
               return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }
-            execution.explicitlyApproved = true;
+            if (approval.sharedAutoBypass) activeAutoBypass = approval.sharedAutoBypass;
+            if (!approval.sharedGrant) execution.explicitlyApproved = true;
           }
           if (!(await retryPageCurrent(err.page))) {
             error = isSessionStale()
