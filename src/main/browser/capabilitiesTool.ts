@@ -49,6 +49,32 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
     note: "Only host-issued one-shot cs-secret://<leaseId> leases are substituted in fill.value on isolatedContext tabs; arbitrary placeholders like $$SECRET$$ are treated as literal text.",
   };
   const approvalTimeoutMs = 120_000;
+  const autoAllActive =
+    input.permissionMode === "yolo" && input.planMode !== true && automationLevel === "all";
+  const autoWhitelistActive =
+    input.permissionMode === "yolo" && input.planMode !== true && automationLevel === "whitelist";
+  const readBodyUnattended = !devtoolsEnabled
+    ? "CAPABILITY_UNSUPPORTED"
+    : sessionAllowAll || autoAllActive
+      ? "allowed"
+      : (browserUse.devtoolsWhitelist?.length ?? 0) > 0 ||
+          autoWhitelistActive ||
+          browserUse.devtoolsReadPolicy === "session"
+        ? "allowed-if-whitelisted-or-granted"
+        : "POLICY_DENIED";
+  const sensitiveUnattended =
+    sessionAllowAll || autoAllActive
+      ? "allowed"
+      : autoWhitelistActive
+        ? "allowed-if-whitelisted"
+        : "POLICY_DENIED";
+  const downloadReadUnattended = !downloadReadAvailable
+    ? "CAPABILITY_UNSUPPORTED"
+    : sessionAllowAll || autoAllActive
+      ? "allowed"
+      : autoWhitelistActive
+        ? "allowed-if-whitelisted"
+        : "POLICY_DENIED";
   const approvalChannelNote = input.approvalChannelAvailable
     ? "Host UI target attached; unattended requests wait up to approvalTimeoutMs before POLICY_DENIED (timeout)."
     : "No host UI target attached; gated requests deny immediately with POLICY_DENIED (unavailable).";
@@ -87,14 +113,14 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
         action: "readResponseBody",
         available: devtoolsEnabled,
         policy: "approval, session grant, or devtoolsWhitelist",
-        unattendedResult: "POLICY_DENIED",
+        unattendedResult: readBodyUnattended,
         fallback: "get_network({ includeBody: false, includeShape: true })",
       },
       {
         action: "fillSensitiveField",
         available: true,
         policy: "approval on first call (including auto/yolo); session grant scoped to exact http(s) origin (per-call if opaque/cross-origin/tainted)",
-        unattendedResult: "POLICY_DENIED",
+        unattendedResult: sensitiveUnattended,
       },
       {
         action: "downloadVerify",
@@ -106,7 +132,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
         action: "downloadRead",
         available: downloadReadAvailable,
         policy: "approval on first call; session grant scoped to exact download source origin; no absolute path",
-        unattendedResult: downloadReadAvailable ? "POLICY_DENIED" : "CAPABILITY_UNSUPPORTED",
+        unattendedResult: downloadReadUnattended,
       },
       {
         action: "trustCertificate",

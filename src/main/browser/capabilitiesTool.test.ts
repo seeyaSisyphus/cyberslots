@@ -38,7 +38,7 @@ describe("get_capabilities 策略预检", () => {
       capabilities: { downloads: true, networkResponseBody: true },
     });
     expect(payload.actions).toEqual(expect.arrayContaining([
-      expect.objectContaining({ action: "readResponseBody", unattendedResult: "POLICY_DENIED" }),
+      expect.objectContaining({ action: "readResponseBody", unattendedResult: "allowed-if-whitelisted-or-granted" }),
       expect.objectContaining({ action: "fillSensitiveField", unattendedResult: "POLICY_DENIED" }),
       expect.objectContaining({ action: "downloadVerify", unattendedResult: "allowed" }),
       expect.objectContaining({
@@ -129,6 +129,30 @@ describe("get_capabilities 策略预检", () => {
       automationWhitelist: [],
       sessionAllowAll: false,
     });
+
+    // N-02: sessionAllowAll=true or yolo+automationLevel='all' reports unattendedResult='allowed'
+    const autoAllPayload = JSON.parse(
+      textOf(
+        runGetCapabilitiesTool({
+          sessionId: "s1",
+          host: {
+            ...host,
+            agentDownloadRead: async () => ({ ok: false as const, id: "d", reason: "not-found" as const }),
+          } as unknown as BuiltinBrowserHostLike,
+          browserUse: { agentTabs: true, devtoolsReadPolicy: "ask", automationLevel: "all" },
+          permissionMode: "yolo",
+          planMode: false,
+          approvalChannelAvailable: true,
+        }),
+      ),
+    );
+    expect(autoAllPayload.actions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ action: "readResponseBody", unattendedResult: "allowed" }),
+        expect.objectContaining({ action: "fillSensitiveField", unattendedResult: "allowed" }),
+        expect.objectContaining({ action: "downloadRead", unattendedResult: "allowed" }),
+      ]),
+    );
     expect(payload.secretCredentials).toMatchObject({
       placeholderFormat: "cs-secret://<leaseId>",
       allowedTarget: "fill.value",
