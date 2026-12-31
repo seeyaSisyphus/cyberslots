@@ -190,9 +190,6 @@ function AuditSlotLaneItem({
           </button>
         </div>
       )}
-      {settled && !fault && (
-        <div className="shrink-0 px-1 text-[11px] text-ink-faint">{t('raceAuditSettledWait')}</div>
-      )}
       <LaneZoom
         open={zoomed}
         title={label}
