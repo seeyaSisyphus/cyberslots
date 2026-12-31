@@ -1367,8 +1367,18 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         onChange={(modelId) => {
                           const canonical = canonicalizeEngineModelId(selectedEngine, modelId, canonicalModelIds);
                           const normalized = hasCatalogDefault && canonical === canonicalDefaultModelId ? '' : modelId;
+                          const storedModelId = engineDef.modelId?.trim() ?? '';
+                          // 旧 variant 别名（如 `x-high`）已解析成同 canonical 时重选是空操作：
+                          //   落盘会把它改写成 canonical 并清空用户显式配的 effort，等于静默丢配置。
+                          if (
+                            canonical === effectiveModelId &&
+                            storedModelId !== canonical &&
+                            canonicalizeEngineModelId(selectedEngine, storedModelId, canonicalModelIds) === canonical
+                          ) {
+                            return;
+                          }
                           // 同值 guard 必须同时核对原始 engineDef.modelId：允许清掉「显式等于默认值」的冗余覆写。
-                          if (canonical === effectiveModelId && normalized === (engineDef.modelId?.trim() ?? '')) return;
+                          if (canonical === effectiveModelId && normalized === storedModelId) return;
                           // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
                           //  避免覆盖另一端刚改的其它引擎默认值。
                           // 选回引擎自身默认时写空串显式清空（写成 undefined 会在 JSON 序列化时
