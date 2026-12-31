@@ -92,51 +92,56 @@ xattr -cr /Applications/CyberSlots.app
 
 ## 界面一览
 
-### 桌面端（浅色 &amp; 深色主题）
+### 桌面端
 
 <p align="center">
-  <img src="docs/images/desktop-switch-engine.png" alt="对话中途随时切换引擎" width="720" /><br />
-  <sub><strong>多引擎中途互切</strong> — 对话里随时切往或分叉至 8 大本地引擎（含 DeepSeek Harness 四种模式），完整保留上下文</sub>
+  <img src="docs/images/desktop-workspace.png" alt="主对话与分支侧聊" width="100%" /><br />
+  <sub><strong>工作区 &amp; Sidechat</strong> — 并行审计汇总表与右侧隔离分支侧聊</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-xagent.png" alt="XAgent 跨引擎互相调度" width="780" /><br />
-  <sub><strong>XAgent 跨引擎互相调度</strong> — 任意引擎通过内置 MCP 并行派发其他引擎子代理（如 Oh My Pi 同时调度 DSH 与 Antigravity）</sub>
+  <img src="docs/images/desktop-xagent.png" alt="XAgent 跨引擎互相调度" width="100%" /><br />
+  <sub><strong>XAgent 跨引擎互相调度</strong> — 通过内置 MCP 并行派发 Codex、Antigravity 与 DeepSeek Harness 子代理</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-race-plans.png" alt="深色主题多模型赛马" /><br />
-  <sub><strong>多模型赛马 — 盲审规划与交叉反驳</strong> — 三大引擎同台独立出方案并互读互挑刺</sub>
+  <img src="docs/images/desktop-switch-engine.png" alt="对话中途随时切换引擎" width="100%" /><br />
+  <sub><strong>多引擎中途互切</strong> — 对话里随时切往 8 大本地引擎，完整保留上下文</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-race-audit.png" alt="深色赛马审计通过与统计" /><br />
-  <sub><strong>多模型赛马 — 独立审计与费用拆解</strong> — 独立审计通过交付 &amp; 分阶段 Token / 缓存 / 费用统计</sub>
+  <img src="docs/images/desktop-race-plans.png" alt="多模型赛马三路规划" width="100%" /><br />
+  <sub><strong>多模型赛马 — 三路盲跑规划</strong> — Claude Code、Codex 与 Antigravity 独立出方案后进入融合裁决</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-browser-annotate.png" alt="内置浏览器网页批注与抓包" /><br />
-  <sub><strong>研发内置浏览器数据直通 Agent</strong> — 页面框选批注 &amp; Network 抓包一键直达左侧对话</sub>
+  <img src="docs/images/desktop-race-rebuttal.png" alt="多模型赛马交叉反驳" width="100%" /><br />
+  <sub><strong>多模型赛马 — 交叉反驳与辩护</strong> — 三位选手互读方案，吸纳对手亮点、指出盲区并捍卫取舍</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-changes.png" alt="影子 Git 变更与 Diff 对照" /><br />
-  <sub><strong>影子 Git 与多会话 Diff 对比</strong> — 三栏差异视图、多会话外部变更归属识别与一键回退</sub>
+  <img src="docs/images/desktop-race-audit.png" alt="赛马独立审计通过与费用拆解" width="100%" /><br />
+  <sub><strong>多模型赛马 — 独立审计与费用拆解</strong> — 独立盲审通过交付 &amp; 分阶段 Token / 缓存 / 费用统计</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-editor.png" alt="内置代码编辑器" /><br />
-  <sub><strong>内置代码编辑器</strong> — 品牌图标文件树 + CodeMirror 6（Git Gutter 变更标记）</sub>
+  <img src="docs/images/desktop-mission-control.png" alt="总控台" width="100%" /><br />
+  <sub><strong>总控台（One-Man-Army）</strong> — 跨引擎在途任务与已完成会话一屏统管</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-mission-control.png" alt="总控台" /><br />
-  <sub><strong>总控台（One-Man-Army）</strong> — 跨引擎并行任务一屏统管</sub>
+  <img src="docs/images/desktop-browser-annotate.png" alt="内置浏览器网页批注与抓包" width="100%" /><br />
+  <sub><strong>研发内置浏览器数据直通 Agent</strong> — 页面框选批注 &amp; HTTP 500 抓包直达左侧对话</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-workspace.png" alt="主对话与分支侧聊" /><br />
-  <sub><strong>工作区 &amp; Sidechat</strong> — 实时过程流、模型提问与分支侧聊</sub>
+  <img src="docs/images/desktop-changes.png" alt="影子 Git 变更与 Diff 对照" width="100%" /><br />
+  <sub><strong>影子 Git 与 Diff 对比</strong> — 暖白语法高亮差异视图、未提交变更跟踪与一键回退</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-editor.png" alt="内置代码编辑器" width="100%" /><br />
+  <sub><strong>内置代码编辑器</strong> — CodeMirror 6 宣纸墨韵配色 + 实时 Git Gutter 变更标记</sub>
 </p>
 
 ### 手机端 PWA
@@ -195,35 +200,43 @@ xattr -cr /Applications/CyberSlots.app
 </table>
 
 <details>
-  <summary><strong>展开更多截图</strong>（手机中途切引擎、浏览器操作录制与 Network 详情、中断一键继续、自动任务、SlotBot、Swarm 与手机端编辑器）</summary>
+  <summary><strong>展开更多截图</strong>（赛马发令台、战报海报、引擎管理、子代理路由、浏览器操作录制与 Network 详情、自动任务、SlotBot、Swarm 与手机端编辑器）</summary>
   <br />
+  <p align="center">
+    <img src="docs/images/desktop-race-setup.png" alt="赛马发令台单列界面" width="100%" /><br />
+    <sub><strong>赛马发令台</strong> — 单列静谧布局，统一配置规划 / 初审 / 执行 / 多路审计与修复轮次</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-zh-race-poster.png" alt="赛马战报分享图（暖白典藏主题）" width="440" /><br />
+    <sub><strong>赛马战报分享图</strong> — 可直接导出的纯矢量 SVG / 2× PNG 战报海报（暖白典藏浅色主题）</sub>
+  </p>
   <p align="center">
     <img src="docs/images/mobile-switch-engine.png" alt="手机端中途切换引擎（将 fork 新会话）" width="480" /><br />
     <sub><strong>手机端中途切换引擎</strong> — 完整保留上下文 fork 至 8 大任意引擎</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-browser-recording.png" alt="内置浏览器操作录制" /><br />
+    <img src="docs/images/desktop-browser-recording.png" alt="内置浏览器操作录制" width="800" /><br />
     <sub><strong>浏览器操作录制回放</strong> — 多步骤带图自动打包发给 Agent</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-en-browser-network.png" alt="内置浏览器 Network 请求详情直发" width="720" /><br />
-    <sub><strong>Network 请求详情直发</strong> — 勾选请求头/Payload 一键发给 Agent 排障</sub>
+    <img src="docs/images/desktop-browser-network.png" alt="内置浏览器 Network 请求详情直发" width="760" /><br />
+    <sub><strong>Network 请求详情直发</strong> — 勾选 HTTP 500 请求头与响应体一键发给 Agent 排障</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-dark-resume.png" alt="深色总控台中断任务一键继续" /><br />
-    <sub><strong>中断任务一键恢复（深色）</strong> — 一键续跑未完成的赛马与任务</sub>
+    <img src="docs/images/desktop-engines.png" alt="引擎管理与兼容性诊断" width="100%" /><br />
+    <sub><strong>引擎管理</strong> — 版本更新、排序、自定义 ACP 与协议兼容性诊断</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-automations.png" alt="可视化自动任务" /><br />
-    <sub><strong>可视化自动任务</strong> — 绑定多会话、切引擎与定时/手动触发</sub>
+    <img src="docs/images/desktop-subagent-models.png" alt="子代理角色路由设置" width="100%" /><br />
+    <sub><strong>子代理角色路由</strong> — 按角色配置默认模型与思考深度</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-slotbot.png" alt="SlotBot 桌面萌宠与任务完成提示" width="420" /><br />
+    <img src="docs/images/desktop-automations.png" alt="可视化自动任务" width="100%" /><br />
+    <sub><strong>可视化自动任务</strong> — 绑定多会话或无头运行、可视化配置触发周期</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-slotbot.png" alt="SlotBot 桌面萌宠与任务完成提示" width="480" /><br />
     <sub><strong>SlotBot 桌面萌宠</strong> — 主窗最小化时悬浮桌面并推送任务完成提醒</sub>
-  </p>
-  <p align="center">
-    <img src="docs/images/desktop-changes.png" alt="浅色主题影子 Git 变更清单" /><br />
-    <sub><strong>浅色主题变更清单</strong> — 未提交 / 已提交分流与多会话归属标注</sub>
   </p>
   <table>
     <tr>

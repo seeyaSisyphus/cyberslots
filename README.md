@@ -95,43 +95,53 @@ Browse older versions and release notes on the [**Releases page**](https://githu
 ### Desktop
 
 <p align="center">
-  <img src="docs/images/desktop-switch-engine.png" alt="Switch Engines Mid-Chat" width="720" /><br />
-  <sub><strong>Mid-Chat Engine Switching</strong> — Switch or fork across all 8 engines (with DeepSeek Harness presets) while keeping full context</sub>
+  <img src="docs/images/desktop-en-sidechat.png" alt="Workspace and Sidechat" width="100%" /><br />
+  <sub><strong>Workspace &amp; Sidechat</strong> — Multi-agent audit summary with an isolated branch chat on the right</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-xagent.png" alt="Cross-Engine Subagents (XAgent)" width="780" /><br />
-  <sub><strong>Cross-Engine Subagents (XAgent)</strong> — Dispatch other engines in parallel via MCP (e.g. Oh My Pi running DSH &amp; Antigravity background XAgents)</sub>
+  <img src="docs/images/desktop-en-xagent.png" alt="Cross-Engine Subagents (XAgent)" width="100%" /><br />
+  <sub><strong>Cross-Engine Subagents (XAgent)</strong> — Dispatch Codex, Antigravity &amp; DeepSeek Harness in parallel via built-in MCP</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-race-plans.png" alt="Multi-Model Race Parallel Planning" /><br />
-  <sub><strong>Multi-Model Race — Parallel Planning</strong> — Antigravity, opencode &amp; DeepSeek Harness architect plans independently before cross-rebuttal</sub>
+  <img src="docs/images/desktop-en-switch-engine.png" alt="Switch Engines Mid-Chat" width="100%" /><br />
+  <sub><strong>Mid-Chat Engine Switching</strong> — Switch across all 8 local engines (with DeepSeek Harness modes) while keeping full context</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-race-complete.png" alt="Race Independent Audit and Cost Stats" /><br />
-  <sub><strong>Multi-Model Race — Audit &amp; Cost Breakdown</strong> — Independent verification, delivered build &amp; per-stage token ledger</sub>
+  <img src="docs/images/desktop-en-race-plans.png" alt="Multi-Model Race Parallel Planning" width="100%" /><br />
+  <sub><strong>Multi-Model Race — Parallel Planning</strong> — Claude Code, Codex &amp; Antigravity draft independent plans before synthesis</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-browser-annotate.png" alt="Dev Browser and Inline Annotation" /><br />
-  <sub><strong>Dev Browser — Direct to Agent</strong> — Region page annotation &amp; Network request capture piped straight into chat</sub>
+  <img src="docs/images/desktop-en-race-rebuttal.png" alt="Multi-Model Race Cross-Rebuttal" width="100%" /><br />
+  <sub><strong>Multi-Model Race — Cross-Rebuttal</strong> — Racers adopt peers' strongest ideas, critique blind spots &amp; defend trade-offs</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-changes.png" alt="Shadow Git and Diff Viewer" /><br />
-  <sub><strong>Shadow Git &amp; Diff Viewer</strong> — Side-by-side diff, multi-session change attribution &amp; one-click revert</sub>
+  <img src="docs/images/desktop-en-race-complete.png" alt="Race Independent Audit and Cost Stats" width="100%" /><br />
+  <sub><strong>Multi-Model Race — Audit &amp; Cost Breakdown</strong> — Independent blind audit passed, delivered build &amp; per-stage token ledger</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-editor.png" alt="Built-in Code Editor" /><br />
-  <sub><strong>Built-in Code Editor</strong> — Brand-icon file tree &amp; CodeMirror 6 with Git gutter</sub>
+  <img src="docs/images/desktop-en-mission-control.png" alt="One-Man-Army Mission Control" width="100%" /><br />
+  <sub><strong>Mission Control (One-Man-Army)</strong> — Parallel active runs and completed tasks across all engines at a glance</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/desktop-en-sidechat.png" alt="Workspace and Sidechat" /><br />
-  <sub><strong>Workspace &amp; Sidechat</strong> — Main session with isolated branch chat</sub>
+  <img src="docs/images/desktop-en-browser-annotate.png" alt="Dev Browser and Inline Annotation" width="100%" /><br />
+  <sub><strong>Dev Browser — Direct to Agent</strong> — Region page annotation &amp; HTTP 500 Network capture piped straight into chat</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-en-changes.png" alt="Shadow Git and Diff Viewer" width="100%" /><br />
+  <sub><strong>Shadow Git &amp; Diff Viewer</strong> — Syntax-highlighted diff, uncommitted change tracking &amp; one-click revert</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-en-editor.png" alt="Built-in Code Editor" width="100%" /><br />
+  <sub><strong>Built-in Code Editor</strong> — CodeMirror 6 with Warm Alabaster syntax colors &amp; live Git gutter indicators</sub>
 </p>
 
 ### Mobile PWA
@@ -190,34 +200,38 @@ Browse older versions and release notes on the [**Releases page**](https://githu
 </table>
 
 <details>
-  <summary><strong>More screenshots</strong> (Cross-Rebuttal, Browser Network &amp; Recording, Engine Manager, Subagent Routing, SlotBot, Automations &amp; Mobile)</summary>
+  <summary><strong>More screenshots</strong> (Race Setup, Battle Report Poster, Engine Manager, Subagent Routing, Browser Network &amp; Recording, Automations, SlotBot &amp; Mobile)</summary>
   <br />
   <p align="center">
-    <img src="docs/images/desktop-en-race-rebuttal.png" alt="Multi-Model Race Cross-Rebuttal" /><br />
-    <sub><strong>Multi-Model Race — Cross-Rebuttal</strong> — Racers critique and adopt peers' strongest ideas</sub>
+    <img src="docs/images/desktop-en-race-setup.png" alt="Race Setup Single-Column Launcher" width="100%" /><br />
+    <sub><strong>Race Setup</strong> — Quiet single-column launcher with planning, pre-judge, build &amp; multi-auditor roles and repair round stepper</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-en-browser-network.png" alt="Browser Network Request Inspector" width="720" /><br />
-    <sub><strong>Browser Network Capture</strong> — Inspect headers/payloads and send selected requests straight to the agent</sub>
+    <img src="docs/images/desktop-en-race-poster.png" alt="Race Battle Report Poster (Editorial Light)" width="440" /><br />
+    <sub><strong>Battle Report Poster</strong> — Shareable vector SVG / 2× PNG summary card (Editorial Light theme) with QR code</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-browser-recording.png" alt="Browser Action Recording" /><br />
-    <sub><strong>Browser Action Recording</strong> — Multi-step capture with screenshots sent to agent</sub>
+    <img src="docs/images/desktop-en-browser-network.png" alt="Browser Network Request Inspector" width="760" /><br />
+    <sub><strong>Browser Network Capture</strong> — Inspect HTTP 500 headers/payload/response and send selected requests straight to the agent</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-en-engines.png" alt="Engine Manager and Compatibility Diagnostics" /><br />
-    <sub><strong>Engine Manager</strong> — Version updates, ordering &amp; protocol compatibility diagnostics</sub>
+    <img src="docs/images/desktop-en-browser-recording.png" alt="Browser Action Recording" width="800" /><br />
+    <sub><strong>Browser Action Recording</strong> — Multi-step capture with thumbnails sent straight to the agent</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-en-subagent-models.png" alt="Per-Role Subagent Model Configuration" width="780" /><br />
+    <img src="docs/images/desktop-en-engines.png" alt="Engine Manager and Compatibility Diagnostics" width="100%" /><br />
+    <sub><strong>Engine Manager</strong> — Version updates, ordering, Custom ACP &amp; protocol compatibility diagnostics</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-en-subagent-models.png" alt="Per-Role Subagent Model Configuration" width="100%" /><br />
     <sub><strong>Subagent Model Routing</strong> — Configure default models &amp; effort per subagent role</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-en-automations.png" alt="Visual Automations" /><br />
-    <sub><strong>Visual Automations</strong> — Multi-chat scheduled &amp; manual workflows</sub>
+    <img src="docs/images/desktop-en-automations.png" alt="Visual Automations" width="100%" /><br />
+    <sub><strong>Visual Automations</strong> — Headless or bound-chat scheduled workflows with visual effort slider</sub>
   </p>
   <p align="center">
-    <img src="docs/images/desktop-slotbot.png" alt="SlotBot Desktop Companion" width="420" /><br />
+    <img src="docs/images/desktop-en-slotbot.png" alt="SlotBot Desktop Companion" width="480" /><br />
     <sub><strong>SlotBot Companion</strong> — Floating pet &amp; task-done notifications</sub>
   </p>
   <p align="center">
