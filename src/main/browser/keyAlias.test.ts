@@ -7,7 +7,13 @@
 
 import { describe, expect, it } from "vitest";
 
-import { normalizeKeyChord, parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
+import {
+  isMixedFocusAndMutateKeySequence,
+  isTextMutatingKeySequence,
+  normalizeKeyChord,
+  parseKeySequence,
+  unsupportedKeyEnvelope,
+} from "./keyAlias";
 import { toolDef, validateArgs } from "./policy";
 
 describe("keyAlias — press_key 键别名、多键序列与前置校验", () => {
@@ -91,8 +97,7 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     expect(validateArgs(def, { selector: "#ok", timeoutMs: "500" })).toContain("timeoutMs");
   });
 
-  it("P1-1 / P1-2：isTextMutatingKeySequence 拦截 Key*/Digit*/Numpad*/标点/左右修饰/Shift++，isMixedFocusAndMutateKeySequence 拦移焦+编辑序列", async () => {
-    const { isMixedFocusAndMutateKeySequence, isTextMutatingKeySequence } = await import("./keyAlias");
+  it("P1-1 / P1-2：isTextMutatingKeySequence 拦截 Key*/Digit*/Numpad*/标点/左右修饰/Shift++，isMixedFocusAndMutateKeySequence 拦移焦+编辑序列", () => {
     for (const mut of [
       "a",
       "KeyA",
@@ -119,7 +124,7 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
       expect(parsed.ok, mut).toBe(true);
       if (parsed.ok) expect(isTextMutatingKeySequence(parsed.keys), mut).toBe(true);
     }
-    for (const safe of ["Tab", "Shift+Tab", "Escape", "ArrowDown", "F5", "Control+a", "Control+c", "Control+KeyC", "Meta+KeyA"]) {
+    for (const safe of ["Tab", "Shift+Tab", "Escape", "ArrowDown", "F5", "Control+a", "Control+c", "Control+KeyC", "Meta+KeyA", "Command+a", "Command+c"]) {
       const parsed = parseKeySequence(safe);
       expect(parsed.ok, safe).toBe(true);
       if (parsed.ok) expect(isTextMutatingKeySequence(parsed.keys), safe).toBe(false);
@@ -130,5 +135,47 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     expect(mixedPaste.ok && isMixedFocusAndMutateKeySequence(mixedPaste.keys)).toBe(true);
     const navOnly = parseKeySequence("Tab ArrowDown Enter");
     expect(navOnly.ok && isMixedFocusAndMutateKeySequence(navOnly.keys)).toBe(false);
+  });
+
+  it("跨平台安全边界：全平台均拦截 Control+e/f/b/n/p/v 与 Cocoa 删改键及混合移焦序列（防网页自定义 keydown 与远端 CDP OS 错配）", () => {
+    for (const blocked of [
+      "Control+e",
+      "Control+E",
+      "Control+f",
+      "Control+b",
+      "Control+n",
+      "Control+p",
+      "ControlLeft+e",
+      "Control+KeyE",
+      "ControlOrMeta+e",
+      "mod+e",
+      "Control+v",
+      "Control+d",
+      "Control+h",
+      "Control+k",
+      "Control+w",
+      "Control+y",
+      "Control+t",
+      "Control+o",
+      "Meta+b",
+      "Shift+Control+e",
+      "Alt+Control+b",
+      "Command+v",
+      "Command+x",
+      "Command+z",
+      "Option+Backspace",
+    ]) {
+      const parsed = parseKeySequence(blocked);
+      expect(parsed.ok, blocked).toBe(true);
+      if (parsed.ok) {
+        expect(isTextMutatingKeySequence(parsed.keys), blocked).toBe(true);
+      }
+    }
+    const seq = parseKeySequence("Control+e Control+v");
+    expect(seq.ok && isTextMutatingKeySequence(seq.keys)).toBe(true);
+    const mixedCtrlN = parseKeySequence("Tab Control+n");
+    expect(mixedCtrlN.ok && isMixedFocusAndMutateKeySequence(mixedCtrlN.keys)).toBe(true);
+    const mixedCtrlNEnter = parseKeySequence("Control+n Enter");
+    expect(mixedCtrlNEnter.ok && isMixedFocusAndMutateKeySequence(mixedCtrlNEnter.keys)).toBe(true);
   });
 });

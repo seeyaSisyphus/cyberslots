@@ -7,7 +7,11 @@ import { dirname } from "node:path";
 
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { realpathResolved } from "../fs/guard";
-import { isPathWithin, pathKeyOf } from "../util/pathFlavor";
+import {
+  browserPathKeyAsync,
+  isBrowserPathKeyWithinAsync,
+  type BrowserPathOptions,
+} from "./browserPath";
 
 async function targetIdentityAsync(
   targetPath: string,
@@ -70,12 +74,15 @@ export async function buildSaveTarget(
   isolatedRoot: string,
   downloadsRoot?: string,
   workspaceRoots?: readonly string[],
+  pathOptions?: BrowserPathOptions,
 ): Promise<SaveTargetLike> {
+  const canonicalKey = await browserPathKeyAsync(canonicalRealPath, pathOptions);
   let isolated = false;
   if (isolatedRoot && isolatedRoot.trim()) {
     try {
       const realIso = realpathResolved(isolatedRoot);
-      isolated = isPathWithin(canonicalRealPath, realIso);
+      const isoKey = await browserPathKeyAsync(realIso, pathOptions);
+      isolated = await isBrowserPathKeyWithinAsync(canonicalRealPath, canonicalKey, realIso, isoKey, pathOptions);
     } catch {
       isolated = false;
     }
@@ -84,15 +91,17 @@ export async function buildSaveTarget(
   if (!isolated && downloadsRoot && downloadsRoot.trim()) {
     try {
       const realDownloads = realpathResolved(downloadsRoot);
-      if (isPathWithin(canonicalRealPath, realDownloads)) {
-        const downloadsLen = pathKeyOf(realDownloads).length;
+      const downloadsKey = await browserPathKeyAsync(realDownloads, pathOptions);
+      if (await isBrowserPathKeyWithinAsync(canonicalRealPath, canonicalKey, realDownloads, downloadsKey, pathOptions)) {
+        const downloadsLen = downloadsKey.length;
         let bestWorkspaceLen = -1;
         for (const wsRoot of workspaceRoots ?? []) {
           if (!wsRoot || !wsRoot.trim()) continue;
           try {
             const realWs = realpathResolved(wsRoot);
-            if (isPathWithin(canonicalRealPath, realWs)) {
-              bestWorkspaceLen = Math.max(bestWorkspaceLen, pathKeyOf(realWs).length);
+            const wsKey = await browserPathKeyAsync(realWs, pathOptions);
+            if (await isBrowserPathKeyWithinAsync(canonicalRealPath, canonicalKey, realWs, wsKey, pathOptions)) {
+              bestWorkspaceLen = Math.max(bestWorkspaceLen, wsKey.length);
             }
           } catch {
             /* 工作区根不存在或无法解析时跳过 */

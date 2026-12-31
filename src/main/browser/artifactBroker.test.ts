@@ -9,6 +9,7 @@
 
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -350,5 +351,29 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     expect(prepareSavePathCandidate("~/shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
     expect(prepareSavePathCandidate("100%done%2.png", { roots: [ws] }).ok).toBe(true);
     expect(prepareSavePathCandidate("nested/ok.png", { roots: [ws] }).ok).toBe(true);
+  });
+
+  it("硬链接别名漂移拒写：审批绑定 a.txt 后传入同 inode 的 b.txt 必须抛 ArtifactDriftError 且不得覆写 b.txt", async () => {
+    const base = mkdtempSync(join(tmpdir(), "cs-broker-hl-"));
+    const ws = join(base, "ws");
+    const iso = join(base, "iso");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(iso, { recursive: true });
+    tempDirs.push(base);
+
+    const fileA = join(ws, "a.txt");
+    const fileB = join(ws, "b.txt");
+    writeFileSync(fileA, "ORIGINAL", "utf8");
+    linkSync(fileA, fileB);
+
+    const snapA = await buildSaveTarget(fileA, iso, undefined, [ws]);
+    await expect(
+      writeAtomic(fileB, Buffer.from("OVERWRITE", "utf8"), {
+        saveTarget: snapA,
+        admitDeps: { roots: [ws] },
+      }),
+    ).rejects.toThrow(ArtifactDriftError);
+    expect(readFileSync(fileA, "utf8")).toBe("ORIGINAL");
+    expect(readFileSync(fileB, "utf8")).toBe("ORIGINAL");
   });
 });

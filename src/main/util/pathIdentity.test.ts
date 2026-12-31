@@ -172,6 +172,33 @@ describe('pathIdentity realpath', () => {
       expect(isPathWithinPhysical(join(upper, 'NewChild'), upper, { platform: 'darwin' })).toBe(true);
     }
   });
+
+  it.skipIf(process.platform !== 'darwin')('未挂载的 macOS /Volumes/<vol> 子路径按大小写敏感 fail-closed（同步与异步一致）', async () => {
+    const { physicalPathKeyDarwinAsync } = await import('./pathIdentity');
+    const upper = '/Volumes/CaseSensVol/App';
+    const lower = '/Volumes/CaseSensVol/app';
+    expect(physicalPathKey(upper, { platform: 'darwin' })).not.toBe(physicalPathKey(lower, { platform: 'darwin' }));
+    expect(await physicalPathKeyDarwinAsync(upper)).not.toBe(await physicalPathKeyDarwinAsync(lower));
+  });
+
+  it.skipIf(process.platform === 'win32')('darwin 口径下未落盘子路径的大小写收敛与实际卷属性严格一致（同步与异步）', async () => {
+    const { physicalPathKeyDarwinAsync } = await import('./pathIdentity');
+    const base = tempDir('cs-darwin-case-key-');
+    const expectedSame = pathVolumeCaseInsensitive(base, 'darwin');
+    const upper = join(base, 'MissingWork');
+    const lower = join(base, 'missingwork');
+    expect(physicalPathKey(upper, { platform: 'darwin' }) === physicalPathKey(lower, { platform: 'darwin' })).toBe(expectedSame);
+    expect((await physicalPathKeyDarwinAsync(upper)) === (await physicalPathKeyDarwinAsync(lower))).toBe(expectedSame);
+  });
+
+  it.skipIf(process.platform !== 'darwin')('macOS 真实卷下直接比对 physicalPathKey / physicalPathKeyDarwinAsync 大小写别名', async () => {
+    const { physicalPathKeyDarwinAsync } = await import('./pathIdentity');
+    const base = tempDir('cs-darwin-mounted-');
+    const alias = join(dirname(base), basename(base).toUpperCase());
+    const expectedSame = pathVolumeCaseInsensitive(base, 'darwin');
+    expect(physicalPathKey(base, { platform: 'darwin' }) === physicalPathKey(alias, { platform: 'darwin' })).toBe(expectedSame);
+    expect((await physicalPathKeyDarwinAsync(base)) === (await physicalPathKeyDarwinAsync(alias))).toBe(expectedSame);
+  });
 });
 
 describe('createScopedDirRealpathCache', () => {

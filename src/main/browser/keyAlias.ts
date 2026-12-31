@@ -336,7 +336,7 @@ function splitNormalizedChord(raw: string): { mods: Set<string>; leaf: string } 
   return { mods, leaf };
 }
 
-/** 判定单个归一化按键是否会向聚焦输入控件写入/删除/粘贴/撤销文本（保守白名单口径，防键码/左右修饰键绕过）。 */
+/** 判定单个归一化按键是否会向聚焦输入控件写入/删除/粘贴/撤销文本（保守白名单口径，防键码/左右修饰键与网页自定义快捷键绕过）。 */
 function isSingleKeyTextMutating(raw: string): boolean {
   if (!raw) return false;
   const { mods, leaf } = splitNormalizedChord(raw);
@@ -355,7 +355,7 @@ function isSingleKeyTextMutating(raw: string): boolean {
   if (hasPrimaryMod && !hasAltLike && (effectiveChar === "a" || effectiveChar === "c")) {
     return false;
   }
-  // Everything else (literal printable chars, Key*, Digit*, Numpad*, punctuation codes, Ctrl+V/X/Z/Y, AltGr chars) fails closed as mutating.
+  // Everything else (literal printable chars, Key*, Digit*, Numpad*, punctuation codes, Ctrl+V/X/Z/Y/E/F/B/N/P, AltGr chars) fails closed as mutating across all platforms.
   return true;
 }
 

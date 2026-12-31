@@ -3,7 +3,8 @@
  *
  * 硬约束（由 scripts/browser-arch-guard.mjs B5 与 perf-hygiene-guard.mjs 共同守卫）：
  * - 全模块全部文件写盘与临时文件分配统一收敛于本文件，彻底清零所有 os.tmpdir() 兜底；
- * - 全部磁盘操作均采用 `node:fs/promises` + 异步流（零同步 `*Sync` 阻塞主进程事件循环）；
+ * - 异步落盘路径采用 `node:fs/promises` + 异步流（macOS 异步边界校验走 `isBrowserPathWithinAsync` /
+ *   `physicalPathKeyDarwinAsync`）；`prepareSavePathCandidate` 与同步 `admitSavePath` 仍依赖 `realpathResolved`；
  * - 沿用 `<userData>/browser-payloads/<sanitize(sessionId)>`（0o700），零破坏 SessionManager 清理与 localLinks 渲染；
  * - LRU 淘汰显式豁免 `uploads/`、`tmp/` 子目录与当次刚写产物；
  * - 严格保持 L1 依赖边界：零 L3 工具导入（物理断 D7 环）。
@@ -43,6 +44,15 @@ import type { SaveTargetLike } from "../infra/approvalGate";
 import { log } from "../log/logger";
 import { sleep } from "../util/async";
 import { isPathWithin } from "../util/pathFlavor";
+import {
+  browserPathKey,
+  browserPathKeyAsync,
+  isBrowserPathKeyWithin,
+  isBrowserPathKeyWithinAsync,
+  isBrowserPathWithinAsync,
+  isSameBrowserPathAsync,
+  normalizeFsGuardForPlatform,
+} from "./browserPath";
 import { BUDGET } from "./budget";
 import { decodeInlineUploadBase64, validateInlineFileName } from "./inlineUploadArgs";
 
@@ -284,24 +294,67 @@ export function resolveAdmitTargetWithinRoots(
   } catch {
     return { ok: false, reason: "invalid" };
   }
-  if (!roots.some((r) => isPathWithin(realTarget, r))) {
+  const realKey = browserPathKey(realTarget);
+  if (!roots.some((r) => isBrowserPathKeyWithin(realTarget, realKey, r, browserPathKey(r)))) {
     return { ok: false, reason: "outside-roots" };
   }
   return { ok: true, realTarget };
 }
 
-/** 共享 fsGuard 安全保护规则校验。 */
+/** 异步 realpath 兜底：存在直接 realpath.native；ENOENT 向上找最近已存在祖先并拼回剩余段（零同步 FS）。 */
+async function resolveRealOrAncestorAsync(candidate: string): Promise<string> {
+  const tail: string[] = [];
+  let cur = resolve(candidate);
+  for (;;) {
+    try {
+      const existing = await realpathResolvedAsync(cur);
+      return tail.length > 0 ? join(existing, ...tail) : existing;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      const parent = dirname(cur);
+      if (parent === cur) throw err;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** 异步共享真实路径根内校验（macOS 默认走零同步 FS 的 `physicalPathKeyDarwinAsync`）。 */
+async function resolveAdmitTargetWithinRootsAsync(
+  candidate: string,
+  roots: readonly string[],
+): Promise<{ ok: true; realTarget: string } | { ok: false; reason: SaveDenyReason }> {
+  let realTarget: string;
+  try {
+    realTarget = await resolveRealOrAncestorAsync(candidate);
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  const [childKey, rootKeys] = await Promise.all([
+    browserPathKeyAsync(realTarget),
+    Promise.all(roots.map((r) => browserPathKeyAsync(r))),
+  ]);
+  for (let i = 0; i < roots.length; i++) {
+    if (await isBrowserPathKeyWithinAsync(realTarget, childKey, roots[i]!, rootKeys[i]!)) {
+      return { ok: true, realTarget };
+    }
+  }
+  return { ok: false, reason: "outside-roots" };
+}
+
+/** 共享 fsGuard 安全保护规则校验（macOS 下统一 NFC 归一，防 NFD 路径绕过 NFC deny 规则）。 */
 export function checkSaveGuardRules(realTarget: string, deps: SavePathDeps): SaveDenyReason | undefined {
   if (!deps.guardRules?.length) return undefined;
   try {
-    assertFsEditAllowed(deps.guardRules, realTarget);
+    const normalized = normalizeFsGuardForPlatform(realTarget, deps.guardRules);
+    assertFsEditAllowed(normalized.rules, normalized.target);
     return undefined;
   } catch {
     return "guard-denied";
   }
 }
 
-/** 异步路径安全准入（锁内二次复核与 ArtifactBroker 共用，零同步 fs 阻塞）。 */
+/** 异步路径安全准入（锁内二次复核与 ArtifactBroker 共用；边界比较走异步路径键，`prepareSavePathCandidate` 预检仍走 `realpathResolved`）。 */
 export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): Promise<SaveVerdict> {
   const prep = prepareSavePathCandidate(rawPath, deps);
   if (!prep.ok) return prep;
@@ -316,7 +369,7 @@ export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): P
     }
   }
 
-  const resolved = resolveAdmitTargetWithinRoots(prep.candidate, prep.roots);
+  const resolved = await resolveAdmitTargetWithinRootsAsync(prep.candidate, prep.roots);
   if (!resolved.ok) return resolved;
 
   try {
@@ -471,7 +524,7 @@ export async function ensureSafePayloadDir(dir: string): Promise<string> {
   }
   const realParent = await realpath(parent);
   const realDir = await realpath(dir);
-  if (!isPathWithin(realDir, realParent)) {
+  if (!(await isBrowserPathWithinAsync(realDir, realParent))) {
     throw new Error(L("payload 目录越界，拒绝写入", "Payload directory escapes allowed root; write rejected"));
   }
   return realDir;
@@ -502,7 +555,7 @@ export async function ensureSafeChildDir(parentReal: string, name: string): Prom
     /* Windows 静默跳过 */
   }
   const realDir = await realpath(dir);
-  if (!isPathWithin(realDir, parentReal)) {
+  if (!(await isBrowserPathWithinAsync(realDir, parentReal))) {
     throw new Error(L("子目录真实路径越界，拒绝使用", "Child directory realpath escaped parent root"));
   }
   return realDir;
@@ -607,7 +660,7 @@ export async function ensureOutputDirectory(
   const realDir = await realpath(effectiveDir);
   if (opts?.isolated && opts?.isolatedRoot) {
     const realIso = realpathResolved(opts.isolatedRoot);
-    if (!isPathWithin(realDir, realIso)) {
+    if (!(await isBrowserPathWithinAsync(realDir, realIso))) {
       throw new ArtifactSecurityError(
         L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
       );
@@ -639,7 +692,7 @@ async function ensureParentDirForTarget(
   const realDir = await realpath(dir);
   if (isolated && opts?.isolatedRoot) {
     const realIso = realpathResolved(opts.isolatedRoot);
-    if (!isPathWithin(realDir, realIso)) {
+    if (!(await isBrowserPathWithinAsync(realDir, realIso))) {
       throw new ArtifactSecurityError(
         L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
       );
@@ -695,7 +748,7 @@ async function publishTempFile(
   if (opts.isolated && opts.isolatedRoot) {
     const realDir = await realpath(dirname(targetPath));
     const realIso = realpathResolved(opts.isolatedRoot);
-    if (!isPathWithin(realDir, realIso)) {
+    if (!(await isBrowserPathWithinAsync(realDir, realIso))) {
       throw new ArtifactSecurityError(
         L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
       );
@@ -778,7 +831,7 @@ export async function writeAtomic(
       !tmpFst.isFile() ||
       tmpLst.dev !== tmpFst.dev ||
       tmpLst.ino !== tmpFst.ino ||
-      !isPathWithin(tmpReal, realDir)
+      !(await isBrowserPathWithinAsync(tmpReal, realDir))
     ) {
       throw new ArtifactSecurityError(
         L("临时文件安全校验失败，拒绝写入", "Temp file safety check failed; write rejected"),
@@ -868,7 +921,7 @@ export async function createSafeWriteStream(
       !tmpFst.isFile() ||
       tmpLst.dev !== tmpFst.dev ||
       tmpLst.ino !== tmpFst.ino ||
-      !isPathWithin(tmpReal, realDir)
+      !(await isBrowserPathWithinAsync(tmpReal, realDir))
     ) {
       throw new ArtifactSecurityError(
         L("临时流文件安全校验失败，拒绝写入", "Temp stream file safety check failed; write rejected"),
@@ -940,7 +993,7 @@ export async function createSafeWriteStream(
           !tmpLst.isFile() ||
           tmpLst.dev !== createdDev ||
           tmpLst.ino !== createdIno ||
-          !isPathWithin(tmpReal, realDir)
+          !(await isBrowserPathWithinAsync(tmpReal, realDir))
         ) {
           throw new ArtifactSecurityError(
             L("临时流文件身份校验失败，拒绝发布", "Temp stream file identity check failed"),
@@ -1054,7 +1107,7 @@ export async function cleanupStagedUpload(
     if (targetSt.isSymbolicLink()) return;
     const targetReal = await realpath(stagingDir);
     cancelStagedTimer(targetReal);
-    if (targetReal === uploadsRootReal || !isPathWithin(targetReal, uploadsRootReal)) return;
+    if ((await isSameBrowserPathAsync(targetReal, uploadsRootReal)) || !(await isBrowserPathWithinAsync(targetReal, uploadsRootReal))) return;
     await rm(targetReal, { recursive: true, force: true });
   } catch {
     /* ENOENT 或路径已不存在时静默忽略 */
@@ -1076,7 +1129,7 @@ export async function cleanupSessionUploads(sessionId: string): Promise<void> {
     const st = await lstat(uploadsRoot);
     if (st.isSymbolicLink() || !st.isDirectory()) return;
     const uploadsRootReal = await realpath(uploadsRoot);
-    if (uploadsRootReal === baseReal || !isPathWithin(uploadsRootReal, baseReal)) return;
+    if ((await isSameBrowserPathAsync(uploadsRootReal, baseReal)) || !(await isBrowserPathWithinAsync(uploadsRootReal, baseReal))) return;
     await rm(uploadsRootReal, { recursive: true, force: true });
   } catch {
     /* ENOENT 或未创建时静默忽略 */
@@ -1125,7 +1178,7 @@ export async function stageUploadFile(
       if (fh) await fh.close().catch(() => undefined);
     }
     const [targetLst, realPath] = await Promise.all([lstat(target), realpath(target)]);
-    if (targetLst.isSymbolicLink() || !targetLst.isFile() || !isPathWithin(realPath, subReal)) {
+    if (targetLst.isSymbolicLink() || !targetLst.isFile() || !(await isBrowserPathWithinAsync(realPath, subReal))) {
       await rm(subReal, { recursive: true, force: true }).catch(() => undefined);
       return {
         ok: false,
@@ -1200,7 +1253,7 @@ export async function readVerifiedNativeTempFile(
     );
   }
   const realCandidate = await realpath(candidate);
-  if (!isPathWithin(realCandidate, allocated.tmpDirReal)) {
+  if (!(await isBrowserPathWithinAsync(realCandidate, allocated.tmpDirReal))) {
     throw new Error(
       L("原生临时产物路径越出隔离目录，拒绝读取", "Native temp artifact path escaped isolated tmp directory; read rejected"),
     );
@@ -1268,7 +1321,7 @@ export async function publishSameDirTempFile(handle: AllocatedSameDirTempFile): 
   const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
   try {
     const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
-    if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, targetDirReal)) {
+    if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !(await isBrowserPathWithinAsync(tmpReal, targetDirReal))) {
       throw new ArtifactSecurityError(
         L("编码临时产物安全校验失败，拒绝发布", "Encoded temp artifact safety check failed"),
       );

@@ -60,6 +60,7 @@ const L0_FILES = new Set([
 
 const L1_CORE_FILES = new Set([
   'src/main/browser/artifactBroker.ts',
+  'src/main/browser/browserPath.ts',
   'src/main/browser/toolResponse.ts',
   'src/main/browser/saveTarget.ts',
 ]);
@@ -1031,7 +1032,15 @@ export function scanBrowserArch(root = ROOT) {
         const { node, trail, firstLine } = queue.shift();
         for (const edge of getEdges(node)) {
           const line = firstLine || edge.line;
-          if (edge.resolved.kind === 'pkg' && (edge.resolved.target === 'electron' || edge.resolved.target === 'playwright-core')) {
+          if (
+            edge.resolved.kind === 'pkg' &&
+            (edge.resolved.target === 'electron' ||
+              edge.resolved.target === 'playwright-core' ||
+              edge.resolved.target === 'node:fs' ||
+              edge.resolved.target === 'node:fs/promises' ||
+              edge.resolved.target === 'fs' ||
+              edge.resolved.target === 'fs/promises')
+          ) {
             violations.push({
               rule: 'B2',
               file: rel,
