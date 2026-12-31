@@ -72,7 +72,7 @@ function formatProbeErrorMessage(
     .find(Boolean)
     ?.slice(0, 240);
   if (exitInfo?.code === 127 && /github copilot cli was not found/i.test(stderrSummary ?? '')) {
-    return 'GitHub Copilot CLI is not installed (exit code 127). Run `copilot` in an interactive terminal to install it, or run `npm i -g @github/copilot`.';
+    return 'GitHub Copilot CLI is not installed (exit code 127). Install via `npm i -g @github/copilot` or see https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli, then rescan and select the real CLI path.';
   }
   const suffix =
     exitInfo?.code !== null && exitInfo?.code !== undefined

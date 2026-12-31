@@ -259,6 +259,9 @@ export function SettingsCustomAcp(): JSX.Element {
     setDraft(draftFromProfile(profile));
   };
 
+  const isQuickAddableCandidate = (candidate: DiscoveredCustomAcpCandidate): boolean =>
+    candidate.runnable && !candidate.deprioritizedForwarder;
+
   const openDraftForCandidate = (candidate: DiscoveredCustomAcpCandidate): void => {
     setFormError(null);
     setNewEnvKey('');
@@ -266,11 +269,12 @@ export function SettingsCustomAcp(): JSX.Element {
     const envPendingSet = snapshot.encryptionAvailable && candidate.defaultEnv
       ? Object.entries(candidate.defaultEnv).map(([key, value]) => ({ key, value }))
       : [];
+    const isForwarder = candidate.deprioritizedForwarder === true;
     setDraft({
       id: candidate.id,
       label: candidate.label,
       enabled: true,
-      command: candidate.runnable ? candidate.commandPath : (candidate.suggestedPath ?? ''),
+      command: isForwarder ? '' : candidate.runnable ? candidate.commandPath : (candidate.suggestedPath ?? ''),
       nodeRuntime: '',
       argsText: candidate.args.join('\n'),
       defaultModel: '',
@@ -308,7 +312,7 @@ export function SettingsCustomAcp(): JSX.Element {
   };
 
   const handleQuickAdd = async (candidate: DiscoveredCustomAcpCandidate): Promise<void> => {
-    if (!candidate.runnable) {
+    if (!isQuickAddableCandidate(candidate)) {
       openDraftForCandidate(candidate);
       return;
     }
@@ -516,6 +520,7 @@ export function SettingsCustomAcp(): JSX.Element {
   const availableCandidates = discovered.filter(
     (c) => !c.alreadyAdded && !snapshot.profiles.some((p) => p.id === c.id),
   );
+  const addableCandidatesCount = availableCandidates.filter(isQuickAddableCandidate).length;
 
   return (
     <div className="space-y-5">
@@ -599,9 +604,9 @@ export function SettingsCustomAcp(): JSX.Element {
             <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
               <Sparkles size={14} className="shrink-0 text-accent" />
               <span>{t('customAcpDiscoverTitle')}</span>
-              {availableCandidates.length > 0 && (
+              {addableCandidatesCount > 0 && (
                 <span className="shrink-0 rounded-md bg-accent/12 px-1.5 py-0.5 text-[10.5px] font-medium text-accent tabular-nums">
-                  {availableCandidates.length}
+                  {addableCandidatesCount}
                 </span>
               )}
             </div>
@@ -646,6 +651,8 @@ export function SettingsCustomAcp(): JSX.Element {
             {availableCandidates.map((candidate) => {
               const tierMeta = TIER_BADGE_MAP[candidate.kind];
               const isAdding = addingCandidateId === candidate.id;
+              const isForwarder = candidate.deprioritizedForwarder === true;
+              const quickAddable = isQuickAddableCandidate(candidate);
               const envKeys = candidate.defaultEnv ? Object.keys(candidate.defaultEnv) : [];
               return (
                 <div key={`${candidate.kind}:${candidate.id}:${candidate.commandPath}`} className="flex items-start gap-3 py-2.5 first:pt-1 last:pb-0.5">
@@ -665,23 +672,22 @@ export function SettingsCustomAcp(): JSX.Element {
                     </div>
                     <div className="truncate font-mono text-[11px] text-ink-faint">
                       {candidate.commandPath}
-                      {candidate.args.length > 0 ? ` ${candidate.args.join(' ')}` : ''}
+                      {!isForwarder && candidate.args.length > 0 ? ` ${candidate.args.join(' ')}` : ''}
                     </div>
                     {candidate.kind === 'heuristic' && (
                       <div className="text-[11px] leading-4 text-warn">{t('customAcpHeuristicHint')}</div>
                     )}
-                    {!candidate.runnable && (
-                      <div className="text-[11px] leading-4 text-warn">{t('customAcpShimRejectedHint')}</div>
-                    )}
-                    {candidate.runnable && candidate.deprioritizedForwarder && (
+                    {isForwarder ? (
                       <div className="text-[11px] leading-4 text-warn">{t('customAcpForwarderShimHint')}</div>
-                    )}
-                    {candidate.detectedNodeRuntime && candidate.runnable && (
+                    ) : !candidate.runnable ? (
+                      <div className="text-[11px] leading-4 text-warn">{t('customAcpShimRejectedHint')}</div>
+                    ) : null}
+                    {candidate.detectedNodeRuntime && quickAddable && (
                       <div className="truncate font-mono text-[11px] leading-4 text-ink-faint">
                         {t('customAcpDetectedNodeRuntime', { path: candidate.detectedNodeRuntime })}
                       </div>
                     )}
-                    {envKeys.length > 0 && candidate.runnable && (
+                    {envKeys.length > 0 && quickAddable && (
                       <div className="text-[11px] leading-4 text-ink-faint">
                         {t('customAcpDefaultEnvHint', { keys: envKeys.join(', ') })}
                       </div>
@@ -692,7 +698,7 @@ export function SettingsCustomAcp(): JSX.Element {
                     disabled={readOnlyStore || isAdding}
                     onClick={() => void handleQuickAdd(candidate)}
                     className={`mt-0.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-[11.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                      candidate.runnable
+                      quickAddable
                         ? 'bg-accent text-white hover:opacity-90'
                         : 'bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
                     }`}
@@ -701,9 +707,11 @@ export function SettingsCustomAcp(): JSX.Element {
                     <span>
                       {isAdding
                         ? t('customAcpAdding')
-                        : candidate.runnable
+                        : quickAddable
                           ? t('customAcpOneClickAdd')
-                          : t('customAcpSelectBinary')}
+                          : isForwarder
+                            ? t('customAcpSelectRealCli')
+                            : t('customAcpSelectBinary')}
                     </span>
                   </button>
                 </div>

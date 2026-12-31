@@ -414,8 +414,8 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(cline.suggestedPath).toBe(clineEntry);
   });
 
-  it('GitHub Copilot 对 VS Code copilot-shim 降权：有真实 CLI 时优先真实 CLI，仅存在转发器时回落并标记 deprioritizedForwarder', async () => {
-    const { mkdirSync } = await import('node:fs');
+  it('GitHub Copilot 对 VS Code copilot-shim 降权（含软链真实路径）：有真实 CLI 时优先真实 CLI，仅转发器时标 runnable:false 且不透出 suggestedPath', async () => {
+    const { mkdirSync, symlinkSync } = await import('node:fs');
     const shimDir = join(rootDir, 'Microsoft VS Code', 'bin', 'copilot-shim');
     const realDir = join(rootDir, 'real-copilot');
     mkdirSync(shimDir, { recursive: true });
@@ -432,7 +432,12 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(fallbackItem).toBeDefined();
     expect(fallbackItem!.commandPath).toBe(shimBin);
     expect(fallbackItem!.deprioritizedForwarder).toBe(true);
-    expect(fallbackItem!.note).toContain('forwarder');
+    expect(fallbackItem!.runnable).toBe(false);
+    expect(fallbackItem!.suggestedPath).toBeUndefined();
+    expect(fallbackItem!.detectedNodeRuntime).toBeUndefined();
+    expect(fallbackItem!.note).toContain('npm i -g @github/copilot');
+    expect(fallbackItem!.note).toContain('install-copilot-cli');
+    expect(fallbackItem!.note).not.toMatch(/run `?copilot`? in/i);
 
     const realBin = makeExe(realDir, 'copilot.exe', 'MZ');
     const withReal = await discoverLocalCustomAcp({
@@ -444,7 +449,26 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     const realItem = withReal.items.find((item) => item.id === 'copilot');
     expect(realItem).toBeDefined();
     expect(realItem!.commandPath).toBe(realBin);
+    expect(realItem!.runnable).toBe(true);
     expect(realItem!.deprioritizedForwarder).toBeUndefined();
+
+    // POSIX：原始路径不含 copilot-shim、但软链真实路径落在 copilot-shim 下时同样识别为转发器
+    if (process.platform !== 'win32') {
+      const linkDir = join(rootDir, 'usr-bin-like');
+      mkdirSync(linkDir, { recursive: true });
+      const posixShim = makeExe(shimDir, 'copilot');
+      symlinkSync(posixShim, join(linkDir, 'copilot'));
+      const symOnly = await discoverLocalCustomAcp({
+        env: { PATH: linkDir },
+        skipFallbackDirs: true,
+        existingProfiles: [],
+        platform: 'linux',
+      });
+      const symItem = symOnly.items.find((item) => item.id === 'copilot');
+      expect(symItem?.deprioritizedForwarder).toBe(true);
+      expect(symItem?.runnable).toBe(false);
+      expect(symItem?.resolvedPath).toBe(posixShim);
+    }
   });
 
   it('启发层自动折叠与已命中预设同属一个 npm 包根的并列 *-acp / *-acp-server 入口（保留独立包、不同安装根、不可运行预设及已配置并列状态）', async () => {

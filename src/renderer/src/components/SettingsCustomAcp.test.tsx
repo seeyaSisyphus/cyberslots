@@ -1068,4 +1068,89 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
       vi.useRealTimers();
     }
   });
+
+  it('仅发现 VS Code copilot-shim 转发器时不计入已检测数量、不允许一键添加，点「选择真实 CLI」仅打开空路径表单且不保存/握手', async () => {
+    const { useCustomAcpStore } = await import('../store/customAcpStore');
+    const customAcpUpsert = vi.fn();
+    const customAcpProbe = vi.fn();
+    useCustomAcpStore.setState({
+      loaded: true,
+      loading: false,
+      discovering: false,
+      discoverScannedAt: Date.now(),
+      discoverError: null,
+      loadError: null,
+      snapshot: {
+        storeCorrupt: false,
+        encryptionAvailable: true,
+        groupAnchor: {},
+        profiles: [],
+      },
+      discovered: [
+        {
+          id: 'qoder-cli',
+          label: 'Qoder CLI',
+          kind: 'popular',
+          commandName: 'qoderclicn',
+          commandPath: 'C:\\Users\\me\\AppData\\Roaming\\npm\\qoderclicn.cmd',
+          args: ['--acp'],
+          colorToken: 'violet',
+          runnable: true,
+          alreadyAdded: false,
+        },
+        {
+          id: 'copilot',
+          label: 'GitHub Copilot',
+          kind: 'popular',
+          commandName: 'copilot',
+          commandPath: 'C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe',
+          suggestedPath: 'C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\copilot-shim\\copilot.exe',
+          args: ['--acp'],
+          colorToken: 'slate',
+          // 即使上游传 runnable: true，deprioritizedForwarder 仍必须阻断计数与一键添加
+          runnable: true,
+          deprioritizedForwarder: true,
+          alreadyAdded: false,
+        },
+      ],
+    });
+    vi.stubGlobal('window', Object.assign(window, {
+      api: {
+        ...(window as unknown as { api?: Record<string, unknown> }).api,
+        customAcpList: vi.fn(async () => useCustomAcpStore.getState().snapshot),
+        customAcpDiscover: vi.fn(async () => ({ items: useCustomAcpStore.getState().discovered, scannedAt: Date.now() })),
+        customAcpUpsert,
+        customAcpProbe,
+      },
+    }));
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+
+    // 标题计数徽标应为 1（仅 Qoder CLI），不计入 copilot-shim
+    const titleSpan = [...container.querySelectorAll('span')].find((el) => el.textContent?.trim() === '本机已检测到');
+    expect(titleSpan?.nextElementSibling?.textContent?.trim()).toBe('1');
+
+    // 展示依赖缺失文案与官方安装页链接，且不展示「运行 copilot」误导提示或「一键添加」
+    expect(container.textContent).toContain('仅发现 VS Code 转发器，未发现独立 GitHub Copilot CLI');
+    expect(container.textContent).toContain('npm i -g @github/copilot');
+    expect(container.textContent).toContain('https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli');
+    expect(container.textContent).not.toContain('终端运行 copilot');
+
+    const selectBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '选择真实 CLI');
+    expect(selectBtn).toBeDefined();
+    expect(container.textContent).not.toContain('无法安全解包');
+
+    await act(async () => {
+      selectBtn!.click();
+    });
+
+    // 仅打开手动配置表单，不预填 shim 路径，不保存、不启用、不自动握手
+    const cmdInput = container.querySelector('input[placeholder="输入裸命令（如 codebuddy）、绝对路径，或点击浏览"]') as HTMLInputElement | null;
+    expect(cmdInput).not.toBeNull();
+    expect(cmdInput!.value).toBe('');
+    expect(customAcpUpsert).not.toHaveBeenCalled();
+    expect(customAcpProbe).not.toHaveBeenCalled();
+  });
 });

@@ -347,6 +347,9 @@ function findExistingProfileId(
   );
 }
 
+const COPILOT_INSTALL_DOC_URL =
+  'https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli';
+
 function presetToCandidate(
   preset: CustomAcpCatalogPreset,
   commandName: string,
@@ -357,7 +360,7 @@ function presetToCandidate(
   deprioritizedForwarder = false,
 ): DiscoveredCustomAcpCandidate {
   const note = deprioritizedForwarder
-    ? 'Detected a forwarder shim; ensure the real CLI is installed (for GitHub Copilot, run copilot in an interactive terminal or npm i -g @github/copilot).'
+    ? `Only a VS Code forwarder shim was found; no standalone GitHub Copilot CLI was detected. Install via npm i -g @github/copilot or see ${COPILOT_INSTALL_DOC_URL}, then rescan and select the real CLI path.`
     : preset.note;
   return {
     id: preset.id,
@@ -366,15 +369,15 @@ function presetToCandidate(
     commandName,
     commandPath,
     ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
-    ...(resolved.suggestedPath ? { suggestedPath: resolved.suggestedPath } : {}),
-    ...(detectedNodeRuntime ? { detectedNodeRuntime } : {}),
+    ...(!deprioritizedForwarder && resolved.suggestedPath ? { suggestedPath: resolved.suggestedPath } : {}),
+    ...(!deprioritizedForwarder && detectedNodeRuntime ? { detectedNodeRuntime } : {}),
     args: [...preset.args],
     ...(preset.defaultEnv ? { defaultEnv: { ...preset.defaultEnv } } : {}),
     ...(preset.promptUsageMode ? { promptUsageMode: preset.promptUsageMode } : {}),
     colorToken: preset.colorToken,
     ...(preset.homepageUrl ? { homepageUrl: preset.homepageUrl } : {}),
     ...(note ? { note } : {}),
-    runnable: resolved.runnable,
+    runnable: deprioritizedForwarder ? false : resolved.runnable,
     ...(deprioritizedForwarder ? { deprioritizedForwarder: true } : {}),
     ...(resolved.issue ? { issue: resolved.issue } : {}),
     alreadyAdded: Boolean(existingProfileId),
@@ -444,7 +447,10 @@ export async function discoverLocalCustomAcp(
             continue;
           }
         }
-        if (matchesDeprioritizedPath(preset, hit)) {
+        const isForwarder =
+          matchesDeprioritizedPath(preset, hit) ||
+          (resolved.resolvedPath ? matchesDeprioritizedPath(preset, resolved.resolvedPath) : false);
+        if (isForwarder) {
           if (!fallbackMatch) {
             fallbackMatch = {
               commandName: cmd,
@@ -474,7 +480,9 @@ export async function discoverLocalCustomAcp(
 
     seenPresetIds.add(preset.id);
     const { resolved } = chosen;
-    const detectedNodeRuntime = await detectCandidateNodeRuntime(chosen.commandPath, resolved, opts, platform);
+    const detectedNodeRuntime = chosen.deprioritizedForwarder
+      ? undefined
+      : await detectCandidateNodeRuntime(chosen.commandPath, resolved, opts, platform);
     const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? chosen.commandPath);
     seenCanonicalPaths.add(canonicalKey);
     const existingProfileId = findExistingProfileId(

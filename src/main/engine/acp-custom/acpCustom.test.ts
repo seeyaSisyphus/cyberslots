@@ -1284,6 +1284,8 @@ process.stdin.on('data', (chunk) => {
     expect(copilotRes.exitCode).toBe(127);
     expect(copilotRes.error).toContain('GitHub Copilot CLI is not installed (exit code 127)');
     expect(copilotRes.error).toContain('npm i -g @github/copilot');
+    expect(copilotRes.error).toContain('https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli');
+    expect(copilotRes.error).not.toMatch(/run `?copilot`? in/i);
 
     const genericRes = await probeCustomAcpProfile('generic-cli', 'handshake', { store, cwd: rootDir });
     expect(genericRes.status).toBe('spawn-failed');
