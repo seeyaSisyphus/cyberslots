@@ -120,3 +120,35 @@
 - 无头 Chrome + 真实 Canvas `measure` 渲染 13 张 2× PNG（中 / 英 × 三主题 × 2/3 选手 × 全流程 / 方案赛 / 执行审计 / 审修 / 未交付 / 人工放行）逐张目检，长模型名不截断、二维码可扫。
 - 按契约 417 **未跑全量** `test:full`。
 - **待用户实测**：桌面端打开战报弹窗确认默认即竞速转播版式、切回典藏奖杯正常、`hideCost` 时 Hero 收敛为 2 列 KPI、未交付局无发光庆祝色；微信 / X 粘贴 2× PNG 清晰、手机扫码可跳转仓库。
+
+
+## 14. 桌面入口体系与迷你海报预览（2026-12-30）
+
+用户反馈「跑完赛马，点击分享按钮才看得到，藏得很深」，且回到主对话后入口直接断了。判据：**入口可见性属功能设计遗漏补齐（功能优化）**——不加自动弹窗、不加红点，只让入口长在必经路径上，并先用真实缩略图勾出「里面有张海报」。
+
+- **全局宿主**：`src/renderer/src/store/raceStore.ts` 新增 `battleReportRaceId` / `openBattleReport(raceId)`（同时 `refreshRace`）/ `closeBattleReport()`；`RaceBattleReportModal.tsx` 导出 `RaceBattleReportModalHost`，`App.tsx` 在 `<RaceSetup />` 下挂载一次；`RaceView` 移除局部弹窗状态，统一走 store。
+- **主对话里程碑卡直达**：`src/renderer/src/components/stream/leaves/RaceResultDivider.tsx` 在「查看完整赛马」左侧新增同级 `h-5 items-center` 幽灵按钮「战报」/「Report」，点击直开战报弹窗，不跳转离场。
+- **完赛横幅迷你海报预览**：新增 `src/renderer/src/components/race/BattleReportThumbnail.tsx`（`useMemo` 生成一次纯矢量海报 `data:` URL，`42×62px`，`compact` 版 `34×48px`，柔和阴影无实线框，悬停微浮起、点击直开）；`RaceView` 全流程 `done` 横幅右侧与 `PlanOnlyDoneSection` 出口说明行各挂一处，不抢主 CTA。
+- **弹窗高度 / 预览宽度**：`RaceBattleReportModal` 限高 `h-[min(90vh,780px)]` → `h-[min(94vh,1180px)]`；预览容器去掉固定 `max-w-[780px]`，改为 `style={{ maxWidth: renderedSvg.width }}`（按海报真实宽度封顶，不再把 660px 海报放大拉高，高屏一屏看完）。
+- **验证**：定向 8 文件 42/42（含 `MessageItem.raceResult.test.tsx` 断言 `战报` 按钮调 `openBattleReport` 且保持 `h-5 items-center`、`RaceBattleReportModal.test.tsx` 覆盖 `BattleReportThumbnail` 点击与 `Host` 经 `raceStore` 开关）；接缝包 `race-cross-end, performance-budgets` 57/57 文件 699/699；`tsconfig.web.json` 0 错；按契约 417 未跑全量。
+
+## 15. 战报 UI 偏好记忆（2026-12-31）
+
+用户要求「记住用户在赛马战报里的配置，下次沿用，不是有偏好中心吗，复用」。判据：**偏好持久化属功能设计遗漏补齐**——直接复用现有 UI 偏好中心（契约 804），不新造存储层、不写散落 `localStorage` 字面量键。
+
+- **受管键**：`src/shared/uiPreferences.ts` 新增 `RACE_BATTLE_REPORT_PREFS_KEY = 'cs.ui.raceBattleReport.v1'`、`RaceBattleReportPrefs` 白名单类型、`normalizeRaceBattleReportPrefs` / `decodeRaceBattleReportPrefs` / `encodeRaceBattleReportPrefs`，并注册进 `UiPreferenceValues` / `UI_PREFERENCE_KEYS` / `UI_PREFERENCE_DEFAULTS`。字段：`format`（分享图片 / 详细报告）、`style`（broadcast / editorial）、`theme`、`lang|null`、`currency|null`、`redactPaths`、`hideAuditDetails`、`hideCost`、`showQr`（`lang`/`currency` 的 `null` 表示继续跟随应用级设置，手动切换后记住覆盖）。
+- **订阅与版本号**：`src/renderer/src/store/uiPreferenceStore.ts` 新增 `subscribeUiPreference(id, listener)` / `getUiPreferenceVersion(id)`（写失败内存回读、删除/重置也递增）；`BattleReportThumbnail` 用 `useSyncExternalStore` 订阅，偏好变更即时反映到缩略图。
+- **控制器（守 R7-P 纯净）**：`src/shared-ui/hooks/useRaceBattleReportController.ts` 新增 `initialPrefs` / `onPrefsChange`，内部收口为单一 `prefs` 状态 + `prefsRef`；仅用户显式操作时回调，挂载 / 水合 / 切赛马绝不回写，同一 tick 连续修改不互相覆盖。**单场草稿不跨场**：`customTitle` / `noteInput` / `showNote` / `includeFinalPlan` 按 `race.id` 重置，不进入偏好。
+- **接线**：`RaceBattleReportModal` 挂载时 `readUiPreference('raceBattleReportPrefs')`、变更时 `writeUiPreference`；手机端同键（见 §16，`showQr` 只读不写）。
+- **验证**：`uiPreferences.test.ts` / `uiPreferenceStore.test.ts` / `useRaceBattleReportController.test.tsx` / `RaceBattleReportModal.test.tsx` / `mobile/src/store/uiPreferenceStore.test.ts` 5 文件 47/47；接缝包 57 文件 702/702；`tsconfig.web.json` / `tsconfig.node.json` / `mobile/tsconfig.json` 三端 0 错；按契约 417 未跑全量。
+
+## 16. 手机端战报接入（2026-12-31）
+
+用户截图问「手机端赛马怎么没有战报」——此前只做了桌面，`mobile/src` 没有任何战报 UI。判据：**跨端入口功能设计遗漏补齐**，复用共享战报模型、控制器与偏好中心，不复制业务逻辑。
+
+- **全屏抽屉**：新增 `mobile/src/components/RaceBattleReportSheet.tsx`（`Sheet fullHeight portal dismissable={false}` + `useBackIntercept`，吸顶/吸底毛玻璃、一体化分组开关）；打开时经现有 `loadRaceArtifact` 并发补拉缺失 `finalPlan` 与 `rebuttalA/B/C`（不阻塞首帧预览）。由于 `mobile/package.json` 未引入 `qrcode`，手机端**不展示二维码开关**，且写回偏好时**绝不覆写**桌面已存 `showQr`。
+- **导出与分享**：新增 `mobile/src/services/svgExport.ts`（同口径 `createCanvasTextMeasurer` / `svgToPngBlob` / `downloadBlob`，另加 `canShareBlobFile` / `shareBlobFile` 走 Web Share API Level 2 → 系统分享面板）；`mobile/src/services/clipboard.ts` 增 `copyImageBlob`。
+- **全局宿主**：新增 `mobile/src/store/raceBattleReportStore.ts`（轻量 zustand，避免膨胀 `remoteStore.ts`，`open(raceId)/close()`）；`mobile/src/App.tsx` 挂 `RaceBattleReportSheetHost`（未缓存的 `raceId` 触发一次 `loadRace`，`BrandHero` 过渡）。
+- **四处入口**：对话赛马结果里程碑卡「战报」（`MessageBubble.tsx` `mobile-race-result-battle-report-btn`）、`RaceStatsCard` 标题行「生成战报」（`canExportRaceBattleReport` 门控）、`RacePage` 全流程终态横幅右侧、`MobilePlanOnlyDoneCard` 说明行右侧；后两者挂 `MobileBattleReportThumbnail`（订阅偏好，实时反映版式/主题/语言/币种/隐私），点击直开抽屉。
+- **偏好与 i18n**：`mobile/src/store/uiPreferenceStore.ts` 接 `cs.ui.raceBattleReport.v1`（`subscribeMobileRaceBattleReportPrefs` / `getMobileRaceBattleReportPrefsVersion` / 读写）；`mobile/src/i18n/{types,zh,en}.ts` 补 48 条 `raceBattle*` 词条。
+- **验证**：定向 7 文件 52/52（`RaceBattleReportSheet.test.tsx` 2/2）；接缝包 `race-cross-end, performance-budgets` 57 文件 706/706；`mobile` Vite 生产构建通过（4685 模块）；`oxlint` 0 警告 0 错误；`mobile/tsconfig.json` 本轮改动文件 0 错；按契约 417 未跑全量。**待用户实测**：手机端统计卡「生成战报」→ 全屏抽屉、横幅缩略预览、分享图片/保存 PNG/复制报告、切场沿用偏好。

@@ -7009,6 +7009,61 @@
         "src/renderer/src/components/UserAttachments.tsx",
         "src/renderer/src/components/stream/leaves/ToolImages.tsx"
       ]
+    },
+    "916": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageStore.test.ts",
+        "src/main/engine/messageStoreColdRead.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/messageStore.ts",
+        "src/main/engine/messageStoreRecovery.ts",
+        "src/main/engine/messageJournalBuffer.ts"
+      ]
+    },
+    "918": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SessionPage.initialLoadError.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/session/useSessionMessages.ts",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
+    },
+    "917": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/browserAutoPolicy.test.ts",
+        "src/main/browser/scopedGrant.test.ts",
+        "src/main/infra/approvalBroker.test.ts",
+        "src/main/config/settings.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/browserAutoPolicy.ts",
+        "src/main/browser/scopedGrant.ts",
+        "src/main/browser/scopedGrantResolver.ts",
+        "src/main/browser/policyGate.ts",
+        "src/main/browser/toolPipeline.ts",
+        "src/main/infra/approvalBroker.ts",
+        "src/main/config/settings.ts"
+      ]
+    },
+    "919": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/uiPreferences.test.ts",
+        "src/shared-ui/hooks/useRaceBattleReportController.test.tsx",
+        "src/renderer/src/components/race/RaceBattleReportModal.test.tsx",
+        "mobile/src/components/RaceBattleReportSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/uiPreferences.ts",
+        "src/shared-ui/hooks/useRaceBattleReportController.ts",
+        "src/renderer/src/components/race/RaceBattleReportModal.tsx",
+        "mobile/src/components/RaceBattleReportSheet.tsx"
+      ]
     }
   }
 }
