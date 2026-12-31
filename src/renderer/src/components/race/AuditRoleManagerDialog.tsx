@@ -9,7 +9,7 @@
  *  - 删除走 3s 武装原地确认，主进程原子摘除 default/remembered 引用。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Plus, RotateCcw, Shield, Trash2, X } from 'lucide-react';
 
 import {
@@ -58,6 +58,7 @@ export default function AuditRoleManagerDialog({
 }: AuditRoleManagerDialogProps): JSX.Element {
   const t = useT();
   const engineOrder = useEngineOrder();
+  const bindingEngineId = useId();
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const [bindingExpanded, setBindingExpanded] = useState(false);
 
@@ -323,16 +324,24 @@ export default function AuditRoleManagerDialog({
             />
           </div>
 
-          {/* 默认模型绑定：未绑定时单行收起，选定引擎后原地展开模型与思考档 */}
-          <div className="mt-4 border-t border-line/50 pt-3">
-            <div className="flex items-center justify-between gap-3">
-              <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceAuditRoleModelBindingLabel')}</span>
-              {!boundEngine && !bindingExpanded ? (
+          {/* 默认模型绑定：未绑定时整行可点（点左侧标签/空白处/右侧胶囊均可直接选引擎），选定后原地展开模型与思考档 */}
+          <div className={`mt-4 border-t border-line/50 ${!boundEngine && !bindingExpanded ? 'pt-2' : 'pt-3'}`}>
+            {!boundEngine && !bindingExpanded ? (
+              <div
+                data-audit-preset-binding-row=""
+                className="group -mx-2 flex items-center rounded-lg pr-2 transition hover:bg-bg-hover/55"
+              >
+                <label
+                  htmlFor={bindingEngineId}
+                  className="flex h-9 min-w-0 flex-1 cursor-pointer items-center pl-2 pr-3 text-[11.5px] text-ink-soft transition group-hover:text-ink"
+                >
+                  <span className="truncate">{t('raceAuditRoleModelBindingLabel')}</span>
+                </label>
                 <Select
+                  id={bindingEngineId}
                   value=""
-                  quiet
                   onChange={handleEngineChange}
-                  className="rounded-lg px-2 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  className="my-1 h-7 shrink-0 rounded-lg bg-bg-hover/65 px-2.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink group-hover:bg-bg-hover group-hover:text-ink"
                 >
                   <option value="">{t('raceAuditRoleModelUnset')}</option>
                   {engineOrder.map((eng) => (
@@ -341,61 +350,64 @@ export default function AuditRoleManagerDialog({
                       {availability && !availability[eng] ? t('raceNotInstalled') : ''}
                     </option>
                   ))}
-                </Select>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    ctrl.patchDraft({ defaultEngine: undefined, defaultModelId: '', defaultEffort: '' });
-                    setBindingExpanded(false);
-                  }}
-                  className="text-[11px] text-ink-faint transition hover:text-ink"
-                >
-                  {t('raceAuditRoleClearModel')}
-                </button>
-              )}
-            </div>
-            {(boundEngine || bindingExpanded) && (
-              <div className="mt-2 grid grid-cols-[minmax(160px,1.1fr)_minmax(0,1.4fr)_88px] gap-2">
-                <Select
-                  value={boundEngine ?? ''}
-                  onChange={handleEngineChange}
-                  className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 text-[12px] text-ink-soft outline-none transition hover:bg-bg-hover"
-                >
-                  <option value="">{t('raceAuditRoleModelUnset')}</option>
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-                <Select
-                  value={resolvedBound?.effectiveModelId ?? ''}
-                  onChange={(v) => ctrl.patchDraft({ defaultModelId: v })}
-                  disabled={!boundEngine || modelItems.length === 0}
-                  items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
-                  searchPlaceholder={t('ocSearchModel')}
-                  emptyText={t('ocNoMatch')}
-                  className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 font-mono text-[12px] text-ink outline-none transition hover:bg-bg-hover disabled:opacity-50"
-                />
-                <Select
-                  value={resolvedBound?.effectiveEffort ?? ''}
-                  onChange={(v) => ctrl.patchDraft({ defaultEffort: v })}
-                  disabled={!boundEngine || effortOpts.length === 0}
-                  className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 text-[12px] text-ink-soft outline-none transition hover:bg-bg-hover disabled:opacity-50"
-                >
-                  {!boundEngine || effortOpts.length === 0 ? (
-                    <option value="">—</option>
-                  ) : (
-                    effortOpts.map((ef) => (
-                      <option key={ef} value={ef}>
-                        {effortLabel(ef)}
-                      </option>
-                    ))
-                  )}
                 </Select>
               </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceAuditRoleModelBindingLabel')}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ctrl.patchDraft({ defaultEngine: undefined, defaultModelId: '', defaultEffort: '' });
+                      setBindingExpanded(false);
+                    }}
+                    className="text-[11px] text-ink-faint transition hover:text-ink"
+                  >
+                    {t('raceAuditRoleClearModel')}
+                  </button>
+                </div>
+                <div className="mt-2 grid grid-cols-[minmax(160px,1.1fr)_minmax(0,1.4fr)_88px] gap-2">
+                  <Select
+                    value={boundEngine ?? ''}
+                    onChange={handleEngineChange}
+                    className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 text-[12px] text-ink-soft outline-none transition hover:bg-bg-hover"
+                  >
+                    <option value="">{t('raceAuditRoleModelUnset')}</option>
+                    {engineOrder.map((eng) => (
+                      <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
+                        {ENGINE_LABELS[eng]}
+                        {availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    value={resolvedBound?.effectiveModelId ?? ''}
+                    onChange={(v) => ctrl.patchDraft({ defaultModelId: v })}
+                    disabled={!boundEngine || modelItems.length === 0}
+                    items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
+                    searchPlaceholder={t('ocSearchModel')}
+                    emptyText={t('ocNoMatch')}
+                    className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 font-mono text-[12px] text-ink outline-none transition hover:bg-bg-hover disabled:opacity-50"
+                  />
+                  <Select
+                    value={resolvedBound?.effectiveEffort ?? ''}
+                    onChange={(v) => ctrl.patchDraft({ defaultEffort: v })}
+                    disabled={!boundEngine || effortOpts.length === 0}
+                    className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 text-[12px] text-ink-soft outline-none transition hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    {!boundEngine || effortOpts.length === 0 ? (
+                      <option value="">—</option>
+                    ) : (
+                      effortOpts.map((ef) => (
+                        <option key={ef} value={ef}>
+                          {effortLabel(ef)}
+                        </option>
+                      ))
+                    )}
+                  </Select>
+                </div>
+              </>
             )}
           </div>
         </div>

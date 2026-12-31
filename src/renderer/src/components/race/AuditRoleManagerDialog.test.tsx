@@ -35,8 +35,22 @@ vi.mock('../IconButton', () => ({
 }));
 vi.mock('../Tip', () => ({ Tip: ({ children }: { children: ReactNode }) => <>{children}</> }));
 vi.mock('../Select', () => ({
-  Select: ({ value, onChange, children }: { value: string; onChange: (value: string) => void; children?: ReactNode }) => (
-    <select value={value} onChange={(event) => onChange(event.target.value)}>{children}</select>
+  Select: ({
+    id,
+    quiet,
+    value,
+    onChange,
+    children,
+  }: {
+    id?: string;
+    quiet?: boolean;
+    value: string;
+    onChange: (value: string) => void;
+    children?: ReactNode;
+  }) => (
+    <select id={id} data-quiet={quiet ? 'true' : 'false'} value={value} onChange={(event) => onChange(event.target.value)}>
+      {children}
+    </select>
   ),
 }));
 vi.mock('../composer/PromptTextInsertButton', () => ({ PromptTextInsertButton: () => null }));
@@ -152,5 +166,29 @@ describe('AuditRoleManagerDialog 实时保存交互', () => {
     });
     expect(nameInput(container).value).toBe('半成品');
     expect(container.querySelector('[data-audit-preset-incomplete-hint]')).not.toBeNull();
+  });
+
+  it('未绑定模型时整行标签联动右侧选择器，且选择器显式常显下拉箭头（非 quiet）', async () => {
+    const { container } = await mount();
+    const row = container.querySelector<HTMLElement>('[data-audit-preset-binding-row]')!;
+    const label = row.querySelector<HTMLLabelElement>('label')!;
+    const select = row.querySelector<HTMLSelectElement>('select')!;
+
+    expect(label.textContent).toContain('默认模型绑定');
+    expect(label.htmlFor).toBeTruthy();
+    expect(label.htmlFor).toBe(select.id);
+    expect(select.getAttribute('data-quiet')).toBe('false');
+
+    const onSelectClick = vi.fn();
+    select.addEventListener('click', onSelectClick);
+    await click(label);
+    expect(onSelectClick).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      select.value = 'codex';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-audit-preset-binding-row]')).toBeNull();
+    expect(container.querySelectorAll('select').length).toBe(3);
   });
 });
