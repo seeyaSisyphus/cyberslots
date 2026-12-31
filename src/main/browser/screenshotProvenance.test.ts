@@ -223,6 +223,7 @@ describe("screenshotProvenance 纯函数契约", () => {
       },
     });
     expect(zeroPhysPayload.surfaceSize).toBe("1920x1080");
+    expect(zeroPhysPayload.surfaceKind).toBe("virtual");
     expect(zeroPhysPayload.physicalSurfaceSize).toBe("0x0");
     expect(zeroPhysPayload.hostLocked).toBe(true);
 

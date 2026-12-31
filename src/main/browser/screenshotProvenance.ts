@@ -391,7 +391,12 @@ export function buildScreenshotErrorPayload(params: {
       ...(targetId ? { targetId } : {}),
       ...(hostLocked ? { hostLocked: true } : {}),
       ...(fullPageCompositeFailed ? { fullPageCompositeFailed: true } : {}),
-      ...(surfaceSize ? { surfaceSize } : {}),
+      ...(surfaceSize
+        ? {
+            surfaceSize,
+            surfaceKind: useVirtual ? "virtual" : "physical",
+          }
+        : {}),
       ...(physicalSurfaceSize && physicalSurfaceSize !== surfaceSize
         ? { physicalSurfaceSize }
         : {}),
