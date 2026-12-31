@@ -94,6 +94,15 @@ describe('BuiltinBrowserHost · builtin 稳定身份与桥关停', () => {
     expect(host.agentListTabs('s2')).toEqual([]);
   });
 
+  it('agentAdvanceDocumentSeq 原样透传至 WebBrowserService（确保静态 {html} 连续注入推进 navigationId）', () => {
+    const advanceSpy = vi.fn(() => 42);
+    const webBrowser = { ...fakeWebBrowser([]), agentAdvanceDocumentSeq: advanceSpy };
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    expect(host.agentAdvanceDocumentSeq('s1', 7, 'tab-1')).toBe(42);
+    expect(advanceSpy).toHaveBeenCalledWith('s1', 7, 'tab-1');
+  });
+
   it('stop() 调桥关停并摘目标监听（桥负责终态帧结算与代次防复活）', () => {
     const webBrowser = fakeWebBrowser([]);
     const host = new BuiltinBrowserHost(webBrowser as never);

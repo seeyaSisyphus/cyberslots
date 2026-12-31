@@ -528,6 +528,7 @@ export async function buildBrowserSnapshot(
     formatFrameTreeSummaryHeader(frameRes.frameTree, ref.pageUrl ?? page.url(), sanitizeTargetUrl, {
       frameOrigins,
       mainFrameId,
+      page,
     });
   const pageMeta =
     rendered.truncated || offset > 0

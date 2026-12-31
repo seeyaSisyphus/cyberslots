@@ -68,16 +68,24 @@ function isConcreteFrameOrigin(origin: string | undefined): origin is string {
 
 /**
  * 为 `snapshot` 顶部生成子帧/iframe 提示行（复用 `frameOrigins` 与 `cutText` 限长，opaque origin 标为 cross-origin）。
+ * 当传入 `opts.page` 时，额外补齐 `Page.getFrameTree` 未覆盖的 OOPIF（跨进程子帧）条目（按 URL 多重集去重）。
  */
 export function formatFrameTreeSummaryHeader(
   tree: FrameTreeWire | undefined,
   mainFrameUrl: string,
   sanitizeUrl: (url: string) => string,
-  opts?: { frameOrigins?: ReadonlyMap<string, string>; mainFrameId?: string },
+  opts?: {
+    frameOrigins?: ReadonlyMap<string, string>;
+    mainFrameId?: string;
+    page?: {
+      frames?: () => Array<{ name?: () => string; url?: () => string }>;
+      mainFrame?: () => unknown;
+    };
+  },
 ): string {
-  if (!tree?.childFrames?.length) return "";
-  const framePaths = buildFramePathMap(tree);
+  const framePaths = tree?.childFrames?.length ? buildFramePathMap(tree) : new Map<string, string>();
   const items: string[] = [];
+  const treeUrlCounts = new Map<string, number>();
   const mainOriginFromMap = opts?.mainFrameId ? opts.frameOrigins?.get(opts.mainFrameId) : undefined;
   let mainOrigin = isConcreteFrameOrigin(mainOriginFromMap) ? mainOriginFromMap : "";
   if (!mainOrigin) {
@@ -88,38 +96,69 @@ export function formatFrameTreeSummaryHeader(
       mainOrigin = "";
     }
   }
+  const isCrossOriginByUrl = (rawUrl: string): boolean => {
+    if (!rawUrl) return false;
+    if (/^(?:data|blob):/i.test(rawUrl)) return true;
+    if (mainOrigin && !rawUrl.startsWith("about:")) {
+      try {
+        const co = new URL(rawUrl).origin;
+        return !isConcreteFrameOrigin(co) || co !== mainOrigin;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
   const collect = (node: FrameTreeWire): void => {
     for (const child of node.childFrames ?? []) {
       const fp = framePaths.get(child.frame.id) ?? "iframe";
       const rawUrl = child.frame.url ?? "";
+      treeUrlCounts.set(rawUrl, (treeUrlCounts.get(rawUrl) ?? 0) + 1);
       const safeUrl = cutText(sanitizeUrl(rawUrl) || "about:blank", MAX_FRAME_URL_CHARS);
       const childSecurityOrigin = opts?.frameOrigins?.get(child.frame.id);
-      let crossOrigin = false;
-      if (opts?.frameOrigins && childSecurityOrigin !== undefined) {
-        crossOrigin =
-          !isConcreteFrameOrigin(childSecurityOrigin) ||
-          !mainOrigin ||
-          childSecurityOrigin !== mainOrigin;
-      } else if (rawUrl) {
-        if (/^(?:data|blob):/i.test(rawUrl)) {
-          crossOrigin = true;
-        } else if (mainOrigin && !rawUrl.startsWith("about:")) {
-          try {
-            const co = new URL(rawUrl).origin;
-            crossOrigin = !isConcreteFrameOrigin(co) || co !== mainOrigin;
-          } catch {
-            crossOrigin = true;
-          }
-        }
-      }
+      const crossOrigin =
+        opts?.frameOrigins && childSecurityOrigin !== undefined
+          ? !isConcreteFrameOrigin(childSecurityOrigin) ||
+            !mainOrigin ||
+            childSecurityOrigin !== mainOrigin
+          : isCrossOriginByUrl(rawUrl);
       if (items.length < MAX_FRAME_SUMMARY_ITEMS) {
         items.push(`${fp} (${safeUrl}${crossOrigin ? ", cross-origin" : ""})`);
       }
       collect(child);
     }
   };
-  collect(tree);
-  const total = framePaths.size;
+  if (tree?.childFrames?.length) collect(tree);
+  let extraCount = 0;
+  if (typeof opts?.page?.frames === "function") {
+    try {
+      const mainFrameObj = typeof opts.page.mainFrame === "function" ? opts.page.mainFrame() : undefined;
+      const allFrames = opts.page.frames();
+      for (let i = 0; i < allFrames.length; i++) {
+        const f = allFrames[i]!;
+        if (mainFrameObj !== undefined ? f === mainFrameObj : i === 0) continue;
+        const rawUrl = typeof f.url === "function" ? (f.url() ?? "") : "";
+        const seen = treeUrlCounts.get(rawUrl) ?? 0;
+        if (seen > 0) {
+          treeUrlCounts.set(rawUrl, seen - 1);
+          continue;
+        }
+        const rawName = typeof f.name === "function" ? f.name()?.trim() : "";
+        const fp = rawName && SAFE_FRAME_NAME_RE.test(rawName)
+          ? `iframe[name="${rawName}"]`
+          : `oopif[${extraCount}]`;
+        extraCount++;
+        const safeUrl = cutText(sanitizeUrl(rawUrl) || "about:blank", MAX_FRAME_URL_CHARS);
+        const crossOrigin = isCrossOriginByUrl(rawUrl);
+        if (items.length < MAX_FRAME_SUMMARY_ITEMS) {
+          items.push(`${fp} (${safeUrl}${crossOrigin ? ", cross-origin" : ""})`);
+        }
+      }
+    } catch {
+      /* 忽略页面已关闭或 frame 列表瞬时不可读 */
+    }
+  }
+  const total = framePaths.size + extraCount;
   if (total === 0) return "";
   const more = total > items.length ? ` (+${total - items.length} more)` : "";
   return `\n# frames: ${total} — ${items.join("; ")}${more} (child frame DOM is not expanded by default; inspect via evaluate_script({ frameSelector }))`;

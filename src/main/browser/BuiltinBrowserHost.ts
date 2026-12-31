@@ -205,6 +205,11 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return this.webBrowser?.agentCloseTab(sessionId, tabId) ?? false;
   }
 
+  /** 推进指定页签的合成文档代次（静态 {html} 注入前调用，确保 navigationId 单调递增）。 */
+  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string): number | undefined {
+    return this.webBrowser?.agentAdvanceDocumentSeq(sessionId, epoch, tabId);
+  }
+
   /** 关闭该会话全部 agent tab（幂等；用户 tab 永不触碰；turnEnded 可传入 preserveTabIds 豁免保活页）。 */
   closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void {
     this.webBrowser?.closeAgentTabs(sessionId, opts);

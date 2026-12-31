@@ -606,4 +606,14 @@ describe("隐式未命中写保护的审批披露", () => {
       summarizeMockRouteArgs({ pageId: "p1-9", batch: [{ urlPattern: "/a" }, { urlPattern: "/b", scope: "session" }] }),
     ).toContain("p1-9");
   });
+
+  it("N-01: 以 * 开头且含 ? 的 urlPattern 连 query 一起匹配，不剥离 search", () => {
+    const matcher = matcherFor("*/api/list?second=1");
+    expect(matcher(new URL("http://localhost:3000/api/list?second=1"))).toBe(true);
+    expect(matcher(new URL("http://localhost:3000/api/list?second=2"))).toBe(false);
+    expect(matcher(new URL("http://localhost:3000/api/list"))).toBe(false);
+    // 无 ? 的 * 模式仍忽略 query
+    const noQueryMatcher = matcherFor("*/api/list");
+    expect(noQueryMatcher(new URL("http://localhost:3000/api/list?second=1"))).toBe(true);
+  });
 });

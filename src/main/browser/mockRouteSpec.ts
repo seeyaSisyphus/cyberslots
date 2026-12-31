@@ -369,7 +369,7 @@ function compileGlob(pattern: string, target: MatchTarget): CompiledPattern {
  * urlPattern 文法（注册期判定，顺序即优先级）：
  * 1. 以 `/` 开头 → 路径模式（含 `?` 时连 query 一起比；按 WHATWG URL 归一）；
  * 2. 可解析为 http(s) 绝对 URL → 按绝对 URL 比（去 hash，含 query）；
- * 3. 以 `*` 开头 → 按 `origin + pathname`（不含 query/hash）glob；
+ * 3. 以 `*` 开头 → 含 `?` 时按 `origin + pathname + search`（不含 hash）glob，否则按 `origin + pathname` glob；
  * 4. 其余一律报错（例：`example.com/api`、`api*`）—— 避免「注册成功但永不命中」。
  *
  * 不再支持 `/regex/flags`：`/api/i` 现在就是路径 `/api/i`（任意用户正则进入主进程
@@ -403,7 +403,7 @@ function compilePattern(pattern: string): CompiledPattern {
     return compileGlob(parsed.href, "href");
   }
   if (!pattern.startsWith("*")) throw new Error("pattern must be absolute URL, path, or wildcard");
-  return compileGlob(pattern, "originPath");
+  return compileGlob(pattern, pattern.includes("?") ? "href" : "originPath");
 }
 
 function patternMatcher(compiled: CompiledPattern): (url: URL) => boolean {
