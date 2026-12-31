@@ -119,6 +119,12 @@ function clampPageLimit(n: number, floor: number = PAGE_LIMIT_ABS_MIN): number {
 const PAGE_LIMIT_CACHE_MAX = 50;
 const pageLimitBySession = new Map<string, number>();
 
+/** 清空页大小账本（单测隔离用：同一 sessionId 跨用例会继承上一例学到的页大小，
+ *  让「几页拉齐」这类前提随用例顺序漂移）。 */
+export function resetAdaptivePageLimitForTest(): void {
+  pageLimitBySession.clear();
+}
+
 /** 取本会话当前的自适应页大小：desired 是本次调用的语义上限（刷新窗 / 前插块 /
  *  整段加载各自不同），学习值只在其之下收敛。
  *  **账本为空（冷启动首访）时以 COLD_START_PAGE_LIMIT 为上限**：首拉没有体量证据，
