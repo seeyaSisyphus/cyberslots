@@ -23,6 +23,11 @@ import {
   Unplug,
 } from 'lucide-react';
 
+import {
+  classifyApprovalButtonRole,
+  orderApprovalOptionsForCompactCard,
+} from '@shared/approvalOptions';
+import { COMPACT_APPROVAL_BUTTON_CLASS } from '../approvalButtonStyles';
 import { isSidecarBlobRef, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { findPendingRequest, hasUnansweredUserTurn } from '../../store/sessionCardSummary';
@@ -544,16 +549,13 @@ function SessionCard({
             </div>
           ) : (
             <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {pending.options.slice(0, 4).map((o) => {
-                const allow = o.kind.startsWith('allow');
+              {orderApprovalOptionsForCompactCard(pending.options.slice(0, 4)).map((o) => {
+                const role = classifyApprovalButtonRole(o);
                 return (
                   <button
                     key={o.optionId}
                     onClick={() => void useChatStore.getState().answerPermissionTo(meta.id, pending.requestId, o.optionId)}
-                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
-                        ? 'bg-accent text-white hover:opacity-85'
-                        : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
-                      }`}
+                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${COMPACT_APPROVAL_BUTTON_CLASS[role]}`}
                   >
                     {o.name}
                   </button>

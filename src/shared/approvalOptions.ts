@@ -35,3 +35,69 @@ export function isRejectOption(o: ApprovalOptionLike): boolean {
 export function isRejectKind(kind: string): boolean {
   return kind.startsWith('reject');
 }
+
+/** 会话级全自动授权选项 ID（高权限，桌面审批卡独立隔离、不参与数字快捷键直答）。 */
+export const ALLOW_SESSION_ALL_OPTION_ID = 'allow_session_all';
+
+/** 桌面审批按钮语义层级（单源真源：SessionCard / RaceLane / PermissionSheet 共用）。 */
+export type ApprovalButtonRole = 'allow_once' | 'allow_session' | 'allow_all' | 'reject' | 'choice';
+
+export function classifyApprovalButtonRole(
+  o: Pick<ApprovalOptionLike, 'optionId' | 'kind'>,
+): ApprovalButtonRole {
+  if (isRejectKind(o.kind)) return 'reject';
+  if (o.optionId === ALLOW_SESSION_ALL_OPTION_ID) return 'allow_all';
+  if (o.kind === 'allow_always') return 'allow_session';
+  if (o.kind.startsWith('allow')) return 'allow_once';
+  return 'choice';
+}
+
+/** 紧凑卡片（总控台 / 赛马泳道）视觉排序：常规选项 → 本会话允许全部 → 拒绝恒置末。 */
+export function orderApprovalOptionsForCompactCard<
+  T extends Pick<ApprovalOptionLike, 'optionId' | 'kind'>,
+>(options: readonly T[]): T[] {
+  const nonReject: T[] = [];
+  const allowAll: T[] = [];
+  const rejects: T[] = [];
+  for (const o of options) {
+    const role = classifyApprovalButtonRole(o);
+    if (role === 'reject') rejects.push(o);
+    else if (role === 'allow_all') allowAll.push(o);
+    else nonReject.push(o);
+  }
+  return [...nonReject, ...allowAll, ...rejects];
+}
+
+/**
+ * 对话内审批卡拆分：
+ * - `primary`：非 `allow_session_all` 选项，拒绝恒排到主行末尾，并按与 `shortcuts.ts`
+ *   同口径的过滤下标给出 1..9 快捷键号（自然保持 1=允许 / 2=本会话允许 / 3=拒绝）；
+ * - `elevated`：`allow_session_all` 独立成区渲染、只接受显式点击、避免按数字键误触提权。
+ */
+export function splitPermissionSheetOptions<
+  T extends Pick<ApprovalOptionLike, 'optionId' | 'kind'>,
+>(options: readonly T[]): {
+  primary: Array<{ option: T; shortcutKey?: number }>;
+  elevated: T[];
+} {
+  const nonReject: Array<{ option: T; keyIndex: number }> = [];
+  const rejects: Array<{ option: T; keyIndex: number }> = [];
+  const elevated: T[] = [];
+  let keyIndex = 0;
+  for (const o of options) {
+    const role = classifyApprovalButtonRole(o);
+    if (role === 'allow_all') {
+      elevated.push(o);
+      continue;
+    }
+    const entry = { option: o, keyIndex };
+    keyIndex++;
+    if (role === 'reject') rejects.push(entry);
+    else nonReject.push(entry);
+  }
+  const primary = [...nonReject, ...rejects].map(({ option, keyIndex: idx }) => ({
+    option,
+    shortcutKey: idx < 9 ? idx + 1 : undefined,
+  }));
+  return { primary, elevated };
+}

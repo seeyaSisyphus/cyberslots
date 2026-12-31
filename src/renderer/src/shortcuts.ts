@@ -12,6 +12,7 @@
  * 新增全局快捷键请注册在这里，不要再散落写 window keydown。
  */
 
+import { ALLOW_SESSION_ALL_OPTION_ID } from '@shared/approvalOptions';
 import { isSidecarBlobRef, type UnifiedMessage } from '@shared/types';
 import { matchWebReloadShortcut } from '@shared/webBrowser';
 import { isMacPlatform } from './web/shortcutFormat';
@@ -171,7 +172,9 @@ const answerByIndex = (n: number): boolean => {
   const sid = useChatStore.getState().activeSessionId;
   if (sid && isPlanWorktreeIsolateBusy(sid)) return true;
   const options =
-    d.kind === 'ask_user' ? d.options.filter((o) => !o.kind.startsWith('reject')) : d.options;
+    d.kind === 'ask_user'
+      ? d.options.filter((o) => !o.kind.startsWith('reject'))
+      : d.options.filter((o) => o.optionId !== ALLOW_SESSION_ALL_OPTION_ID);
   const opt = options[n - 1];
   if (!opt) return false;
   answerDecision(d, opt.optionId);

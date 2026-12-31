@@ -5,6 +5,11 @@
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
 import { GitFork, Maximize2, MessageCircle, RotateCcw } from 'lucide-react';
+import {
+  classifyApprovalButtonRole,
+  orderApprovalOptionsForCompactCard,
+} from '@shared/approvalOptions';
+import { COMPACT_APPROVAL_BUTTON_CLASS } from '../approvalButtonStyles';
 import { Tip } from '../Tip';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -793,16 +798,13 @@ export default function RaceLane({
             </div>
           ) : (
             <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {pending.options.slice(0, 4).map((o) => {
-                const allow = o.kind.startsWith('allow');
+              {orderApprovalOptionsForCompactCard(pending.options.slice(0, 4)).map((o) => {
+                const role = classifyApprovalButtonRole(o);
                 return (
                   <button
                     key={o.optionId}
                     onClick={() => void useChatStore.getState().answerPermissionTo(sessionId, pending.requestId, o.optionId)}
-                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
-                        ? 'bg-accent text-white hover:opacity-85'
-                        : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
-                      }`}
+                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${COMPACT_APPROVAL_BUTTON_CLASS[role]}`}
                   >
                     {o.name}
                   </button>

@@ -25,6 +25,7 @@ import {
   MessageCircleQuestion,
   Paperclip,
   SendHorizonal,
+  ShieldAlert,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -38,7 +39,15 @@ import type { MessageBodyPayload } from '@shared/messagePage';
 import { Tip } from './Tip';
 import PopoverSurface from './PopoverSurface';
 import { BrandSpinner } from './brand';
-import { isRejectKind } from '@shared/approvalOptions';
+import {
+  classifyApprovalButtonRole,
+  isRejectKind,
+  splitPermissionSheetOptions,
+} from '@shared/approvalOptions';
+import {
+  SHEET_APPROVAL_BUTTON_CLASS,
+  SHEET_APPROVAL_KEYCAP_CLASS,
+} from './approvalButtonStyles';
 import {
   buildAnnotationList,
   clampedQuote,
@@ -1261,7 +1270,7 @@ function ApprovalCard({
                 {msg.browserAction.dataAccess.keys && msg.browserAction.dataAccess.keys.length > 0 && (
                   <div className="flex flex-wrap gap-1">
                     {msg.browserAction.dataAccess.keys.map((key) => (
-                      <span key={key} className="max-w-44 truncate rounded border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">{key}</span>
+                      <span key={key} className="max-w-44 truncate rounded bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">{key}</span>
                     ))}
                     {msg.browserAction.dataAccess.count !== undefined && msg.browserAction.dataAccess.count > msg.browserAction.dataAccess.keys.length && (
                       <span className="text-[10px] text-ink-faint">+{msg.browserAction.dataAccess.count - msg.browserAction.dataAccess.keys.length}</span>
@@ -1318,71 +1327,104 @@ function ApprovalCard({
           )}
         </div>
       )}
-      <div className={`flex flex-wrap ${compact ? 'gap-1.5 px-3 pb-2.5 pt-1.5' : 'gap-2 px-4 pb-3.5 pt-2'}`}>
-        {msg.options.map((o, i) => {
-          const rejecting = isRejectKind(o.kind);
-          const described = o.description !== undefined;
-          return (
-            <button
-              key={o.optionId}
-              disabled={planWt.busy}
-              onClick={() => onAnswer(o.optionId)}
-              className={`flex gap-1.5 border font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
-              } ${described ? 'w-full items-start' : 'items-baseline'} ${
-                rejecting
-                  ? 'border-line text-ink-soft hover:border-err/60 hover:text-err'
-                  : 'border-accent/50 bg-accent text-white hover:opacity-90'
-              }`}
-            >
-              {/* 快捷键角标：仅非卡片模式展示（ChatView / Quick Zoom 中数字键直答，shortcuts.ts） */}
-              {!compact && i < 9 && (
-                <kbd
-                  className={`self-center rounded border px-1 font-mono text-[10px] leading-4 ${rejecting
-                      ? 'border-line text-ink-faint'
-                      : 'border-white/40 text-white/90'
-                    }`}
+      {(() => {
+        const { primary, elevated } = splitPermissionSheetOptions(msg.options);
+        const primaryBottomPad = elevated.length > 0 ? 'pb-1.5' : compact ? 'pb-2.5' : 'pb-3.5';
+        return (
+          <>
+            <div className={`flex flex-wrap items-center ${compact ? 'gap-1.5 px-3 pt-1.5' : 'gap-2 px-4 pt-2'} ${primaryBottomPad}`}>
+              {primary.map(({ option: o, shortcutKey }) => {
+                const role = classifyApprovalButtonRole(o);
+                const rejecting = role === 'reject';
+                const described = o.description !== undefined && o.description.trim().length > 0;
+                return (
+                  <button
+                    key={o.optionId}
+                    disabled={planWt.busy}
+                    onClick={() => onAnswer(o.optionId)}
+                    className={`flex gap-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
+                    } ${described ? 'w-full items-start' : 'items-center'} ${SHEET_APPROVAL_BUTTON_CLASS[role]}`}
+                  >
+                    {/* 快捷键角标：仅非卡片模式展示（与 shortcuts.ts answerByIndex 过滤口径 1:1 对齐） */}
+                    {!compact && shortcutKey !== undefined && (
+                      <kbd
+                        className={`shrink-0 rounded px-1 font-mono text-[10px] leading-4 ${SHEET_APPROVAL_KEYCAP_CLASS[role]}`}
+                      >
+                        {shortcutKey}
+                      </kbd>
+                    )}
+                    <span className="min-w-0 text-left">
+                      <span className="block">{o.name}</span>
+                      {described && (
+                        <span
+                          className={`mt-0.5 block text-[11px] font-normal leading-4 ${
+                            role === 'allow_once' ? 'text-white/80' : rejecting ? 'text-ink-faint' : 'text-ink-soft'
+                          }`}
+                        >
+                          {o.description}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+              {isPlanReview && planWt.eligible && (
+                <button
+                  type="button"
+                  disabled={planWt.busy}
+                  onClick={() => void planWt.implementInWorktree()}
+                  className={`flex items-center gap-1.5 bg-ink/5 font-medium text-ink-soft transition hover:bg-ink/10 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
+                    compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
+                  }`}
                 >
-                  {i + 1}
-                </kbd>
+                  {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
+                  {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+                </button>
               )}
-              <span className="min-w-0 text-left">
-                <span className="block">{o.name}</span>
-                {described && o.description!.trim() && (
-                  <span className={`mt-0.5 block text-[11px] font-normal leading-4 ${rejecting ? 'text-ink-faint' : 'text-white/80'}`}>
-                    {o.description}
-                  </span>
-                )}
-              </span>
-            </button>
-          );
-        })}
-        {isPlanReview && planWt.eligible && (
-          <button
-            type="button"
-            disabled={planWt.busy}
-            onClick={() => void planWt.implementInWorktree()}
-            className={`flex items-center gap-1.5 border border-line font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
-              compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
-            }`}
-          >
-            {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
-            {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
-          </button>
-        )}
-        {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
-          <Tip content={t('decideLaterHint')} side="top">
-            <button
-              onClick={onSnooze}
-              className={`ml-auto flex items-center gap-1 rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink ${
-                compact ? 'px-2 py-1 text-[12px]' : 'px-2.5 py-1.5 text-ui'
-              }`}
-            >
-              <ChevronDown size={14} />
-              {t('decideLater')}
-            </button>
-          </Tip>
-        </div>
+              {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
+              <Tip content={t('decideLaterHint')} side="top">
+                <button
+                  onClick={onSnooze}
+                  className={`ml-auto flex items-center gap-1 rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink ${
+                    compact ? 'px-2 py-1 text-[12px]' : 'px-2.5 py-1.5 text-ui'
+                  }`}
+                >
+                  <ChevronDown size={14} />
+                  {t('decideLater')}
+                </button>
+              </Tip>
+            </div>
+            {/* 高权限会话级允许全部：独立隔离在主操作行之下、弱红警示底衬、无数字键（仅接受显式点击） */}
+            {elevated.length > 0 && (
+              <div className={`flex flex-wrap items-center gap-2 ${compact ? 'px-3 pb-2.5 pt-0.5' : 'px-4 pb-3 pt-1'}`}>
+                {elevated.map((o) => {
+                  const desc = o.description?.trim();
+                  return (
+                    <button
+                      key={o.optionId}
+                      type="button"
+                      disabled={planWt.busy}
+                      onClick={() => onAnswer(o.optionId)}
+                      className={`inline-flex max-w-full items-center gap-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                        compact ? 'rounded-md px-2 py-0.5 text-[11px]' : 'rounded-lg px-2.5 py-1 text-[12px]'
+                      } ${SHEET_APPROVAL_BUTTON_CLASS.allow_all}`}
+                    >
+                      <ShieldAlert size={compact ? 12 : 13} className="shrink-0" />
+                      <span className="min-w-0">
+                        <span>{o.name}</span>
+                        {desc && !compact && (
+                          <span className="ml-1.5 text-[11px] font-normal text-ink-faint">{desc}</span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        );
+      })()}
     </div>
   );
 }
