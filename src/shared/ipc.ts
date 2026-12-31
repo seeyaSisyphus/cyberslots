@@ -539,6 +539,7 @@ export const IPC = {
   raceDistillStart: 'race:distill-start',
   raceDistillCancel: 'race:distill-cancel',
   raceDistillGet: 'race:distill-get',
+  raceBattleReportSave: 'race:battle-report-save',
   // 受管浏览器（browser use 工具服务层；settings.browserUse 开关控制）
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
@@ -3104,6 +3105,8 @@ export interface CyberSlotsApi {
   raceDistillCancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
   /** 通道 A：查询宿主会话当前/最近一次需求提炼快照。 */
   raceDistillGet(hostSessionId: string): Promise<import('./raceDistill').RaceDistillJobSnapshot | null>;
+  /** 弹出系统另存对话框并落盘赛马战报文件（取消返回 canceled:true，写盘完成后才返回）。 */
+  raceBattleReportSave(req: { filename: string; ext: 'png' | 'md'; data: Uint8Array }): Promise<{ canceled: boolean; path?: string; error?: string }>;
   /** 订阅通道 A 需求提炼状态事件（main → renderer）。 */
   onRaceDistillEvent(listener: (e: import('./raceDistill').RaceDistillEvent) => void): () => void;
   /** 渲染进程日志批量上报（fire-and-forget；主进程落 renderer-*.jsonl）。 */

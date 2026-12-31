@@ -155,6 +155,7 @@ export default function RaceBattleReportModal({
   const { isCopied, copy: copyMarkdownText, markCopied } = useCopyFeedback(1800);
   const [busyAction, setBusyAction] = useState<'copy' | 'save' | null>(null);
   const busyRef = useRef(false);
+  const saveDialogOpenRef = useRef(false);
   const exportTokenRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -164,6 +165,7 @@ export default function RaceBattleReportModal({
       mountedRef.current = false;
       exportTokenRef.current += 1;
       busyRef.current = false;
+      saveDialogOpenRef.current = false;
     };
   }, []);
 
@@ -195,12 +197,14 @@ export default function RaceBattleReportModal({
     });
   }, [open, isMarkdown, ctrl.model, ctrl.style, ctrl.theme, textMeasurer, qrMatrix]);
 
-  // 关闭弹窗、切换赛马、切换导出格式或 SVG 内容本身变化时递增代际号（按字符串内容而非对象引用，防止后台流式刷新误杀在途导出）
+  // 关闭弹窗、切换赛马、切换导出格式或 SVG 内容本身变化时递增代际号（按字符串内容而非对象引用，防止后台流式刷新误杀在途导出；系统另存弹窗已打开时不解锁按钮）
   const renderedSvgMarkup = renderedSvg?.svg ?? null;
   useEffect(() => {
     exportTokenRef.current += 1;
-    busyRef.current = false;
-    setBusyAction(null);
+    if (!saveDialogOpenRef.current) {
+      busyRef.current = false;
+      setBusyAction(null);
+    }
   }, [open, race.id, ctrl.format, renderedSvgMarkup]);
 
   const svgPreviewSrc = useMemo(() => {
@@ -266,10 +270,37 @@ export default function RaceBattleReportModal({
 
   const handleSaveFile = useCallback(async () => {
     if (busyRef.current || !ctrl.model) return;
+    const saveApi = window.cyberslots?.raceBattleReportSave;
+    const ext = isMarkdown ? 'md' : 'png';
+    const filename = buildExportFilename(ctrl.model.title, ext);
     if (isMarkdown) {
-      const blob = new Blob([ctrl.markdown], { type: 'text/markdown;charset=utf-8' });
-      downloadBlob(blob, buildExportFilename(ctrl.model.title, 'md'));
-      showToast({ message: t('raceBattleSavedMarkdown'), kind: 'success' });
+      if (!saveApi) {
+        downloadBlob(new Blob([ctrl.markdown], { type: 'text/markdown;charset=utf-8' }), filename);
+        return;
+      }
+      busyRef.current = true;
+      saveDialogOpenRef.current = true;
+      setBusyAction('save');
+      try {
+        const res = await saveApi({
+          filename,
+          ext: 'md',
+          data: new TextEncoder().encode(ctrl.markdown),
+        });
+        if (!mountedRef.current || res.canceled) return;
+        showToast({
+          message: res.error ? t('raceBattleExportFailed') : t('raceBattleSavedMarkdown'),
+          kind: res.error ? 'error' : 'success',
+        });
+      } catch {
+        if (mountedRef.current) {
+          showToast({ message: t('raceBattleExportFailed'), kind: 'error' });
+        }
+      } finally {
+        saveDialogOpenRef.current = false;
+        busyRef.current = false;
+        if (mountedRef.current) setBusyAction(null);
+      }
       return;
     }
     if (!renderedSvg) return;
@@ -279,14 +310,26 @@ export default function RaceBattleReportModal({
     try {
       const pngBlob = await svgToPngBlob(renderedSvg.svg, renderedSvg.width, renderedSvg.height, 2);
       if (!mountedRef.current || exportTokenRef.current !== token) return;
-      downloadBlob(pngBlob, buildExportFilename(ctrl.model.title, 'png'));
-      showToast({ message: t('raceBattleSavedImage'), kind: 'success' });
+      if (!saveApi) {
+        downloadBlob(pngBlob, filename);
+        return;
+      }
+      const data = new Uint8Array(await pngBlob.arrayBuffer());
+      if (!mountedRef.current || exportTokenRef.current !== token) return;
+      saveDialogOpenRef.current = true;
+      const res = await saveApi({ filename, ext: 'png', data });
+      if (!mountedRef.current || res.canceled) return;
+      showToast({
+        message: res.error ? t('raceBattleExportFailed') : t('raceBattleSavedImage'),
+        kind: res.error ? 'error' : 'success',
+      });
     } catch {
-      if (mountedRef.current && exportTokenRef.current === token) {
+      if (mountedRef.current && (saveDialogOpenRef.current || exportTokenRef.current === token)) {
         showToast({ message: t('raceBattleExportFailed'), kind: 'error' });
       }
     } finally {
-      if (exportTokenRef.current === token) {
+      if (saveDialogOpenRef.current || exportTokenRef.current === token) {
+        saveDialogOpenRef.current = false;
         busyRef.current = false;
         if (mountedRef.current) setBusyAction(null);
       }
@@ -635,21 +678,34 @@ export default function RaceBattleReportModal({
             data-testid="battle-report-copy-btn"
             disabled={busyAction !== null}
             onClick={() => void handleCopyPrimary()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-45"
+            className="inline-grid items-center justify-items-center rounded-xl bg-accent px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-45"
           >
-            {busyAction === 'copy' ? (
-              <BrandSpinner size={12} color="#fff" />
-            ) : isCopied(copyFeedbackKey) ? (
-              <Check size={13} />
-            ) : (
-              <Copy size={13} />
-            )}
-            <span>
-              {isCopied(copyFeedbackKey)
-                ? t('copied')
-                : isMarkdown
-                  ? t('raceBattleCopyMarkdown')
-                  : t('raceBattleCopyImage')}
+            {/* 隐形占位层：锁定按钮宽度为「默认态 / 已复制态」最大值，点击后宽度零抖动 */}
+            <span aria-hidden="true" className="invisible col-start-1 row-start-1 inline-flex items-center gap-1.5 whitespace-nowrap">
+              <Copy size={13} className="shrink-0" />
+              <span>{isMarkdown ? t('raceBattleCopyMarkdown') : t('raceBattleCopyImage')}</span>
+            </span>
+            <span aria-hidden="true" className="invisible col-start-1 row-start-1 inline-flex items-center gap-1.5 whitespace-nowrap">
+              <Check size={13} className="shrink-0" />
+              <span>{t('copied')}</span>
+            </span>
+            <span className="col-start-1 row-start-1 inline-flex items-center gap-1.5 whitespace-nowrap">
+              {busyAction === 'copy' ? (
+                <span className="inline-flex h-[13px] w-[13px] shrink-0 items-center justify-center">
+                  <BrandSpinner size={12} color="#fff" />
+                </span>
+              ) : isCopied(copyFeedbackKey) ? (
+                <Check size={13} className="shrink-0" />
+              ) : (
+                <Copy size={13} className="shrink-0" />
+              )}
+              <span>
+                {isCopied(copyFeedbackKey)
+                  ? t('copied')
+                  : isMarkdown
+                    ? t('raceBattleCopyMarkdown')
+                    : t('raceBattleCopyImage')}
+              </span>
             </span>
           </button>
         </div>

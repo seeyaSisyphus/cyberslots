@@ -35,6 +35,8 @@ export const DialogDirKey = {
   ExportSessionLogs: 'export-session-logs',
   /** 导出局域网中继证书。 */
   ExportLanCert: 'export-lan-cert',
+  /** 导出赛马战报（PNG / Markdown）。 */
+  ExportBattleReport: 'export-battle-report',
 } as const;
 
 export type DialogDirKeyValue = (typeof DialogDirKey)[keyof typeof DialogDirKey];

@@ -880,6 +880,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.promptsImportFile,
     IPC.promptsExportFile,
     IPC.promptsRevealFile,
+    IPC.raceBattleReportSave,
     IPC.htmlPreviewSave,
     IPC.htmlPreviewOpenExternal,
     IPC.logsOpenDir,

@@ -453,4 +453,98 @@ describe('RaceBattleReportModal & entry points', () => {
     );
     expect(thumbSvgAfter).not.toContain('viewBox="0 0 160 152"');
   });
+
+  it('waits for native save dialog before showing saved toast, stays silent on cancel, and locks copy button width', async () => {
+    const fakePng = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+    vi.spyOn(svgExport, 'svgToPngBlob').mockResolvedValue(fakePng);
+    const dlSpy = vi.spyOn(svgExport, 'downloadBlob').mockImplementation(() => undefined);
+    const toastSpy = vi.spyOn(toastStore, 'showToast').mockImplementation(() => '');
+
+    type SaveRes = { canceled: boolean; path?: string; error?: string };
+    let resolvePending!: (r: SaveRes) => void;
+    const saveMock = vi
+      .fn()
+      .mockReturnValueOnce(new Promise<SaveRes>((r) => { resolvePending = r; }))
+      .mockResolvedValueOnce({ canceled: false, path: '/tmp/report.png' })
+      .mockResolvedValueOnce({ canceled: false, error: 'ENOSPC' })
+      .mockResolvedValueOnce({ canceled: false, path: '/tmp/report.md' });
+
+    const prevCs = window.cyberslots;
+    Object.defineProperty(window, 'cyberslots', {
+      value: { ...(prevCs ?? {}), raceBattleReportSave: saveMock },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      const race = makeDoneRace();
+      act(() => {
+        root!.render(<RaceBattleReportModal open onClose={() => undefined} race={race} />);
+      });
+
+      // 复制按钮使用 inline-grid 隐形占位层锁宽，避免「复制图片 / 已复制」宽度跳动
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="battle-report-copy-btn"]')!;
+      expect(copyBtn.className).toContain('inline-grid');
+      const hiddenSizers = copyBtn.querySelectorAll('[aria-hidden="true"].invisible');
+      expect(hiddenSizers.length).toBe(2);
+      expect(Array.from(hiddenSizers).map((el) => el.textContent)).toEqual(['复制图片', '已复制']);
+
+      // 1) 弹出另存对话框时（Promise 未 resolve）绝不能提前弹「已保存」，且按钮保持禁用
+      const saveBtn = document.querySelector<HTMLButtonElement>('[data-testid="battle-report-save-btn"]')!;
+      await act(async () => {
+        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(saveMock).toHaveBeenCalledTimes(1);
+      expect(saveMock.mock.calls[0]?.[0]).toMatchObject({ ext: 'png' });
+      expect(dlSpy).not.toHaveBeenCalled();
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(saveBtn.disabled).toBe(true);
+
+      // 用户点击取消 → 不弹任何提示并恢复按钮
+      await act(async () => {
+        resolvePending({ canceled: true });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(saveBtn.disabled).toBe(false);
+
+      // 2) 保存成功（含期间背景 SVG 更新）→ 仅在落盘完成后弹 success toast
+      await act(async () => {
+        saveBtn.click();
+        root!.render(<RaceBattleReportModal open onClose={() => undefined} race={{ ...race, prompt: '标题变更' }} />);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: 'success', message: '已保存高清战报图（PNG）' }));
+      toastSpy.mockClear();
+
+      // 3) 写入失败 → 弹 error toast
+      await act(async () => {
+        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: 'error' }));
+      toastSpy.mockClear();
+
+      // 4) Markdown 导出同样走原生另存对话框
+      const mdTab = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('详细报告'))!;
+      act(() => mdTab.click());
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-testid="battle-report-save-btn"]')?.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(saveMock).toHaveBeenCalledTimes(4);
+      expect(saveMock.mock.calls[3]?.[0]).toMatchObject({ ext: 'md' });
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: 'success', message: '已保存 Markdown 战报' }));
+    } finally {
+      Object.defineProperty(window, 'cyberslots', {
+        value: prevCs,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

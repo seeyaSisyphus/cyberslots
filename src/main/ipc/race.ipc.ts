@@ -2,7 +2,9 @@
  * Multi-model race IPC domain registration.
  */
 
-import { statSync } from 'node:fs';
+import { app, BrowserWindow, dialog } from 'electron';
+import { promises as fsp, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import {
   IPC,
   type RaceArtifactRequest,
@@ -34,8 +36,24 @@ import type {
 } from '@shared/race';
 import type { RaceDistillStartRequest } from '@shared/raceDistill';
 import { activeAuditorRoles } from '@shared/raceAuditRoles';
+import { DialogDirKey, rememberDirFrom, rememberedDir } from '../dialogDir';
+import { log } from '../log/logger';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
+
+const MAX_BATTLE_REPORT_EXPORT_BYTES = 32 * 1024 * 1024;
+let battleReportSaveInFlight = false;
+
+function sanitizeBattleReportFilename(raw: unknown, ext: 'png' | 'md'): string {
+  const base = typeof raw === 'string' ? basename(raw) : '';
+  const cleaned = base
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  const suffix = `.${ext}`;
+  if (!cleaned) return `cyberslots-race${suffix}`;
+  return cleaned.toLowerCase().endsWith(suffix) ? cleaned : `${cleaned}${suffix}`;
+}
 
 export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   // 大模型赛马：编排层公开的动作与只读视图模型（事件走 IPC.raceEvent 主动推送）。
@@ -193,4 +211,55 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
     apps.raceControl.distillCancel(hostSessionId, taskId),
   );
   handle(IPC.raceDistillGet, (_e, hostSessionId: string) => apps.raceControl.distillGet(hostSessionId));
+  handle(
+    IPC.raceBattleReportSave,
+    async (
+      e,
+      req: { filename?: unknown; ext?: unknown; data?: unknown },
+    ): Promise<{ canceled: boolean; path?: string; error?: string }> => {
+      if (battleReportSaveInFlight) return { canceled: true };
+      const ext = req?.ext === 'png' || req?.ext === 'md' ? req.ext : null;
+      const data = req?.data;
+      if (
+        !ext ||
+        !(data instanceof Uint8Array) ||
+        data.byteLength === 0 ||
+        data.byteLength > MAX_BATTLE_REPORT_EXPORT_BYTES
+      ) {
+        return { canceled: false, error: 'invalid_export_payload' };
+      }
+      battleReportSaveInFlight = true;
+      try {
+        const safeName = sanitizeBattleReportFilename(req.filename, ext);
+        let fallbackDir: string | undefined;
+        try {
+          fallbackDir = app.getPath('documents');
+        } catch {
+          fallbackDir = undefined;
+        }
+        const dir = rememberedDir(DialogDirKey.ExportBattleReport) ?? fallbackDir;
+        const defaultPath = dir ? join(dir, safeName) : safeName;
+        const opts: Electron.SaveDialogOptions = {
+          defaultPath,
+          filters: [
+            ext === 'png'
+              ? { name: 'PNG Image', extensions: ['png'] }
+              : { name: 'Markdown', extensions: ['md'] },
+          ],
+        };
+        const win = BrowserWindow.fromWebContents(e.sender) ?? BrowserWindow.getFocusedWindow() ?? undefined;
+        const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+        if (picked.canceled || !picked.filePath) return { canceled: true };
+        rememberDirFrom(DialogDirKey.ExportBattleReport, picked);
+        const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        await fsp.writeFile(picked.filePath, buf);
+        return { canceled: false, path: picked.filePath };
+      } catch (err) {
+        log.warn('race.export', 'save battle report failed', { ext }, err);
+        return { canceled: false, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        battleReportSaveInFlight = false;
+      }
+    },
+  );
 }

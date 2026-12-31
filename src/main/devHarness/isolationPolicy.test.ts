@@ -376,6 +376,7 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.promptsRecordUse, ['p1'])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.promptsImportFile, ['replace'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.promptsExportFile, [])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.raceBattleReportSave, [{ filename: 'a.png', ext: 'png', data: new Uint8Array([1]) }])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.promptsRevealFile, [])).toThrow(HarnessIsolationError);
     vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
     expect(() => assertHarnessRpcAllowed('prompts.recordUse', { id: 'p1' })).not.toThrow();
