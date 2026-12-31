@@ -27,6 +27,7 @@ import { ConnectRecoveryOverlay } from './components/ConnectionRecoveryCard';
 import HomePage from './pages/HomePage';
 import { HomeMoreMenu } from './components/HomeMoreMenu';
 import CronSheet from './components/CronSheet';
+import { RaceBattleReportSheetHost } from './components/RaceBattleReportSheet';
 import { UsageSheet } from './components/UsageSheet';
 import { haptics } from './services/haptics';
 
@@ -430,6 +431,7 @@ export default function App(): JSX.Element {
         open={usageOpen}
         onClose={() => setUsageOpen(false)}
       />
+      <RaceBattleReportSheetHost />
     </div>
   );
 }

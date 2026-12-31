@@ -54,3 +54,19 @@ export async function readClipboardText(): Promise<string | null> {
     return null;
   }
 }
+
+/** 将 PNG 等位图 Blob 写入系统剪贴板。**永不抛**；不可用或失败返回 false。 */
+export async function copyImageBlob(blob: Blob): Promise<boolean> {
+  const cb = clipboard();
+  const ItemCtor = typeof ClipboardItem !== 'undefined' ? ClipboardItem : null;
+  if (!cb || typeof cb.write !== 'function' || !ItemCtor || !blob || blob.size <= 0) {
+    return false;
+  }
+  try {
+    const mime = blob.type || 'image/png';
+    await cb.write([new ItemCtor({ [mime]: blob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}

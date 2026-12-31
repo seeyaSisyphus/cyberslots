@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MessageBubble } from './MessageBubble';
 import { useI18nStore } from '../i18n';
+import { useRaceBattleReportStore } from '../store/raceBattleReportStore';
 import type { RemoteMessage } from '../rpc/protocol';
 
 
@@ -25,6 +26,7 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
+    useRaceBattleReportStore.setState({ raceId: null });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -35,6 +37,7 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
       root.unmount();
     });
     container.remove();
+    useRaceBattleReportStore.setState({ raceId: null });
     vi.restoreAllMocks();
   });
 
@@ -70,8 +73,13 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     expect(text).toContain('审计通过');
     expect(text).toContain('已交付');
 
-    // 3. 查看完整赛马按钮
+    // 3. 查看完整赛马按钮 + 战报直开入口
     expect(text).toContain('查看完整赛马');
+    const reportBtn = container.querySelector<HTMLButtonElement>('[data-testid="mobile-race-result-battle-report-btn"]');
+    expect(reportBtn).not.toBeNull();
+    expect(reportBtn!.textContent).toBe('战报');
+    act(() => reportBtn!.click());
+    expect(useRaceBattleReportStore.getState().raceId).toBe('race-test-123');
 
     // 4. 消息流不平铺全量方案正文（正文由输入框上方 Rail 承载）
     expect(container.textContent).not.toContain('核心架构设计说明');

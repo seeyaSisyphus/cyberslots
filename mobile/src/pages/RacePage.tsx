@@ -17,9 +17,11 @@ import { useForeground } from '../hooks/useForeground';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useRaceBattleReportStore } from '../store/raceBattleReportStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { PlanetOrbit } from '../components/PlanetOrbit';
+import MobileBattleReportThumbnail from '../components/MobileBattleReportThumbnail';
 import MobilePlanOnlyDoneCard from '../components/MobilePlanOnlyDoneCard';
 import { MobileCwdConflictNotice } from '../components/RaceM3Controls';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
@@ -1191,6 +1193,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       {t('raceStrategyLabel', { strategy: t(STRATEGY_KEYS[race.adoptStrategy] ?? race.adoptStrategy) })}
                     </span>
                   )}
+                  <MobileBattleReportThumbnail
+                    race={race}
+                    onOpen={() => useRaceBattleReportStore.getState().open(race.id)}
+                  />
                 </div>
               </div>
             ) : null}

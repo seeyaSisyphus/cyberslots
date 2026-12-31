@@ -2214,6 +2214,54 @@ export interface MobileOnlyTranslations {
   ok: string;
   punctSemicolon: string;
 
+  raceBattleReportBtn: string;
+  raceBattleReportBtnShort: string;
+  raceBattleReportResultBtn: string;
+  raceBattleReportThumbTip: string;
+  raceBattleReportTitle: string;
+  raceBattleReportSubtitle: string;
+  raceBattleFormatImage: string;
+  raceBattleFormatMarkdown: string;
+  raceBattleStyleLabel: string;
+  raceBattleStyleBroadcast: string;
+  raceBattleStyleEditorial: string;
+  raceBattleThemeLabel: string;
+  raceBattleThemeEditorial: string;
+  raceBattleThemeStudio: string;
+  raceBattleThemeOnyx: string;
+  raceBattleLangLabel: string;
+  raceBattleLangZh: string;
+  raceBattleLangEn: string;
+  raceBattleCurrencyLabel: string;
+  raceBattleTitleLabel: string;
+  raceBattleTitlePlaceholder: string;
+  raceBattleResetTitle: string;
+  raceBattleNoteToggle: string;
+  raceBattleNoteHint: string;
+  raceBattleNotePlaceholder: string;
+  raceBattleIncludeFinalPlan: string;
+  raceBattleIncludeFinalPlanHint: string;
+  raceBattlePrivacyLabel: string;
+  raceBattlePrivacyPaths: string;
+  raceBattlePrivacyPathsHint: string;
+  raceBattlePrivacyAudit: string;
+  raceBattlePrivacyAuditHint: string;
+  raceBattlePrivacyCost: string;
+  raceBattleShareImage: string;
+  raceBattleCopyImage: string;
+  raceBattleSaveImage: string;
+  raceBattleCopyMarkdown: string;
+  raceBattleSaveMarkdown: string;
+  raceBattleCopiedImage: string;
+  raceBattleSavedImage: string;
+  raceBattleCopiedMarkdown: string;
+  raceBattleSavedMarkdown: string;
+  raceBattleCopyFailed: string;
+  raceBattleCopyImageUnsupported: string;
+  raceBattleExportFailed: string;
+  raceBattleLoadingBodies: string;
+  raceBattleLoadFailed: string;
+
   noData: string;
 }
 

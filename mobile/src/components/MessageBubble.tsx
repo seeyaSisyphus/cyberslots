@@ -42,6 +42,7 @@ import type { RaceResultHandoffDisplayState } from '@shared/domain/session';
 import { usePlanAnnotation } from './usePlanAnnotation';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useRaceBattleReportStore } from '../store/raceBattleReportStore';
 import { useSessionId } from './sessionScope';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
 import { sanitizeWebDebugCard } from '@shared/webDebugCard';
@@ -1076,16 +1077,26 @@ function RaceResultDivider({
         </span>
       )}
       {effectiveRaceId && (
-        <button
-          type="button"
-          onClick={() => {
-            window.location.hash = `#race/${effectiveRaceId}`;
-          }}
-          className="ml-0.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-ink-soft transition active:bg-bg-active/50 active:text-accent"
-        >
-          <span>{t('raceResultViewFull')}</span>
-          <ArrowUpRight size={10} />
-        </button>
+        <>
+          <button
+            type="button"
+            data-testid="mobile-race-result-battle-report-btn"
+            onClick={() => useRaceBattleReportStore.getState().open(effectiveRaceId)}
+            className="ml-0.5 inline-flex h-5 items-center rounded-md px-1.5 text-[10.5px] font-medium text-accent transition active:bg-bg-active/50"
+          >
+            <span>{t('raceBattleReportResultBtn')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              window.location.hash = `#race/${effectiveRaceId}`;
+            }}
+            className="inline-flex h-5 items-center gap-0.5 rounded-md px-1.5 text-[10.5px] text-ink-soft transition active:bg-bg-active/50 active:text-accent"
+          >
+            <span>{t('raceResultViewFull')}</span>
+            <ArrowUpRight size={10} />
+          </button>
+        </>
       )}
     </div>
   );

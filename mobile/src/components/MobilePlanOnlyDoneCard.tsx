@@ -14,7 +14,9 @@ import type { RaceViewModel } from '@shared/raceViewModel';
 import { useRaceHostRelayController } from '@shared-ui/hooks/useRaceHostRelayController';
 import { useT } from '../i18n';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useRaceBattleReportStore } from '../store/raceBattleReportStore';
 import { BrandSpinner } from './BrandSpinner';
+import MobileBattleReportThumbnail from './MobileBattleReportThumbnail';
 import type { RemoteRaceArtifact, RemoteRaceArtifactKind } from '../rpc/protocol';
 
 export default function MobilePlanOnlyDoneCard({
@@ -33,6 +35,7 @@ export default function MobilePlanOnlyDoneCard({
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const setRaceFirePrefill = useRemoteStore((s) => s.setRaceFirePrefill);
   const showToast = useRemoteStore((s) => s.showToast);
+  const openBattleReport = useRaceBattleReportStore((s) => s.open);
 
   const hasDeliverablePlan = Boolean(race.hasFinalPlan && race.delivered);
   const hostActive = hasActiveHostRace(
@@ -100,7 +103,14 @@ export default function MobilePlanOnlyDoneCard({
       className="mb-3 rounded-2xl border px-3.5 py-3"
       style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
     >
-      <div className="mb-2.5 text-[11.5px] leading-relaxed text-ink-soft">{t('raceDonePlanFinalized')}</div>
+      <div className="mb-2.5 flex items-center justify-between gap-2.5">
+        <div className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-ink-soft">{t('raceDonePlanFinalized')}</div>
+        <MobileBattleReportThumbnail
+          race={race}
+          compact
+          onOpen={() => openBattleReport(race.id)}
+        />
+      </div>
       {hostAvailable && (
         <>
           <button

@@ -13,8 +13,11 @@ import {
   MOBILE_HOME_GROUP_STEPS_V1_KEY,
   MOBILE_HOME_HIDE_EMPTY_GROUPS_KEY,
   MOBILE_HOME_SORT_KEY,
+  RACE_BATTLE_REPORT_PREFS_DEFAULT,
+  RACE_BATTLE_REPORT_PREFS_KEY,
 } from '@shared/uiPreferences';
 import {
+  getMobileRaceBattleReportPrefsVersion,
   readMobileArchiveCollapsed,
   readMobileArchiveGroupByProject,
   readMobileHomeCollapsed,
@@ -22,7 +25,9 @@ import {
   readMobileHomeGroupSteps,
   readMobileHomeHideEmptyGroups,
   readMobileHomeSort,
+  readMobileRaceBattleReportPrefs,
   resetMobileUiPreferencesForTest,
+  subscribeMobileRaceBattleReportPrefs,
   writeMobileArchiveCollapsed,
   writeMobileArchiveGroupByProject,
   writeMobileHomeCollapsed,
@@ -30,6 +35,7 @@ import {
   writeMobileHomeGroupSteps,
   writeMobileHomeHideEmptyGroups,
   writeMobileHomeSort,
+  writeMobileRaceBattleReportPrefs,
 } from './uiPreferenceStore';
 
 beforeEach(() => {
@@ -259,5 +265,40 @@ describe('移动 uiPreferenceStore host map 回退与隔离', () => {
     expect(readMobileHomeCollapsed('host-a')).toEqual({});
     expect(readMobileHomeGroupSteps('host-a')).toEqual({});
     expect(readMobileHomeSort()).toBe('status');
+  });
+
+  it('赛马战报偏好复用 cs.ui.raceBattleReport.v1，支持订阅通知与写失败内存回读', () => {
+    const events: number[] = [];
+    const unsub = subscribeMobileRaceBattleReportPrefs(() => {
+      events.push(getMobileRaceBattleReportPrefsVersion());
+    });
+    expect(readMobileRaceBattleReportPrefs()).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+
+    const next = {
+      ...RACE_BATTLE_REPORT_PREFS_DEFAULT,
+      style: 'editorial' as const,
+      theme: 'pure-studio' as const,
+      hideCost: true,
+    };
+    writeMobileRaceBattleReportPrefs(next);
+    expect(JSON.parse(localStorage.getItem(RACE_BATTLE_REPORT_PREFS_KEY) ?? '{}')).toEqual(next);
+    expect(readMobileRaceBattleReportPrefs()).toEqual(next);
+    expect(events).toHaveLength(1);
+
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota');
+    });
+    const fallback = { ...next, format: 'markdown' as const };
+    writeMobileRaceBattleReportPrefs(fallback);
+    expect(readMobileRaceBattleReportPrefs()).toEqual(fallback);
+    expect(events).toHaveLength(2);
+    setItem.mockRestore();
+
+    const verBeforeReset = getMobileRaceBattleReportPrefsVersion();
+    resetMobileUiPreferencesForTest();
+    expect(localStorage.getItem(RACE_BATTLE_REPORT_PREFS_KEY)).toBeNull();
+    expect(readMobileRaceBattleReportPrefs()).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+    expect(getMobileRaceBattleReportPrefsVersion()).toBeGreaterThan(verBeforeReset);
+    unsub();
   });
 });
