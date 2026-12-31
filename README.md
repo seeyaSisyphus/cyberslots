@@ -1,6 +1,7 @@
 <div align="center">
   <img src="resources/icon.png" alt="CyberSlots" width="80" height="80" />
   <h1>CyberSlots</h1>
+  <p><em>One-Man Army</em></p>
   <p><strong>One desktop &amp; mobile workbench for all your AI coding agents — race models, dispatch cross-engine subagents, and ship from anywhere.</strong></p>
 
   <p>

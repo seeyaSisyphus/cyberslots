@@ -1,6 +1,7 @@
 <div align="center">
   <img src="resources/icon.png" alt="CyberSlots" width="80" height="80" />
   <h1>CyberSlots · 赛博老虎机</h1>
+  <p><em>One-Man Army</em></p>
   <p><strong>把主流 AI 编程 Agent 装进同一个桌面与手机工作台——多模型赛马、跨引擎子代理、手机全功能远控，一屏掌控。</strong></p>
 
   <p>
@@ -32,7 +33,7 @@
 
 单一 AI Agent 总有盲区、会撞配额限流，还会困在自己的首稿假设里反复返工，最后只能由你来兜底修 Bug。
 
-**CyberSlots 把你本机的 8 大顶级 AI Agent 编排成一支协同工程团队。** 让对手只读盲跑、互相挑刺反驳，通过内置 MCP 后台并行派活，对话中途无损切换 Agent，并坚守一条铁律：**写代码的人绝不自审** —— 离开工位也能用手机掌控 One-Man-Army 全流程。
+**CyberSlots 把你本机的 8 大顶级 AI Agent 编排成一支协同工程团队。** 让对手只读盲跑、互相挑刺反驳，通过内置 MCP 后台并行派活，对话中途无损切换 Agent，并坚守一条铁律：**写代码的人绝不自审** —— 离开工位也能用手机掌控 One-Man Army 全流程。
 
 <p align="center">
   <img src="docs/images/explainer-01-why-zh.png" alt="核心思想：单一 Agent 返工死循环 vs 8 大本地 Agent 协同编排" width="100%" />
