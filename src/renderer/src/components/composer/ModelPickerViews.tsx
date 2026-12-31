@@ -99,6 +99,26 @@ export function ModelPickerLoadingTrigger({
   );
 }
 
+/** 自定义 ACP 未收到模型目录（如旧模型失效回退 CLI 默认）时的诚实占位胶囊，避免底栏模型区整块消失。 */
+export function ModelPickerCliDefaultTrigger(): JSX.Element {
+  const t = useT();
+  const label = t('customAcpCliDefaultModel');
+  return (
+    <div className="relative flex min-w-0 max-w-[min(280px,44vw)]">
+      <Tip content={t('customAcpCliDefaultModelTip')}>
+        <span
+          role="status"
+          tabIndex={0}
+          data-model-cli-default-trigger=""
+          className="flex h-8 min-w-0 max-w-full cursor-default select-none items-center gap-2 overflow-hidden rounded-full px-3 text-ui text-ink-faint outline-none focus-visible:ring-1 focus-visible:ring-accent/50"
+        >
+          <span className="min-w-0 truncate">{label}</span>
+        </span>
+      </Tip>
+    </div>
+  );
+}
+
 export function renderModelPillTip(
   pillLabel: string,
   endpointHost?: string,

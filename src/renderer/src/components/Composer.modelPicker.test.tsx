@@ -1810,4 +1810,52 @@ describe('ModelPicker 全引擎启动期与异步目录统一加载态', () => {
       container.remove();
     }
   });
+
+  it('自定义 ACP 回退 CLI 默认且目录为空时保留「CLI 默认」占位胶囊，目录补推后自动升级，内置引擎仍返回 null', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'acp', customAcpEngineId: 'mcode', modelId: '', status: 'idle' }],
+      ui: { [SID]: { ...emptyUi(), models: { current: '', available: [] } } },
+    });
+    const { container, root } = mountPicker();
+    try {
+      await act(async () => {
+        root.render(<ModelPicker sessionId={SID} />);
+      });
+      const fallbackPill = container.querySelector('[data-model-cli-default-trigger]');
+      expect(fallbackPill).not.toBeNull();
+      expect(fallbackPill!.textContent).toContain('CLI 默认');
+
+      // 后续 ACP 补推模型目录后，自动替换占位胶囊为真实模型名
+      await act(async () => {
+        useChatStore.setState({
+          sessions: [{ ...meta(), engine: 'acp', customAcpEngineId: 'mcode', modelId: 'minimax/MiniMax-M4', status: 'idle' }],
+          ui: {
+            [SID]: {
+              ...emptyUi(),
+              models: {
+                current: 'minimax/MiniMax-M4',
+                available: ['minimax/MiniMax-M4'],
+                labels: { 'minimax/MiniMax-M4': 'M4' },
+              },
+            },
+          },
+        });
+      });
+      expect(container.querySelector('[data-model-cli-default-trigger]')).toBeNull();
+      expect(container.textContent).toContain('M4');
+
+      // 内置引擎（claude）空目录非加载态仍保持 return null
+      await act(async () => {
+        useChatStore.setState({
+          sessions: [{ ...meta(), engine: 'claude', modelId: '', status: 'idle' }],
+          ui: { [SID]: { ...emptyUi(), models: { current: '', available: [] } } },
+        });
+      });
+      expect(container.querySelector('[data-model-cli-default-trigger]')).toBeNull();
+      expect(container.innerHTML).toBe('');
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
 });

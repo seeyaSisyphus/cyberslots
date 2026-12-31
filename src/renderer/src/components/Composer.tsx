@@ -158,6 +158,7 @@ import { XAgentDraftRow } from './XAgentDraftRow';
 import { GoalBar } from './composer/GoalBar';
 import {
   ModelCatalogView,
+  ModelPickerCliDefaultTrigger,
   ModelPickerDashboard,
   ModelPickerLoadingTrigger,
   ModelSubagentsView,
@@ -2021,6 +2022,7 @@ export function ModelPicker({
     current,
     available,
     modelLoading,
+    cliDefaultFallback,
     disableFallbackChoices,
     open,
     setOpen,
@@ -2095,7 +2097,9 @@ export function ModelPicker({
   });
 
   if (!current && !available.length) {
-    if (!modelLoading) return null;
+    if (!modelLoading) {
+      return cliDefaultFallback ? <ModelPickerCliDefaultTrigger /> : null;
+    }
     return (
       <ModelPickerLoadingTrigger
         btnRef={btnRef}

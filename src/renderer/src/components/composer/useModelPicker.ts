@@ -16,7 +16,7 @@ import {
 } from '@shared/composerLayout';
 import { fmtCtxWindow } from '@shared/format';
 import { createEngineModelGroupResolver, enumerateRawEngineModelOptions, modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
-import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
+import { engineManifest, engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
 import { applyHiddenModels, buildEffectiveModelOptions, type ModelOption } from '@shared/modelCatalog';
 import { resolveModelListLoading } from '@shared/modelLoading';
 import { isSettingEffectBusy } from '@shared/settingSwitchEffect';
@@ -191,6 +191,9 @@ export function useModelPickerState(sessionId: string, disabled = false) {
   });
   const modelLoading = modelLoadingState.showLoading;
   const disableFallbackChoices = modelLoadingState.disableChoices;
+  const cliDefaultFallback = Boolean(
+    meta?.engine && engineManifest(meta.engine)?.modelCatalogSource === 'acp-custom',
+  );
   const [open, setOpen] = useState(false);
   const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
@@ -548,6 +551,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     current,
     available,
     modelLoading,
+    cliDefaultFallback,
     disableFallbackChoices,
     open,
     setOpen,
