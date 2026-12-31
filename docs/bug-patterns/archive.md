@@ -9,11 +9,11 @@
 
 | ID | 症状 | 次数 | 域 | 修复模式 | 归档日期 | 备注 |
 |---|---|---:|---|---|---|---|
+| BP-MOBILE-001 | 触屏手势 2→1 错峰抬指/touchcancel 误提交关闭，异步回包无代次串会话 | 1 | mobile | 续接手势标 `fromPinch` 只抑制合成 click；`touchcancel` 仅回弹；一律单调请求序号 + 会话/存活复核 | 2026-12-31 | 原状态：✅ 契约 888 + 单测锚点（`Lightbox.test.tsx` / `ImageFileLightbox.test.tsx` / `SessionPage.imageLightbox.test.tsx`）；最后出现 2026-12-25；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-056 | Electron 下 stat/realpath 命中 `.asar` 子路径：归档句柄永久泄漏且 mtime 失真 | 2 | engine | `.asar` 子路径跳过 stat，指纹只锚外层归档本体；探测缓存键纳入最终解析来源 | 2026-12-30 | 原状态：✅ 单测锚点（`cliVersionProbe.test.ts` / `resolveDsh.node.test.ts` / `cliExecutable.test.ts`）；最后出现 2026-12-24；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-054 | 目录缓存用完成时新 revision/代次给旧快照背书 | 2 | engine | 入口快照定 revision/代次，回调复核同源再写缓存；无快照回退入口起点 revision | 2026-12-30 | 原状态：✅ 契约 872 + 单测（`engineCatalogFacade` / `KapServerHost`）；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |
 | BP-UI-029 | 自写 CSS 类接手 Tailwind 网格时丢掉 `items-stretch`，同排卡片高度参差、卡内贴底动作区错位 | 1 | ui | 自定义网格类必须显式声明 `align-items: stretch` 并在单测里读 CSS 断言禁退回 start/center；禁假定 Grid 默认语义 | 2026-12-26 | 原状态：✅ 契约 562 + 单测锚点（`MissionControl.layout.test.tsx` CSS 静态断言 + 离屏 Electron 几何探针）；最后出现 2026-12-20；为守活跃表 ≤30 迁入归档 |
 | BP-UI-025 | 独立窗自建 Tailwind 入口漏 base 默认值与动画，`.border` 全失效、backdrop/transform 静默失效 | 1 | ui | 仅 utilities 时作用域内补 `--tw-*` 默认值 + `border-style: solid` + 缺失 keyframes，禁引全局 Preflight | 2026-12-26 | 原状态：⚠️ 观察中；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
-| BP-UI-029 |
 | BP-REMOTE-009 | 解锁重连的自动对账与并发变更读取未单飞，重复重算拖住恢复 | 1 | remote | 自动 refreshAll 共享在途 Promise；同会话同目录 changesList 单飞并在 finally 释放 | 2026-12-25 | 原状态：✅ 单测锚点（remoteStore.approvalsReconcile / sessionLifecycleOpsCoordinator.changes）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
 | BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | 2026-12-25 | 原状态：⚠️ 观察中；最后出现 2026-12-01；为守活跃表 ≤30 迁入归档 |
 | BP-UI-028 | 1px 流光/扫描线伪元素与紧邻行 border-t 同位叠线 | 2 | ui | `.card-sweep` 进行态紧邻下方首块条件省略 `border-t`（`showSweep && ...` 守卫），终态保留；`ui-guard` U10d 静态硬拦 | 2026-12-25 | 原状态：✅ 单测锚点（`MessageItem.workflowCard` / `TurnParts.workflowCard`）+ `ui-guard` U10d；最后出现 2026-12-17；为守活跃表 ≤30 迁入归档 |

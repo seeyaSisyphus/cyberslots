@@ -22,7 +22,6 @@
 | BP-MOBILE-002 | 定位飞行期内容增高未补偿、向上跳冲过目标上方再回拉，落点对过程错 | 2 | mobile | 内容变化在产生处同帧补 `scrollTop` 再续飞；`direction='up'` 禁超目标上方；闸门按入口逐档接线 | ✅ 契约 893 + 单测锚点（`SessionPage.questionJump.test.tsx` P/Q/R） | 2026-12-26 |
 | BP-WORKTREE-010 | 自建 node_modules 软链混入 ls-files 未跟踪致携带误报 | 3 | worktree | `ls-files` 未跟踪消费口按 `listSharedDepLinks` 剔除软链，禁只靠尾斜杠 ignore | ✅ 契约 393/886 单测锚点 | 2026-12-26 |
 | BP-WORKTREE-011 | lockfile 双向全等把源仓增量装包判成依赖漂移拒链 | 2 | worktree | 依赖闸口改 `source ⊇ checkout` 单向超集满足 + 防遮蔽守卫；检出所需包改版/降级/遮蔽才 fail-closed | ✅ 契约 886 单测锚点（`sharedDeps.test.ts` / `WorktreeMerge.test.ts`） | 2026-12-26 |
-| BP-MOBILE-001 | 触屏手势 2→1 错峰抬指/touchcancel 误提交关闭，异步回包无代次串会话 | 1 | mobile | 续接手势标 `fromPinch` 只抑制合成 click；`touchcancel` 仅回弹；一律单调请求序号 + 会话/存活复核 | ✅ 契约 888 + 单测锚点（`Lightbox.test.tsx` / `ImageFileLightbox.test.tsx` / `SessionPage.imageLightbox.test.tsx`） | 2026-12-25 |
 | BP-ENG-057 | OMP 恢复预检只认首行 session，title-first 会话误判缺失 | 1 | engine | 预检与分叉共用头部解析，允许首行定宽 title 槽后定位 session 头；真实 title-first 夹具锚定 | ✅ 契约 876 + 单测锚点（`compactionHistory.test.ts` / `SessionManager.seedDowngrade.test.ts`） | 2026-12-25 |
 | BP-UI-035 | 编辑卡把 `[绝对路径]` 标题按末段截取，文件名留尾括号且图标退化 | 1 | ui | 优先取 locations/diff.path，缺失时用 unwrapReadTitle 拆信封再取基名 | ✅ 单测锚点（`EditCard.align.test.tsx` / `TurnParts.edit.test.tsx`） | 2026-12-29 |
 | BP-BROWSER-020 | 隐藏/弹出未清 dockRect，后台切 tab、重建或回嵌按旧矩形把已隐藏网页重弹 | 2 | browser | 隐藏、popOut/popIn 与换窗迁移统一清 dockRect/dockCssRect（留 lastKnownDockCssRect）、跳过 popped、dom-ready/did-navigate 清孤儿 | ✅ 契约 877 + 单测锚点（`webBounds.test.ts`） | 2026-12-25 |
@@ -45,6 +44,7 @@
 | BP-SESSION-005 | 在途异步结果只凭取消标志写回，旧响应覆写同 id 新修订或回灌已失效缓存 | 3 | session | 写回前同步维护 latest 引用（身份 + 引用 + 修订 + 重试计数）四重比对；缓存命中与回写一律复核 clearGen/dropGen/驻留态与删除代次 | ✅ 单测锚点（`RaceLane.test.tsx` / `TaskCard.deferredTranscript.test.tsx` / `messageStore.test.ts`） | 2026-12-30 |
 | BP-ENG-065 | 额度刷新与空串路径比较共触全局作废，温备池代际被推进致 agy ACP 启动中止 | 1 | engine | 失效分两级：只读刷新仅清存在性缓存，全局作废带 reason 并留痕；可选路径比较前先归一化 | ✅ 单测锚点（`resolveAntigravity.test.ts` / `antigravityAcpStandbyPool.test.ts` / `accountPool.test.ts`） | 2026-12-30 |
 | BP-BROWSER-021 | 探测失败/不可读被当作安全：敏感聚焦漏审批闸，密码与凭据输入绕过审批 | 2 | browser | 探测改三态（sensitive/not-sensitive/unknown），不可读、异常与跨域 opaque origin 一律 unknown → 强制审批；补可编辑态校验抑制 aria-label 假阳性；瞬态失败不写判定缓存 | ✅ 契约 879 + 单测锚点（`snapshotJournal.test.ts` / `probePage.test.ts` / `keyAlias.test.ts`） | 2026-12-30 |
+| BP-UI-037 | Tailwind v3 透明度档位表外（如 ring-accent/12）与未注册 token（bg-bg-surface、shadow-xs）静默不生成，focus 环回落默认蓝色或样式裸奔 | 1 | ui | 修饰符透明度只用 v3 默认档位表（/5、/10、/20、/25、/30、/40、/50、/60、/70、/80、/90、/95、/100，自定义颜色另查生成产物），颜色/阴影 token 必须在 tailwind.config 注册；改视觉后 grep 编译产物确认真实生成 | ⚠️ 单测锚点（`RaceLane.test.tsx` 断言类名禁含 focus-within:ring-2 / ring-accent/12 / shadow-xs） | 2026-12-31 |
 ## 历史归档入口
 
 > 已归档模式（共 153 条）独立存放于 [archive.md](archive.md)，默认不加载；按需 grep 检索。

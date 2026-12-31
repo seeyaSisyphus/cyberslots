@@ -1,6 +1,6 @@
 # 4.434 内置浏览器受限本会话授权与桌面全自动免批（A + B）
 
-> 代码提交：`3eae7fbb9`（源站级本会话授权 + 桌面全自动免批 + 会话级允许全部）、`f98e32493`（第三轮验收反馈修复）
+> 代码提交：`3eae7fbb9`（源站级本会话授权 + 桌面全自动免批 + 会话级允许全部）、`f98e32493`（第三轮验收反馈修复）、`a0e8fd88b` / `6119859f4` / `e6914f6b5` / `936a59a35` / `66759c408` / `62a233a79` / `f9dde6246` / `79540849f`（第四轮验收反馈收口）
 > 范围：`src/main/browser/**`、`src/main/infra/approval*.ts`、`src/main/config/settings*.ts`、`src/main/ipc/system.ipc.ts`、`src/shared/{ipc.ts,domain/ui.ts}`、`src/preload/index.ts`、`src/renderer/src/{components/SettingsView.tsx,i18n/domains/settings.ts}`、`mobile/src/components/ApprovalCard.tsx`、`scripts/browser-arch-guard.mjs`
 
 ## 一、背景与判据
@@ -64,9 +64,24 @@
 - `snapshot` 的 `# frames:` 复用 `page.frames()` 按 URL 多重集补齐跨进程（OOPIF）子帧。
 - 静态 `{html}` 注入前推进文档代次，`navigationId` 单调递增。
 
-## 八、关键文件与回归锚点
+## 八、第四轮验收反馈收口（并发审批与披露口径）
+
+第四轮四方（3 个使用方 + 总控）交叉验收：12 项检查 8 项已修复、4 项只剩边界，另报 7 条新发现。按黄金判据拆两类：**多入口披露 / 字段口径不一致属「功能设计遗漏（多入口不一致收口对齐）」**，本节记录；**并发审批分叉属状态收敛缺陷**（`a0e8fd88b`），与判定维度漏枚举（`e6914f6b5`）、参数缺格式预校验（`66759c408`）同属纯实现缺陷，已在 fix 提交留痕、不另立功能点。
+
+- **并发审批归并（`scopedGrantResolver.requestApprovalCoalesced`）**：同波并发调用按 `(grants 实例, memKey)` 归并 —— 前导写入 `allow_session` / `allow_session_all` 后跟随者复用授权且**不置 `explicitlyApproved`**，前导被拒或超时则跟随者共享同一否定裁决；前导仅获单次 `allow` 或自身 `cancelled` 时跟随者独立重跑（绝不偷搭便车）。证书审批、`forcedApproval`、`tainted`、`cs-secret://` 预填不参与归并。
+- **能力面披露按实时授权态派生（`capabilitiesTool`）**：`readResponseBody` / `fillSensitiveField` / `downloadRead` 的 `unattendedResult` 不再恒报 `POLICY_DENIED`，改由 `sessionAllowAll`、`yolo && !planMode && automationLevel`（`all` / `whitelist`）、`devtoolsWhitelist` 与 `devtoolsReadPolicy === 'session'` 派生 `allowed` / `allowed-if-whitelisted(-or-granted)` / `POLICY_DENIED` / `CAPABILITY_UNSUPPORTED`。
+- **空页判定补「可见控件」维度（`pageEnvironment`）**：`hasVisibleContent` 的探测集合从 `canvas/svg/img/video/iframe` 扩到 `input/textarea/select/button` 与 `role=button|textbox|combobox`（跳过 `input[type=hidden]`），仍按 `display` / `visibility` / `opacity` / 尺寸过滤 —— 只有输入控件的页面不再被标 `blankDocument` / `degraded`。
+- **截图面尺寸消歧（`screenshotProvenance`）**：报错载荷在 `surfaceSize` 旁输出 `surfaceKind: 'virtual' | 'physical'`，`physicalSurfaceSize` 仅在两者不一致时补充，消除「虚拟 1920x1080 与物理 0x0 谁可信」的歧义。
+- **证书指纹审批前格式预校验（`certApproval`）**：`CERT_FINGERPRINT_FORMAT_RE`（`sha256/<base64>`）不匹配时在审批卡与 `GrantMemory` 读取**之前**直接返回 `CERTIFICATE_FINGERPRINT_INVALID` + `expectedFormat`，不再让 `AA:BB:CC` 白弹一次审批。
+- **OOPIF 帧真实 URL 回填（`snapshotSelector.collectDomIframeSrcHints`）**：仅在存在空白子帧时轻探 DOM `<iframe src>`（500ms 与 32 条上限，正常页面零额外往返），按帧名优先 + URL 去重回填；去重同时统计帧名计数，避免同名跨源帧被误吞。
+- **分页截断语义统一（`dataTools`）**：`get_console` / `get_network` 在 `nextCursor` 旁同步输出数值 `nextOffset`（= `windowSlice.omitted`），保留强绑定 `cursor` 防跨上下文复投，与 `snapshot` 的 `nextOffset` 口径对齐。
+- **`lastValidUrl` 只给降级页（`builtinTargetPlan`）**：`builtinUrlHealthFields` 仅在 `chrome-error://` 降级时透出 `lastValidUrl`，健康 `about:blank` / `{html}` 注入页不再带上一站点地址；`fromPreviousDocument` 跨文档溯源标记保持不变。
+- **验证（按契约 417 未跑全量）**：13 个定向 browser 单测文件 **145 例**、接缝包 `browser-evidence-tools` 22 文件 **245 例**通过；`typecheck:node` 0 错；`browser-arch-guard`（含 `--selftest`）/ `arch-budget-guard` / `hooks-guard` 通过。**待用户实测**：并发两次 `fill(#pw)` 只弹一张卡且两路结论一致；免批态 `get_capabilities` 报 `allowed`；仅控件页截图不再标 `degraded`；非法指纹直返 `CERTIFICATE_FINGERPRINT_INVALID`。
+
+## 九、关键文件与回归锚点
 
 - 纯策略叶子：`src/main/browser/scopedGrant.ts`、`src/main/browser/browserAutoPolicy.ts`
 - 审批编排：`src/main/browser/toolPipeline.ts`、`src/main/browser/scopedGrantResolver.ts`、`src/main/browser/policyGate.ts`、`src/main/infra/approvalBroker.ts`、`src/main/infra/approvalGate.ts`
 - 设置与 IPC：`src/main/config/settings.ts`、`src/main/config/settingsGroupSanitizers.ts`、`src/main/ipc/system.ipc.ts`、`src/shared/ipc.ts`
 - 测试：`src/main/browser/browserAutoPolicy.test.ts`、`src/main/browser/scopedGrant.test.ts`、`src/main/browser/capabilitiesTool.test.ts`、`src/main/browser/BrowserServiceDownloadsRead.test.ts`、`src/main/infra/approvalBroker.test.ts`、`src/main/config/settings.test.ts`
+- 第四轮收口回归锚点：`src/main/browser/snapshotSelector.test.ts`、`src/main/browser/consoleTool.test.ts`、`src/main/browser/networkTool.test.ts`、`src/main/browser/pageEnvironment.visualSignature.test.ts`、`src/main/browser/screenshotProvenance.test.ts`、`src/main/browser/certApproval.test.ts`、`src/main/browser/builtinTargetPlan.test.ts`

@@ -152,3 +152,18 @@
 - **四处入口**：对话赛马结果里程碑卡「战报」（`MessageBubble.tsx` `mobile-race-result-battle-report-btn`）、`RaceStatsCard` 标题行「生成战报」（`canExportRaceBattleReport` 门控）、`RacePage` 全流程终态横幅右侧、`MobilePlanOnlyDoneCard` 说明行右侧；后两者挂 `MobileBattleReportThumbnail`（订阅偏好，实时反映版式/主题/语言/币种/隐私），点击直开抽屉。
 - **偏好与 i18n**：`mobile/src/store/uiPreferenceStore.ts` 接 `cs.ui.raceBattleReport.v1`（`subscribeMobileRaceBattleReportPrefs` / `getMobileRaceBattleReportPrefsVersion` / 读写）；`mobile/src/i18n/{types,zh,en}.ts` 补 48 条 `raceBattle*` 词条。
 - **验证**：定向 7 文件 52/52（`RaceBattleReportSheet.test.tsx` 2/2）；接缝包 `race-cross-end, performance-budgets` 57 文件 706/706；`mobile` Vite 生产构建通过（4685 模块）；`oxlint` 0 警告 0 错误；`mobile/tsconfig.json` 本轮改动文件 0 错；按契约 417 未跑全量。**待用户实测**：手机端统计卡「生成战报」→ 全屏抽屉、横幅缩略预览、分享图片/保存 PNG/复制报告、切场沿用偏好。
+
+## 17. 底栏文案/列宽收口、导出改原生另存与复制零宽变（2026-12-31）
+
+用户实测反馈三处：「缓存率写成『缓23%』看不懂，`总耗时` 排在时长后面别扭」「点保存时系统另存对话框刚打开就弹『已保存』」「点复制按钮宽度会跳一下」。判据：**①③ 属显示与交互口径收口（功能优化）**；**② 属纯实现缺陷**——`<a download>` 同步点击无法感知 Electron 系统另存对话框的完成/取消，必然在弹窗打开瞬间误报成功（已由 `fix` 提交记录，按黄金判据不进功能流水正文，但随之新增的主进程落盘通道属功能能力）。
+
+- **底栏文案与列宽**（`1d9760465`）：
+  - `BATTLE_REPORT_STRINGS[lang].cacheCompact` 由 `` `缓${pct}%` `` 改为 `` `缓存率 ${pct}%` ``（`src/shared/raceBattleReport.ts`），竞速转播、典藏奖杯与 Markdown 详报三处同源生效。
+  - `renderBroadcastBattleReportSvg` 底栏改为**先画「总耗时」标签、再画时长**（`总耗时 6m 50s`），Token 列起始 `x` 按新顺序重算，避免与时长粘连。
+  - `renderRaceBattleReportSvg` 的 4 列 KPI（含二维码）不再等分，改按 `[0.22, 0.31, 0.27, 0.20]` 不等宽槽位给 Token 列留宽，副行 `↑/↓ · 缓存率 NN%` 不再被截断。
+  - 回归守卫：`src/shared/raceBattleReportSvg.test.ts` 断言「总耗时」标签坐标先于时长、两种版式均渲染完整「缓存率」且不出现单字缩写。
+- **原生另存通道**（`b8b43eee5`）：新增 `IPC.raceBattleReportSave`（`race:battle-report-save`）→ `src/main/ipc/race.ipc.ts` 弹 `dialog.showSaveDialog` 后 `fsp.writeFile`，**写盘完成才返回**；单飞防重入、扩展名白名单（`png` / `md`）、32MB 字节上限、文件名清洗、复用 `DialogDirKey.ExportBattleReport` 记忆上次目录，并登记进 Harness 禁用名单（`src/main/devHarness/isolationPolicy.ts`）。对应 preload 与 `CyberSlotsApi` 声明在 `src/preload/index.ts` / `src/shared/ipc.ts`。
+- **落盘后反馈**：`RaceBattleReportModal` 桌面端改走该通道——系统对话框打开期间锁住按钮且**不受后台赛马状态刷新解锁**（`saveDialogOpenRef` 让导出代际号只在对话框关闭后生效），取消静默、写盘成功才弹 `success`、失败弹 `error`；非 Electron 环境回退 `downloadBlob` 且不再误报「已保存」。
+- **复制按钮零宽变**：复制按钮由 `inline-flex` 改 `inline-grid`，用两层 `aria-hidden="true" invisible` 占位分别按「默认态」与「已复制态」锁定最宽，spinner 固定 `13×13` 槽位，中英文与图片/Markdown 模式点击前后宽度均不跳动。
+- **验证（按契约 417 未跑全量）**：`src/main/ipc/race.battleReportSave.test.ts` 3/3、`raceBattleReportSvg.test.ts` + `raceBattleReport.test.ts` + `isolationPolicy.test.ts` 54 例、`RaceBattleReportModal.test.tsx` 6/6 全绿；13 个改动文件 `oxlint` 0 警告 0 错误；三端 `tsc --noEmit`（`tsconfig.web.json` / `tsconfig.node.json` / `mobile/tsconfig.json`）0 错误；契约 921 已沉淀（`docs/agents/race.md`）。
+- **待用户实测**：① 打开有缓存命中的战报，底栏出现 `总耗时 6m 50s` 与 `tokens (缓存率 NN%)`，典藏奖杯的「缓存率」不被截断；② 保存 PNG 与 `.md` 时系统对话框打开期间不弹提示、点取消无提示、选定位置写盘完成后才弹「已保存」；③ 点击复制图片 / 复制 Markdown，变为「已复制」及恢复期间按钮宽度完全不变。

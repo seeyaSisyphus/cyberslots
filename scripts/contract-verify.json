@@ -7064,6 +7064,53 @@
         "src/renderer/src/components/race/RaceBattleReportModal.tsx",
         "mobile/src/components/RaceBattleReportSheet.tsx"
       ]
+    },
+    "920": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/text.test.ts",
+        "src/renderer/src/components/composer/useComposerMediaAndDrafts.test.tsx",
+        "src/renderer/src/components/git/GitCommitDialog.test.tsx",
+        "mobile/src/components/WorktreeMergeSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/text.ts",
+        "src/renderer/src/components/composer/useComposerMediaAndDrafts.ts",
+        "src/renderer/src/components/git/GitCommitDialog.tsx",
+        "mobile/src/components/WorktreeMergeSheet.tsx"
+      ]
+    },
+    "921": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/ipc/race.battleReportSave.test.ts",
+        "src/main/devHarness/isolationPolicy.test.ts",
+        "src/renderer/src/components/race/RaceBattleReportModal.test.tsx"
+      ],
+      "owner": [
+        "src/main/ipc/race.ipc.ts",
+        "src/main/dialogDir.ts",
+        "src/shared/ipc.ts",
+        "src/preload/index.ts",
+        "src/renderer/src/components/race/RaceBattleReportModal.tsx"
+      ]
+    },
+    "922": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceAuditRoles.test.ts",
+        "src/shared-ui/hooks/useRaceAuditRolePresetController.test.tsx",
+        "src/renderer/src/components/race/AuditRoleManagerDialog.test.tsx",
+        "mobile/src/components/race/MobileAuditRoleManagerSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceAuditRoles.ts",
+        "src/shared-ui/hooks/useRaceAuditRolePresetController.ts",
+        "src/shared-ui/hooks/useRaceAuditorSelectionController.ts",
+        "src/renderer/src/components/race/AuditRolePicker.tsx",
+        "src/renderer/src/components/race/RaceSetup.tsx",
+        "mobile/src/components/RaceFireSheet.tsx"
+      ]
     }
   }
 }
