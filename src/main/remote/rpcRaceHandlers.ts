@@ -118,9 +118,9 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   const rawRoles = params.roles && typeof params.roles === 'object' ? (params.roles as Record<string, unknown>) : {};
   const role = (key: RaceRole, fallback: RaceRoleConfig | undefined): RaceRoleConfig => {
     const raw = rawRoles[key];
-    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
     let engine: EngineId | undefined;
-    if (obj.engine !== undefined) {
+    if (obj && obj.engine !== undefined) {
       if (typeof obj.engine !== 'string') throw new RemoteError(-32602, `invalid_params: roles.${key}.engine`);
       const trimmed = obj.engine.trim();
       if (trimmed) {
@@ -128,12 +128,32 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
         if (!engine) throw new RemoteError(-32602, `invalid_params: roles.${key}.engine`);
       }
     }
-    engine ??= fallback?.engine ?? 'codex';
-    const modelId = typeof obj.modelId === 'string' ? obj.modelId.trim().slice(0, 200) : fallback?.modelId ?? '';
-    const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim().slice(0, 64) : fallback?.effort;
-    const agentPreset = typeof obj.agentPreset === 'string' && obj.agentPreset.trim() ? obj.agentPreset.trim().slice(0, 64) : fallback?.agentPreset;
-    return { engine, modelId, effort, ...(agentPreset ? { agentPreset } : {}) };
+    const fallbackEngine = fallback?.engine ?? 'codex';
+    engine ??= fallbackEngine;
+    const sameEngine = Boolean(fallback) && engine === fallbackEngine;
+    const modelId =
+      obj && typeof obj.modelId === 'string'
+        ? obj.modelId.trim().slice(0, 200)
+        : sameEngine
+          ? (fallback?.modelId ?? '')
+          : '';
+    const sameModel = sameEngine && modelId === (fallback?.modelId ?? '');
+    const effort =
+      obj && typeof obj.effort === 'string'
+        ? obj.effort.trim().slice(0, 64) || undefined
+        : sameModel
+          ? fallback?.effort
+          : undefined;
+    const rawPreset =
+      obj && typeof obj.agentPreset === 'string'
+        ? obj.agentPreset.trim().slice(0, 64) || undefined
+        : sameEngine
+          ? fallback?.agentPreset
+          : undefined;
+    const agentPreset = sanitizeRaceRoleAgentPreset(key, engine, rawPreset);
+    return { engine, modelId, ...(effort ? { effort } : {}), ...(agentPreset ? { agentPreset } : {}) };
   };
+  const auditorSlotFallback: RaceRoleConfig = { engine: defaults.roles.auditor?.engine ?? 'codex', modelId: '' };
   const includeC =
     params.racerC === true ||
     (params.racerC === undefined && ('racerC' in rawRoles ? true : defaults.enableRacerC));
@@ -144,8 +164,8 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     judge: role('judge', defaults.roles.judge),
     builder: role('builder', defaults.roles.builder),
     auditor: role('auditor', defaults.roles.auditor),
-    ...('auditor2' in rawRoles && rawRoles.auditor2 ? { auditor2: role('auditor2', defaults.roles.auditor) } : {}),
-    ...('auditor3' in rawRoles && rawRoles.auditor3 ? { auditor3: role('auditor3', defaults.roles.auditor) } : {}),
+    ...('auditor2' in rawRoles && rawRoles.auditor2 ? { auditor2: role('auditor2', auditorSlotFallback) } : {}),
+    ...('auditor3' in rawRoles && rawRoles.auditor3 ? { auditor3: role('auditor3', auditorSlotFallback) } : {}),
   };
   const auditRoleBindings = parseAuditRoleBindings(params.auditRoleBindings, cfg);
 

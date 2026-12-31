@@ -679,7 +679,7 @@ export default function RaceFireSheet({
           payloadRoles[slot.role] = {
             engine: slot.engine,
             modelId: slot.modelId.trim(),
-            ...(slot.effort ? { effort: slot.effort } : {}),
+            effort: slot.effort,
           };
         }
       }
