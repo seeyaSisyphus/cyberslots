@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { hasExternalTargetVerification } from '@shared/raceAuditParser';
 import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
 import { setMainLang } from '../i18n';
 
@@ -1019,6 +1020,25 @@ describe('实施阶段只读串话防线', () => {
     expect(prompt).toContain('本轮只读');
     expect(prompt).toContain('无文件改动');
     expect(prompt).toContain('不得判 PASS');
+    expect(prompt).toContain('EXTERNAL_TARGET_VERIFIED:');
+
+    // 工作区空 diff 且提供 cwd 与执行者回执线索时：明确作用域且标明未核实线索
+    const ext = auditPrompt(executablePlan, '', {
+      workspaceCwd: '/repo/app',
+      externalClaimHint: '已创建 /home/user/桌面/helko.txt (6 bytes)',
+    });
+    expect(ext).toContain('/repo/app');
+    expect(ext).toContain('无文件改动');
+    expect(ext).toContain('严禁直接作为 PASS 依据');
+    expect(ext).toContain('/home/user/桌面/helko.txt');
+
+    // 非空 diff 时不注入 externalClaimHint（正常仓库审计保持隔离）
+    const normal = auditPrompt(executablePlan, 'M src/a.ts (+1/-0)', {
+      workspaceCwd: '/repo/app',
+      externalClaimHint: '不应出现',
+    });
+    expect(normal).not.toContain('不应出现');
+    expect(normal).not.toContain('执行者声称的交付摘要');
   });
 });
 
@@ -1284,7 +1304,23 @@ describe('racePrompts 英文模式（mainLang=en）全链路纯英文输出与�
     const audit = auditPrompt('1. Do X', '', { userNotes: ['Verify logs'] });
     expect(audit).toContain('### Must-Fix Issues');
     expect(audit).toContain('(no file changes)');
+    expect(audit).toContain('EXTERNAL_TARGET_VERIFIED:');
     expect(audit).not.toMatch(cjk);
+
+    const auditExt = auditPrompt('1. Do X', '', {
+      workspaceCwd: '/repo/app',
+      externalClaimHint: 'Created /home/user/Desktop/helko.txt',
+    });
+    expect(auditExt).toContain('(no file changes)');
+    expect(auditExt).toContain('/repo/app');
+    expect(auditExt).toContain('NEVER Sufficient for PASS');
+    expect(auditExt).not.toMatch(cjk);
+
+    expect(hasExternalTargetVerification('EXTERNAL_TARGET_VERIFIED: /home/u/桌面/helko.txt (6 bytes)')).toBe(true);
+    expect(hasExternalTargetVerification('EXTERNAL_TARGET_VERIFIED: ')).toBe(false);
+    expect(hasExternalTargetVerification('EXTERNAL_TARGET_VERIFIED: ok')).toBe(false);
+    expect(hasExternalTargetVerification('EXTERNAL_TARGET_VERIFIED: 本轮只读，不修改文件')).toBe(false);
+    expect(hasExternalTargetVerification('```\nEXTERNAL_TARGET_VERIFIED: /home/u/helko.txt\n```')).toBe(false);
 
     const repair = repairPrompt(['Missing unit test'], { finalPlan: '1. Do X', auditBody: 'Audit FAIL', cleanRedo: true });
     expect(repair).toContain('REPAIR_DECISION: ACCEPT_ALL');

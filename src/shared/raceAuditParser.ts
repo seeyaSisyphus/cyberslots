@@ -14,6 +14,31 @@ import type { RaceAuditResult, RaceGroup } from './race';
  *  只认半角会把它误判成「未交卷」而白烧一次重审）。 */
 const VERDICT_LINE = /VERDICT[:：]\s*(PASS|FAIL)/i;
 
+/** 仅在工作区 diff 为空、且审计员经只读取证核实工作区外目标路径/非文件终态满足方案时声明的显式凭据行。 */
+const EXTERNAL_VERIFIED_LINE = /^\s*EXTERNAL_TARGET_VERIFIED[:：]\s*(.+?)\s*$/i;
+const EXTERNAL_READONLY_EXCUSE_RE =
+  /本轮只读|只做规划|不要修改文件|不要写文件|read[- ]only\s+planning|analysis\s+and\s+planning\s+only|no\s+changes?\s+required\s+by\s+read[- ]only/i;
+
+/** 判断审计正文（跳过代码围栏）是否附带有效的外部目标只读核验凭据行（防懒 PASS 与只读串话伪造）。 */
+export function hasExternalTargetVerification(raw: string): boolean {
+  if (!raw) return false;
+  let inFence = false;
+  for (const line of raw.split(/\r?\n/)) {
+    if (FENCE_LINE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = EXTERNAL_VERIFIED_LINE.exec(line);
+    if (!m) continue;
+    const evidence = m[1]!.replace(/\s+/g, ' ').trim();
+    if (evidence.length >= 4 && !EXTERNAL_READONLY_EXCUSE_RE.test(evidence)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Markdown ATX 章节标题行（提取层级与标题正文）。 */
 const MD_HEADING_CAPTURE = /^\s*(#{1,6})\s+(.+?)\s*$/;
 /** 独立加粗小节行（如 `**必须修复的问题**：` / `**已通过项**`）。 */

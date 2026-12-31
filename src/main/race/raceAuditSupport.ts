@@ -34,7 +34,7 @@ import {
   sameAuditRoleBinding,
 } from '@shared/raceAuditRoles';
 import { raceCommandAllowed } from '@shared/raceMachine';
-import { parseAuditVerdict } from '@shared/raceAuditParser';
+import { hasExternalTargetVerification, parseAuditVerdict } from '@shared/raceAuditParser';
 import { sameRaceRoleConfig } from '@shared/raceReducerSupport';
 import { log } from '../log/logger';
 import { L, mainLang } from '../i18n';
@@ -188,6 +188,20 @@ export async function computeAuditRoundDigest(
   };
 }
 
+function resolveEmptyDiffExternalClaimHint(
+  ctx: RaceAuditSupportHost,
+  g: RaceGroup,
+  computed: ComputedAuditRoundDigest,
+): string | undefined {
+  if (!computed.enforceNonEmptyDiff || computed.digest.trim()) return undefined;
+  const lastReply = g.repairHistory?.[g.repairHistory.length - 1]?.builderReplySummary?.trim();
+  const raw =
+    lastReply ||
+    (g.repairRound === 0 && g.sessions.builder ? ctx.host.transcript(g.sessions.builder).trim() : '');
+  if (!raw) return undefined;
+  return raw.length > 1200 ? `${raw.slice(0, 1200)}…` : raw;
+}
+
 function emptyDeliveryVerdict(parsedBody: string | undefined): {
   passed: false;
   issues: string[];
@@ -312,6 +326,7 @@ async function runSingleAuditorSlot(
     const hasPendingConfirm =
       countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0;
     const prevAuditorAck = g.roleDeliveredSpecs?.[role];
+    const externalClaimHint = resolveEmptyDiffExternalClaimHint(ctx, g, computed);
     const prompt = withGuard(
       auditPrompt(reqSpec.finalPlan ?? '', computed.digest, {
         ...(auditorNotes?.length ? { userNotes: auditorNotes } : {}),
@@ -325,6 +340,8 @@ async function runSingleAuditorSlot(
         ...(reqSpec.stagedBlock ? { stagedContextBlock: reqSpec.stagedBlock } : {}),
         ...(computed.hostChangeClue ? { hostChangeClue: computed.hostChangeClue } : {}),
         ...(hasPendingConfirm ? { hasPendingConfirm: true } : {}),
+        ...(g.cwd?.trim() ? { workspaceCwd: g.cwd } : {}),
+        ...(externalClaimHint ? { externalClaimHint } : {}),
       }),
       ctx.needsGuard(role, cfg),
     );
@@ -402,7 +419,12 @@ async function runSingleAuditorSlot(
   }
 
   const parsedVerdict = parseAuditVerdict(out);
-  const emptyDeliveryPass = computed.enforceNonEmptyDiff && !isMulti && parsedVerdict.passed && !computed.digest.trim();
+  const externallyVerified = parsedVerdict.passed && hasExternalTargetVerification(parsedVerdict.body);
+  const emptyDeliveryPass =
+    computed.enforceNonEmptyDiff && !isMulti && parsedVerdict.passed && !computed.digest.trim() && !externallyVerified;
+  if (computed.enforceNonEmptyDiff && !isMulti && !computed.digest.trim() && externallyVerified) {
+    log.info('race', 'empty workspace diff pass accepted via external target verification', { raceId: g.id, role });
+  }
   if (emptyDeliveryPass) {
     log.warn('race', 'empty delivery audit pass rejected', { raceId: g.id, role, attempt: auditAttempt });
   }
@@ -534,8 +556,11 @@ async function runFinalizeAuditOnce(
   if (ctx.stageAborted(g, myGen, 'auditing')) return false;
 
   const allPass = active.every((r) => Boolean(pendingMap[r]?.passed));
-  if (latest.enforceNonEmptyDiff && !latest.digest.trim() && allPass) {
-    // 契约 483：空交付绝不允许 PASS；synthesized 结论置 subAudits: undefined 避免 UI 渲染 0/3。
+  const allExternallyVerified = active.every((r) =>
+    Boolean(pendingMap[r]?.passed && hasExternalTargetVerification(pendingMap[r]?.body ?? '')),
+  );
+  if (latest.enforceNonEmptyDiff && !latest.digest.trim() && allPass && !allExternallyVerified) {
+    // 契约 483：空交付绝不允许 PASS（仅当全部通过槽位均附有效外部只读核验凭据行时豁免）；synthesized 结论置 subAudits: undefined 避免 UI 渲染 0/3。
     log.warn('race', 'empty delivery audit pass rejected at barrier', { raceId: g.id });
     const rejected = toPersistedAuditResult(emptyDeliveryVerdict(undefined));
     const res = ctx.commitTransition(g, { type: 'audit.record', audit: rejected }, { generation: myGen });

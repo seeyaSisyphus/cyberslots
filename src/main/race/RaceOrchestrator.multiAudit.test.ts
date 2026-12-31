@@ -425,4 +425,90 @@ describe('RaceOrchestrator — 多角色独立审计编排', () => {
     g.stage = 'auditing';
     expect(raceCommandAllowed(g, { type: 'setAuditorRoster' }).ok).toBe(false);
   });
+
+  it('M7 工作区空 diff 时：仅当全部通过槽位附有效 EXTERNAL_TARGET_VERIFIED 凭据行才放行 PASS；懒 PASS 或代码围栏伪造仍驳回', async () => {
+    // 1) 代码围栏内出现 EXTERNAL_TARGET_VERIFIED 或仅部分槽位提供 -> 仍驳回（契约 483）
+    {
+      const h = makeHarness({
+        changesDigest: async () => '   ',
+        autoRespond: (sid) => {
+          if (sid === 's-a1') {
+            return { transcript: '```\nEXTERNAL_TARGET_VERIFIED: /home/u/helko.txt\n```\nVERDICT: PASS' };
+          }
+          if (sid.startsWith('s-a')) {
+            return { transcript: 'EXTERNAL_TARGET_VERIFIED: /home/u/helko.txt (6 bytes)\nVERDICT: PASS' };
+          }
+          return undefined;
+        },
+      });
+      const g = makeMultiAuditGroup({ repairRound: 3, maxRepairRounds: 3 });
+      const orch = new RaceOrchestrator(h.host, [g], { auditEmptyDiffRecheckMs: 1 });
+      orch.resume(g.id);
+      await new Promise((r) => setTimeout(r, 30));
+      await flush(120);
+      expect(g.stage).toBe('done');
+      expect(g.outcome).toBe('undelivered');
+      expect(g.audit?.passed).toBe(false);
+    }
+
+    // 2) 全部槽位独立核验外部目标并输出 EXTERNAL_TARGET_VERIFIED -> 放行交付，且 prompt 收到工作区作用域与未核实线索
+    {
+      const h = makeHarness({
+        changesDigest: async () => '',
+        autoRespond: (sid) => {
+          if (sid.startsWith('s-a')) {
+            return {
+              transcript: '只读核验确认文件存在且内容一致。\nEXTERNAL_TARGET_VERIFIED: /home/u/桌面/helko.txt (6 bytes, helko\\n)\nVERDICT: PASS',
+            };
+          }
+          return undefined;
+        },
+      });
+      const g = makeMultiAuditGroup({
+        repairRound: 1,
+        maxRepairRounds: 3,
+        repairHistory: [
+          {
+            round: 1,
+            trigger: { passed: false, issues: ['未见仓库 diff'], body: '' },
+            decision: 'accept_all',
+            builderReplySummary: '已在 /home/u/桌面/helko.txt 创建 6 字节文件',
+            startedAt: 1,
+            endedAt: 2,
+          },
+        ],
+      });
+      const orch = new RaceOrchestrator(h.host, [g], { auditEmptyDiffRecheckMs: 1 });
+      orch.resume(g.id);
+      await new Promise((r) => setTimeout(r, 30));
+      await flush(120);
+      expect(g.stage).toBe('done');
+      expect(g.outcome).toBe('delivered');
+      expect(g.audit?.passed).toBe(true);
+      const a1Prompt = h.prompts.find((p) => p.sessionId === 's-a1')?.text ?? '';
+      expect(a1Prompt).toContain('严禁直接作为 PASS 依据');
+      expect(a1Prompt).toContain('/home/u/桌面/helko.txt');
+    }
+
+    // 3) 只读串话借口即使写了 EXTERNAL_TARGET_VERIFIED 也必须驳回（契约 483）
+    {
+      const h = makeHarness({
+        changesDigest: async () => '',
+        autoRespond: (sid) => {
+          if (sid.startsWith('s-a')) {
+            return { transcript: 'EXTERNAL_TARGET_VERIFIED: 本轮只读不写文件\nVERDICT: PASS' };
+          }
+          return undefined;
+        },
+      });
+      const g = makeMultiAuditGroup({ repairRound: 3, maxRepairRounds: 3 });
+      const orch = new RaceOrchestrator(h.host, [g], { auditEmptyDiffRecheckMs: 1 });
+      orch.resume(g.id);
+      await new Promise((r) => setTimeout(r, 30));
+      await flush(120);
+      expect(g.stage).toBe('done');
+      expect(g.outcome).toBe('undelivered');
+      expect(g.audit?.passed).toBe(false);
+    }
+  });
 });
