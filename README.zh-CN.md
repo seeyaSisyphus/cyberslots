@@ -27,9 +27,6 @@
 
   </div>
   <video src="https://github.com/user-attachments/assets/37e4ca7e-fe2c-44dc-9945-4c9ac2f77282" controls></video>
-  <div align="center">
-    <img src="docs/images/desktop-new-session.png" alt="CyberSlots 八引擎新建会话与 Worktree 隔离" width="100%" />
-</div>
 
 ## 为什么做 CyberSlots
 
@@ -93,6 +90,11 @@ xattr -cr /Applications/CyberSlots.app
 ## 界面一览
 
 ### 桌面端
+
+<p align="center">
+  <img src="docs/images/desktop-new-session.png" alt="CyberSlots 八引擎新建会话与 Worktree 隔离" width="100%" /><br />
+  <sub><strong>新建会话启动器</strong> — 8 大本地引擎直连、Worktree 隔离与多目录工作区</sub>
+</p>
 
 <p align="center">
   <img src="docs/images/desktop-workspace.png" alt="主对话与分支侧聊" width="100%" /><br />

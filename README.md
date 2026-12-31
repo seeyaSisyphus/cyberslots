@@ -27,9 +27,6 @@
 
   </div>
   <video src="https://github.com/user-attachments/assets/7b336168-f53a-43ef-ae71-034a83e7e4e8" controls></video>
-  <div align="center">
-    <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
-</div>
 
 ## Why CyberSlots
 
@@ -93,6 +90,11 @@ Browse older versions and release notes on the [**Releases page**](https://githu
 ## Screenshots
 
 ### Desktop
+
+<p align="center">
+  <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" /><br />
+  <sub><strong>New Session Launcher</strong> — 8 local engines with Worktree isolation, projects &amp; multi-folder workspaces</sub>
+</p>
 
 <p align="center">
   <img src="docs/images/desktop-en-sidechat.png" alt="Workspace and Sidechat" width="100%" /><br />
