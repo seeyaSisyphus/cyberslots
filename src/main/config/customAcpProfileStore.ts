@@ -196,9 +196,11 @@ function normalizeDriveRootKey(raw: string): string {
   return /^[a-zA-Z]:$/.test(raw) ? `${raw.toLowerCase()}/` : raw;
 }
 
+/** 裸盘符（`C:`）是「该盘当前目录」而非驱动器根：入站归一写 `c:.`，持久化侧原样保留，禁止与 `c:/` 混同。 */
 function normalizePersistedTrustCwdKey(cwd: string, platform: NodeJS.Platform): string {
   const trimmed = cwd.trim();
   if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
+  if (platform === 'win32' && /^[a-zA-Z]:\.$/.test(trimmed)) return trimmed.toLowerCase();
   if (platform === 'win32' && /^[a-zA-Z]:$/.test(trimmed)) return `${trimmed.toLowerCase()}/`;
   const key = normalizeDriveRootKey(pathKeyOf(trimmed));
   if (platform !== 'darwin') return key;
@@ -214,6 +216,8 @@ function normalizePersistedTrustRealKey(filePath: string, platform: NodeJS.Platf
 async function normalizeIncomingTrustCwdKeyAsync(cwd: string, platform: NodeJS.Platform): Promise<string> {
   const trimmed = cwd.trim();
   if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
+  // 裸盘符不得经 resolve 展开（Windows 上会拿宿主 cwd / 'C:\\' 兜底，与驱动器根撞键）。
+  if (platform === 'win32' && /^[a-zA-Z]:$/.test(trimmed)) return `${trimmed.toLowerCase()}.`;
   if (platform !== 'darwin') return normalizeDriveRootKey(pathKeyOf(trimmed));
   const key = normalizeDriveRootKey(await physicalPathKeyDarwinAsync(trimmed));
   return normalizeDriveRootKey(pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC')));
