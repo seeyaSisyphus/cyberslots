@@ -44,7 +44,7 @@ describe("get_capabilities 策略预检", () => {
       expect.objectContaining({
         action: "downloadRead",
         available: false,
-        policy: "per-call approval; no session grant; no absolute path",
+        policy: "approval on first call; session grant scoped to exact download source origin; no absolute path",
         unattendedResult: "CAPABILITY_UNSUPPORTED",
       }),
     ]));
@@ -74,7 +74,7 @@ describe("get_capabilities 策略预检", () => {
         expect.objectContaining({
           action: "downloadRead",
           available: true,
-          policy: "per-call approval; no session grant; no absolute path",
+          policy: "approval on first call; session grant scoped to exact download source origin; no absolute path",
           unattendedResult: "POLICY_DENIED",
         }),
       ]),
@@ -121,7 +121,14 @@ describe("get_capabilities 策略预检", () => {
       ),
     );
     expect(payload.approvalTimeoutMs).toBe(120_000);
-    expect(payload.approvalPolicyNote).toContain("auto/yolo does NOT bypass per-call approvals");
+    expect(payload.approvalPolicyNote).toContain("hard-floor approvals");
+    expect(payload.approvalPolicyNote).toContain("automationLevel");
+    expect(payload.approvalPolicyNote).toContain("allow_session_all");
+    expect(payload).toMatchObject({
+      automationLevel: "off",
+      automationWhitelist: [],
+      sessionAllowAll: false,
+    });
     expect(payload.secretCredentials).toMatchObject({
       placeholderFormat: "cs-secret://<leaseId>",
       allowedTarget: "fill.value",

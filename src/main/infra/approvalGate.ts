@@ -20,13 +20,15 @@ export const GRANT_MEMORY_MAX = 500;
  */
 export class GrantMemory {
   private readonly granted = new Map<string, true>();
+  /** 置顶会话级全量键（如 `allow_session_all`），免受 FIFO 500 上限淘汰，随会话清理一并移除。 */
+  private readonly pinned = new Set<string>();
 
   has(key: string): boolean {
-    return this.granted.has(key);
+    return this.pinned.has(key) || this.granted.has(key);
   }
 
   add(key: string): void {
-    if (this.granted.has(key)) return;
+    if (this.pinned.has(key) || this.granted.has(key)) return;
     if (this.granted.size >= GRANT_MEMORY_MAX) {
       const oldest = this.granted.keys().next().value;
       if (oldest !== undefined) this.granted.delete(oldest);
@@ -34,12 +36,21 @@ export class GrantMemory {
     this.granted.set(key, true);
   }
 
+  /** 写入不受 FIFO 上限淘汰的会话级键（仅限 `allow_session_all` 域级键）。 */
+  addPinned(key: string): void {
+    this.granted.delete(key);
+    this.pinned.add(key);
+  }
+
   clear(): void {
     this.granted.clear();
+    this.pinned.clear();
   }
 
   delete(key: string): boolean {
-    return this.granted.delete(key);
+    const a = this.granted.delete(key);
+    const b = this.pinned.delete(key);
+    return a || b;
   }
 
   /** 按键前缀删除（会话回收：`${sessionId}|` 前缀的键全部失效）；返回清理条数。 */
@@ -48,6 +59,11 @@ export class GrantMemory {
     for (const key of this.granted.keys()) {
       if (!key.startsWith(prefix)) continue;
       this.granted.delete(key);
+      removed++;
+    }
+    for (const key of this.pinned) {
+      if (!key.startsWith(prefix)) continue;
+      this.pinned.delete(key);
       removed++;
     }
     return removed;
@@ -59,7 +75,7 @@ export class GrantMemory {
   }
 
   get size(): number {
-    return this.granted.size;
+    return this.granted.size + this.pinned.size;
   }
 }
 
@@ -103,6 +119,8 @@ export interface BrowserDecideGateHooks<TDef extends BrowserGateToolLike = Brows
     planMode?: boolean,
     saveTarget?: SaveTargetLike,
   ): boolean;
+  /** 首次/各模式均须审批但支持按精确源站受控「本会话允许」的动作（`downloads read` / `click(repeat>1)`）。 */
+  requiresScopedApproval?(def: TDef, args: Record<string, unknown>): boolean;
   saveApprovalRequired?(def: TDef, args: Record<string, unknown>, saveTarget?: SaveTargetLike): boolean;
   perCallApprovalReason?(
     def: TDef,
@@ -204,8 +222,6 @@ function standaloneRequiresPerCallInYolo(
 ): boolean {
   if (def.name === 'get_storage' && args.values === true) return true;
   if (def.name === 'memory_snapshot' && args.mode === 'heap') return true;
-  if (def.name === 'downloads' && args.action === 'read') return true;
-  if (def.name === 'click' && typeof args.repeat === 'number' && args.repeat > 1) return true;
   if (standaloneHasSavePathArg(def, args)) {
     if (!saveTarget || saveTarget.exists) return true;
   }
@@ -265,7 +281,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
 
     // 1. 落盘分支必须先于 visual_compare / autoMode 早退（闭合 visual_compare + filePath 在 auto/yolo 旁路）。
     if (hasSave && tier !== 'inspect') {
-      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
+      if (
+        hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget) ||
+        hooks.requiresScopedApproval?.(def, args) === true
+      ) {
         return {
           decision: 'approve',
           reason:
@@ -304,7 +323,12 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       const storageName = def.name === 'get_storage' ? hooks.storageLabel(hooks.parseStorageType(args.storageType)) : '';
       const isNetworkBody =
         def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string');
-      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget) || isNetworkBody) {
+      const isScopedApproval = hooks.requiresScopedApproval?.(def, args) === true;
+      if (
+        hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget) ||
+        isScopedApproval ||
+        isNetworkBody
+      ) {
         const customReason = hooks.perCallApprovalReason?.(def, args, saveTarget);
         return {
           decision: 'approve',
@@ -364,7 +388,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
     if (writeNavReason) {
       return { decision: 'approve', reason: writeNavReason };
     }
-    if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
+    if (
+      hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget) ||
+      hooks.requiresScopedApproval?.(def, args) === true
+    ) {
       return {
         decision: 'approve',
         reason:
@@ -398,6 +425,10 @@ function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
   }
   // 全局安全不变量：任何在 yolo 档仍强制逐次审批的调用，绝对禁止归键（grantKey === undefined）。
   if (hooks.requiresPerCallApproval(def, args, 'yolo', false, saveTarget)) return undefined;
+  // downloads(read) 与 click(repeat>1) 的按精确源站键仅由 scopedGrantResolver 基于真实下载源/页面源生成，
+  // 防止通用 computeBrowserGrantKey 误用页签 host 或回落到宽键 tool:click（缺解析时 fail-closed 逐次审批）。
+  if (def.name === 'downloads' && args.action === 'read') return undefined;
+  if (def.name === 'click' && typeof args.repeat === 'number' && args.repeat > 1) return undefined;
 
   const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
 

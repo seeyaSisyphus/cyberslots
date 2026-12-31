@@ -24,11 +24,11 @@ import type { FsGuardRule } from "@shared/types";
 
 import { L } from "../i18n";
 import {
+  assertBrowserFsEditAllowed,
   browserPathKey,
   isBrowserPathKeyWithin,
-  normalizeFsGuardForPlatform,
 } from "./browserPath";
-import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
+import { realpathResolved } from "../fs/guard";
 
 export type UploadDenyReason =
   | "no-root"
@@ -119,7 +119,7 @@ export function admitUploadPath(
   }
 
   // 5) 真实路径必须落在某个有效根内（realpath 后比对，`..`/父级链接逃逸无效）。
-  //    共享 browserPath（单次预计算 real 键，避免多根循环重复计算）：win32 大小写不敏感，darwin 覆盖 APFS 卷级大小写策略与经 inode 证实的 NFC/NFD 归一，linux 保留字节原貌。
+  //    共享 browserPath（单次预计算 real 键，避免多根循环重复计算；零同步 lstatSync，macOS 未证实 NFD/NFC 差异时 fail-closed 拒为 outside）。
   const realKey = browserPathKey(real);
   if (!roots.some((root) => isBrowserPathKeyWithin(real, realKey, root, browserPathKey(root)))) {
     return { ok: false, reason: "outside" };
@@ -127,15 +127,14 @@ export function admitUploadPath(
 
   // 6) fsGuard 只认 deny：上传不是「面板编辑」，approve 档（强制人工审批）在
   //    本工具没有对应通道，阻断它只会让合法上传莫名失败（spec §5.8「approve 档
-  //    不阻断」）。先滤出 deny，macOS 下统一 NFC 归一防 NFD 路径绕过 NFC deny 规则，
-  //    再交给 assertFsEditAllowed —— 命中即抛 = 拒绝，且同路径上的 deny 优先于 approve（安全方向 fail-closed）。
+  //    不阻断」）。先滤出 deny，走原始形式 + macOS NFC 双检（防 glob 退化与 NFD 绕过），
+  //    命中即抛 = 拒绝，且同路径上的 deny 优先于 approve（安全方向 fail-closed）。
   const denyRules = (deps.guardRules ?? []).filter(
     (r): r is FsGuardRule => !!r && r.effect === "deny",
   );
   if (denyRules.length) {
     try {
-      const normalized = normalizeFsGuardForPlatform(real, denyRules);
-      assertFsEditAllowed(normalized.rules, normalized.target);
+      assertBrowserFsEditAllowed(denyRules, real);
     } catch {
       return { ok: false, reason: "guard-denied" };
     }

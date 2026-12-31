@@ -2,7 +2,7 @@
  * System, settings, dataDir, window/tray, autostart, contextMenu, storage, titleGen, notifications IPC domain registration.
  */
 
-import { app, BrowserWindow, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { IPC } from '@shared/ipc';
 import { isRaceActive } from '@shared/race';
 import type { SettingsWritePatch } from '@shared/remote';
@@ -67,6 +67,32 @@ export function registerSystemIpc({
     // `before` 一并带上：模型展示黑名单的副作用判定要 before/after 对比
     //（不是「键存在」判定），少它就会出现「桌面改了黑名单、手机端选择器不更新」。
     // 注意：broadcastSettings 为主进程内部回调（非直接 IPC 出口）；若未来直接向渲染层推送必须先经 redactAppSettingsForRenderer。
+    broadcastSettings?.(next, before);
+    return redactAppSettingsForRenderer(next);
+  });
+  handle(IPC.browserAutomationConfirmAll, async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const confirmOpts: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: [L('取消', 'Cancel'), L('确认启用全自动', 'Enable Full Automation')],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: L('启用浏览器全自动免批', 'Enable Browser Full Automation'),
+      message: L(
+        '确定将浏览器全自动等级设为「全部站点（all）」吗？',
+        'Set browser automation level to "All sites (all)"?',
+      ),
+      detail: L(
+        '仅在 YOLO 模式且非 Plan 模式下生效：允许自动填写敏感字段、读取下载内容、连续重复点击与读取网络响应体。以下硬底线仍强制拦截：Plan 模式、覆写已有文件、get_storage(values=true)、heap 快照、高危 mock、tainted/cs-secret://、fsGuard 禁令、路径越界与日常标签页保护。',
+        'Only active in YOLO mode outside Plan mode: bypasses approval for sensitive field input, download reads, repeated clicks, and network response bodies. Hard floor remains enforced: Plan mode, file overwrites, get_storage(values=true), heap snapshots, risky mocks, tainted/cs-secret://, fsGuard deny rules, path boundaries, and daily tab protection.',
+      ),
+    };
+    const res = win ? await dialog.showMessageBox(win, confirmOpts) : await dialog.showMessageBox(confirmOpts);
+    if (res.response !== 1) return redactAppSettingsForRenderer(settings.get());
+    const before = settings.get();
+    const next = settings.confirmBrowserAutomationAll();
+    log.warn('settings', 'browserUse.automationLevel upgraded to all via native confirmation');
     broadcastSettings?.(next, before);
     return redactAppSettingsForRenderer(next);
   });

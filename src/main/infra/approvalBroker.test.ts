@@ -25,7 +25,16 @@ import type { EngineEventEnvelope } from '@shared/types';
 import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, type ApprovalBrokerCfg } from './approvalBroker';
 import { GrantMemory } from './approvalGate';
 
-function envelope(sessionId: string, requestId: string): EngineEventEnvelope {
+function envelope(
+  sessionId: string,
+  requestId: string,
+  options: Array<{ optionId: string; name: string; kind: 'allow_once' | 'allow_always' | 'reject_once' }> = [
+    { optionId: 'allow', name: '允许', kind: 'allow_once' },
+    { optionId: 'allow_session', name: '本会话允许', kind: 'allow_always' },
+    { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+    { optionId: ALLOW_SESSION_ALL_OPTION_ID, name: '本会话允许全部', kind: 'allow_always' },
+  ],
+): EngineEventEnvelope {
   return {
     sessionId,
     ts: 0,
@@ -35,7 +44,7 @@ function envelope(sessionId: string, requestId: string): EngineEventEnvelope {
       requestId,
       isQuestion: false,
       title: '写动作',
-      options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }],
+      options,
       origin: 'browser',
     },
   };
@@ -200,7 +209,7 @@ describe('「本会话允许全部」域级记忆写入（allow_session_all）',
     expect(resolved(sent)).toEqual([{ requestId: 'computer:1', optionId: 'allow_session_all' }]);
   });
 
-  it('allow_session 不写域级键；allow_session_all 未提供 allKey 时仍判通过（仅不记忆）', async () => {
+  it('allow_session 不写域级键；allow_session_all 未提供 allKey 时 fail-closed 拒绝（不写记忆）', async () => {
     const { broker, grants } = harness();
     const p1 = broker.request({
       sessionId: 's1',
@@ -218,7 +227,7 @@ describe('「本会话允许全部」域级记忆写入（allow_session_all）',
       memKey: 's1|tool:type',
     });
     expect(broker.answer('computer:2', ALLOW_SESSION_ALL_OPTION_ID)).toBe(true);
-    await expect(p2).resolves.toBe(true);
+    await expect(p2).resolves.toBe(false);
     expect(grants.size).toBe(1); // 只有上面的 s1|tool:click
     expect(grants.has('s1|tool:type')).toBe(false);
   });
@@ -389,5 +398,55 @@ describe('onPendingChange 与 pendingSnapshot（异常隔离）', () => {
 
     expect(broker.answer('browser:plain-1', 'allow')).toBe(true);
     await expect(pOther).resolves.toBe(true);
+  });
+
+  it('rejects unoffered optionId, rejects allow_session_all without allKey, and pins allKey past FIFO 500 evictions', async () => {
+    const { broker, grants } = harness();
+    // 1) unoffered optionId denied (request only offers ['allow'])
+    const pSpoof = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'browser:spoof', [{ optionId: 'allow', name: '允许', kind: 'allow_once' }]),
+      memKey: 's1|tool:click',
+      allKey: 's1|browser:write',
+    });
+    expect(broker.answer('browser:spoof', ALLOW_SESSION_ALL_OPTION_ID)).toBe(true);
+    await expect(pSpoof).resolves.toBe(false);
+    expect(grants.has('s1|browser:write')).toBe(false);
+
+    // 2) allow_session_all offered in envelope, yet NO allKey -> denied
+    const envWithAll: EngineEventEnvelope = {
+      sessionId: 's1',
+      ts: 0,
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId: 'browser:no-key',
+        isQuestion: false,
+        title: '写动作',
+        options: [
+          { optionId: 'allow', name: '允许', kind: 'allow_once' },
+          { optionId: ALLOW_SESSION_ALL_OPTION_ID, name: '本会话允许全部', kind: 'allow_always' },
+        ],
+        origin: 'browser',
+      },
+    };
+    const pNoKey = broker.request({ sessionId: 's1', envelope: envWithAll });
+    broker.answer('browser:no-key', ALLOW_SESSION_ALL_OPTION_ID);
+    await expect(pNoKey).resolves.toBe(false);
+    expect(grants.has('s1|browser:write')).toBe(false);
+
+    // 3) allow_session_all offered AND allKey present -> pinned grant survives 500+ FIFO evictions and clears on deleteSession
+    const envOk: EngineEventEnvelope = {
+      ...envWithAll,
+      event: { ...(envWithAll.event as Extract<EngineEventEnvelope['event'], { type: 'permission.request' }>), requestId: 'browser:all-ok' },
+    };
+    const pOk = broker.request({ sessionId: 's1', envelope: envOk, allKey: 's1|browser:write' });
+    broker.answer('browser:all-ok', ALLOW_SESSION_ALL_OPTION_ID);
+    await expect(pOk).resolves.toBe(true);
+    expect(grants.has('s1|browser:write')).toBe(true);
+    for (let i = 0; i < 600; i++) grants.add(`s1|filler:${i}`);
+    expect(grants.has('s1|browser:write')).toBe(true);
+    grants.deleteSession('s1');
+    expect(grants.has('s1|browser:write')).toBe(false);
   });
 });

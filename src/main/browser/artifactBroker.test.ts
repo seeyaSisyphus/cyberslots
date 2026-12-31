@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -46,6 +47,7 @@ import {
   payloadDirOf,
   prunePayloadDir,
   readVerifiedNativeTempFile,
+  saveDeniedText,
   uniqueNonCollidingPath,
   spillOrInline,
   stageUploadFile,
@@ -192,7 +194,7 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     expect(readFileSync(match![1]!, "utf8")).toBe(text30k);
 
     // 异步 admitSavePathAsync 拒绝越界与 symlink
-    const ws = mkdtempSync(join(tmpdir(), "cs-admit-async-"));
+    const ws = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-admit-async-")));
     tempDirs.push(ws);
     expect(await admitSavePathAsync(join(ws, "ok.png"), { roots: [ws] })).toEqual({
       ok: true,
@@ -307,7 +309,7 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
   });
 
   it("buildSaveTarget rootKind 按最长匹配根区分 downloads 与 workspace（含双向嵌套与 symlink 工作区，KM P2-1）", async () => {
-    const base = mkdtempSync(join(tmpdir(), "cs-save-rootkind-"));
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-save-rootkind-")));
     tempDirs.push(base);
 
     // 1) 独立 downloads 根 -> downloads
@@ -351,6 +353,9 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     expect(prepareSavePathCandidate("~/shot.png", { roots: [ws] })).toEqual({ ok: false, reason: "invalid" });
     expect(prepareSavePathCandidate("100%done%2.png", { roots: [ws] }).ok).toBe(true);
     expect(prepareSavePathCandidate("nested/ok.png", { roots: [ws] }).ok).toBe(true);
+    const invalidMsg = saveDeniedText("invalid");
+    expect(invalidMsg).toContain("x.png");
+    expect(invalidMsg).toContain("%VAR%");
   });
 
   it("硬链接别名漂移拒写：审批绑定 a.txt 后传入同 inode 的 b.txt 必须抛 ArtifactDriftError 且不得覆写 b.txt", async () => {
@@ -375,5 +380,29 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     ).rejects.toThrow(ArtifactDriftError);
     expect(readFileSync(fileA, "utf8")).toBe("ORIGINAL");
     expect(readFileSync(fileB, "utf8")).toBe("ORIGINAL");
+  });
+
+  it("darwin 模拟路径：admitSavePathAsync 走异步键路径且 checkSaveGuardRules 拦住 NFD 绕过 NFC deny", async () => {
+    if (process.platform === "win32") return;
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), "cs-broker-darwin-")));
+    const ws = join(base, "ws");
+    mkdirSync(ws, { recursive: true });
+    tempDirs.push(base);
+
+    const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    try {
+      const ok = await admitSavePathAsync(join(ws, "shot.png"), { roots: [ws] });
+      expect(ok).toEqual({ ok: true, realPath: join(ws, "shot.png") });
+      const denied = await admitSavePathAsync(join(ws, "cafe\u0301", "secret.png"), {
+        roots: [ws],
+        guardRules: [
+          { id: "d1", pattern: `${ws}/caf\u00e9/**`, effect: "deny", ops: ["edit"] },
+        ],
+      });
+      expect(denied).toEqual({ ok: false, reason: "guard-denied" });
+    } finally {
+      if (origDesc) Object.defineProperty(process, "platform", origDesc);
+    }
   });
 });

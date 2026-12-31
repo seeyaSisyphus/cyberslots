@@ -159,11 +159,11 @@ export function buildCertTrustFailureResult(
       origin,
       hint: L(
         isNewPage
-          ? "目标自签站点证书指纹与传入 certificateFingerprint 不一致或未产生证书错误，已自动关闭新建标签页"
-          : "先导航到该自签 origin 获取当前证书错误与指纹，再原样回传 certificateFingerprint；不接受其他 origin 或旧指纹。",
+          ? "目标自签站点证书指纹与传入 certificateFingerprint 不一致或未产生证书错误（须为 sha256/<base64> 格式，不接受冒号分隔 hex），已自动关闭新建标签页"
+          : "先导航到该自签 origin 获取当前证书错误与指纹，再原样回传 certificateFingerprint（须为 sha256/<base64> 格式，不接受 openssl 冒号分隔 hex）；不接受其他 origin 或旧指纹。",
         isNewPage
-          ? "Target self-signed certificate fingerprint did not match or no certificate error occurred; newly created tab was closed"
-          : "Navigate to the self-signed origin first to obtain its current certificate error and fingerprint, then pass that exact certificateFingerprint; other origins and stale fingerprints are rejected.",
+          ? "Target self-signed certificate fingerprint did not match or no certificate error occurred (must be sha256/<base64>, not colon-separated hex); newly created tab was closed"
+          : "Navigate to the self-signed origin first to obtain its current certificate error and fingerprint, then pass that exact certificateFingerprint (must be sha256/<base64>, not openssl colon-separated hex); other origins and stale fingerprints are rejected.",
       ),
     }),
     true,

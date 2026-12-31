@@ -41,6 +41,8 @@ const L0_FILES = new Set([
   'src/main/browser/toolResult.ts',
   'src/main/browser/errorEnvelope.ts',
   'src/main/browser/keyAlias.ts',
+  'src/main/browser/scopedGrant.ts',
+  'src/main/browser/browserAutoPolicy.ts',
   'src/main/browser/budget.ts',
   'src/main/browser/policyRedaction.ts',
   'src/main/browser/approvalText.ts',
@@ -91,6 +93,7 @@ const PIPELINE_ALLOWED_L2_FILES = new Set([
   'src/main/browser/browserSecretTaintGuard.ts',
   'src/main/browser/secretCredentialStore.ts',
   'src/main/browser/certApproval.ts',
+  'src/main/browser/scopedGrantResolver.ts',
 ]);
 
 /** B6 允许直接引用/定义 `isBuiltinHost` 的唯一边界（定义 + Driver 工厂/实现）。 */
@@ -1340,10 +1343,14 @@ function runSelftest() {
     write('src/main/browser/toolResult.ts', 'import { scrollHelper } from "./scrollPageTool.js";\nexport const x = scrollHelper;\n');
     assertCaught('B2-unlisted-l3-js-ext', 'B2', 'scrollPageTool.ts');
 
-    // 4. B2 transitive electron dependency
+    // 4. B2 transitive electron / node:fs / node:fs/promises dependency
     write('src/main/browser/helperTransit.ts', 'import { app } from "electron";\nexport const p = app.getPath("userData");\n');
     write('src/main/browser/toolResult.ts', 'import { p } from "./helperTransit";\nexport const x = p;\n');
     assertCaught('B2-transitive-electron', 'B2', 'electron');
+    write('src/main/browser/helperTransit.ts', 'import { readFileSync } from "node:fs";\nexport const p = readFileSync;\n');
+    assertCaught('B2-transitive-fs', 'B2', 'node:fs');
+    write('src/main/browser/helperTransit.ts', 'import { lstat } from "node:fs/promises";\nexport const p = lstat;\n');
+    assertCaught('B2-transitive-fs-promises', 'B2', 'node:fs/promises');
     write('src/main/browser/toolResult.ts', 'export const ok = 1;\n');
     rmSync(path.join(tmp, 'src/main/browser/helperTransit.ts'), { force: true });
 

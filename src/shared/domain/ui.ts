@@ -13,6 +13,16 @@ export type BrowserToolTier = 'read' | 'navigate' | 'inspect' | 'write';
  *  off = inspect 档工具不进 MCP 清单，引擎不可见（最小暴露面）。 */
 export type DevtoolsReadPolicy = 'ask' | 'session' | 'off';
 
+/** 浏览器全自动免批等级（桌面专属持久化设置；仅在 yolo && !planMode 生效）。 */
+export type BrowserAutomationLevel = 'off' | 'whitelist' | 'all';
+
+/** 本地开发默认白名单预置（显式协议 + 精确 loopback 主机 + 通配端口；IPv6 必须带方括号）。 */
+export const BROWSER_LOCAL_DEV_WHITELIST_PRESET = [
+  'http://localhost:*',
+  'http://127.0.0.1:*',
+  'http://[::1]:*',
+] as const;
+
 /** browser use 设置组（settings.browserUse）。 */
 export interface BrowserUseSettings {
   /** 全局开关（默认关）。 */
@@ -32,6 +42,10 @@ export interface BrowserUseSettings {
   devtoolsReadPolicy: DevtoolsReadPolicy;
   /** 可选 MCP 工具清单分层 Profile（缺省 'full' 全量暴露，向后兼容）。 */
   toolProfile?: 'full' | 'core' | 'testing';
+  /** 桌面专属全自动免批等级（缺省 'off'；升级至 'all' 须经主进程原生确认对话框）。 */
+  automationLevel?: BrowserAutomationLevel;
+  /** 全自动精确源站白名单（协议 + 主机/DNS 子域 + 端口或 :*，不复用 navWhitelist）。 */
+  automationWhitelist?: string[];
 }
 
 /** 浏览器工具审批卡片上的动作回放/知悉信息（origin='browser' 时随

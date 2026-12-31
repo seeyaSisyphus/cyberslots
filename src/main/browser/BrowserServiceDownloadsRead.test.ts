@@ -3,7 +3,7 @@
  * 在完整 BrowserService + ToolPipeline + browserToolRunner 链路中的安全不变量：
  * 1. `devtoolsReadPolicy === "off"`：downloads 保留在 visibleTools（list/wait/verify 可用），
  *    但 `downloads({ action: "read" })` 在执行入口按 `effectiveTier === "inspect"` 直接拒绝；
- * 2. `auto` / `yolo` + `devtoolsWhitelist` 下 `downloads(read)` 仍强制逐次审批（无 allow_session，无 grantKey），
+ * 2. `auto` / `yolo` + `devtoolsWhitelist` 下 `downloads(read)` 首次仍须审批（allow 不记忆；allow_session 按真实下载来源 origin 归键），
  *    审批卡预览披露 8 KB/脱敏/不回传路径；
  * 3. 退出 early dispatch，进入 inspect 后置复核链：审批等待期间跨源导航直接拒绝且绝不调用 agentDownloadRead；
  * 4. 透传 `originTabKey`（显式 `pageId` 非粘性直达不改 `selectedPageId`，隐式从 `expectedBuiltinTarget`/`builtinPageMeta` 提取）；
@@ -260,7 +260,7 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
     expect(readSpy).not.toHaveBeenCalled();
   });
 
-  it("yolo + devtoolsWhitelist 下 downloads(read) 仍强制逐次审批（无 allow_session），并透传当前页 originTabKey", async () => {
+  it("yolo + devtoolsWhitelist 下 downloads(read) 首次仍须审批（点击 allow 不记忆，allow_session 按下载源站生效且异源仍审批）", async () => {
     const { svc, send, readSpy } = createBuiltinHarness({
       devtoolsReadPolicy: "session",
       devtoolsWhitelist: ["app.example"],
@@ -270,12 +270,14 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
     const pending = svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
     const req = requests(send)[0]!;
-    expect(req.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(req.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject", "allow_session_all"]);
+    expect(req.options[1]!.name).toContain("https://app.example");
     expect(req.browserAction?.tier).toBe("inspect");
     expect(req.browserAction?.outbound?.captures).toContain("8 KB");
     expect(req.browserAction?.outbound?.captures).toContain("不回传绝对路径");
     expect(req.browserAction?.outbound?.endpoint).toContain("codex");
 
+    // 点击「本次允许」（allow）不得因 devtoolsReadPolicy='session' 自动写入会话记忆
     svc.answerPermission(req.requestId, "allow");
     const res = await pending;
     expect(res.isError).toBeUndefined();
@@ -286,11 +288,15 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
       content: "origin=1:tab-a",
     });
 
-    // 第二次调用仍须逐次审批（无会话记忆）
+    // 第二次调用仍弹卡；此次选 allow_session 后同源第三次直通
     const pending2 = svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
-    svc.answerPermission(requests(send)[1]!.requestId, "reject");
-    expect((await pending2).isError).toBe(true);
+    svc.answerPermission(requests(send)[1]!.requestId, "allow_session");
+    expect((await pending2).isError).toBeUndefined();
+
+    const third = await svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
+    expect(third.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(2);
   });
 
   it("审批等待期间页面跨源导航：退出早分发进入 inspect 后置复核链直接拒绝，绝不调用 agentDownloadRead", async () => {
@@ -309,8 +315,8 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
     expect(readSpy).not.toHaveBeenCalled();
   });
 
-  it("Wave 3 Remediation：auto + devtoolsWhitelist 连续两次均逐次审批；off 下 verify 可用；冻结页签绝不自动解冻或重载", async () => {
-    // 1) auto + devtoolsWhitelist
+  it("Wave 3 Remediation：auto + devtoolsWhitelist 下 allow 不记忆，allow_session 仅限同下载来源域；off 下 verify 可用；冻结页签绝不自动解冻", async () => {
+    // 1) auto + devtoolsWhitelist：allow 不记忆，第二次仍弹卡
     const hAuto = createBuiltinHarness({
       devtoolsReadPolicy: "session",
       devtoolsWhitelist: ["app.example"],
@@ -318,7 +324,7 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
     });
     const p1 = hAuto.svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
     await vi.waitFor(() => expect(requests(hAuto.send)).toHaveLength(1));
-    expect(requests(hAuto.send)[0]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(requests(hAuto.send)[0]!.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject", "allow_session_all"]);
     hAuto.svc.answerPermission(requests(hAuto.send)[0]!.requestId, "allow");
     expect((await p1).isError).toBeUndefined();
 
@@ -422,5 +428,85 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
     expect(JSON.stringify(req2)).not.toContain(secretVal);
     svc.answerPermission(req2.requestId, "reject");
     expect((await p2).isError).toBe(true);
+  });
+
+  it("敏感 fill 与 click(repeat>1) 支持按精确源站 allow_session：同源免再弹，异源仍弹，且不污染 tool:fill / tool:click", async () => {
+    const { svc, send, pageIdA, pageIdB } = createBuiltinHarness({ permissionMode: "yolo" });
+    (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => true);
+
+    // 1) sensitive fill on https://app.example -> grant allow_session
+    const f1 = svc.execute("s1", "fill", { pageId: pageIdA, selector: "#p", value: "secret1" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject", "allow_session_all"]);
+    expect(requests(send)[0]!.options[1]!.name).toContain("https://app.example");
+    svc.answerPermission(requests(send)[0]!.requestId, "allow_session");
+    expect((await f1).isError).toBeUndefined();
+
+    // Same origin #pw -> NO second prompt
+    const f2 = await svc.execute("s1", "fill", { pageId: pageIdA, selector: "#pw", value: "secret2" });
+    expect(f2.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(1);
+    const grants = (svc as unknown as { grants: { has: (k: string) => boolean } }).grants;
+    expect(grants.has("s1|tool:fill")).toBe(false);
+
+    // Different origin https://other.example -> MUST prompt again
+    const f3 = svc.execute("s1", "fill", { pageId: pageIdB, selector: "#p", value: "secret3" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
+    expect(requests(send)[1]!.options[1]!.name).toContain("https://other.example");
+    svc.answerPermission(requests(send)[1]!.requestId, "reject");
+    expect((await f3).isError).toBe(true);
+
+    // 2) click(repeat>1) on https://app.example -> grant allow_session
+    (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => false);
+    const c1 = svc.execute("s1", "click", { pageId: pageIdA, selector: "#btn", repeat: 3 });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(3));
+    expect(requests(send)[2]!.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject", "allow_session_all"]);
+    expect(requests(send)[2]!.options[1]!.name).toContain("https://app.example");
+    svc.answerPermission(requests(send)[2]!.requestId, "allow_session");
+    await c1;
+    expect(grants.has("s1|tool:click")).toBe(false);
+
+    // Same origin click(repeat>1) -> NO second prompt
+    await svc.execute("s1", "click", { pageId: pageIdA, selector: "#btn", repeat: 2 });
+    expect(requests(send)).toHaveLength(3);
+
+    // Different origin click(repeat>1) -> MUST prompt again
+    const c3 = svc.execute("s1", "click", { pageId: pageIdB, selector: "#btn", repeat: 2 });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(4));
+    expect(requests(send)[3]!.options[1]!.name).toContain("https://other.example");
+    svc.answerPermission(requests(send)[3]!.requestId, "reject");
+    expect((await c3).isError).toBe(true);
+  });
+
+  it("allow_session_all 在会话内放行敏感填写与重复点击，但硬底线 get_storage(values=true) 仍强拒无 allow_session_all 选项", async () => {
+    const { svc, send, pageIdA, pageIdB } = createBuiltinHarness({ permissionMode: "yolo" });
+    (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => true);
+
+    const f1 = svc.execute("s1", "fill", { pageId: pageIdA, selector: "#p", value: "secret1" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual([
+      "allow",
+      "allow_session",
+      "reject",
+      "allow_session_all",
+    ]);
+    svc.answerPermission(requests(send)[0]!.requestId, "allow_session_all");
+    expect((await f1).isError).toBeUndefined();
+
+    // Cross-origin sensitive fill & repeated click now pass without prompting
+    const f2 = await svc.execute("s1", "fill", { pageId: pageIdB, selector: "#p", value: "secret2" });
+    expect(f2.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(1);
+
+    (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => false);
+    await svc.execute("s1", "click", { pageId: pageIdB, selector: "#btn", repeat: 3 });
+    expect(requests(send)).toHaveLength(1);
+
+    // Hard floor: get_storage(values=true) STILL prompts with ONLY ['allow', 'reject']
+    const s1 = svc.execute("s1", "get_storage", { pageId: pageIdA, values: true, keys: ["token"] });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    svc.answerPermission(requests(send)[1]!.requestId, "reject");
+    expect((await s1).isError).toBe(true);
   });
 });

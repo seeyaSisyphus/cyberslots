@@ -211,6 +211,8 @@ export function sanitizeBrowserUseSettings(
     agentTabs?: unknown;
     devtoolsReadPolicy?: unknown;
     toolProfile?: unknown;
+    automationLevel?: unknown;
+    automationWhitelist?: unknown;
   };
   const legacyEnabled = typeof legacy.browserUse === 'boolean' ? legacy.browserUse : undefined;
   const mode = s.mode === 'everyday' ? 'everyday' : s.mode === 'builtin' ? 'builtin' : s.mode === 'managed' ? 'managed'
@@ -222,6 +224,24 @@ export function sanitizeBrowserUseSettings(
   const toolProfile = s.toolProfile === 'full' || s.toolProfile === 'core' || s.toolProfile === 'testing'
     ? s.toolProfile
     : defaults.toolProfile;
+  const automationLevel =
+    s.automationLevel === 'whitelist' || s.automationLevel === 'all' || s.automationLevel === 'off'
+      ? s.automationLevel
+      : (defaults.automationLevel ?? 'off');
+  const autoWhitelistSeen = new Set<string>();
+  const automationWhitelist: string[] = [];
+  if (Array.isArray(s.automationWhitelist)) {
+    for (const item of s.automationWhitelist) {
+      if (typeof item !== 'string') continue;
+      const normalized = item.trim().toLowerCase();
+      if (!normalized || autoWhitelistSeen.has(normalized)) continue;
+      autoWhitelistSeen.add(normalized);
+      automationWhitelist.push(normalized);
+      if (automationWhitelist.length >= 50) break;
+    }
+  } else if (defaults.automationWhitelist) {
+    automationWhitelist.push(...defaults.automationWhitelist);
+  }
   return {
     enabled: typeof s.enabled === 'boolean' ? s.enabled : legacyEnabled ?? defaults.enabled,
     mode,
@@ -235,6 +255,8 @@ export function sanitizeBrowserUseSettings(
     agentTabs: typeof s.agentTabs === 'boolean' ? s.agentTabs : defaults.agentTabs,
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : defaults.devtoolsReadPolicy,
     ...(toolProfile ? { toolProfile } : {}),
+    automationLevel,
+    automationWhitelist,
   };
 }
 

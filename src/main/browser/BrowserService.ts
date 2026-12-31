@@ -121,6 +121,7 @@ import { isBrowserExecutableNotFoundError } from "./chromePaths";
 import { createBrowserHost } from "./hostFactory";
 import type { BrowserHostLike } from "./hostTypes";
 import { resolvePageDriver } from "./pageDriver";
+import { hasBrowserAllWriteGrant } from "./scopedGrantResolver";
 import {
   BrowserActivityTracker,
   revealBuiltinSessionPage,
@@ -2317,6 +2318,7 @@ export class BrowserService {
         browserUse: this.settings.get().browserUse,
         permissionMode: this.sessionInfo?.(sessionId)?.permissionMode,
         planMode: this.sessionInfo?.(sessionId)?.planMode,
+        sessionAllowAll: hasBrowserAllWriteGrant(this.grants, sessionId),
         appTakeover: this.pages.get(sessionId)?.origin === "app",
         approvalChannelAvailable: Boolean(this.target && !this.target.isDestroyed()),
         secretCredentials: this.secretCredentialsCapability(),
@@ -3344,6 +3346,11 @@ export class BrowserService {
       payload.tainted ? undefined : memKey,
       this.settings.get().browserUse.devtoolsReadPolicy,
       saveTarget,
+      {
+        sessionId,
+        tainted: payload.tainted,
+        planMode: this.sessionInfo?.(sessionId)?.planMode,
+      },
     );
     const requestId = `browser:${randomUUID()}`;
     const envelope: EngineEventEnvelope = {
@@ -3372,6 +3379,7 @@ export class BrowserService {
         envelope,
         summary: payload.approvalText,
         memKey: approvalPolicy.effectiveMemKey,
+        allKey: approvalPolicy.allKey,
         grantOnAllow: approvalPolicy.grantOnAllow,
         deferGrantCommit: approvalPolicy.deferGrantCommit,
         secretContextId: payload.secretContextId,

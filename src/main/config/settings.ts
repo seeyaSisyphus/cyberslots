@@ -137,6 +137,8 @@ const DEFAULTS: AppSettings = {
     devtoolsWhitelist: [],
     agentTabs: false,
     devtoolsReadPolicy: 'ask',
+    automationLevel: 'off',
+    automationWhitelist: [],
   },
   computerUse: false,
   computerUseMode: 'foreground',
@@ -830,7 +832,12 @@ export class SettingsStore {
     if (patch.usageGrouping !== undefined) clean.usageGrouping = sanitizeUsageGrouping(patch.usageGrouping);
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments, ENGINE_IDS, DEFAULTS.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser, DEFAULTS.browser);
-    if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {}, DEFAULTS.browserUse);
+    if (patch.browserUse !== undefined) {
+      if (patch.browserUse.automationLevel === 'all' && before.browserUse.automationLevel !== 'all') {
+        throw new Error('browserUse.automationLevel="all" requires main-process confirmation');
+      }
+      clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {}, DEFAULTS.browserUse);
+    }
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry }, DEFAULTS.errorRetry);
     if (patch.antigravityWarmup !== undefined) clean.antigravityWarmup = mergeAntigravityWarmupPatch(this.get().antigravityWarmup, patch.antigravityWarmup);
@@ -903,6 +910,32 @@ export class SettingsStore {
     this.persist(next);
     this.cached = next;
     if (this.changeListeners.size > 0 && JSON.stringify(before) !== JSON.stringify(next)) {
+      for (const listener of [...this.changeListeners]) {
+        try {
+          listener(next, before);
+        } catch (err) {
+          log.warn('settings', 'settings onChanged listener failed', undefined, err);
+        }
+      }
+    }
+    return next;
+  }
+
+  /** 经主进程原生确认弹窗通过后，将 browserUse.automationLevel 提升为 'all'（绕开通用 set 升权禁令）。 */
+  confirmBrowserAutomationAll(): AppSettings {
+    const before = this.get();
+    if (before.browserUse.automationLevel === 'all') return before;
+    const next: AppSettings = {
+      ...before,
+      browserUse: sanitizeBrowserUseSettings(
+        { ...before.browserUse, automationLevel: 'all' },
+        {},
+        DEFAULTS.browserUse,
+      ),
+    };
+    this.persist(next);
+    this.cached = next;
+    if (this.changeListeners.size > 0) {
       for (const listener of [...this.changeListeners]) {
         try {
           listener(next, before);

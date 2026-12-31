@@ -336,4 +336,26 @@ describe("readAuthorizedScriptFile（initScriptPath / scriptPath 安全读取）
       }
     }
   });
+
+  it("darwin 模拟路径：admitUploadPath 走 darwin 键路径且 NFD 路径命中 NFC deny 规则", () => {
+    if (process.platform === "win32") return;
+    const root = tmpDir("darwin-nfd-deny");
+    const sub = join(root, "cafe\u0301");
+    mkdirSync(sub);
+    const file = writeFileIn(sub, "key.pem");
+    const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    try {
+      expect(
+        admitUploadPath(file, {
+          roots: [root],
+          guardRules: [
+            { id: "d1", pattern: `${root}/caf\u00e9/**`, effect: "deny", ops: ["edit"] },
+          ],
+        }),
+      ).toEqual({ ok: false, reason: "guard-denied" });
+    } finally {
+      if (origDesc) Object.defineProperty(process, "platform", origDesc);
+    }
+  });
 });

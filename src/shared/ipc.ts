@@ -302,6 +302,7 @@ export const IPC = {
   worktreeManageDeleteBranch: 'worktree:manage-delete-branch',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
+  browserAutomationConfirmAll: 'browser:automation-confirm-all',
   dataDirGet: 'data-dir:get',
   dataDirStatus: 'data-dir:status',
   dataDirSet: 'data-dir:set',
@@ -2448,6 +2449,8 @@ export interface CyberSlotsApi {
   /** 写入设置。形态见 `SettingsWritePatch`：设置字段 + 增量命令字段
    *  （`*Delta` 由主进程对权威当前值合并后剥离，绝不落盘）。 */
   settingsSet(patch: SettingsWritePatch): Promise<AppSettings>;
+  /** 桌面专属：弹出主进程原生警告确认框后，将 browserUse.automationLevel 提升为 'all'。 */
+  browserAutomationConfirmAll(): Promise<AppSettings>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */
   dataDirGet(): Promise<string>;
   /** 当前数据目录完整状态（含默认目录、指针与是否自定义，供设置页初始化「恢复默认」）。 */

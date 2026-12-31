@@ -871,3 +871,41 @@ describe('详细过程（CLI 风格）按引擎布尔表的迁移 / 消毒 / 落
     expect(store.set(wire).verboseTranscript).toEqual({ codex: true });
   });
 });
+
+describe('browserUse.automationLevel 升权闸与白名单消毒', () => {
+  it('默认 off + []；set() 禁从 off/whitelist 直接升为 all，须走 confirmBrowserAutomationAll()；降级允许', () => {
+    const store = storeWith(undefined);
+    expect(store.get().browserUse.automationLevel).toBe('off');
+    expect(store.get().browserUse.automationWhitelist).toEqual([]);
+
+    expect(() =>
+      store.set({ browserUse: { ...store.get().browserUse, automationLevel: 'all' } }),
+    ).toThrow(/main-process confirmation/);
+    expect(store.get().browserUse.automationLevel).toBe('off');
+
+    const wl = store.set({
+      browserUse: {
+        ...store.get().browserUse,
+        automationLevel: 'whitelist',
+        automationWhitelist: [' HTTP://LOCALHOST:* ', 'http://localhost:*', ''],
+      },
+    });
+    expect(wl.browserUse.automationLevel).toBe('whitelist');
+    expect(wl.browserUse.automationWhitelist).toEqual(['http://localhost:*']);
+
+    const confirmed = store.confirmBrowserAutomationAll();
+    expect(confirmed.browserUse.automationLevel).toBe('all');
+
+    // 已在 all 时允许更新其它字段，且允许降级回 off
+    const updated = store.set({
+      browserUse: { ...confirmed.browserUse, warmStart: false },
+    });
+    expect(updated.browserUse.automationLevel).toBe('all');
+    expect(updated.browserUse.warmStart).toBe(false);
+
+    const downgraded = store.set({
+      browserUse: { ...updated.browserUse, automationLevel: 'off' },
+    });
+    expect(downgraded.browserUse.automationLevel).toBe('off');
+  });
+});

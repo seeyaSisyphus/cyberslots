@@ -108,7 +108,7 @@ describe('本会话允许（allow_session）', () => {
     const p = svc.execute('s1', 'click', { uid: 1 });
     await waitRequests(send, 1);
     const req = requests(send)[0]!;
-    expect(req.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    expect(req.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject', 'allow_session_all']);
     expect(req.options[1]).toMatchObject({ name: '本会话允许该域', kind: 'allow_always' });
     svc.answerPermission(req.requestId, 'reject');
     expect((await p).isError).toBe(true);
@@ -183,7 +183,7 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
     const p1 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'x' });
     await waitRequests(send, 1);
     expect(requests(send)[0]!.browserAction?.sensitive).toBe(true);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     await p1;
     expect((svc as unknown as { grants: { has: (k: string) => boolean } }).grants.has('s1|tool:fill')).toBe(false);
@@ -191,7 +191,7 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
     // 敏感目标第二次仍弹卡
     const p2 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'y' });
     await waitRequests(send, 2);
-    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
@@ -202,7 +202,7 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
     (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => true);
     const p1 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'x' });
     await waitRequests(send, 1);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     await p1;
 
@@ -222,7 +222,7 @@ describe('uid 敏感目标（password/支付字段）', () => {
     const p1 = svc.execute('s1', 'fill', { uid: 7, value: 'x' });
     await waitRequests(send, 1);
     expect(requests(send)[0]!.browserAction?.sensitive).toBe(true);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     expect((await p1).isError).toBeUndefined();
     expect((svc as unknown as { grants: { has: (k: string) => boolean } }).grants.has('s1|tool:fill')).toBe(false);
@@ -230,7 +230,7 @@ describe('uid 敏感目标（password/支付字段）', () => {
     // 第二次仍逐次审批
     const p2 = svc.execute('s1', 'fill', { uid: 7, value: 'y' });
     await waitRequests(send, 2);
-    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
@@ -433,7 +433,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
 
     const p1 = svc.execute('s1', 'get_console', { limit: 10 });
     await waitRequests(send, 1);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     expect((await p1).isError).toBeUndefined();
 
@@ -474,7 +474,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
 
     const p2 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
     await waitRequests(send, 2);
-    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject', 'allow_session_all']);
     expect(requests(send)[1]!.options[1]).toMatchObject({ name: '本会话允许该域 network 正文', kind: 'allow_always' });
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
@@ -1175,13 +1175,15 @@ describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalB
 
 /** 上传夹具：工作区（含 sub/ 目录与普通文件）+ 工作区外的诱饵文件。 */
 function uploadFixture(): { ws: string; realFile: string; outside: string } {
-  const ws = mkdtempSync(join(tmpdir(), 'cyberslots-upload-ws-'));
-  mkdirSync(join(ws, 'sub'));
-  const file = join(ws, 'sub', 'doc.txt');
+  const rawWs = mkdtempSync(join(tmpdir(), 'cyberslots-upload-ws-'));
+  mkdirSync(join(rawWs, 'sub'));
+  const file = join(rawWs, 'sub', 'doc.txt');
   writeFileSync(file, 'hello');
   const outside = join(mkdtempSync(join(tmpdir(), 'cyberslots-upload-out-')), 'secret.txt');
   writeFileSync(outside, 'secret');
-  return { ws, realFile: realpathSync(file), outside };
+  // 与准入实现同口径（`realpathSync.native`）：Windows 8.3 短名（CI 的 `RUNNER~1`）
+  // 只有 native 实现会展开，用非 native 的 realpath 会把同一文件断成两个字符串。
+  return { ws: realpathSync.native(rawWs), realFile: realpathSync.native(file), outside };
 }
 
 /** 上传用例 harness：真实 run + 会话工作区根（yolo 直通 / default 走审批）。 */
@@ -3512,7 +3514,7 @@ describe("公司真机可视化测试反馈回归", () => {
     const outB = join(ws, 'b.json');
     const pA = svc.execute('s1', 'get_network', { requestId: 'n-a', responseFilePath: outA });
     await waitRequests(send, 1);
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject', 'allow_session_all']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
     const resA = await pA;
     expect(resA.isError).toBeUndefined();

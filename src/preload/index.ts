@@ -266,6 +266,7 @@ const api: CyberSlotsApi = {
   sessionWorkspaceUpdate: (req) => ipcRenderer.invoke(IPC.sessionWorkspaceUpdate, req),
   settingsGet: () => ipcRenderer.invoke(IPC.settingsGet),
   settingsSet: (patch) => ipcRenderer.invoke(IPC.settingsSet, patch),
+  browserAutomationConfirmAll: () => ipcRenderer.invoke(IPC.browserAutomationConfirmAll),
   dataDirGet: () => ipcRenderer.invoke(IPC.dataDirGet),
   dataDirStatus: () => ipcRenderer.invoke(IPC.dataDirStatus),
   dataDirSet: (path) => ipcRenderer.invoke(IPC.dataDirSet, path),

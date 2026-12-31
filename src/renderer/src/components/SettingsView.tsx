@@ -10,8 +10,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowLeft, Bell, Bookmark, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Palette, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
-import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
-import { MCP_TOOL_SUPPORT } from '@shared/types';
+import type { AppSettings, BrowserAutomationLevel, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
+import { BROWSER_LOCAL_DEV_WHITELIST_PRESET, MCP_TOOL_SUPPORT } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
 import { ACP_MANIFEST, engineManifest, engineSystemPromptInjection, isCustomAcpEngine, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
 import { canonicalizeEngineModelId, engineUsesDshCatalog } from '@shared/engineModelCatalog';
@@ -191,7 +191,9 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
     'browserUseToolProfileLabel', 'browserUseToolProfileHint',
-    'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
+    'browserNavWhitelist', 'browserDevtoolsWhitelist',
+    'browserAutomationLevelLabel', 'browserAutomationWhitelistLabel',
+    'computerUseLabel', 'computerUseModeLabel',
     'controlGlowLabel', 'controlGlowHint',
     'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeManagedHint', 'browserUseModeEveryday', 'browserUseModeBuiltin',
   ],
@@ -1190,6 +1192,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
   const devtoolsWhitelist = (settings.browserUse.devtoolsWhitelist ?? []).join(', ');
   const [devtoolsDraft, setDevtoolsDraft] = useState(devtoolsWhitelist);
   useEffect(() => setDevtoolsDraft(devtoolsWhitelist), [devtoolsWhitelist]);
+  // 全自动精确源站白名单草稿：同 navWhitelist 模式（blur/Enter 提交）。
+  const autoWhitelist = (settings.browserUse.automationWhitelist ?? []).join(', ');
+  const [autoWhitelistDraft, setAutoWhitelistDraft] = useState(autoWhitelist);
+  useEffect(() => setAutoWhitelistDraft(autoWhitelist), [autoWhitelist]);
   // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
   const [explain, setExplain] = useState<EngineId | null>(null);
   const engineOrder = useEngineOrder();
@@ -1202,6 +1208,38 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
     const next = devtoolsDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (next.join(', ') === devtoolsWhitelist) return;
       commit({ browserUse: { ...settings.browserUse, devtoolsWhitelist: next } });
+  };
+  const commitAutoWhitelist = (): void => {
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const raw of autoWhitelistDraft.split(',')) {
+      const s = raw.trim().toLowerCase();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      next.push(s);
+      if (next.length >= 50) break;
+    }
+    if (next.join(', ') === autoWhitelist) return;
+    commit({ browserUse: { ...settings.browserUse, automationWhitelist: next } });
+  };
+  const applyLocalDevAutoPreset = (): void => {
+    const existing = settings.browserUse.automationWhitelist ?? [];
+    const merged = Array.from(new Set([...existing, ...BROWSER_LOCAL_DEV_WHITELIST_PRESET])).slice(0, 50);
+    setAutoWhitelistDraft(merged.join(', '));
+    commit({ browserUse: { ...settings.browserUse, automationWhitelist: merged } });
+  };
+  const handleAutomationLevelChange = (v: string): void => {
+    const level: BrowserAutomationLevel = v === 'whitelist' || v === 'all' ? v : 'off';
+    if (level === 'all' && settings.browserUse.automationLevel !== 'all') {
+      void window.cyberslots
+        .browserAutomationConfirmAll()
+        .then((updated) => {
+          useChatStore.setState({ settings: updated });
+        })
+        .catch(() => undefined);
+      return;
+    }
+    commit({ browserUse: { ...settings.browserUse, automationLevel: level } });
   };
     const bu = settings.browserUse;
   return (
@@ -1291,6 +1329,49 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               className="w-64 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
           </SettingRow>
+          <SettingRow
+            label={t('browserAutomationLevelLabel')}
+            hint={t('browserAutomationLevelHint')}
+            extra={
+              bu.automationLevel === 'all' ? (
+                <p className="text-[11px] leading-5 text-err">{t('browserAutomationLevelAllActiveHint')}</p>
+              ) : undefined
+            }
+          >
+            <Select
+              value={bu.automationLevel === 'whitelist' || bu.automationLevel === 'all' ? bu.automationLevel : 'off'}
+              onChange={handleAutomationLevelChange}
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="off">{t('browserAutomationLevelOff')}</option>
+              <option value="whitelist">{t('browserAutomationLevelWhitelist')}</option>
+              <option value="all">{t('browserAutomationLevelAll')}</option>
+            </Select>
+          </SettingRow>
+          {bu.automationLevel === 'whitelist' && (
+            <SettingRow
+              label={t('browserAutomationWhitelistLabel')}
+              hint={t('browserAutomationWhitelistHint')}
+              extra={
+                <button
+                  type="button"
+                  onClick={applyLocalDevAutoPreset}
+                  className="rounded-lg bg-bg-hover px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-bg-input"
+                >
+                  {t('browserAutomationPresetLocalBtn')}
+                </button>
+              }
+            >
+              <input
+                value={autoWhitelistDraft}
+                onChange={(e) => setAutoWhitelistDraft(e.target.value)}
+                onBlur={commitAutoWhitelist}
+                onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                placeholder="http://localhost:*"
+                className="w-64 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none placeholder:text-ink-faint"
+              />
+            </SettingRow>
+          )}
           <SettingRow label={t('computerUseLabel')} hint={t('computerUseHint')}>
             <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
           </SettingRow>

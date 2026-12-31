@@ -509,8 +509,8 @@ export async function sensitiveWriteBlocked(
   for (const selector of sensitiveSelectorsOf(tool, args)) {
     if (await probeSensitiveSelector(page, selector))
       return L(
-        "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入",
-        "Sensitive fields (password/payment) require per-call approval: write rejected without sensitive approval",
+        "敏感字段（password/支付）需要审批（可按该源站本会话授权）：本次未获敏感审批，已拒绝写入",
+        "Sensitive fields (password/payment) require approval (can be granted per origin for this session): write rejected without sensitive approval",
       );
   }
   return undefined;

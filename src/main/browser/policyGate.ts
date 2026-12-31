@@ -8,6 +8,7 @@
 import type { BrowserToolTier, PermissionMode } from "@shared/types";
 
 import { L } from "../i18n";
+import { ALLOW_SESSION_ALL_OPTION_ID } from "../infra/approvalBroker";
 import {
   createBrowserDecideGate,
   createBrowserGrantKey,
@@ -17,15 +18,21 @@ import {
 } from "../infra/approvalGate";
 import { approvalPageChangedText } from "./approvalText";
 export { approvalPageChangedText };
+import {
+  browserAllWriteGrantKey,
+  canAllowSessionAllForBrowserRequest,
+} from "./browserAutoPolicy";
 import { mockRouteGateReason } from "./mockRouteSpec";
 import { parseStorageType, storageLabel } from "./storageArgs";
 import type { BrowserToolDef } from "./toolDefs";
+import { resolveScopedOptionLabel } from "./scopedGrant";
 import {
   effectiveTier,
   hasSavePathArg,
   navigateApprovalReasonSpec,
   perCallApprovalReasonSpec,
   requiresPerCallApprovalSpec,
+  requiresScopedApprovalSpec,
   saveApprovalRequiredSpec,
 } from "./toolSpec";
 
@@ -71,6 +78,7 @@ export function isDevtoolsWhitelisted(
 export const decideGate = createBrowserDecideGate<BrowserToolDef>({
   effectiveTier,
   requiresPerCallApproval,
+  requiresScopedApproval: requiresScopedApprovalSpec,
   saveApprovalRequired: saveApprovalRequiredSpec,
   perCallApprovalReason: perCallApprovalReasonSpec,
   navigateApprovalReason: navigateApprovalReasonSpec,
@@ -97,6 +105,8 @@ export interface BrowserApprovalPolicy {
   readonly hideSessionOption: boolean;
   /** 经双锁收口后实际传入 ApprovalBroker 的 memKey（hideSessionOption=true 时必为 undefined）。 */
   readonly effectiveMemKey: string | undefined;
+  /** B（会话级临时 `allow_session_all`）置顶记忆键；仅在非硬底线/非 tainted/非 planMode/非证书审批时签发。 */
+  readonly allKey: string | undefined;
   readonly grantOnAllow: boolean;
   /** 自签证书指纹授权延迟到 `trustCertificate` 成功后再以 AgentCertificateTrust 为单一真源落账，不在 Broker 抢先写 grants。 */
   readonly deferGrantCommit: boolean;
@@ -108,10 +118,13 @@ function resolveSessionOptionName(
   args: Record<string, unknown>,
   saveTarget: SaveTargetLike | undefined,
   isCertCall: boolean,
+  memKey: string | undefined,
 ): string {
   if (isCertCall) {
     return L("本会话允许信任此证书指纹", "Allow trusting this certificate fingerprint for session");
   }
+  const scopedLabel = resolveScopedOptionLabel(def, args, memKey);
+  if (scopedLabel) return scopedLabel;
   const hasSave = hasSavePathArg(def, args);
   if (hasSave && saveTarget && !saveTarget.exists) {
     if (def.name === "get_network") {
@@ -178,6 +191,7 @@ export function buildBrowserApprovalPolicy(
   memKey: string | undefined,
   devtoolsReadPolicy: "off" | "ask" | "session" | undefined,
   saveTarget?: SaveTargetLike,
+  sessionOpts?: { sessionId?: string; tainted?: boolean; planMode?: boolean },
 ): BrowserApprovalPolicy {
   const tier = effectiveTier(def, args);
   const forcedApproval = requiresPerCallApproval(def, args, undefined, undefined, saveTarget);
@@ -186,7 +200,8 @@ export function buildBrowserApprovalPolicy(
     (def.name === "navigate_page" || def.name === "new_page") &&
     typeof args.certificateFingerprint === "string" &&
     args.certificateFingerprint.trim().length > 0;
-  const sessionOptionName = resolveSessionOptionName(def, args, saveTarget, isCertCall);
+  const effectiveMemKey = hideSessionOption ? undefined : memKey;
+  const sessionOptionName = resolveSessionOptionName(def, args, saveTarget, isCertCall, effectiveMemKey);
 
   const options: BrowserApprovalOption[] = hideSessionOption
     ? [
@@ -199,18 +214,39 @@ export function buildBrowserApprovalPolicy(
         { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
       ];
 
+  const allowSessionAll =
+    Boolean(sessionOpts?.sessionId) &&
+    !isCertCall &&
+    options.length < 4 &&
+    canAllowSessionAllForBrowserRequest({
+      forcedApproval,
+      tainted: sessionOpts?.tainted === true,
+      planMode: sessionOpts?.planMode === true,
+    });
+  const allKey = allowSessionAll ? browserAllWriteGrantKey(sessionOpts!.sessionId!) : undefined;
+  if (allKey) {
+    // 恒追加在末位且总选项数 ≤ 4，防止桌面/赛马/浮层 `.slice(0, 4)` 截断或误触默认首项。
+    options.push({
+      optionId: ALLOW_SESSION_ALL_OPTION_ID,
+      name: L("本会话允许全部", "Allow all for session"),
+      kind: "allow_always",
+    });
+  }
+
   const grantOnAllow =
     tier === "inspect" &&
     !forcedApproval &&
     memKey !== undefined &&
     !hasSavePathArg(def, args) &&
+    !(def.name === "downloads" && args.action === "read") &&
     devtoolsReadPolicy === "session";
 
   return {
     tier,
     forcedApproval,
     hideSessionOption,
-    effectiveMemKey: hideSessionOption ? undefined : memKey,
+    effectiveMemKey,
+    allKey,
     grantOnAllow,
     deferGrantCommit: isCertCall,
     options,

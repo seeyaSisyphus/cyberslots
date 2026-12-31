@@ -23,6 +23,7 @@ import {
   isDevtoolsHiddenWhenOff,
   isWriteLikeToolSpec,
   perCallApprovalReasonSpec,
+  requiresScopedApprovalSpec,
   SAVE_PATH_TOOL_NAMES,
   toolSpec,
 } from "./toolSpec";
@@ -139,10 +140,9 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       { tool: "mock_route", args: { urlPattern: "/api", headers: { "Set-Cookie": "a=1" } }, expectPerCall: true },
       { tool: "mock_route", args: { urlPattern: "/api", continueHeaders: { "x-a": "1" } }, expectPerCall: true },
       { tool: "mock_route", args: { batch: [{ urlPattern: "/api", continueHeaders: { "x-a": "1" } }] }, expectPerCall: true },
-      // Click repeat > 1
-      { tool: "click", args: { selector: "#b", repeat: 3 }, expectPerCall: true },
-      // Downloads read
-      { tool: "downloads", args: { action: "read", id: "d1" }, host: "a.example", expectPerCall: true },
+      // Click repeat > 1 & downloads read: origin-scoped session-grantable (requiresApproval in yolo, generic grantKey === undefined)
+      { tool: "click", args: { selector: "#b", repeat: 3 }, expectPerCall: false },
+      { tool: "downloads", args: { action: "read", id: "d1" }, host: "a.example", expectPerCall: false },
       // Storage values=true
       { tool: "get_storage", args: { values: true, keys: ["token"] }, host: "a.example", expectPerCall: true },
       // Heap snapshot even in isolated dir
@@ -408,5 +408,14 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(() => gate.assertWriteAllowed("s1", "downloads", { action: "list" })).not.toThrow();
     expect(() => gate.assertWriteAllowed("s1", "downloads", { action: "read", id: "d1" })).toThrow();
     barrier.settle();
+  });
+
+  it("requiresScopedApprovalSpec marks click(repeat>1) and downloads(read) as origin-scoped", () => {
+    const clickDef = toolDef("click")!;
+    const dlDef = toolDef("downloads")!;
+    expect(requiresScopedApprovalSpec(clickDef, { selector: "#b", repeat: 2 })).toBe(true);
+    expect(requiresScopedApprovalSpec(clickDef, { selector: "#b", repeat: 1 })).toBe(false);
+    expect(requiresScopedApprovalSpec(dlDef, { action: "read", id: "d1" })).toBe(true);
+    expect(requiresScopedApprovalSpec(dlDef, { action: "list" })).toBe(false);
   });
 });

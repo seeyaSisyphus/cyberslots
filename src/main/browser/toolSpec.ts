@@ -346,9 +346,10 @@ export function saveApprovalRequiredSpec(
 /**
  * 「恒逐次审批、不吃会话记忆」工具判定（唯一真源）：
  * - 任何缺省 `saveTarget` 或覆写既有文件的落盘调用（含 `auto`/`yolo`）恒 true；
- * - `get_storage(values=true)`、`memory_snapshot(mode='heap')`、`downloads(action='read')`、`click(repeat>1)` 恒 true；
+ * - `get_storage(values=true)`、`memory_snapshot(mode='heap')` 恒 true；
  * - `mock_route` 默认档或含 `fetchReal`/`set-cookie`/`continueHeaders` 恒 true；
- * - 注：`navigate_page`/`new_page` 带 `certificateFingerprint` 与工作区新建文件均在首次/默认档审批，但支持受控「本会话允许」。
+ * - 注：`navigate_page`/`new_page` 带 `certificateFingerprint`、工作区新建文件、敏感字段、
+ *   `downloads(action='read')` 与 `click(repeat>1)` 均在首次/各模式审批，但支持按域/按目录受控「本会话允许」。
  */
 export function requiresPerCallApprovalSpec(
   def: Pick<BrowserToolDef, "name" | "tier">,
@@ -359,8 +360,6 @@ export function requiresPerCallApprovalSpec(
 ): boolean {
   if (def.name === "get_storage" && args.values === true) return true;
   if (def.name === "memory_snapshot" && args.mode === "heap") return true;
-  if (def.name === "downloads" && args.action === "read") return true;
-  if (def.name === "click" && typeof args.repeat === "number" && args.repeat > 1) return true;
   if (requiresPerCallSaveApproval(def, args, saveTarget)) return true;
   if (def.name === "mock_route") {
     const hasContinueHeaders =
@@ -379,6 +378,20 @@ export function requiresPerCallApprovalSpec(
       hasContinueHeaders
     );
   }
+  return false;
+}
+
+/**
+ * 「各模式首次均须审批，但支持按精确源站本会话允许」工具判定：
+ * - `downloads(action='read')`：按真实下载来源 origin 授权（不吃 `devtoolsWhitelist` 与 `auto`/`yolo` 首次直通）；
+ * - `click(repeat>1)`：按目标页 origin 授权（隔离于普通 `tool:click`，不吃 `auto`/`yolo` 首次直通）。
+ */
+export function requiresScopedApprovalSpec(
+  def: Pick<BrowserToolDef, "name">,
+  args: Record<string, unknown>,
+): boolean {
+  if (def.name === "downloads" && args.action === "read") return true;
+  if (def.name === "click" && typeof args.repeat === "number" && args.repeat > 1) return true;
   return false;
 }
 
@@ -403,8 +416,8 @@ export function perCallApprovalReasonSpec(
   }
   if (def.name === "downloads" && args.action === "read") {
     return L(
-      "读取已完成下载文件内容（downloads read，上限 8 KB，敏感文本与 URL 自动脱敏，不回传绝对路径，发往当前引擎模型端点）必须经用户逐次审批",
-      "Reading completed downloaded file contents (downloads read, <= 8 KB cap, sensitive text and URLs redacted, no absolute path returned, sent to current engine model endpoint) requires per-call user approval",
+      "读取已完成下载文件内容（downloads read，上限 8 KB，敏感文本与 URL 自动脱敏，不回传绝对路径，发往当前引擎模型端点）需要用户审批（可按该来源域本会话授权）",
+      "Reading completed downloaded file contents (downloads read, <= 8 KB cap, sensitive text and URLs redacted, no absolute path returned, sent to current engine model endpoint) requires user approval (can be granted per source origin for this session)",
     );
   }
   if (def.name === "get_storage" && args.values === true) {
@@ -416,8 +429,8 @@ export function perCallApprovalReasonSpec(
   }
   if (def.name === "click" && typeof args.repeat === "number" && args.repeat > 1) {
     return L(
-      `连续重复点击（repeat=${args.repeat}）必须经用户逐次审批`,
-      `Repeated clicking (repeat=${args.repeat}) requires per-call user approval`,
+      `连续重复点击（repeat=${args.repeat}）需要用户审批（可按该域本会话授权）`,
+      `Repeated clicking (repeat=${args.repeat}) requires user approval (can be granted per origin for this session)`,
     );
   }
   if (def.name === "mock_route") {

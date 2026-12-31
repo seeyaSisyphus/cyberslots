@@ -829,7 +829,8 @@ export function ApprovalCard({
           <div className={`mt-2.5 shrink-0 ${actionLayout.containerClass}`}>
             {actionOptions.map((o) => {
               const isAllowOnce = Boolean(KIND_MAIN[o.kind]) && o.kind !== 'allow_always';
-              const isAllowAlways = o.kind === 'allow_always';
+              const isAllowSessionAll = o.optionId === 'allow_session_all';
+              const isAllowAlways = o.kind === 'allow_always' && !isAllowSessionAll;
               const spanFull = actionLayout.spanFullIds.has(o.optionId);
               const orderFirst = actionLayout.orderFirstIds.has(o.optionId);
               return (
@@ -842,9 +843,11 @@ export function ApprovalCard({
                   } ${orderFirst ? 'order-first' : ''} ${
                     isAllowOnce
                       ? 'border-transparent text-white shadow-sm'
-                      : isAllowAlways
-                        ? 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/15'
-                        : 'border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
+                      : isAllowSessionAll
+                        ? 'border-err/45 bg-err/10 text-err hover:bg-err/15'
+                        : isAllowAlways
+                          ? 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/15'
+                          : 'border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
                   }`}
                   style={isAllowOnce ? { background: 'var(--accent)', opacity: busy ? 0.5 : 1 } : undefined}
                 >

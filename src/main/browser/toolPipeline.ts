@@ -105,6 +105,14 @@ import {
   type SaveTargetLike,
 } from "./policy";
 import type { InspectContextSnapshot } from "./probePage";
+import { shouldPinTargetBeforeApproval } from "./scopedGrant";
+import {
+  isAutoOrAllBypassStillValid,
+  resolveApproveBranchDecision,
+  resolveSensitiveBypassOrKey,
+  type ActiveAutoOrAllBypass,
+} from "./scopedGrantResolver";
+import { requiresScopedApprovalSpec } from "./toolSpec";
 import {
   buildSaveTarget,
   hasSaveTargetDrifted,
@@ -1033,6 +1041,7 @@ export class ToolPipeline {
       let retryTarget: PinnedRetryTarget | undefined;
       let inspectSnap: InspectContextSnapshot | undefined;
       let usedDevtoolsBypass = false;
+      let activeAutoBypass: ActiveAutoOrAllBypass | undefined;
       const captureRetryTarget = async (page: Page): Promise<PinnedRetryTarget> => {
         const url = page.url();
         const origin = originKeyOfUrl(url);
@@ -1082,12 +1091,10 @@ export class ToolPipeline {
             args,
             saveTarget,
           );
-        const memKey = taintedCall
+        const defaultMemKey = taintedCall
           ? undefined
           : grantKey(sessionId, def, args, contextHost, saveTarget);
         const certTrustCall = hasCertFingerprintArg(def.name, args);
-        // 自签证书信任以 AgentCertificateTrust 为单一真源，严禁从共享 GrantMemory 旁路或复活已销毁组授权。
-        const remembered = !certTrustCall && !!memKey && h.grants.has(memKey);
         const forcedApproval =
           Boolean(execution.preparedSecretFill) ||
           requiresPerCallApproval(
@@ -1109,57 +1116,76 @@ export class ToolPipeline {
         const sensitive =
           Boolean(execution.preparedSecretFill) ||
           (!taintedCall && (await h.probeActionSensitive(sessionId, def, args)));
-        if (
-          (devtoolsBypass ||
-            certAlreadyTrusted ||
-            (!forcedApproval && ((autoMode && !networkBody && !certTrustCall) || remembered))) &&
-          !sensitive
-        ) {
+        // 一次性固定目标快照：直通与弹卡共用同一份 pinnedPage 派生 memKey 与 retryTarget，
+        // 彻底闭合「先算 key 再抓 pin」及「命中记忆跳过锁内漂移复核」两处竞态。
+        const pinTarget = shouldPinTargetBeforeApproval(tier, def.name);
+        const prePinnedPage = pinTarget
+          ? await h.resolveProbePage(sessionId, def.name, args).catch(() => undefined)
+          : undefined;
+        if (pinTarget) {
+          retryTarget = prePinnedPage ? await captureRetryTarget(prePinnedPage) : { kind: "none" };
+        }
+        const dlOriginTabKey =
+          execution.explicitDownloadOriginTabKey ??
+          (inspectSnap?.builtinTarget
+            ? `${inspectSnap.builtinTarget.epoch}:${inspectSnap.builtinTarget.tabId}`
+            : undefined);
+        const approveDecision = await resolveApproveBranchDecision({
+          host: h.host,
+          sessionId,
+          def,
+          args,
+          browserUse,
+          permissionMode: sessInfo?.permissionMode,
+          planMode: sessInfo?.planMode,
+          tainted: taintedCall || Boolean(execution.preparedSecretFill),
+          devtoolsBypass,
+          certAlreadyTrusted,
+          forcedApproval,
+          autoMode,
+          isYoloMode,
+          requiresOriginGrant: networkBody || requiresScopedApprovalSpec(def, args),
+          certTrustCall,
+          sensitive,
+          networkBody,
+          hasNetResponseFile,
+          defaultMemKey,
+          originTabKey: dlOriginTabKey,
+          inspectOrigin: inspectSnap?.origin,
+          grants: h.grants,
+          resolveProbePage: () =>
+            pinTarget
+              ? Promise.resolve(prePinnedPage)
+              : h.resolveProbePage(sessionId, def.name, args),
+        });
+        const memKey = approveDecision.memKey;
+        if (approveDecision.bypass) {
+          if (sensitive) sensitiveApproved = true;
           usedDevtoolsBypass = devtoolsBypass;
-          const usedHostScopedBypass =
-            devtoolsBypass || ((!autoMode || networkBody) && remembered);
-          // 落盘导出（responseFilePath）命中按域+目录授权时，即使 YOLO 亦须强制域过滤，严禁跨域名外带正文。
-          if (def.name === "get_network" && usedHostScopedBypass && (!isYoloMode || hasNetResponseFile)) {
+          activeAutoBypass = approveDecision.activeAutoBypass;
+          // 落盘导出（responseFilePath）或白名单自动放行时强制域过滤，严禁跨域名外带正文。
+          if (approveDecision.applyNetworkOriginFilter) {
             execution.networkOriginFilter = {
               expectedOrigin: inspectSnap?.origin ?? "",
               ...(devtoolsBypass ? { whitelist: browserUse.devtoolsWhitelist ?? [] } : {}),
             };
           }
-          if (autoMode || devtoolsBypass) {
-            log.info("browser", "免审批直通：跳过审批直接执行", {
-              tool: def.name,
-              tier,
-              mode: sessInfo?.permissionMode,
-              devtoolsBypass,
-              sessionId,
-            });
-          } else {
-            log.debug("browser", "session 记忆命中：跳过审批直接执行", {
-              tool: def.name,
-              memKey,
-            });
-          }
+          log.debug("browser", "approval bypassed", {
+            tool: def.name,
+            tier,
+            mode: sessInfo?.permissionMode,
+            devtoolsBypass,
+            autoBypass: activeAutoBypass?.kind,
+            sessionId,
+          });
         } else {
-          // 所有需既有页面的非 inspect 审批动作统一在审批前固定目标身份（含“无既有页”显式状态），
-          // 防止审批等待期间切页签、同页跨源导航或突然冒出非空白用户页绕过用户授权。
-          const needsPreApprovalTargetPin =
-            tier !== "inspect" &&
-            def.name !== "new_page" &&
-            def.name !== "list_pages" &&
-            def.name !== "get_capabilities" &&
-            def.name !== "set_mock_enabled" &&
-            def.name !== "clear_mocks";
-          if (needsPreApprovalTargetPin) {
-            const probe = await h.resolveProbePage(sessionId, def.name, args);
-            retryTarget = probe ? await captureRetryTarget(probe) : { kind: "none" };
-          }
           if (certTrustCall) certGroupToken = h.captureCertGroupToken?.(sessionId);
           const approval = await h.requestApproval(
             sessionId,
             def,
             args,
             gate.reason,
-            sensitive ? undefined : memKey,
+            memKey,
             saveTarget,
             abortCtl.signal,
           );
@@ -1197,35 +1223,53 @@ export class ToolPipeline {
         if (await h.probeActionSensitive(sessionId, def, args)) {
           const probe = await h.resolveProbePage(sessionId, def.name, args);
           retryTarget = probe ? await captureRetryTarget(probe) : { kind: "none" };
-          const approval = await h.requestApproval(
+          const sensRes = await resolveSensitiveBypassOrKey({
+            host: h.host,
             sessionId,
             def,
             args,
-            L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
-            undefined,
-            saveTarget,
-            abortCtl.signal,
-          );
-          if (!approval.approved) {
-            // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
-            // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
-            if (isSessionStale() && h.isConnectionAlive?.() !== false) {
-              error = staleSessionText();
-              return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+            page: probe,
+            browserUse,
+            permissionMode: sessInfo?.permissionMode,
+            planMode: sessInfo?.planMode,
+            tainted: taintedCall || Boolean(execution.preparedSecretFill),
+            grants: h.grants,
+          });
+          if (sensRes.bypassed) {
+            sensitiveApproved = true;
+            activeAutoBypass = sensRes.activeAutoBypass;
+          } else {
+            const sensReason = L(
+              "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
+              "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
+            );
+            const approval = await h.requestApproval(
+              sessionId,
+              def,
+              args,
+              sensReason,
+              sensRes.memKey,
+              saveTarget,
+              abortCtl.signal,
+            );
+            if (!approval.approved) {
+              // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
+              // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
+              if (isSessionStale() && h.isConnectionAlive?.() !== false) {
+                error = staleSessionText();
+                return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+              }
+              const denied = h.deniedByApproval(summary, undefined, {
+                action: "fillSensitiveField",
+                denialReason: approval.denialReason,
+                policyReason: sensReason,
+              });
+              error = denied.error;
+              return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }
-            const denied = h.deniedByApproval(summary, undefined, {
-              action: "fillSensitiveField",
-              denialReason: approval.denialReason,
-              policyReason: L(
-                "敏感字段（password/支付）必须逐次审批",
-                "Sensitive fields (password/payment) require per-call approval",
-              ),
-            });
-            error = denied.error;
-            return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
+            sensitiveApproved = true;
+            execution.explicitlyApproved = true;
           }
-          sensitiveApproved = true;
-          execution.explicitlyApproved = true;
         }
       }
 
@@ -1586,6 +1630,24 @@ export class ToolPipeline {
                 syncTaintToExecution();
                 return normalizeToolRunOutcome(postLockTaint.result);
               }
+              if (
+                activeAutoBypass &&
+                !isAutoOrAllBypassStillValid({
+                  bypass: activeAutoBypass,
+                  sessionId,
+                  browserUse: h.settings.get().browserUse,
+                  permissionMode: h.getSessionInfo(sessionId)?.permissionMode,
+                  planMode: h.getSessionInfo(sessionId)?.planMode,
+                  tainted: taintedCall,
+                  grants: h.grants,
+                })
+              ) {
+                return normalizeToolRunOutcome(
+                  BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                    .skipEnvProbe()
+                    .finalize(),
+                );
+              }
               const invokeRun = async (): Promise<ToolRunOutcome> =>
                 normalizeToolRunOutcome(await this.handlers.dispatch(call));
               if (targetPage && isNonScopeWriteTool(def, args)) {
@@ -1765,32 +1827,50 @@ export class ToolPipeline {
             );
             return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
           }
-          const approval = await h.requestApproval(
+          const sensRes = await resolveSensitiveBypassOrKey({
+            host: h.host,
             sessionId,
             def,
             args,
-            L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
-            undefined,
-            saveTarget,
-            abortCtl.signal,
-          );
-          if (!approval.approved) {
-            // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
-            // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
-            if (isSessionStale() && h.isConnectionAlive?.() !== false) {
-              error = staleSessionText();
-              return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+            page: err.page,
+            browserUse: h.settings.get().browserUse,
+            permissionMode: h.getSessionInfo(sessionId)?.permissionMode,
+            planMode: h.getSessionInfo(sessionId)?.planMode,
+            tainted: taintedCall || Boolean(execution.preparedSecretFill),
+            grants: h.grants,
+          });
+          if (sensRes.bypassed) {
+            activeAutoBypass = sensRes.activeAutoBypass;
+          } else {
+            const sensReason = L(
+              "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
+              "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
+            );
+            const approval = await h.requestApproval(
+              sessionId,
+              def,
+              args,
+              sensReason,
+              sensRes.memKey,
+              saveTarget,
+              abortCtl.signal,
+            );
+            if (!approval.approved) {
+              // 断连结算不吞成 stale 文案：连接已断时交给 deniedByApproval 映射
+              // 「浏览器连接已断开，审批未作答（可重试）」，用户才知道是断连而非会话被回收。
+              if (isSessionStale() && h.isConnectionAlive?.() !== false) {
+                error = staleSessionText();
+                return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+              }
+              const denied = h.deniedByApproval(summary, undefined, {
+                action: "fillSensitiveField",
+                denialReason: approval.denialReason,
+                policyReason: sensReason,
+              });
+              error = denied.error;
+              return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }
-            const denied = h.deniedByApproval(summary, undefined, {
-              action: "fillSensitiveField",
-              denialReason: approval.denialReason,
-              policyReason: L(
-                "敏感字段（password/支付）必须逐次审批",
-                "Sensitive fields (password/payment) require per-call approval",
-              ),
-            });
-            error = denied.error;
-            return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
+            execution.explicitlyApproved = true;
           }
           if (!(await retryPageCurrent(err.page))) {
             error = isSessionStale()
@@ -1804,7 +1884,6 @@ export class ToolPipeline {
             return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
           }
           sensitiveApproved = true;
-          execution.explicitlyApproved = true;
           retryTarget = await captureRetryTarget(err.page);
         }
       }

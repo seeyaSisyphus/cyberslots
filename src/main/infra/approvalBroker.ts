@@ -76,6 +76,7 @@ interface PendingApproval {
   requestedAt: number;
   resolve: (outcome: ApprovalOutcome) => void;
   timer: NodeJS.Timeout;
+  allowedOptionIds: ReadonlySet<string>;
   memKey?: string;
   allKey?: string;
   grantOnAllow?: boolean;
@@ -125,12 +126,14 @@ export class ApprovalBroker {
         resolve({ approved: false });
         this.notifyPendingChange();
       }, this.cfg.timeoutMs);
+      const allowedOptionIds = new Set(ev.options.map((opt) => opt.optionId));
       this.pending.set(requestId, {
         sessionId: o.sessionId,
         summary,
         requestedAt,
         resolve,
         timer,
+        allowedOptionIds,
         memKey: o.memKey,
         allKey: o.allKey,
         grantOnAllow: o.grantOnAllow,
@@ -156,7 +159,24 @@ export class ApprovalBroker {
       requestId,
       optionId: optionId ?? '(cancelled)',
     });
+    // 信任边界强校验：严禁未下发的伪造/陈旧 optionId 放行，且 allow_session_all 无策略签发 allKey 时一律拒绝。
+    const optionOffered =
+      optionId !== undefined &&
+      (p.allowedOptionIds.size === 0 || p.allowedOptionIds.has(optionId));
+    const allowAllPermitted =
+      optionId === ALLOW_SESSION_ALL_OPTION_ID && Boolean(p.allKey) && optionOffered;
+    if (optionId !== undefined && !optionOffered) {
+      log.warn(this.cfg.scope, 'approval answer rejected: optionId not offered by request', {
+        requestId,
+        optionId,
+      });
+    } else if (optionId === ALLOW_SESSION_ALL_OPTION_ID && !p.allKey) {
+      log.warn(this.cfg.scope, 'approval answer rejected: allow_session_all without allKey', {
+        requestId,
+      });
+    }
     if (
+      optionOffered &&
       p.deferGrantCommit !== true &&
       (optionId === 'allow_session' ||
         (p.grantOnAllow === true && optionId === 'allow')) &&
@@ -165,17 +185,16 @@ export class ApprovalBroker {
       this.cfg.grants.add(p.memKey);
       log.info(this.cfg.scope, '本会话允许已写入记忆', { memKey: p.memKey });
     }
-    // 域级授权：显式「本会话允许全部」才写 allKey（覆盖该域全部工具）。
-    // 没提供 allKey（该服务不开放这一档）时仍判通过，只是不记忆。
-    if (optionId === ALLOW_SESSION_ALL_OPTION_ID && p.allKey) {
-      this.cfg.grants.add(p.allKey);
+    // 域级授权：仅在卡片显式提供且主进程签发 allKey 时写入置顶记忆（免受 FIFO 500 淘汰）。
+    if (allowAllPermitted && p.allKey) {
+      this.cfg.grants.addPinned(p.allKey);
       log.info(this.cfg.scope, '本会话允许全部已写入记忆', { memKey: p.allKey });
     }
+    const approved =
+      allowAllPermitted ||
+      (optionOffered && (optionId === 'allow' || optionId === 'allow_session'));
     p.resolve({
-      approved:
-        optionId === 'allow' ||
-        optionId === 'allow_session' ||
-        optionId === ALLOW_SESSION_ALL_OPTION_ID,
+      approved,
       optionId,
     });
     this.notifyPendingChange();
