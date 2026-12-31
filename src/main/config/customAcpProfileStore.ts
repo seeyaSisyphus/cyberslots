@@ -199,10 +199,10 @@ function normalizeDriveRootKey(raw: string): string {
 function normalizePersistedTrustCwdKey(cwd: string, platform: NodeJS.Platform): string {
   const trimmed = cwd.trim();
   if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
-  if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed.toLowerCase()}/`;
+  if (platform === 'win32' && /^[a-zA-Z]:$/.test(trimmed)) return `${trimmed.toLowerCase()}/`;
   const key = normalizeDriveRootKey(pathKeyOf(trimmed));
   if (platform !== 'darwin') return key;
-  return pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC'));
+  return normalizeDriveRootKey(pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC')));
 }
 
 function normalizePersistedTrustRealKey(filePath: string, platform: NodeJS.Platform): string {
@@ -215,8 +215,8 @@ async function normalizeIncomingTrustCwdKeyAsync(cwd: string, platform: NodeJS.P
   const trimmed = cwd.trim();
   if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
   if (platform !== 'darwin') return normalizeDriveRootKey(pathKeyOf(trimmed));
-  const key = await physicalPathKeyDarwinAsync(trimmed);
-  return pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC'));
+  const key = normalizeDriveRootKey(await physicalPathKeyDarwinAsync(trimmed));
+  return normalizeDriveRootKey(pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC')));
 }
 
 function canonicalNativeRealpath(filePath: string): string {
@@ -1304,6 +1304,7 @@ export function rebaseCustomAcpProfilesFile(
       ...(opts?.caseInsensitive !== undefined ? { caseInsensitive: opts.caseInsensitive } : {}),
     };
     const expandedOldRoot = expandPosixTilde(oldRoot, platform, env);
+    let canonicalOldRoot: string | undefined;
     const isInsideOldRoot = (candidate: string): boolean => {
       const expanded = expandPosixTilde(candidate, platform, env);
       if (pathOps(expanded) !== pathOps(expandedOldRoot)) return false;
@@ -1311,10 +1312,9 @@ export function rebaseCustomAcpProfilesFile(
         return isPathWithinPhysical(expanded, expandedOldRoot, physOpts);
       }
       // 非 darwin：解符号链接/junction 做物理包含判定，但不做 NFC 折叠，保留跨平台 flavor 守卫。
-      return (
-        isPathWithin(expanded, expandedOldRoot) ||
-        isPathWithin(canonicalPathOrAncestorOf(expanded), canonicalPathOrAncestorOf(expandedOldRoot))
-      );
+      if (isPathWithin(expanded, expandedOldRoot)) return true;
+      canonicalOldRoot ??= canonicalPathOrAncestorOf(expandedOldRoot);
+      return isPathWithin(canonicalPathOrAncestorOf(expanded), canonicalOldRoot);
     };
     for (const profile of parsed.profiles) {
       if (!profile || typeof profile.command !== 'string') continue;

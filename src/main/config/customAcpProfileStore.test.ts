@@ -676,8 +676,18 @@ describe('CustomAcpProfileStore', () => {
     await migStore.addTrustedGrant('tilde-mig', workDir);
     expect(await migStore.isTrustedGrantAsync('tilde-mig', workDir)).toBe(true);
 
-    // 验证 ~/ 形式在迁移时命中 oldRoot 并吊销信任（使用 platform: 'darwin' 校验 physOpts 透传）
-    expect(rebaseCustomAcpProfilesFile(migrateDir, oldRoot, { platform: 'darwin', env: { ...process.env, HOME: rootDir } })).toBe(true);
+    // 验证 ~/ 形式在迁移时命中 oldRoot 并吊销信任（同时显式断言 physOpts 透传 platform: 'darwin'）
+    const physSpy = vi.spyOn(pathIdentity, 'isPathWithinPhysical');
+    try {
+      expect(rebaseCustomAcpProfilesFile(migrateDir, oldRoot, { platform: 'darwin', env: { ...process.env, HOME: rootDir } })).toBe(true);
+      expect(physSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        expect.objectContaining({ platform: 'darwin' }),
+      );
+    } finally {
+      physSpy.mockRestore();
+    }
     const migReloaded = new CustomAcpProfileStore({
       dataDir: () => migrateDir,
       safeStorage: createMockSafeStorage(true),
@@ -729,6 +739,10 @@ describe('CustomAcpProfileStore', () => {
     await winStore.upsert({ id: 'win-cli', label: 'Win CLI', command: exeA, args: [], enabled: true });
     await winStore.addTrustedGrant('win-cli', 'C:\\');
     expect(await winStore.isTrustedGrantAsync('win-cli', 'c:/')).toBe(true);
+    // 裸 'C:' 是盘符相对路径，不得与驱动器根 'C:\' 混同或互相撤销
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'C:')).toBe(false);
+    await winStore.removeTrustedGrant('win-cli', 'C:');
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'C:\\')).toBe(true);
     await winStore.removeTrustedGrant('win-cli', 'C:/');
     expect(await winStore.isTrustedGrantAsync('win-cli', 'C:\\')).toBe(false);
     await winStore.addTrustedGrant('win-cli', 'C:\\Repo\\');
