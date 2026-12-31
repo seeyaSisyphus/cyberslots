@@ -253,7 +253,8 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
       OMP_SUB_TASK_ID,
     );
 
-    // omp 的计数登记源是 agent_end{awaitingAsyncWork}（lifecycle 只进 rail 明细）。
+    // detached 子代理在 lifecycle started 时已按任务出账；agent_end{awaitingAsyncWork}
+    // 是同一份工作的粗粒度信号，不得再叠一条合成记账（否则一个任务计成 2）。
     harness.fake.emitLate({ type: 'agent_end', awaitingAsyncWork: true });
     expect(backgroundStatus(harness.driver.events).filter((event) => event.change !== 'reset')).toEqual([
       { change: 'started', alive: 1, pending: 0 },

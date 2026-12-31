@@ -59,9 +59,10 @@ describe('OmpBackgroundJobs', () => {
     expect(events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'async:2:bg_1')).toBe(true);
 
     jobs.registerAsyncWork();
-    expect(bgLedger.alive).toBe(2);
+    // 逐任务已出账：合成 key 只在账本无存活条目时兜底，不叠加同一份工作。
+    expect(bgLedger.alive).toBe(1);
 
-    // isTerminal=true settles synthetic key but keeps live bash async task alive
+    // isTerminal=true keeps live bash async task alive
     jobs.settleBackgroundJobs({ keepLiveAsyncJobs: true });
     expect(bgLedger.alive).toBe(1);
 
@@ -96,9 +97,10 @@ describe('OmpBackgroundJobs', () => {
     );
 
     jobs.registerAsyncWork();
-    expect(bgLedger.alive).toBe(2);
+    // detached 子代理已按任务出账（alive=1），等价的 awaitingAsyncWork 信号不再叠合成 key。
+    expect(bgLedger.alive).toBe(1);
 
-    // isTerminal=true settles synthetic rpc:async key but preserves live detached subagent key.
+    // isTerminal=true preserves live detached subagent key.
     jobs.settleBackgroundJobs({ keepLiveAsyncJobs: true });
     expect(bgLedger.alive).toBe(1);
 

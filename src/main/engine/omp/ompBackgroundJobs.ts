@@ -144,6 +144,10 @@ export class OmpBackgroundJobs {
   }
 
   registerAsyncWork(): void {
+    // `agent_end.awaitingAsyncWork` 只是「引擎侧仍有后台工作」的粗粒度信号：逐任务
+    // （detached 子代理 / 异步作业）已出账时再叠合成 key 会把同一份工作计两次，
+    // 故只在账本无存活条目时兜底登记。
+    if (this.host.bgLedger.activeKeys().length > 0) return;
     this.registerBackgroundJob(`rpc:async:${this.asyncGen}`, undefined, 'rpc-async', ASYNC_WORK_CEILING_MS);
   }
 
