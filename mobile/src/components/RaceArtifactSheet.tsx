@@ -79,6 +79,13 @@ export default function RaceArtifactSheet({
         roleConfig: race.roles?.judge,
       });
     }
+    if (race.hasSourcePlan) {
+      list.push({
+        kind: 'sourcePlan',
+        label: t('raceArtifactSourcePlan'),
+        roleConfig: null,
+      });
+    }
     if (race.artifacts?.planA) {
       list.push({ kind: 'planA', label: t('raceArtifactPlan', { letter: 'A' }), roleConfig: race.roles?.racerA });
     }
@@ -246,7 +253,7 @@ export default function RaceArtifactSheet({
       {availableTabs.length > 1 && (
         <div
           data-testid="race-artifact-tabs"
-          className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pt-2 pb-3 no-scrollbar"
+          className={`flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pt-2 ${auditSubTabs.length > 0 ? 'pb-1.5' : 'pb-3'} no-scrollbar`}
         >
           {availableTabs.map((tab) => (
             <button
@@ -270,7 +277,7 @@ export default function RaceArtifactSheet({
       {auditSubTabs.length > 0 && (
         <div
           data-testid="race-artifact-audit-subtabs"
-          className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pb-2.5 no-scrollbar"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pt-1 pb-2.5 no-scrollbar"
         >
           {auditSubTabs.map((sub) => {
             const active = (sub.subRole ?? undefined) === (effectiveSubRole ?? undefined);
@@ -282,7 +289,7 @@ export default function RaceArtifactSheet({
                 onClick={() => setActiveSubRole(sub.subRole)}
                 className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition active:scale-95 ${
                   active
-                    ? 'bg-accent-soft text-accent ring-1 ring-accent/40'
+                    ? 'bg-accent-soft text-accent ring-1 ring-inset ring-accent/40'
                     : 'bg-bg-panel text-ink-soft active:bg-bg-hover'
                 }`}
               >

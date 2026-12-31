@@ -314,7 +314,7 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     expect(overlay!.textContent).toContain('裁判思考输出中');
   });
 
-  it('前序方案与初审参考条：快捷芯片打开 A 方案弹窗，对比按钮展开内联双栏并可切反驳页签', async () => {
+  it('前序方案与初审参考条：不再渲染内联窄栏折叠对比，快捷芯片打开宽幅多标签弹窗并支持并排切反驳', async () => {
     const race = makeRace({
       artifacts: {
         planA: '# 方案 A 全文',
@@ -330,47 +330,46 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
       root.render(<JudgePanel race={race} />);
     });
 
-    // 1. 点击 [A 方案] 快捷芯片直接弹出方案 A 全文，并显示 A 的引擎/模型/思考档
+    // 无内联窄栏折叠对比抽屉与重复「对比」按钮，单行参考条零挤压裁判泳道
+    expect(container.querySelector('.group-collapse')).toBeNull();
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('对比')),
+    ).toBeUndefined();
+
+    // 点击 [A 方案] 快捷芯片直接弹出宽幅多标签弹窗，默认展示方案 A 及元信息
     const chipA = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'A 方案');
     expect(chipA).toBeTruthy();
     await act(async () => {
       chipA!.click();
     });
-    expect(document.body.textContent).toContain('方案 A 全文');
-    const zoomOverlayA = document.querySelector('[data-layer-source="race.artifactZoom"]');
-    expect(zoomOverlayA?.textContent).toContain('Codex · gpt-5');
-    const closeZoom = document.body.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null;
+    const zoom = document.querySelector('[data-layer-source="race.artifactZoom"]')!;
+    expect(zoom.textContent).toContain('方案 A 全文');
+    expect(zoom.textContent).toContain('Codex · gpt-5');
+
+    // 点击「并排对比」→ 同时呈现 A / B 两份方案全文
+    const sideToggle = zoom.querySelector('[data-testid="artifact-zoom-compare-toggle"]') as HTMLButtonElement;
+    expect(sideToggle).not.toBeNull();
+    await act(async () => {
+      sideToggle.click();
+    });
+    expect(zoom.textContent).toContain('方案 A 全文');
+    expect(zoom.textContent).toContain('方案 B 全文');
+
+    // 切到反驳标签 → 并排呈现 A / B 反驳内容
+    const rebTab = zoom.querySelector('[data-artifact-tab="rebuttalA"]') as HTMLButtonElement;
+    expect(rebTab).not.toBeNull();
+    await act(async () => {
+      rebTab.click();
+    });
+    expect(zoom.textContent).toContain('反驳 A 内容');
+    expect(zoom.textContent).toContain('反驳 B 内容');
+
+    const closeZoom = zoom.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null;
     expect(closeZoom).not.toBeNull();
     await act(async () => {
       closeZoom!.click();
     });
-
-    // 2. 默认对比抽屉收起，点击 [对比] 后展开并支持切换 [⚔ 反驳·辩护]
-    const collapseBox = container.querySelector('.group-collapse');
-    expect(collapseBox).not.toBeNull();
-    expect(collapseBox!.className).not.toContain('expanded');
-
-    const compareBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('对比'),
-    );
-    expect(compareBtn).toBeTruthy();
-    expect(compareBtn!.getAttribute('aria-expanded')).toBe('false');
-    await act(async () => {
-      compareBtn!.click();
-    });
-    expect(collapseBox!.className).toContain('expanded');
-    expect(compareBtn!.getAttribute('aria-expanded')).toBe('true');
-    expect(collapseBox!.textContent).toContain('方案 A 全文');
-    expect(collapseBox!.textContent).toContain('方案 B 全文');
-
-    const rebuttalTab = Array.from(collapseBox!.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('反驳·辩护'),
-    );
-    expect(rebuttalTab).toBeTruthy();
-    await act(async () => {
-      rebuttalTab!.click();
-    });
-    expect(collapseBox!.textContent).toContain('反驳 A 内容');
+    expect(document.querySelector('[data-layer-source="race.artifactZoom"]')).toBeNull();
   });
 
   it('RaceView 阶段焦点自动收拢：未采纳展示顶层双栏对比，采纳后自动收起为单主轴', async () => {
@@ -444,7 +443,7 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     }
   });
 
-  it('无初审参考条：「选手方案」与芯片/对比钮共用 h-6 整数行盒，弹窗分别显示各选手引擎/模型/思考档', async () => {
+  it('无初审参考条：移除内联窄栏对比按钮，保留 h-6 单行芯片；弹窗支持切 tab 与宽幅并排对比', async () => {
     const race = makeRace({
       roles: {
         racerA: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
@@ -456,6 +455,8 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
       artifacts: {
         planA: '# 方案 A',
         planB: '# 方案 B',
+        rebuttalA: '## 反驳 A',
+        rebuttalB: '## 反驳 B',
       },
       adopt: { strategy: 'preferB' },
       sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
@@ -467,32 +468,69 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     const refLabel = Array.from(container.querySelectorAll('span')).find((el) => el.textContent === '选手方案');
     const chipA = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'A 方案');
     const chipB = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'B 方案');
-    const compareBtn = Array.from(container.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('对比'));
+    const inlineCompareBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('对比'),
+    );
 
     expect(refLabel?.className).toContain('h-6');
     expect(refLabel?.className).toContain('items-center');
     expect(refLabel?.className).toContain('leading-none');
-    for (const btn of [chipA, chipB, compareBtn]) {
+    expect(inlineCompareBtn).toBeUndefined();
+    for (const btn of [chipA, chipB]) {
       expect(btn?.className).toContain('h-6');
       expect(btn?.className).toContain('items-center');
       expect(btn?.className).toContain('leading-none');
     }
 
+    // 点 A 方案打开宽幅多标签弹窗，默认单栏阅读并展示 A 元信息
     await act(async () => {
       chipA!.click();
     });
-    let zoom = document.querySelector('[data-layer-source="race.artifactZoom"]');
-    expect(zoom?.textContent).toContain('Codex · gpt-5 · high');
-    expect(zoom?.textContent).not.toContain('Kimi · k3 · max');
-    await act(async () => {
-      (zoom?.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null)?.click();
-    });
+    let zoom = document.querySelector('[data-layer-source="race.artifactZoom"]')!;
+    expect(zoom.querySelector('[data-artifact-zoom-layout="single"]')).not.toBeNull();
+    expect(zoom.textContent).toContain('Codex · gpt-5 · high');
+    expect(zoom.textContent).not.toContain('Kimi Code · k3 · max');
 
+    // 弹窗内直接切到 B 方案，元信息同步切换
+    const tabB = zoom.querySelector('[data-artifact-tab="planB"]') as HTMLButtonElement;
+    expect(tabB).not.toBeNull();
+    await act(async () => {
+      tabB.click();
+    });
+    expect(zoom.textContent).toContain('Kimi Code · k3 · max');
+    expect(zoom.textContent).not.toContain('Codex · gpt-5 · high');
+
+    // 切换「并排对比」→ 展开宽屏多列并按当前分组（plan）并排显示 A/B
+    const toggle = zoom.querySelector('[data-testid="artifact-zoom-compare-toggle"]') as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    await act(async () => {
+      toggle.click();
+    });
+    expect(zoom.querySelector('[data-artifact-zoom-layout="side-by-side"]')).not.toBeNull();
+    expect(zoom.querySelector('[data-artifact-column="planA"]')).not.toBeNull();
+    expect(zoom.querySelector('[data-artifact-column="planB"]')).not.toBeNull();
+    expect(zoom.querySelector('[data-artifact-column="rebuttalA"]')).toBeNull();
+
+    // 在并排态点击「A 反驳」→ 自动切到 rebuttal 分组并排对比 A/B 反驳
+    const tabRebA = zoom.querySelector('[data-artifact-tab="rebuttalA"]') as HTMLButtonElement;
+    await act(async () => {
+      tabRebA.click();
+    });
+    expect(zoom.querySelector('[data-artifact-column="rebuttalA"]')).not.toBeNull();
+    expect(zoom.querySelector('[data-artifact-column="rebuttalB"]')).not.toBeNull();
+    expect(zoom.querySelector('[data-artifact-column="planA"]')).toBeNull();
+
+    await act(async () => {
+      (zoom.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null)?.click();
+    });
+    expect(document.querySelector('[data-layer-source="race.artifactZoom"]')).toBeNull();
+
+    // 点 B 方案直接定位到 B tab
     await act(async () => {
       chipB!.click();
     });
-    zoom = document.querySelector('[data-layer-source="race.artifactZoom"]');
-    expect(zoom?.textContent).toContain('Kimi Code · k3 · max');
-    expect(zoom?.textContent).not.toContain('Codex · gpt-5 · high');
+    zoom = document.querySelector('[data-layer-source="race.artifactZoom"]')!;
+    expect(zoom.textContent).toContain('Kimi Code · k3 · max');
+    expect(zoom.textContent).not.toContain('Codex · gpt-5 · high');
   });
 });

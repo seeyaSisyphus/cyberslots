@@ -658,4 +658,119 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     });
     expect(scroll!.scrollTop).toBe(52);
   });
+
+  it('多路审计子标签条预留顶部内边距且选中态使用 ring-inset，防止 overflow-x-auto 裁切顶边', async () => {
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:audit': '# 汇总报告',
+        'race-1:audit:sub:auditor': '# 综合审计报告',
+      },
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={{
+            id: 'race-1',
+            prompt: 'p',
+            stage: 'done',
+            hasFinalPlan: true,
+            finalPlanVersion: 1,
+            audit: {
+              passed: true,
+              issues: [],
+              hasBody: true,
+              subAudits: [
+                { role: 'auditor', label: '综合审计', passed: true, issues: [], hasBody: true },
+                { role: 'auditor2', label: '逻辑与方案', passed: true, issues: [], hasBody: true },
+              ],
+            },
+            roles: {
+              auditor: { engine: 'codex', modelId: 'gpt-5' },
+              auditor2: { engine: 'kimi', modelId: 'k3' },
+            },
+            artifacts: {},
+            sessions: {},
+            repairRound: 0,
+            awaitingDecision: false,
+            awaitingFinalize: false,
+            interrupted: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as never}
+          raceId="race-1"
+          kind="audit"
+          initialSubRole="auditor"
+          title="独立审计"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const subtabs = container.querySelector('[data-testid="race-artifact-audit-subtabs"]');
+    expect(subtabs).not.toBeNull();
+    const subtabTokens = subtabs!.className.split(/\s+/);
+    expect(subtabTokens).toContain('shrink-0');
+    expect(subtabTokens).toContain('pt-1');
+    expect(subtabTokens).toContain('pb-2.5');
+
+    const activePill = subtabs!.querySelector('[data-audit-subtab="auditor"]');
+    expect(activePill).not.toBeNull();
+    const pillTokens = activePill!.className.split(/\s+/);
+    expect(pillTokens).toContain('ring-1');
+    expect(pillTokens).toContain('ring-inset');
+  });
+
+  it('hasSourcePlan 为 true 时展示「原方案」Tab 并支持与其他方案自由切换', async () => {
+    const loadRaceArtifact = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:planA': '# 方案 A 正文',
+        'race-1:sourcePlan': '# 原方案正文',
+      },
+      loadRaceArtifact,
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={{
+            id: 'race-1',
+            prompt: 'p',
+            stage: 'judging',
+            hasFinalPlan: false,
+            hasSourcePlan: true,
+            finalPlanVersion: 0,
+            roles: {
+              racerA: { engine: 'codex', modelId: 'gpt-5' },
+              racerB: { engine: 'kimi', modelId: 'k3' },
+            },
+            artifacts: { planA: true },
+            sessions: {},
+            repairRound: 0,
+            awaitingDecision: true,
+            awaitingFinalize: false,
+            interrupted: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as never}
+          raceId="race-1"
+          kind="planA"
+          title="方案 A"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const sourceTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('原方案'),
+    );
+    expect(sourceTab).toBeTruthy();
+    await act(async () => {
+      sourceTab!.click();
+    });
+    expect(loadRaceArtifact).toHaveBeenCalledWith('race-1', 'sourcePlan');
+    expect(container.textContent).toContain('原方案正文');
+  });
 });
