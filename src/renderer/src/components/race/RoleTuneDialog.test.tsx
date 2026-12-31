@@ -1121,4 +1121,170 @@ describe('RoleTuneDialog P0-1 / P1-6 / P2-7 回归', () => {
     });
     expect(useRaceStore.getState().tuneOpen).toBe(false);
   });
+
+  it('打开中赛马阶段推进：无改动静默刷新；有改动保留草稿、同步未改角色、增量锁定并提示；进入 done 保留只读禁保存', async () => {
+    const pushRace = async (nextVm: RaceViewModel): Promise<void> => {
+      await act(async () => {
+        useRaceStore.setState({ races: { ...useRaceStore.getState().races, [nextVm.id]: nextVm } });
+      });
+    };
+
+    // 1. 无改动时阶段推进 -> 不显示提示条
+    const cleanVm = race('planning', { preJudgeMode: 'off' });
+    const cClean = await mount(cleanVm, true);
+    expect(cClean.querySelector('[data-testid="role-tune-stage-notice"]')).toBeNull();
+    await pushRace({ ...cleanVm, stage: 'judging' });
+    expect(cClean.querySelector('[data-testid="role-tune-stage-notice"]')).toBeNull();
+
+    // 2. 有改动：修改初审模式、裁判引擎、审计人数，并保留未改 racerA 观察自动同步
+    const baseRoles: RaceGroup['roles'] = {
+      ...ROLES,
+      builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'standard' },
+    };
+    useChatStore.setState({
+      settings: { language: 'zh', engineOrder: ['codex', 'kimi', 'claude', 'dsh'] } as never,
+      engineAvailability: { codex: true, kimi: true, claude: true, dsh: true } as never,
+    });
+    const vm = race('planning', { roles: baseRoles, preJudgeMode: 'off', sessions: {} });
+    const c = await mount(vm, true);
+
+    const midBar = c.querySelector('[data-testid="race-mid-prejudge-bar"]')!;
+    const suggestBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('仅建议'))!;
+    await act(async () => {
+      suggestBtn.click();
+    });
+
+    const judgeRow = c.querySelector('[data-tune-role="judge"]')!;
+    await act(async () => {
+      judgeRow.querySelector<HTMLButtonElement>('button[role="combobox"]')!.click();
+    });
+    await act(async () => {
+      (Array.from(document.querySelectorAll('[role="option"][data-value="kimi"]')).pop() as HTMLElement).click();
+    });
+
+    const aud2Btn = c.querySelector<HTMLButtonElement>('button[data-tune-auditor-count="2"]')!;
+    await act(async () => {
+      aud2Btn.click();
+    });
+
+    const builderCombo = Array.from(c.querySelector('[data-tune-role="builder"]')!.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')).find((b) =>
+      (b.textContent ?? '').includes('标准模式'),
+    )!;
+    await act(async () => {
+      builderCombo.click();
+    });
+    const minimalOpt = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (el) => (el.textContent ?? '').trim() === '极简模式',
+    ) as HTMLElement;
+    await act(async () => {
+      minimalOpt.click();
+    });
+
+    // 2a. planning -> judging：保留全部改动，同步未改 racerA 引擎（codex -> claude），顶部提示保留
+    await pushRace(
+      race('judging', {
+        roles: { ...baseRoles, racerA: { engine: 'claude', modelId: 'opus' } },
+        preJudgeMode: 'off',
+        sessions: {},
+      }),
+    );
+    const notice1 = c.querySelector('[data-testid="role-tune-stage-notice"]');
+    expect(notice1?.textContent).toContain('赛马已进入「裁判融合」，已保留你的修改');
+    expect(c.querySelector('[data-tune-role="judge"]')?.textContent).toContain('Kimi');
+    expect(c.querySelector('[data-tune-role="racerA"]')?.textContent).toContain('Claude');
+
+    // 2b. judging -> building（同时建好 builder 会话）：初审模式与 DSH 模式锁定，裁判与审计人数仍保留
+    await pushRace(
+      race('building', {
+        roles: { ...baseRoles, racerA: { engine: 'claude', modelId: 'opus' } },
+        preJudgeMode: 'off',
+        sessions: { builder: 's-b-live' },
+      }),
+    );
+    const notice2 = c.querySelector('[data-testid="role-tune-stage-notice"]');
+    expect(notice2?.textContent).toContain('赛马已进入「执行」');
+    expect(notice2?.textContent).toContain('初审模式');
+    expect(notice2?.textContent).toContain('DSH 模式');
+    expect(c.querySelector('[data-testid="race-mid-prejudge-bar"]')).toBeNull();
+    expect(c.querySelector('[data-tune-role="judge"]')?.textContent).toContain('Kimi');
+    expect(c.querySelector('button[data-tune-auditor-count="2"]')?.getAttribute('aria-checked')).toBe('true');
+
+    // 2c. building -> auditing：审计人数锁回实际 1 名，裁判改动仍保留，提示汇总锁定项
+    await pushRace(
+      race('auditing', {
+        roles: { ...baseRoles, racerA: { engine: 'claude', modelId: 'opus' } },
+        preJudgeMode: 'off',
+        sessions: { builder: 's-b-live', auditor: 's-a-live' },
+      }),
+    );
+    const notice3 = c.querySelector('[data-testid="role-tune-stage-notice"]');
+    expect(notice3?.textContent).toContain('赛马已进入「独立审计」');
+    expect(notice3?.textContent).toContain('审计人数');
+    expect(c.querySelector('[data-tune-role="auditor2"]')).toBeNull();
+    expect(c.querySelector('[data-tune-role="judge"]')?.textContent).toContain('Kimi');
+
+    // 2d. auditing -> done：保留只读角色视图与提示，禁用保存按钮
+    await pushRace(
+      race('done', {
+        outcome: 'delivered',
+        roles: { ...baseRoles, racerA: { engine: 'claude', modelId: 'opus' } },
+        preJudgeMode: 'off',
+        sessions: { builder: 's-b-live', auditor: 's-a-live' },
+      }),
+    );
+    const notice4 = c.querySelector('[data-testid="role-tune-stage-notice"]');
+    expect(notice4?.textContent).toContain('赛马已结束，当前修改已无法保存');
+    expect(c.querySelector('[data-tune-role="judge"]')?.textContent).toContain('Kimi');
+    const saveBtn = Array.from(c.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+  });
+
+  it('preJudgeMode=off 但 roles.preJudge 已存在独立配置：阶段推进保持静默；切到仅建议显示原 preJudge 配置；改后切回 off 仍静默', async () => {
+    const pushRace = async (nextVm: RaceViewModel): Promise<void> => {
+      await act(async () => {
+        useRaceStore.setState({ races: { ...useRaceStore.getState().races, [nextVm.id]: nextVm } });
+      });
+    };
+
+    const distinctRoles: RaceGroup['roles'] = {
+      ...ROLES,
+      judge: { engine: 'codex', modelId: 'm-judge' },
+      preJudge: { engine: 'kimi', modelId: 'm-pre', effort: 'low' },
+    };
+    const vm = race('planning', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off', sessions: {} });
+    useRaceStore.setState({ activeRaceId: 'r-pre-off' });
+    const c = await mount(vm, true);
+
+    // 1. 无改动从 planning -> rebuttal：不得把预填 preJudge 误判 dirty 而弹提示
+    await pushRace(race('rebuttal', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off', sessions: {} }));
+    expect(c.querySelector('[data-testid="role-tune-stage-notice"]')).toBeNull();
+
+    // 2. 切到「仅建议」：新显露的初审行必须回显 roles.preJudge（Kimi），而不是 judge（Codex）
+    const midBar = c.querySelector('[data-testid="race-mid-prejudge-bar"]')!;
+    const suggestBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('仅建议'))!;
+    await act(async () => {
+      suggestBtn.click();
+    });
+    const preJudgeRow = c.querySelector('[data-tune-role="preJudge"]')!;
+    expect(preJudgeRow).not.toBeNull();
+    expect(preJudgeRow.textContent).toContain('Kimi');
+    expect(preJudgeRow.textContent).not.toContain('Codex');
+
+    // 3. 在可见态改了 preJudge 引擎后又把模式切回「关闭」：隐藏的 preJudge 草稿不得在阶段推进时误报提示
+    await act(async () => {
+      preJudgeRow.querySelector<HTMLButtonElement>('button[role="combobox"]')!.click();
+    });
+    await act(async () => {
+      (Array.from(document.querySelectorAll('[role="option"][data-value="claude"]')).pop() as HTMLElement).click();
+    });
+    const offBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('关闭'))!;
+    await act(async () => {
+      offBtn.click();
+    });
+    expect(c.querySelector('[data-tune-role="preJudge"]')).toBeNull();
+    await pushRace(race('judging', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off', sessions: {} }));
+    expect(c.querySelector('[data-testid="role-tune-stage-notice"]')).toBeNull();
+  });
 });

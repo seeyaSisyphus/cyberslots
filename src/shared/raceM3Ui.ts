@@ -412,3 +412,45 @@ export function resolveRaceTuneSaveToast(
   }
   return 'saved_effort_next_turn';
 }
+
+export type TuneStageLockKey = 'preJudge' | 'roster' | 'builderPreset';
+
+export interface TuneStageAdvanceNotice {
+  kind: 'preserved' | 'locked' | 'done' | 'done_readonly';
+  stage: RaceStage;
+  lockedKeys: TuneStageLockKey[];
+}
+
+/**
+ * 弹窗/抽屉打开期间 `race.stage` 推进后的顶部提示判定（双端共用）：
+ * - 同一阶段不提示；
+ * - 进入 `'done'`：有未保存改动（含刚被锁定的改动）时提示无法保存，否则提示已切为只读；
+ * - 非 `'done'` 且无未保存改动（且无新增锁定项）：静默刷新徽标，不打扰用户；
+ * - 非 `'done'` 且有未保存改动：存在锁定项时点名列出，否则提示已保留修改。
+ */
+export function resolveTuneStageAdvanceNotice(input: {
+  prevStage: RaceStage;
+  nextStage: RaceStage;
+  hasDirtyDrafts: boolean;
+  lockedKeys?: readonly TuneStageLockKey[];
+}): TuneStageAdvanceNotice | null {
+  if (input.prevStage === input.nextStage) return null;
+  if (input.nextStage === 'done') {
+    return {
+      kind: input.hasDirtyDrafts ? 'done' : 'done_readonly',
+      stage: 'done',
+      lockedKeys: [],
+    };
+  }
+  const deduped: TuneStageLockKey[] = [];
+  if (input.lockedKeys) {
+    for (const k of input.lockedKeys) {
+      if (!deduped.includes(k)) deduped.push(k);
+    }
+  }
+  if (!input.hasDirtyDrafts && deduped.length === 0) return null;
+  if (deduped.length > 0) {
+    return { kind: 'locked', stage: input.nextStage, lockedKeys: deduped };
+  }
+  return { kind: 'preserved', stage: input.nextStage, lockedKeys: [] };
+}

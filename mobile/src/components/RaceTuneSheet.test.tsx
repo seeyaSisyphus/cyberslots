@@ -971,4 +971,266 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     expect(toastSpy).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('打开中阶段推进：保留草稿与 rawOrigRef(空 modelId 安全)、增量锁定初审/审计人数、进入 done 只读禁保存', async () => {
+    const rpcSpy = vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return [
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi Code', available: true },
+          { id: 'claude', label: 'Claude Code', available: true },
+        ];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: {
+            models: [{ value: 'm', label: 'm', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high', provider: 'openai', providerLabel: 'OpenAI' }],
+          },
+          kimi: { models: [{ value: 'k3', label: 'k3', efforts: ['high'] }] },
+          claude: { models: [{ value: 'opus', label: 'opus', efforts: ['high'] }] },
+        };
+      }
+      if (method === 'race.updateRole') return {};
+      return {};
+    });
+    rpcSpy.mockClear();
+
+    const baseRoles: TestRaceRoleOverrides = {
+      ...ROLES,
+      racerA: { engine: 'codex', modelId: '', effort: 'high' },
+      racerB: { engine: 'kimi', modelId: 'k3', effort: 'high' },
+    };
+    const r0 = race('planning', { roles: baseRoles, preJudgeMode: 'off', sessions: { racerA: 's-a' } });
+    root = createRoot(host);
+    const renderRace = async (next: RaceViewModel<string>): Promise<void> => {
+      await act(async () => {
+        root!.render(<RaceTuneSheet race={next} open overall onClose={() => undefined} />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await renderRace(r0);
+    expect(host.querySelector('[data-testid="race-tune-stage-notice"]')).toBeNull();
+
+    // 1. 修改初审模式、racerA(空 modelId 仅改 effort -> xhigh)、judge 引擎 -> Kimi Code
+    const suggestBtn = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-race-mid-prejudge"] button'),
+    ).find((b) => (b.textContent ?? '').includes('仅建议'))!;
+    await act(async () => {
+      suggestBtn.click();
+    });
+
+    const racerAEffortBtn = host.querySelector(
+      '[data-tune-role="racerA"] button[data-role-field="effort"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      racerAEffortBtn.click();
+    });
+    const xhighMatches = Array.from(document.body.querySelectorAll('button')).filter(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase().includes('extra high'),
+    );
+    await act(async () => {
+      xhighMatches[xhighMatches.length - 1]!.click();
+    });
+
+    const judgeEngBtn = host.querySelector(
+      '[data-tune-role="judge"] button[data-role-field="engine"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      judgeEngBtn.click();
+    });
+    const kimiMatches = Array.from(document.body.querySelectorAll('button')).filter(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    );
+    await act(async () => {
+      kimiMatches[kimiMatches.length - 1]!.click();
+    });
+
+    // 2. planning -> judging：保留全部修改、同步未改 racerB（kimi -> claude），顶部显示保留提示
+    await renderRace(
+      race('judging', {
+        roles: { ...baseRoles, racerB: { engine: 'claude', modelId: 'opus', effort: 'high' } },
+        preJudgeMode: 'off',
+        sessions: { racerA: 's-a' },
+      }),
+    );
+    expect(host.querySelector('[data-testid="race-tune-stage-notice"]')?.textContent).toContain(
+      '赛马已进入「裁判融合」，已保留你的修改',
+    );
+    expect(host.querySelector('[data-tune-role="judge"]')?.textContent).toContain('Kimi');
+    expect(host.querySelector('[data-tune-role="racerB"]')?.textContent).toContain('Claude');
+
+    // 3. judging -> building：初审模式锁定复位，racerA 与 judge 保留
+    await renderRace(
+      race('building', {
+        roles: { ...baseRoles, racerB: { engine: 'claude', modelId: 'opus', effort: 'high' } },
+        preJudgeMode: 'off',
+        sessions: { racerA: 's-a' },
+      }),
+    );
+    const noticeBuild = host.querySelector('[data-testid="race-tune-stage-notice"]')?.textContent ?? '';
+    expect(noticeBuild).toContain('赛马已进入「执行」');
+    expect(noticeBuild).toContain('初审模式');
+    expect(host.querySelector('[data-testid="mobile-race-mid-prejudge"]')).toBeNull();
+
+    // 4. 在 building 下同时改审计人数 1 -> 2 并改审计引擎 -> Codex，再推进到 auditing：
+    //    人数锁回 1 名，审计引擎修改不丢失（从 auditorCtrl 合回 drafts）！
+    const aud2Btn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').trim() === '2')!;
+    await act(async () => {
+      aud2Btn.click();
+    });
+    const audEngBtn = host.querySelector(
+      '[data-tune-role="auditor"] button[data-role-field="engine"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      audEngBtn.click();
+    });
+    const codexMatches = Array.from(document.body.querySelectorAll('button')).filter(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Codex',
+    );
+    await act(async () => {
+      codexMatches[codexMatches.length - 1]!.click();
+    });
+
+    await renderRace(
+      race('auditing', {
+        roles: { ...baseRoles, racerB: { engine: 'claude', modelId: 'opus', effort: 'high' } },
+        preJudgeMode: 'off',
+        sessions: { racerA: 's-a', auditor: 's-aud' },
+      }),
+    );
+    const noticeAudit = host.querySelector('[data-testid="race-tune-stage-notice"]')?.textContent ?? '';
+    expect(noticeAudit).toContain('赛马已进入「独立审计」');
+    expect(noticeAudit).toContain('审计人数');
+    expect(host.querySelector('[data-tune-role="auditor2"]')).toBeNull();
+    expect(host.querySelector('[data-tune-role="auditor"]')?.textContent).toContain('Codex');
+
+    // 5. 推进到 done：保留角色只读与提示，禁用保存按钮
+    await renderRace(
+      race('done', {
+        outcome: 'delivered',
+        roles: { ...baseRoles, racerB: { engine: 'claude', modelId: 'opus', effort: 'high' } },
+        preJudgeMode: 'off',
+        sessions: { racerA: 's-a', auditor: 's-aud' },
+      }),
+    );
+    expect(host.querySelector('[data-testid="race-tune-stage-notice"]')?.textContent).toContain(
+      '赛马已结束，当前修改已无法保存',
+    );
+    const doneSaveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    ) as HTMLButtonElement;
+    expect(doneSaveBtn.disabled).toBe(true);
+
+    // 6. 新开一场 validation：stage 推进后点击保存，racerA 仍保持空 modelId（rawOrigRef 未丢）
+    await act(async () => {
+      root!.render(
+        <RaceTuneSheet
+          race={race('planning', { id: 'r-raw', roles: baseRoles, sessions: { racerA: 's-a' } })}
+          open
+          overall
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const eff2 = host.querySelector(
+      '[data-tune-role="racerA"] button[data-role-field="effort"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      eff2.click();
+    });
+    const xhigh2 = Array.from(document.body.querySelectorAll('button')).filter(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim().toLowerCase().includes('extra high'),
+    );
+    await act(async () => {
+      xhigh2[xhigh2.length - 1]!.click();
+    });
+    await act(async () => {
+      root!.render(
+        <RaceTuneSheet
+          race={race('judging', { id: 'r-raw', roles: baseRoles, sessions: { racerA: 's-a' } })}
+          open
+          overall
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    rpcSpy.mockClear();
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const updateCalls = rpcSpy.mock.calls.filter((c) => c[0] === 'race.updateRole');
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]![1]).toEqual(
+      expect.objectContaining({
+        raceId: 'r-raw',
+        role: 'racerA',
+        cfg: { engine: 'codex', modelId: '', effort: 'xhigh' },
+      }),
+    );
+  });
+
+  it('preJudgeMode=off 但 roles.preJudge 已存在独立配置：阶段推进静默；切建议显原配置；改后切回关闭仍静默', async () => {
+    const distinctRoles: TestRaceRoleOverrides = {
+      ...ROLES,
+      judge: { engine: 'codex', modelId: 'm' },
+      preJudge: { engine: 'kimi', modelId: 'k3' },
+    };
+    const r0 = race('planning', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off' });
+    root = createRoot(host);
+    const renderRace = async (next: RaceViewModel<string>): Promise<void> => {
+      await act(async () => {
+        root!.render(<RaceTuneSheet race={next} open overall onClose={() => undefined} />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await renderRace(r0);
+    await renderRace(race('rebuttal', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off' }));
+    expect(host.querySelector('[data-testid="race-tune-stage-notice"]')).toBeNull();
+
+    const midBtns = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-race-mid-prejudge"] button'));
+    await act(async () => {
+      midBtns.find((b) => (b.textContent ?? '').includes('仅建议'))!.click();
+    });
+    const preJudgeRow = host.querySelector('[data-tune-role="preJudge"]')!;
+    expect(preJudgeRow).not.toBeNull();
+    expect(preJudgeRow.textContent).toContain('Kimi');
+
+    const preEngBtn = preJudgeRow.querySelector('button[data-role-field="engine"]') as HTMLButtonElement;
+    await act(async () => {
+      preEngBtn.click();
+    });
+    const claudeOpts = Array.from(document.body.querySelectorAll('button')).filter(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Claude Code',
+    );
+    await act(async () => {
+      claudeOpts[claudeOpts.length - 1]!.click();
+    });
+    await act(async () => {
+      midBtns.find((b) => (b.textContent ?? '').includes('关闭'))!.click();
+    });
+    expect(host.querySelector('[data-tune-role="preJudge"]')).toBeNull();
+
+    await renderRace(race('judging', { id: 'r-pre-off', roles: distinctRoles, preJudgeMode: 'off' }));
+    expect(host.querySelector('[data-testid="race-tune-stage-notice"]')).toBeNull();
+  });
 });

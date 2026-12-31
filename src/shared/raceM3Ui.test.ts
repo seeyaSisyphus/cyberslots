@@ -17,6 +17,7 @@ import {
   resolveEffectiveHostRaceLock,
   resolveRaceHistoryOutcomeKey,
   resolveRaceTuneSaveToast,
+  resolveTuneStageAdvanceNotice,
   stepReopenRounds,
 } from './raceM3Ui';
 import type { RaceRoleViewModel, RaceViewModel } from './raceViewModel';
@@ -509,5 +510,56 @@ describe('raceM3Ui shared derivations', () => {
     expect(
       resolveRaceTuneSaveToast(runningPlanning, [{ role: 'racerA', prev: prevA, next: nextA }], { revertBuilderChanges: true }),
     ).toBe('saved');
+  });
+
+  it('resolveTuneStageAdvanceNotice：阶段推进时静默/保留/锁定去重/终态只读判定', () => {
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'planning',
+        nextStage: 'planning',
+        hasDirtyDrafts: true,
+        lockedKeys: ['preJudge'],
+      }),
+    ).toBeNull();
+    // 未改草稿且无新增锁定时静默刷新
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'planning',
+        nextStage: 'judging',
+        hasDirtyDrafts: false,
+      }),
+    ).toBeNull();
+    // 有改动且无锁定项 -> preserved
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'planning',
+        nextStage: 'judging',
+        hasDirtyDrafts: true,
+      }),
+    ).toEqual({ kind: 'preserved', stage: 'judging', lockedKeys: [] });
+    // 存在锁定项（含重复键）-> 去重后 locked（即使其余改动收敛为空仍需提示）
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'judging',
+        nextStage: 'building',
+        hasDirtyDrafts: false,
+        lockedKeys: ['preJudge', 'roster', 'preJudge'],
+      }),
+    ).toEqual({ kind: 'locked', stage: 'building', lockedKeys: ['preJudge', 'roster'] });
+    // 进入 done：有改动提示无法保存，无改动提示已切为只读
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'auditing',
+        nextStage: 'done',
+        hasDirtyDrafts: true,
+      }),
+    ).toEqual({ kind: 'done', stage: 'done', lockedKeys: [] });
+    expect(
+      resolveTuneStageAdvanceNotice({
+        prevStage: 'auditing',
+        nextStage: 'done',
+        hasDirtyDrafts: false,
+      }),
+    ).toEqual({ kind: 'done_readonly', stage: 'done', lockedKeys: [] });
   });
 });
