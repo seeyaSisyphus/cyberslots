@@ -272,4 +272,99 @@ describe('SettingsRace · Pi 目录懒加载', () => {
     const englishStepper = container.querySelector<HTMLElement>('[data-race-repair-stepper]')!;
     expect(englishStepper.getAttribute('aria-valuetext')).toBe('5 rounds');
   });
+
+  it('综合审计选中等于引擎默认配置的模型后，提交并回显新默认模型与思考档，不得反弹回 roles.auditor 旧模型或显示跟随默认', async () => {
+    const codexSnapshot = {
+      ...ENGINE_SNAPSHOT,
+      codex: {
+        ...ENGINE_SNAPSHOT.codex,
+        model: 'gpt-5-default',
+        reasoningEffort: 'medium',
+        catalogModels: [
+          { slug: 'gpt-5-default', displayName: 'GPT-5 Default', efforts: ['low', 'medium', 'max'], defaultEffort: 'medium' },
+          { slug: 'old-legacy', displayName: 'Old Legacy', efforts: ['low', 'medium', 'max'], defaultEffort: 'max' },
+        ],
+      },
+    };
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      ...(window as unknown as { cyberslots: Record<string, unknown> }).cyberslots,
+      engineConfigsGet: async () => codexSnapshot,
+    };
+    useChatStore.setState({
+      engineAvailability: { codex: true, pi: true } as never,
+      settings: {
+        language: 'zh',
+        engineOrder: ['codex', 'pi'],
+        engineDefaults: { codex: { modelId: 'gpt-5-default', effort: 'medium' } },
+      } as never,
+    });
+
+    const commit = vi.fn();
+    const initialSettings = {
+      language: 'zh',
+      engineOrder: ['codex', 'pi'],
+      engineDefaults: { codex: { modelId: 'gpt-5-default', effort: 'medium' } },
+      race: {
+        enableRacerC: false,
+        defaultPreJudgeMode: 'off',
+        defaultAuditorPresetIds: ['builtin:general'],
+        auditRolePresets: [
+          { id: 'builtin:general', builtin: true, defaultEngine: 'codex', defaultModelId: 'old-legacy', defaultEffort: 'max' },
+        ],
+        roles: {
+          racerA: { engine: 'codex', modelId: '', effort: '' },
+          racerB: { engine: 'codex', modelId: '', effort: '' },
+          judge: { engine: 'codex', modelId: '', effort: '' },
+          builder: { engine: 'codex', modelId: '', effort: '' },
+          auditor: { engine: 'codex', modelId: 'old-legacy', effort: 'max' },
+        },
+      },
+    } as unknown as AppSettings;
+
+    await act(async () => {
+      root.render(<RacePane settings={initialSettings} commit={commit} />);
+    });
+    await flush(10);
+
+    const auditorRow = container.querySelector('[data-race-role="auditor"]')!;
+    expect(auditorRow.textContent).toContain('Old Legacy');
+
+    // 在下拉框里选择恰好等于 engineDefaults.codex.modelId 的 gpt-5-default
+    const combos = auditorRow.querySelectorAll<HTMLButtonElement>('button[role="combobox"]');
+    const modelCombo = Array.from(combos).find((b) => b.textContent?.includes('Old Legacy'))!;
+    expect(modelCombo).toBeDefined();
+    await act(async () => {
+      modelCombo.click();
+    });
+    const targetOpt = Array.from(document.querySelectorAll('[role="option"]')).find(
+      (el) => el.getAttribute('data-value') === 'gpt-5-default',
+    ) as HTMLElement;
+    expect(targetOpt).toBeDefined();
+    await act(async () => {
+      targetOpt.click();
+    });
+
+    expect(commit).toHaveBeenCalledTimes(1);
+    const committedRace = commit.mock.calls[0]![0].race as AppSettings['race'];
+    const committedPreset = committedRace.auditRolePresets![0]!;
+    expect(committedPreset).toEqual({
+      id: 'builtin:general',
+      builtin: true,
+      defaultEngine: 'codex',
+    });
+
+    // 以落盘后的 preset 重新渲染：必须显示 GPT-5 Default 与 Medium，而非反弹回 Old Legacy / Max，也不得出现「跟随默认/跟随引擎默认」
+    await act(async () => {
+      root.render(<RacePane settings={{ ...initialSettings, race: committedRace }} commit={commit} />);
+    });
+    await flush(6);
+
+    const refreshedRow = container.querySelector('[data-race-role="auditor"]')!;
+    expect(refreshedRow.textContent).toContain('GPT-5 Default');
+    expect(refreshedRow.textContent).toContain('Medium');
+    expect(refreshedRow.textContent).not.toContain('Old Legacy');
+    expect(refreshedRow.textContent).not.toContain('Max');
+    expect(refreshedRow.textContent).not.toContain('跟随默认');
+    expect(refreshedRow.textContent).not.toContain('跟随引擎默认');
+  });
 });
