@@ -332,7 +332,8 @@ export function builtinUrlHealthFields(
   const degraded = rawUrl.trim().toLowerCase().startsWith("chrome-error://");
   return {
     ...(degraded ? { degraded: true } : {}),
-    ...(lastValidUrl && lastValidUrl !== rawUrl ? { lastValidUrl: redact(lastValidUrl) } : {}),
+    // 仅在 chrome-error:// 降级页透出 lastValidUrl，避免 healthy 的 about:blank/{html} 注入页误报上一站点地址。
+    ...(degraded && lastValidUrl && lastValidUrl !== rawUrl ? { lastValidUrl: redact(lastValidUrl) } : {}),
   };
 }
 

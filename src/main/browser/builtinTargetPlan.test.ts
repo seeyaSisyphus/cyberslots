@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  builtinUrlHealthFields,
   formatBuiltinNewPageError,
   isBlankBuiltinUrl,
   planBuiltinTarget,
@@ -360,5 +361,13 @@ describe("builtinTargetPlan", () => {
       ...base,
       lastFailure: { reason: "tab-limit", current: 20, limit: 20, agentCount: 2, userCount: 18 },
     })).toContain("TAB_LIMIT_REACHED");
+  });
+
+  it("N-04: builtinUrlHealthFields 仅在 chrome-error:// 降级页透出 lastValidUrl，避免 healthy 的 about:blank/{html} 误报旧站 URL", () => {
+    expect(builtinUrlHealthFields("about:blank", "http://127.0.0.1:9999/solid", (u) => u)).toEqual({});
+    expect(builtinUrlHealthFields("chrome-error://chromewebdata/", "http://127.0.0.1:9999/solid", (u) => u)).toEqual({
+      degraded: true,
+      lastValidUrl: "http://127.0.0.1:9999/solid",
+    });
   });
 });
