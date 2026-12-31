@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
 
 import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { rlog } from '../log/logger';
 import { applyEnvelope, resetQueueDispatchForTest, useChatStore } from './chatStore';
 import { bindOutboxSnapshotListener } from './outboxBridge';
 import { useTrustStore } from './trustStore';
@@ -364,5 +365,18 @@ describe('chatStore.applyEnvelope · steer.cancelled', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('chatStore.cancelSession · 来源日志', () => {
+  it('记录实际发起 session:cancel 的入口来源', async () => {
+    const warn = vi.spyOn(rlog, 'warn').mockImplementation(() => undefined);
+
+    await useChatStore.getState().cancelSession(SID, 'shortcut-ctrl-k');
+
+    expect(warn).toHaveBeenCalledWith('chat', 'cancel requested', {
+      sessionId: SID,
+      source: 'shortcut-ctrl-k',
+    });
   });
 });

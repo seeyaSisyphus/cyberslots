@@ -290,9 +290,10 @@ export interface ChatState {
    *  下发引擎之间隔着引擎启动/视觉转写；此标记让这些来源同样显示「执行中」。 */
   dispatching: Record<string, boolean>;
   /** dispatch ack 回执后、引擎尚在起回合之间的交接闩（按会话，纯瞬态）：
-   *  `sendPromptTo(..., 'dispatch')` 受理成功且全部重叠直调均已结算、清掉 `sending` 时同拍置位；
+   *  `sendPromptTo(..., 'dispatch')` / `setGoalTo` 受理成功且全部重叠直调均已结算、清掉 `sending` 时同拍置位；
    *  直到引擎产出回合推进/终态型 `session.status`（`running`/`awaiting`/`error`/`closed`，不含 `starting`/`idle`）、
-   *  `turn.ended`、`session.dispatching(false)` 或 `session.dispatchAborted` 时解除，消除 ack 到 running 窗口内的按钮闪回。 */
+   *  `turn.ended` 或 `session.dispatchAborted` 时解除。普通 prompt 提前收尾还可由 `session.dispatching(false)` 解除；
+   *  goal 的创建回执先于引擎自起回合，`dispatching(false)` 单独到达时保留该闩，失败则由 goal-set 的 finally 复位。 */
   dispatchAcked?: Record<string, boolean>;
   /** 回合级自动重试状态（turn.retry.* 事件驱动，瞬态不落盘）。 */
   turnRetry: Record<string, TurnRetryViewState | undefined>;
@@ -793,8 +794,11 @@ export interface ChatState {
   addSelection(sessionId: string, sel: ChatSelection): void;
   removeSelection(sessionId: string, id: string): void;
   clearSelections(sessionId: string): void;
-  cancel(): Promise<void>;
-  cancelSession(sessionId: string): Promise<void>;
+  cancel(source?: 'shortcut-ctrl-k' | 'unspecified'): Promise<void>;
+  cancelSession(
+    sessionId: string,
+    source?: 'composer-button' | 'shortcut-ctrl-k' | 'sidechat' | 'mission-card' | 'goal-delete' | 'unspecified',
+  ): Promise<void>;
   /** 仅取消当前错误自动重试链（不触达普通停止按钮的 goal pause 等语义）。 */
   cancelTurnRetry(sessionId: string): Promise<void>;
   /** 跳过剩余等待倒计时，立即执行当前错误自动重试。 */

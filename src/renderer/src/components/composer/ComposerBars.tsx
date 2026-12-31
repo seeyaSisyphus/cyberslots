@@ -380,7 +380,7 @@ export function GoalDeleteDialog({
         m?.status === 'awaiting' ||
         !!s.sending[sessionId] ||
         !!s.dispatchAcked?.[sessionId];
-      if (alsoStop && stillBusy) await s.cancelSession(sessionId);
+      if (alsoStop && stillBusy) await s.cancelSession(sessionId, 'goal-delete');
       await s.controlGoal('clear', sessionId);
       setPending(false);
       onClose();

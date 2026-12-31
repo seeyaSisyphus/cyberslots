@@ -1377,9 +1377,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({ selections: { ...s.selections, [sessionId]: [] } }));
   },
 
-  async cancel() {
+  async cancel(source = 'unspecified') {
     const { activeSessionId } = get();
-    if (activeSessionId) await get().cancelSession(activeSessionId);
+    if (activeSessionId) await get().cancelSession(activeSessionId, source);
   },
 
   async cancelTurnRetry(sessionId) {
@@ -1394,8 +1394,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     );
   },
 
-  async cancelSession(sessionId) {
+  async cancelSession(sessionId, source = 'unspecified') {
     if (get().cancelling[sessionId]) return;
+    rlog.warn('chat', 'cancel requested', { sessionId, source });
     set((s) => ({ cancelling: { ...s.cancelling, [sessionId]: true } }));
     let failed = false;
     try {

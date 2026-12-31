@@ -1245,7 +1245,7 @@ function Composer({
               compact={columnLayout.compactSendButton}
               emptyInput={!text.trim() && !voice.sttLiveText.trim() && attachments.length === 0 && selections.length === 0 && draftSessionLinks.length === 0}
               onSend={() => send()}
-              onCancel={() => void cancelSession(sessionId)}
+              onCancel={() => void cancelSession(sessionId, 'composer-button')}
               setStopFlip={setStopFlip}
               setFlipBack={setFlipBack}
             />

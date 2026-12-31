@@ -48,7 +48,7 @@ function makeSession(over: Partial<SessionMeta> = {}): SessionMeta {
   };
 }
 
-function mountComposer(onCommit?: () => void): { container: HTMLDivElement; root: Root } {
+function mountComposer(onCommit?: () => void, initialGoalMode = false): { container: HTMLDivElement; root: Root } {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -56,7 +56,7 @@ function mountComposer(onCommit?: () => void): { container: HTMLDivElement; root
   act(() => {
     root.render(
       <Profiler id="composer-dispatch-latch" onRender={() => onCommit?.()}>
-        <Composer key={SID} sessionId={SID} />
+        <Composer key={SID} sessionId={SID} initialGoalMode={initialGoalMode} />
       </Profiler>,
     );
   });
@@ -307,4 +307,165 @@ describe('Composer 发送/停止按钮在 dispatch ack 衔接期不闪回', () =
       unsub();
     }
   });
+});
+
+describe('Composer Goal 投递交接闩', () => {
+  beforeEach(() => {
+    resetDesktopEnvelopeCursorsForTest();
+    resetQueueDispatchForTest();
+  });
+
+  afterEach(() => {
+    for (const r of roots.splice(0)) act(() => r.unmount());
+    document.body.innerHTML = '';
+  });
+
+  it.each(['before-ack', 'after-ack'] as const)(
+    '★ goal-set 应答与 dispatching(false) 的 %s 顺序下均不闪回发送按钮',
+    async (dispatchingEndOrder) => {
+      let resolveGoal!: () => void;
+      const sessionGoalSetMock = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGoal = resolve;
+          }),
+      );
+      Reflect.set(
+        window,
+        'cyberslots',
+        new Proxy(
+          {
+            sessionGoalSet: sessionGoalSetMock,
+            sessionEnqueuePrompt: vi.fn(async () => ({ id: 'q1' })),
+            sessionCancel: vi.fn(async () => ({})),
+            sessionMarkRead: vi.fn(async () => undefined),
+            sessionMessagesGet: vi.fn(async () => []),
+            sessionChangesList: vi.fn(async () => []),
+            ompCatalogGet: vi.fn(async () => ({ models: [] })),
+            onAntigravityAccountsUpdated: vi.fn(() => () => undefined),
+          },
+          {
+            get: (target, key) => (key in target ? Reflect.get(target, key) : () => Promise.resolve(undefined)),
+          },
+        ),
+      );
+      useChatStore.setState({
+        settings: { language: 'zh', sendKey: 'enter', engineOrder: ['omp'] } as never,
+        sessions: [makeSession({ capabilities: { goal: true, swarm: false, tower: false } as never })],
+        activeSessionId: SID,
+        drafts: { [SID]: 'finish the goal' },
+        draftAttachments: {},
+        selections: {},
+        ui: {
+          [SID]: {
+            messages: [],
+            models: { current: 'deepseek/deepseek-flash', available: ['deepseek/deepseek-flash'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            usage: { used: 0, size: 0 },
+          },
+        },
+        pendingMessages: {},
+        goals: {},
+        efforts: {},
+        sending: {},
+        cancelling: {},
+        dispatching: {},
+        dispatchAcked: {},
+        undoing: {},
+        queues: {},
+        composerDrafts: {},
+        pendingComposerFiles: {},
+        codexCatalog: [],
+        kimiModels: [],
+        claudeModelLabels: {},
+        ompCatalog: null,
+        dshCatalog: null,
+        piModels: [],
+      } as never);
+
+      const { container } = mountComposer(undefined, true);
+      const timeline: Array<{ sending: boolean; acked: boolean; status?: string }> = [];
+      const unsub = useChatStore.subscribe((st) => {
+        timeline.push({
+          sending: !!st.sending[SID],
+          acked: !!st.dispatchAcked?.[SID],
+          status: st.sessions.find((m) => m.id === SID)?.status,
+        });
+      });
+      const feed = (active: boolean): void => {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 100,
+          event: { type: 'session.dispatching', active },
+        });
+      };
+
+      try {
+        const createGoal = container.querySelector<HTMLButtonElement>('button[aria-label="创建目标"]');
+        expect(createGoal).toBeTruthy();
+        await act(async () => {
+          createGoal!.click();
+        });
+        expect(sessionGoalSetMock).toHaveBeenCalledTimes(1);
+        expect(useChatStore.getState().sending[SID]).toBe(true);
+        expect(getActionButton(container).stop).toBeTruthy();
+
+        await act(async () => feed(true));
+        if (dispatchingEndOrder === 'before-ack') {
+          await act(async () => feed(false));
+          expect(useChatStore.getState().dispatching[SID]).toBeUndefined();
+        }
+
+        await act(async () => {
+          resolveGoal();
+          await Promise.resolve();
+        });
+        expect(useChatStore.getState().sending[SID]).toBe(false);
+        expect(useChatStore.getState().dispatchAcked?.[SID]).toBe(true);
+        expect(getActionButton(container).stop).toBeTruthy();
+        expect(getActionButton(container).send).toBeNull();
+        expect(container.querySelector('.brand-sparkle')).toBeNull();
+
+        if (dispatchingEndOrder === 'after-ack') {
+          await act(async () => feed(false));
+          expect(useChatStore.getState().dispatchAcked?.[SID]).toBe(true);
+          expect(getActionButton(container).stop).toBeTruthy();
+          expect(getActionButton(container).send).toBeNull();
+        }
+
+        await act(async () => {
+          applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+            sessionId: SID,
+            ts: 101,
+            event: { type: 'session.status', status: 'running' },
+          });
+        });
+        expect(useChatStore.getState().dispatchAcked?.[SID]).toBeUndefined();
+        expect(getActionButton(container).stop).toBeTruthy();
+        const firstSending = timeline.findIndex((snap) => snap.sending);
+        expect(firstSending).toBeGreaterThanOrEqual(0);
+        expect(
+          timeline.slice(firstSending).every((snap) => snap.sending || snap.acked || snap.status === 'running'),
+        ).toBe(true);
+
+        await act(async () => {
+          applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+            sessionId: SID,
+            ts: 102,
+            event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+          });
+          applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+            sessionId: SID,
+            ts: 103,
+            event: { type: 'session.status', status: 'idle' },
+          });
+        });
+        expect(getActionButton(container).stop).toBeNull();
+        expect(getActionButton(container).send).toBeTruthy();
+      } finally {
+        unsub();
+      }
+    },
+  );
 });

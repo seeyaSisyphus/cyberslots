@@ -339,8 +339,8 @@ export function installGlobalShortcuts(): () => void {
         !!s.dispatchAcked?.[id];
       if (!busy) return;
       e.preventDefault();
-      if (id === s.activeSessionId) void s.cancel();
-      else void s.cancelSession(id);
+      if (id === s.activeSessionId) void s.cancel('shortcut-ctrl-k');
+      else void s.cancelSession(id, 'shortcut-ctrl-k');
       return;
     }
 

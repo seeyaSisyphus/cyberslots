@@ -484,7 +484,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
                 {busy ? (
                   <Tip content={cancelling ? t('stopping') : t('stop')}>
                     <button
-                      onClick={() => void useChatStore.getState().cancelSession(sessionId)}
+                      onClick={() => void useChatStore.getState().cancelSession(sessionId, 'sidechat')}
                       disabled={cancelling || promoting}
                       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
                     >

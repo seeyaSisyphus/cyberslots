@@ -5,7 +5,10 @@ import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { serializeSelections } from '../selections';
 import {
+  applyPromptSendingEnd,
+  applyPromptSendingStart,
   autoTitleSession,
+  beginPromptDispatchEpoch,
   isDefaultTitle,
   mutateUi,
   stampTurnStart,
@@ -200,13 +203,13 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       if (session && !session.parentId && isDefaultTitle(session.title)) {
         autoTitleSession(get, set, sessionId, objective, objective.slice(0, 24) || session.title);
       }
-      // 在途标记（同 sendPrompt）：goal 下发期间（引擎懒启动/视觉转写/首回合
-      // 认领等待）输入框立即切换为中止钮 —— 此前只靠回合 running 状态，发出后
-      // 到 working 出现前按钮一直是置灰「发送」，也无中止入口。claude 侧
-      // sessionGoalSet 在首回合 init 认领后才兑现，此刻 status 已 running，
-      // sending 清除与 busy 无缝衔接；期间点停止走 cancel 空窗记账补发 interrupt。
+      // 在途标记（同 sendPrompt）：goal-set 回执只代表目标已受理；omp/codex/dsh
+      // 可在回执后自起回合，故成功时点亮 dispatchAcked，由 running/awaiting/终态接管。
+      // goal 的 dispatching(false) 不清此闩；发送失败仍由 finally 复位。
       stampTurnStart(set, get, sessionId);
-      set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
+      const dispatchEpoch = beginPromptDispatchEpoch(sessionId, 'goal');
+      set((s) => applyPromptSendingStart(s, sessionId));
+      let dispatchSucceeded = false;
       try {
         const bypassRaceHostLockKey = activeBypassRaceHostLockKey(sessionId);
         if (bypassRaceHostLockKey) {
@@ -214,6 +217,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
         } else {
           await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id);
         }
+        dispatchSucceeded = true;
         return 'sent';
       } catch (err) {
         // 失败/投递期取消回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注）。
@@ -243,7 +247,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
         });
         return 'failed';
       } finally {
-        set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
+        set((s) => applyPromptSendingEnd(s, sessionId, 'dispatch', dispatchSucceeded, dispatchEpoch, 'goal'));
       }
     },
 

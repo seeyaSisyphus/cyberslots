@@ -51,6 +51,7 @@ import {
   clearDispatchAckRecord,
   clearPromptDispatchEpoch,
   clearSessionSwarmDismiss,
+  hasGoalDispatchHandoff,
   emptyUi,
   touchActivity,
 } from './chatStoreHelpers';
@@ -1119,11 +1120,12 @@ function processDesktopEnvelope(
         origin: event.origin,
       });
       return;
-    case 'session.dispatching':
+    case 'session.dispatching': {
+      const preserveGoalAck = !event.active && hasGoalDispatchHandoff(sessionId);
       if (event.active) host.stampTurnStart(set, get, sessionId);
-      else clearPromptDispatchEpoch(sessionId);
+      else if (!preserveGoalAck) clearPromptDispatchEpoch(sessionId);
       set((s) => {
-        const nextDispatchAcked = event.active
+        const nextDispatchAcked = event.active || preserveGoalAck
           ? s.dispatchAcked
           : clearDispatchAckRecord(s.dispatchAcked, sessionId);
         const dispatchingChanged = event.active !== !!s.dispatching[sessionId];
@@ -1140,6 +1142,7 @@ function processDesktopEnvelope(
         return patch;
       });
       return;
+    }
     case 'models.update':
       set((s) => ({
         sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: event.current } : m)),

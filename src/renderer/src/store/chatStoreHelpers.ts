@@ -346,41 +346,51 @@ export function isBusyStatus(status: SessionMeta['status'] | undefined): boolean
   return status === 'running' || status === 'awaiting';
 }
 
+type PromptDispatchKind = 'prompt' | 'goal';
+
 interface PromptDispatchTrack {
   nextId: number;
   inFlight: Set<number>;
+  goalInFlight: Set<number>;
   clearedAtId: number;
   armed: boolean;
+  armedGoal: boolean;
 }
 
 const promptDispatchTracks = new Map<string, PromptDispatchTrack>();
+const goalDispatchAckedSessions = new Set<string>();
 
-export function beginPromptDispatchEpoch(sessionId: string): number {
+export function beginPromptDispatchEpoch(sessionId: string, kind: PromptDispatchKind = 'prompt'): number {
   let track = promptDispatchTracks.get(sessionId);
   if (!track) {
-    track = { nextId: 0, inFlight: new Set(), clearedAtId: 0, armed: false };
+    track = { nextId: 0, inFlight: new Set(), goalInFlight: new Set(), clearedAtId: 0, armed: false, armedGoal: false };
     promptDispatchTracks.set(sessionId, track);
   }
   const id = ++track.nextId;
   track.inFlight.add(id);
+  if (kind === 'goal') track.goalInFlight.add(id);
   return id;
 }
 
 export function clearPromptDispatchEpoch(sessionId: string): void {
+  goalDispatchAckedSessions.delete(sessionId);
   const track = promptDispatchTracks.get(sessionId);
   if (!track) return;
   track.clearedAtId = track.nextId;
   track.armed = false;
+  track.armedGoal = false;
   if (track.inFlight.size === 0) promptDispatchTracks.delete(sessionId);
 }
 
 /** 会话销毁/卸载时彻底摘除在途轨道，防止未结算 IPC 造成内存残留与迟到回写。 */
 export function forgetPromptDispatchTrack(sessionId: string): void {
   promptDispatchTracks.delete(sessionId);
+  goalDispatchAckedSessions.delete(sessionId);
 }
 
 export function clearAllPromptDispatchEpochsForTest(): void {
   promptDispatchTracks.clear();
+  goalDispatchAckedSessions.clear();
 }
 
 export function hasPromptDispatchTrackForTest(sessionId: string): boolean {
@@ -390,6 +400,18 @@ export function hasPromptDispatchTrackForTest(sessionId: string): boolean {
 export function isPromptDispatchEpochActive(sessionId: string, token: number): boolean {
   const track = promptDispatchTracks.get(sessionId);
   return Boolean(track && token > track.clearedAtId);
+}
+
+/** goal 的 setGoal 回执只代表目标已创建，引擎可稍后自起回合；此交接不由 dispatching(false) 收口。 */
+export function hasGoalDispatchHandoff(sessionId: string): boolean {
+  if (goalDispatchAckedSessions.has(sessionId)) return true;
+  const track = promptDispatchTracks.get(sessionId);
+  if (!track) return false;
+  if (track.armedGoal) return true;
+  for (const epoch of track.goalInFlight) {
+    if (epoch > track.clearedAtId) return true;
+  }
+  return false;
 }
 
 export function clearDispatchAckRecord(
@@ -416,20 +438,27 @@ export function applyPromptSendingEnd(
   ack: 'dispatch' | undefined,
   dispatchSucceeded: boolean,
   dispatchEpoch: number,
+  kind: PromptDispatchKind = 'prompt',
 ): Partial<ChatState> {
   const sessionAlive = s.sessions.some((m) => m.id === sessionId);
   const track = promptDispatchTracks.get(sessionId);
   if (track) {
     track.inFlight.delete(dispatchEpoch);
+    track.goalInFlight.delete(dispatchEpoch);
     if (ack === 'dispatch' && dispatchSucceeded && dispatchEpoch > track.clearedAtId) {
       track.armed = true;
+      if (kind === 'goal') track.armedGoal = true;
     }
     if (track.inFlight.size > 0) return {};
     const shouldArm = track.armed || Boolean(s.dispatchAcked?.[sessionId]);
+    const shouldArmGoal = track.armedGoal;
     promptDispatchTracks.delete(sessionId);
     if (!sessionAlive && !(sessionId in s.sending) && !s.dispatchAcked?.[sessionId]) return {};
     const sending = { ...s.sending, [sessionId]: false };
-    if (shouldArm) return { sending, dispatchAcked: { ...s.dispatchAcked, [sessionId]: true } };
+    if (shouldArm) {
+      if (shouldArmGoal && sessionAlive) goalDispatchAckedSessions.add(sessionId);
+      return { sending, dispatchAcked: { ...s.dispatchAcked, [sessionId]: true } };
+    }
     const nextAcked = clearDispatchAckRecord(s.dispatchAcked, sessionId);
     return nextAcked === s.dispatchAcked ? { sending } : { sending, dispatchAcked: nextAcked };
   }

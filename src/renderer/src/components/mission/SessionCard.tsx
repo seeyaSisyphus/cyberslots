@@ -396,7 +396,7 @@ function SessionCard({
               type="button"
               disabled={cancelling}
               aria-label={cancelling ? t('stopping') : t('mcStop')}
-              onClick={() => void useChatStore.getState().cancelSession(meta.id)}
+              onClick={() => void useChatStore.getState().cancelSession(meta.id, 'mission-card')}
               className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
             >
               {cancelling ? <BrandSpinner size={12} color="var(--err)" /> : <OctagonX size={13} />}
