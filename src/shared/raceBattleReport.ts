@@ -487,7 +487,7 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     finalPlanSummary: '最终方案正文（已脱敏）',
     footerTagline: '多模型对抗赛马工作台',
     defaultUntitled: '多模型对抗赛马任务',
-    cacheCompact: (pct) => `缓${pct}%`,
+    cacheCompact: (pct) => `缓存率 ${pct}%`,
     posterEyebrowTask: 'TASK / 竞赛任务',
     posterEyebrowFusion: 'DESIGN SHARE · 方案融合',
     posterEyebrowChallengers: 'CHALLENGERS · 角逐对手',

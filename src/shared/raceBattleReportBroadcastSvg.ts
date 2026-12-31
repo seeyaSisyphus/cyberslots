@@ -1059,11 +1059,11 @@ export function renderBroadcastBattleReportSvg(
   }
 
   // Compact single-line telemetry ledger above footer
+  const durLblW = measure(S.broadcastTotalTime, 10.5, 500, false, m);
+  body.push(`<text x="${CX}" y="${y + 12}" font-family="${SVG_FONT_SANS}" font-size="10.5" fill="${P.textDim}">${escapeXmlSafe(S.broadcastTotalTime)}</text>`);
   const durTxt = model.telemetry.totalDurationText;
   const durW = measure(durTxt, 11.5, 700, true, m);
-  body.push(`<text x="${CX}" y="${y + 12}" font-family="${SVG_FONT_MONO}" font-size="11.5" font-weight="700" fill="${P.textMain}">${escapeXmlSafe(durTxt)}</text>`);
-  const durLblW = measure(S.broadcastTotalTime, 10.5, 500, false, m);
-  body.push(`<text x="${CX + durW + 5}" y="${y + 12}" font-family="${SVG_FONT_SANS}" font-size="10.5" fill="${P.textDim}">${escapeXmlSafe(S.broadcastTotalTime)}</text>`);
+  body.push(`<text x="${CX + durLblW + 5}" y="${y + 12}" font-family="${SVG_FONT_MONO}" font-size="11.5" font-weight="700" fill="${P.textMain}">${escapeXmlSafe(durTxt)}</text>`);
 
   const tokStr = `${model.telemetry.totalTokensText} tokens${model.telemetry.cacheHitPct ? ` (${S.cacheCompact(model.telemetry.cacheHitPct)})` : ''}`;
   const rightLedgerParts: string[] = [];
@@ -1076,7 +1076,7 @@ export function renderBroadcastBattleReportSvg(
   }
   const rightLedger = rightLedgerParts.join(' · ');
   const rightLedgerW = rightLedger ? measure(rightLedger, 11, 700, true, m) : 0;
-  const tokX = CX + durW + durLblW + 18;
+  const tokX = CX + durLblW + 5 + durW + 16;
   const tokMaxW = Math.max(60, CX + CW - rightLedgerW - (rightLedger ? 16 : 0) - tokX);
   body.push(
     `<text x="${tokX}" y="${y + 12}" font-family="${SVG_FONT_MONO}" font-size="11" font-weight="600" fill="${P.textSub}">${escapeXmlSafe(fitSvgLine(tokStr, tokMaxW, 11, { fontWeight: 600, mono: true, measure: m }))}</text>`,

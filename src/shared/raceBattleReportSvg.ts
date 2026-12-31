@@ -1152,9 +1152,16 @@ export function renderRaceBattleReportSvg(
     });
   }
 
-  const colW = kpiAreaW / kpis.length;
+  // 4 列 + 二维码时给 Token 列留出更宽槽位，避免「↑/↓ · 缓存率 NN%」副行被截断
+  const colWidths =
+    kpis.length === 4
+      ? [0.22, 0.31, 0.27, 0.20].map((r) => kpiAreaW * r)
+      : kpis.map(() => kpiAreaW / kpis.length);
+  let curKx = CONTENT_X;
   kpis.forEach((kpi, idx) => {
-    const kx = Math.round(CONTENT_X + idx * colW);
+    const colW = colWidths[idx]!;
+    const kx = Math.round(curKx);
+    curKx += colW;
     body.push(
       `<text x="${kx}" y="${y + 10}" font-family="${SVG_FONT_SANS}" font-size="10.5" font-weight="500" fill="${theme.inkMuted}">${escapeXmlSafe(kpi.label)}</text>`,
     );

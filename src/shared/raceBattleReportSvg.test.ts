@@ -478,4 +478,40 @@ describe('renderRaceBattleReportSvg (dual-style: broadcast default + editorial t
     expect(auditDotMatch).toBeTruthy();
     expect(Number(auditDotMatch![1])).toBeLessThan(690);
   });
+
+  it('places total duration label before elapsed time and renders full cache rate label without truncation', () => {
+    const cachedRace = sampleRace(['dsh', 'omp'], {
+      stats: {
+        planning: { durationMs: 60_000, inputTokens: 800_000, outputTokens: 12_000, cachedTokens: 96_000, costUsd: 0.2 },
+        building: { durationMs: 120_000, inputTokens: 50_000, outputTokens: 5_300, costUsd: 0.03 },
+      },
+    });
+    const model = buildRaceBattleReportModel(cachedRace, {
+      lang: 'zh',
+      currency: 'cny',
+      cnyRate: 7.2,
+      privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+    });
+
+    const broadcastSvg = renderRaceBattleReportSvg(model, {
+      theme: 'onyx-gold',
+      qrMatrix: { size: 3, data: [1, 0, 1, 0, 1, 0, 1, 0, 1] },
+    }).svg;
+    const lblMatch = /<text x="([0-9.]+)"[^>]*>总耗时<\/text>/.exec(broadcastSvg);
+    const valMatch = /<text x="([0-9.]+)"[^>]*>3m 00s<\/text>/.exec(broadcastSvg);
+    expect(lblMatch).not.toBeNull();
+    expect(valMatch).not.toBeNull();
+    expect(Number(lblMatch![1])).toBeLessThan(Number(valMatch![1]));
+    expect(broadcastSvg).toContain('缓存率 11%');
+    expect(broadcastSvg).not.toMatch(/缓\d+%/);
+
+    // 典藏奖杯 4 列 KPI + 二维码：Token 副行完整保留「缓存率 11%」不截断
+    const editorialSvg = renderRaceBattleReportSvg(model, {
+      style: 'editorial',
+      theme: 'editorial-light',
+      qrMatrix: { size: 3, data: [1, 0, 1, 0, 1, 0, 1, 0, 1] },
+    }).svg;
+    expect(editorialSvg).toContain('缓存率 11%');
+    expect(editorialSvg).not.toMatch(/缓\d+%/);
+  });
 });
