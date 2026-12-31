@@ -61,11 +61,31 @@ function unsupportedCertResult(action: string, reason: string): PageToolResult {
     .finalize();
 }
 
+export const CERT_FINGERPRINT_FORMAT_RE = /^sha256\/[A-Za-z0-9+/=_-]+$/;
+
+function invalidCertFingerprintResult(action: string): PageToolResult {
+  const reason = L(
+    "certificateFingerprint 格式非法：须为 sha256/<base64> 格式（例：sha256/AbCdEf0123456789+/=），不接受 openssl 冒号分隔 hex（如 AA:BB:CC）",
+    "Invalid certificateFingerprint format: expected sha256/<base64> (e.g. sha256/AbCdEf0123456789+/=); colon-separated openssl hex (like AA:BB:CC) is rejected",
+  );
+  return BrowserToolResponse.error({
+    errorCode: "CERTIFICATE_FINGERPRINT_INVALID",
+    category: "arg",
+    recoverable: true,
+    error: reason,
+    hint: reason,
+    extra: { action, expectedFormat: "sha256/<base64>" },
+  })
+    .skipEnvProbe()
+    .finalize();
+}
+
 /**
- * 审批前置证书能力检查：
+ * 审批前置证书能力与格式检查：
+ * - 非法指纹格式（如 `AA:BB:CC`）在审批前直接返 `CERTIFICATE_FINGERPRINT_INVALID`；
  * - `managed` 独立 Chrome 模式不支持 `certificateFingerprint`；
  * - `new_page({ isolatedContext })` 与针对隔离/受保护页签的 `navigate_page` 均不支持 `certificateFingerprint`。
- * 均在审批卡与 `GrantMemory` 读取之前直接返回结构化 `CAPABILITY_UNSUPPORTED`。
+ * 均在审批卡与 `GrantMemory` 读取之前直接返回结构化错误。
  */
 export function precheckCertificateFingerprintSupport(opts: {
   host: BrowserHostLike;
@@ -75,11 +95,15 @@ export function precheckCertificateFingerprintSupport(opts: {
   def: Pick<BrowserToolDef, "name">;
   args: Record<string, unknown>;
   explicitPage?: Page;
-  /** `preparePageTarget` 之前仅拦 `managed` 与 `new_page(isolatedContext)`，避免误按旧活动页拒绝显式 `pageId` 目标。 */
+  /** `preparePageTarget` 之前仅拦格式、`managed` 与 `new_page(isolatedContext)`，避免误按旧活动页拒绝显式 `pageId` 目标。 */
   beforeTargetBind?: boolean;
 }): PageToolResult | undefined {
   const { host, pages, sessionId, def, args, explicitPage, beforeTargetBind } = opts;
   if (!hasCertFingerprintArg(def.name, args)) return undefined;
+  const fp = String(args.certificateFingerprint).trim();
+  if (!CERT_FINGERPRINT_FORMAT_RE.test(fp)) {
+    return invalidCertFingerprintResult(def.name);
+  }
   const driver = resolvePageDriver(host);
   if (!driver.isBuiltin) {
     return unsupportedCertResult(
