@@ -984,10 +984,14 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
       expect(createSpy).not.toHaveBeenCalled();
 
       // 歧义早退测试：两个 Workspace 实体指纹相同，未传 workspaceId 时必须先返回 ambiguous，零建检出、零 entries 突变
-      const extraRepo = join(tmpdir(), `cs-ambig-repo-${Date.now()}`);
-      mkdirSync(extraRepo, { recursive: true });
-      const wtRepo = join(tmpdir(), `cs-ambig-wt-${Date.now()}`);
-      mkdirSync(wtRepo, { recursive: true });
+      // native 口径：协调器比对成员/工作区时走 `realpathSync.native`，Windows 8.3
+      // 短名（CI 的 `RUNNER~1`）只有 native 展开；夹具留短名会让两侧集合永不相交。
+      const extraRepoRaw = join(tmpdir(), `cs-ambig-repo-${Date.now()}`);
+      mkdirSync(extraRepoRaw, { recursive: true });
+      const extraRepo = realpathSync.native(extraRepoRaw);
+      const wtRepoRaw = join(tmpdir(), `cs-ambig-wt-${Date.now()}`);
+      mkdirSync(wtRepoRaw, { recursive: true });
+      const wtRepo = realpathSync.native(wtRepoRaw);
       try {
         h.setSettings(
           makeTestAppSettings({

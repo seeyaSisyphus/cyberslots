@@ -18,7 +18,7 @@
  * 未知帧忽略，绝不挂起。
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -231,6 +231,9 @@ export function createClaudeFakeAgent(options: ClaudeFakeAgentOptions = {}): Cla
     }),
     { encoding: 'utf8', mode: 0o644 },
   );
+  // 与生产 `resolveCliEntry` 同口径（`realpathSync.native`）：Windows 8.3 短名
+  // （CI 的 `RUNNER~1`）只有 native 实现会展开，否则启动面断言把同一文件当两个路径。
+  const canonicalScriptPath = realpathSync.native(scriptPath);
 
   const calls: ClaudeSpawnCall[] = [];
   // 注入实现：按接缝给出的启动面起真实子进程（与生产 spawn 同形；测试可另断言 calls）。
@@ -249,9 +252,9 @@ export function createClaudeFakeAgent(options: ClaudeFakeAgentOptions = {}): Cla
 
   return {
     dir,
-    scriptPath,
+    scriptPath: canonicalScriptPath,
     requestsPath,
-    cliEntry: scriptPath,
+    cliEntry: canonicalScriptPath,
     createProcess,
     requests: () => readRequests(requestsPath),
     spawnCalls: () => calls,

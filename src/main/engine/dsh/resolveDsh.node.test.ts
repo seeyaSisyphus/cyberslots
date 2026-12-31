@@ -11,7 +11,7 @@
  * `--version` 报的是 Electron 自身版本（44.5.1 / 旧版 33.x），绝不能当 Node 版本。
  */
 
-import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, posix, win32 } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -85,7 +85,9 @@ describe('resolveDsh · 启动与升级形态', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
   const temp = (): string => {
-    const dir = mkdtempSync(join(tmpdir(), 'dsh-update-resolve-'));
+    // native 口径：解析链（`resolveCliEntry` → `realpathSync.native`）会把 Windows
+    // 8.3 短名（CI 的 `RUNNER~1`）展开成长名，夹具不先归一就会把同一文件断成两个路径。
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-update-resolve-')));
     dirs.push(dir);
     return dir;
   };

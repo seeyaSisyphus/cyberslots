@@ -5,7 +5,7 @@
  * 纯 node 侧 —— electron 顶层 import 仅 mock 空壳（同 fsService.search.test）。
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +25,9 @@ const write = (rel: string, content: string): string => {
 const read = (rel: string): string => readFileSync(join(dir, rel), 'utf8');
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'wsp-replace-'));
+  // native 口径：fsGuard 判定前会 `realpathResolved`（native），Windows 8.3 短名
+  // 只有 native 会展开；夹具用非 native 拼规则会把同一目录判成两个。
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'wsp-replace-')));
 });
 
 afterEach(() => {
