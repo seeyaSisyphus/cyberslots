@@ -61,6 +61,7 @@ import {
 import {
   annotateSnapNodesFramePath,
   buildFramePathMap,
+  collectDomIframeSrcHints,
   formatFrameTreeSummaryHeader,
   resolveSnapshotSelectorSubtree,
 } from "./snapshotSelector";
@@ -529,6 +530,7 @@ export async function buildBrowserSnapshot(
       frameOrigins,
       mainFrameId,
       page,
+      domIframeSrcs: await collectDomIframeSrcHints(page),
     });
   const pageMeta =
     rendered.truncated || offset > 0

@@ -66,9 +66,64 @@ function isConcreteFrameOrigin(origin: string | undefined): origin is string {
   return Boolean(origin && origin !== "null" && origin !== "://");
 }
 
+export interface DomIframeSrcHint {
+  name: string;
+  src: string;
+}
+
+/**
+ * 仅当 `page.frames()` 存在 URL 为空或 `about:blank` 的非主帧时，轻探 DOM `<iframe>` 的 `src` 属性
+ * 补齐 OOPIF 暂态 `about:blank` 丢失的真实地址（正常页面零额外往返）。
+ */
+export async function collectDomIframeSrcHints(
+  page: {
+    frames?: () => Array<{ url?: () => string }>;
+    mainFrame?: () => unknown;
+    evaluate?: <R>(fn: string) => Promise<R>;
+  },
+): Promise<DomIframeSrcHint[] | undefined> {
+  if (typeof page.frames !== "function" || typeof page.evaluate !== "function") return undefined;
+  try {
+    const mainFrameObj = typeof page.mainFrame === "function" ? page.mainFrame() : undefined;
+    const all = page.frames();
+    let hasBlankChild = false;
+    for (let i = 0; i < all.length; i++) {
+      const f = all[i]!;
+      if (mainFrameObj !== undefined ? f === mainFrameObj : i === 0) continue;
+      const u = typeof f.url === "function" ? (f.url() ?? "").trim() : "";
+      if (!u || u === "about:blank") {
+        hasBlankChild = true;
+        break;
+      }
+    }
+    if (!hasBlankChild) return undefined;
+    const rows = await Promise.race([
+      page.evaluate<DomIframeSrcHint[]>(`(() => {
+        const list = [];
+        const els = document.querySelectorAll("iframe");
+        for (let i = 0; i < els.length && i < 32; i++) {
+          const el = els[i];
+          const rawSrc = (el.getAttribute("src") || "").trim();
+          let resolved = rawSrc;
+          if (rawSrc && !/^(?:about|data|blob|javascript):/i.test(rawSrc)) {
+            try { resolved = new URL(rawSrc, location.href).href; } catch {}
+          }
+          list.push({ name: (el.getAttribute("name") || "").trim(), src: resolved });
+        }
+        return list;
+      })()`),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500)),
+    ]);
+    return Array.isArray(rows) ? rows : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 为 `snapshot` 顶部生成子帧/iframe 提示行（复用 `frameOrigins` 与 `cutText` 限长，opaque origin 标为 cross-origin）。
- * 当传入 `opts.page` 时，额外补齐 `Page.getFrameTree` 未覆盖的 OOPIF（跨进程子帧）条目（按 URL 多重集去重）。
+ * 当传入 `opts.page` 时，额外补齐 `Page.getFrameTree` 未覆盖的 OOPIF（跨进程子帧）条目（按 URL 与 name 去重），
+ * 并可经 `opts.domIframeSrcs` 回填 OOPIF 暂态 `about:blank` 丢失的真实 `src`。
  */
 export function formatFrameTreeSummaryHeader(
   tree: FrameTreeWire | undefined,
@@ -81,11 +136,13 @@ export function formatFrameTreeSummaryHeader(
       frames?: () => Array<{ name?: () => string; url?: () => string }>;
       mainFrame?: () => unknown;
     };
+    domIframeSrcs?: ReadonlyArray<DomIframeSrcHint>;
   },
 ): string {
   const framePaths = tree?.childFrames?.length ? buildFramePathMap(tree) : new Map<string, string>();
   const items: string[] = [];
   const treeUrlCounts = new Map<string, number>();
+  const treeNameCounts = new Map<string, number>();
   const mainOriginFromMap = opts?.mainFrameId ? opts.frameOrigins?.get(opts.mainFrameId) : undefined;
   let mainOrigin = isConcreteFrameOrigin(mainOriginFromMap) ? mainOriginFromMap : "";
   if (!mainOrigin) {
@@ -114,6 +171,8 @@ export function formatFrameTreeSummaryHeader(
       const fp = framePaths.get(child.frame.id) ?? "iframe";
       const rawUrl = child.frame.url ?? "";
       treeUrlCounts.set(rawUrl, (treeUrlCounts.get(rawUrl) ?? 0) + 1);
+      const childName = child.frame.name?.trim();
+      if (childName) treeNameCounts.set(childName, (treeNameCounts.get(childName) ?? 0) + 1);
       const safeUrl = cutText(sanitizeUrl(rawUrl) || "about:blank", MAX_FRAME_URL_CHARS);
       const childSecurityOrigin = opts?.frameOrigins?.get(child.frame.id);
       const crossOrigin =
@@ -129,6 +188,7 @@ export function formatFrameTreeSummaryHeader(
     }
   };
   if (tree?.childFrames?.length) collect(tree);
+  const availableHints = opts?.domIframeSrcs ? [...opts.domIframeSrcs] : [];
   let extraCount = 0;
   if (typeof opts?.page?.frames === "function") {
     try {
@@ -137,13 +197,29 @@ export function formatFrameTreeSummaryHeader(
       for (let i = 0; i < allFrames.length; i++) {
         const f = allFrames[i]!;
         if (mainFrameObj !== undefined ? f === mainFrameObj : i === 0) continue;
-        const rawUrl = typeof f.url === "function" ? (f.url() ?? "") : "";
+        const rawName = typeof f.name === "function" ? (f.name()?.trim() ?? "") : "";
+        let rawUrl = typeof f.url === "function" ? (f.url() ?? "") : "";
+        const seenName = rawName ? (treeNameCounts.get(rawName) ?? 0) : 0;
+        if (seenName > 0) {
+          treeNameCounts.set(rawName, seenName - 1);
+          const seenU = treeUrlCounts.get(rawUrl) ?? 0;
+          if (seenU > 0) treeUrlCounts.set(rawUrl, seenU - 1);
+          continue;
+        }
         const seen = treeUrlCounts.get(rawUrl) ?? 0;
         if (seen > 0) {
           treeUrlCounts.set(rawUrl, seen - 1);
           continue;
         }
-        const rawName = typeof f.name === "function" ? f.name()?.trim() : "";
+        if ((!rawUrl || rawUrl === "about:blank") && availableHints.length > 0) {
+          const hintIdx = rawName
+            ? availableHints.findIndex((h) => h.name === rawName && h.src)
+            : availableHints.findIndex((h) => h.src && !treeUrlCounts.has(h.src));
+          if (hintIdx >= 0) {
+            const matched = availableHints.splice(hintIdx, 1)[0]!;
+            rawUrl = matched.src;
+          }
+        }
         const fp = rawName && SAFE_FRAME_NAME_RE.test(rawName)
           ? `iframe[name="${rawName}"]`
           : `oopif[${extraCount}]`;
