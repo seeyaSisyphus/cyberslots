@@ -6,9 +6,9 @@ import type { FrameTreeWire } from "./snapshotWire";
 describe("formatFrameTreeSummaryHeader", () => {
   it("appends OOPIF child frames from page.frames() while deduplicating frames already in FrameTreeWire", () => {
     const tree: FrameTreeWire = {
-      frame: { id: "main", url: "https://app.example/dashboard" },
+      frame: { id: "main", loaderId: "L-main", url: "https://app.example/dashboard" },
       childFrames: [
-        { frame: { id: "c1", name: "same", url: "https://app.example/embed" } },
+        { frame: { id: "c1", loaderId: "L-c1", name: "same", url: "https://app.example/embed" } },
       ],
     };
     const mainFrameObj = { name: () => "", url: () => "https://app.example/dashboard" };
@@ -43,7 +43,7 @@ describe("formatFrameTreeSummaryHeader", () => {
     const mainFrameObj = { name: () => "", url: () => "https://app.example/" };
     const oopif = { name: () => "auth", url: () => "https://sso.other.example/login" };
     const header = formatFrameTreeSummaryHeader(
-      { frame: { id: "main", url: "https://app.example/" } },
+      { frame: { id: "main", loaderId: "L-main", url: "https://app.example/" } },
       "https://app.example/",
       (u) => u,
       {
