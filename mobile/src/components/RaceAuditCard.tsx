@@ -31,12 +31,15 @@ export default function RaceAuditCard({
   race,
   review = false,
   awaitingHighlight = false,
+  hideOverride = false,
   onViewArtifact,
   onSwapBuilder,
 }: {
   race: RaceViewModel<string>;
   review?: boolean;
   awaitingHighlight?: boolean;
+  /** 人工放行已提升至顶部介入卡时隐藏重复按钮；横幅关闭后自动回显。 */
+  hideOverride?: boolean;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string, opts?: { subRole?: AuditorRole; round?: number }) => void;
   onSwapBuilder?: (rounds: number) => void;
 }): JSX.Element | null {
@@ -250,7 +253,8 @@ export default function RaceAuditCard({
             </div>
           )}
           {/* 未交付显式追加续修 + 换执行者续修 + 人工放行（严格控制 ≤2 排按钮，契约 66） */}
-          {!review && (surface.stageBody.canReopen || surface.stageBody.canOverrideAudit) && (() => {
+          {!review && (surface.stageBody.canReopen || (surface.stageBody.canOverrideAudit && !hideOverride)) && (() => {
+            const showOverrideBtn = surface.stageBody.canOverrideAudit && !hideOverride;
             const submitReopen = async (forceConcurrentWrite = false): Promise<void> => {
               if (sending) return;
               setSending(true);
@@ -299,12 +303,12 @@ export default function RaceAuditCard({
                       {t('raceReopenSwapBuilderBtn')}
                     </button>
                   )}
-                  {surface.stageBody.canReopen && onSwapBuilder && surface.stageBody.canOverrideAudit && (
+                  {surface.stageBody.canReopen && onSwapBuilder && showOverrideBtn && (
                     <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }} aria-hidden>
                       ·
                     </span>
                   )}
-                  {surface.stageBody.canOverrideAudit && (
+                  {showOverrideBtn && (
                     overrideCtrl.isBlocked ? (
                       <button
                         type="button"

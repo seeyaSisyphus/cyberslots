@@ -2823,4 +2823,71 @@ describe('RacePage · M1c 武装确认 / 终态三态 / 预设剔除警告', () 
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
   });
+
+  it('执行者拒绝全部审计意见：顶部暖色裁决卡含理由与人工放行（去重下方审计卡），关闭横幅后下方自动回显', async () => {
+    const overrideRaceAudit = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ overrideRaceAudit });
+    const rejectedVm = makeRace(
+      {
+        id: 'race-reject-all-m',
+        stage: 'repairing',
+        interrupted: true,
+        error: '执行者拒绝全部审计意见，回合已停止，请人工介入',
+        repairRound: 2,
+        maxRepairRounds: 5,
+        audit: { passed: false, issues: ['改动摘要缺失'], body: 'full' },
+        delivered: false,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sbld', auditor: 'saud' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'idle' },
+        activities: { builder: '不同意全部 18 项：改动摘要并非本会话产出' },
+      },
+    );
+    useRemoteStore.setState({ raceViewModels: { [rejectedVm.id]: rejectedVm } });
+    await act(async () => {
+      root.render(<RacePage raceId="race-reject-all-m" />);
+    });
+
+    const banner = container.querySelector('[data-testid="mobile-builder-rejected-banner"]');
+    expect(banner).not.toBeNull();
+    expect(banner!.textContent).toContain('执行者拒绝全部审计意见，等你裁决');
+    expect(banner!.textContent).toContain('不同意全部 18 项');
+    expect(banner!.textContent).toContain('查看执行过程');
+    expect(banner!.textContent).toContain('调整角色');
+    expect(banner!.textContent).toContain('人工放行');
+    expect(banner!.textContent).toContain('重试当前阶段');
+
+    // 全页只应出现一个「人工放行」按钮（不与下方 RaceAuditCard 重复）
+    const overrideButtons = () =>
+      Array.from(container.querySelectorAll('button')).filter(
+        (b) => b.textContent?.includes('人工放行') || b.textContent?.includes('确认放行'),
+      );
+    expect(overrideButtons()).toHaveLength(1);
+    expect(banner!.contains(overrideButtons()[0]!)).toBe(true);
+
+    // 3s 二段确认
+    await act(async () => {
+      overrideButtons()[0]!.click();
+    });
+    expect(overrideButtons()[0]!.textContent).toContain('确认放行？');
+    expect(overrideRaceAudit).not.toHaveBeenCalled();
+
+    // 关闭顶部横幅 → 下方 RaceAuditCard 自动回显人工放行兜底
+    const closeBtn = banner!.querySelector('button[aria-label="关闭"]') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(container.querySelector('[data-testid="mobile-builder-rejected-banner"]')).toBeNull();
+    expect(overrideButtons()).toHaveLength(1);
+  });
 });

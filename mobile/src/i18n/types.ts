@@ -1523,6 +1523,13 @@ export interface MobileOnlyTranslations {
     raceTuneSavedEffortHot: string;
     raceTuneSavedEffortHotPartial: string;
     raceTuneSavedEffortNextTurn: string;
+    raceTuneStageAdvancedPreserved: string;
+    raceTuneStageAdvancedLocked: string;
+    raceTuneStageAdvancedDone: string;
+    raceTuneStageAdvancedDoneReadonly: string;
+    raceTuneLockPart_preJudge: string;
+    raceTuneLockPart_roster: string;
+    raceTuneLockPart_builderPreset: string;
     raceTuneHintRespawn: string;
     raceTuneHintOverall: string;
     raceTuneAdjustGlobal: string;
@@ -1539,6 +1546,9 @@ export interface MobileOnlyTranslations {
     raceRerunJudge: string;
     raceRevokeAdopt: string;
     raceRetryStage: string;
+    raceBuilderRejectedTitle: string;
+    raceBuilderRejectedHint: string;
+    raceViewBuilderProcess: string;
     raceRebuttalTab: string;
     raceJudgeAutoAdoptedBadge: string;
     raceJudgeRevisingBadge: string;

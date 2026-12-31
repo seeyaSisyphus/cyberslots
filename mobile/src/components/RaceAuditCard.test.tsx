@@ -580,4 +580,28 @@ describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
     expect(showToast).toHaveBeenCalledWith('工作区正在执行撤销或文件操作，暂不可人工放行，请稍候再试');
     expect(container.querySelector('[data-testid="race-override-repair-guard"]')).toBeNull();
   });
+
+  it('hideOverride=true 时隐藏重复人工放行按钮且不留孤立底栏分割线；恢复 false 后立即可见', async () => {
+    const repairing = makeRace(
+      {
+        stage: 'repairing',
+        interrupted: true,
+        error: '执行者拒绝全部审计意见，回合已停止，请人工介入',
+        audit: { passed: false, issues: ['需修复 A'], body: 'full' },
+        delivered: false,
+      },
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
+
+    await act(async () => {
+      root.render(<RaceAuditCard race={repairing} hideOverride onViewArtifact={vi.fn()} />);
+    });
+    expect(container.textContent).not.toContain('人工放行');
+    expect(container.querySelector('.border-t')).toBeNull();
+
+    await act(async () => {
+      root.render(<RaceAuditCard race={repairing} hideOverride={false} onViewArtifact={vi.fn()} />);
+    });
+    expect(container.textContent).toContain('人工放行');
+  });
 });

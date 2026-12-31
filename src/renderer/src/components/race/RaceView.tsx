@@ -513,6 +513,16 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       )}
 
       {surface.banner.showError && (
+        surface.banner.errorKind === 'builder_rejected_all' ? (
+          <BuilderRejectedBanner
+            race={race}
+            surface={surface}
+            resuming={resuming}
+            onRetry={() => void handleResume(false)}
+            onTune={() => openTune()}
+            onDismiss={dismissError}
+          />
+        ) : (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-err bg-bg-input px-3 py-2 text-[12px]">
           <CircleAlert size={13} className="shrink-0 text-err" />
           <span className="min-w-0 flex-1 text-err">{race.error}</span>
@@ -552,6 +562,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             </button>
           </Tip>
         </div>
+        )
       )}
 
       {/* 全阶段整页锁滞（无总体滚动条），滚动区按信息主体划分：
@@ -599,6 +610,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
                 <BuilderSection
                   race={race}
                   awaitingHighlight={awaitingFocus?.kind === 'undelivered'}
+                  hideOverride={surface.banner.showOverride}
                   onOpenBattleReport={() => openBattleReport(race.id)}
                 />
               ))}
@@ -609,6 +621,170 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       <RoleTuneDialog />
     </div>
     </LayerScopeProvider>
+  );
+}
+
+/** 执行者拒绝全部审计意见时的顶部暖色人工裁决卡：收齐理由摘要与三大决策（人工放行复用 3s 二段确认）。 */
+function BuilderRejectedBanner({
+  race,
+  surface,
+  resuming,
+  onRetry,
+  onTune,
+  onDismiss,
+}: {
+  race: RaceViewModel;
+  surface: ReturnType<typeof resolveRaceSurfaceActions>;
+  resuming: boolean;
+  onRetry: () => void;
+  onTune: () => void;
+  onDismiss: () => void;
+}): JSX.Element {
+  const t = useT();
+  const overrideAudit = useRaceStore((s) => s.overrideAudit);
+  const stopRole = useRaceStore((s) => s.stopRole);
+  const overrideRejectNotice = useRaceStore((s) =>
+    s.overrideRejectNotice?.raceId === race.id ? s.overrideRejectNotice : null,
+  );
+  const clearOverrideRejectNotice = useRaceStore((s) => s.clearOverrideRejectNotice);
+  const builderStopping = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:builder`]));
+  const overrideAllowed = surface.stageBody.canOverrideAudit;
+  const overrideBlockedReason = surface.stageBody.overrideBlockedReason;
+  const builderActions = surface.laneHeader.builder;
+  const builderActivity = race.roleViews.builder?.activity?.trim();
+
+  const overrideCtrl = useRaceAuditOverrideController({
+    raceId: race.id,
+    stage: race.stage,
+    audit: race.audit,
+    delivered: race.delivered,
+    review: false,
+    interrupted: race.interrupted,
+    canOverrideAudit: overrideAllowed,
+    overrideBlockedReason,
+    overrideConfirmMode: surface.stageBody.overrideConfirmMode,
+    resetKeyExtra: `${race.repairRound}:banner`,
+    onConfirm: async () => {
+      const targetRaceId = race.id;
+      const ok = await overrideAudit();
+      if (!ok) {
+        const latest = useRaceStore.getState().races[targetRaceId];
+        if (latest && resolveRaceSurfaceActions(latest, { platform: 'desktop' }).stageBody.overrideBlockedReason) {
+          clearOverrideRejectNotice(targetRaceId);
+          return 'blocked';
+        }
+        return 'error';
+      }
+      return 'ok';
+    },
+  });
+
+  return (
+    <div
+      data-testid="desktop-builder-rejected-banner"
+      className="mx-6 mb-2 flex flex-col gap-2 rounded-xl border border-warn/45 bg-warn/10 px-3.5 py-2.5 text-[12px]"
+    >
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <CircleAlert size={14} className="mt-0.5 shrink-0 text-warn" />
+          <div className="min-w-0 flex-1">
+            <div className="font-medium leading-snug text-warn">{t('raceBuilderRejectedTitle')}</div>
+            <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-ink-soft">
+              {builderActivity || t('raceBuilderRejectedHint')}
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+          <button
+            type="button"
+            disabled={resuming}
+            onClick={onRetry}
+            className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+          >
+            {t('raceRetryStage')}
+          </button>
+          {surface.banner.showTuneStage && (
+            <TuneEntryButton onClick={onTune} variant="banner" tipKey="raceTuneRacersTitle" />
+          )}
+          {surface.banner.showOverride && (
+            overrideCtrl.isBlocked && overrideAllowed ? (
+              <Tip content={t('raceOverrideBlockedTip')}>
+                <button
+                  type="button"
+                  aria-disabled="true"
+                  onClick={() => overrideCtrl.triggerOverride()}
+                  className="shrink-0 rounded-lg border border-line bg-bg-input px-3 py-1 text-[12px] font-semibold text-ink-soft opacity-60 transition hover:opacity-85"
+                >
+                  {t('raceOverrideAudit')}
+                </button>
+              </Tip>
+            ) : (
+              <Tip content={overrideCtrl.armed ? t('raceOverrideAuditArmedTitle') : t('raceOverrideAuditTitle')}>
+                <button
+                  type="button"
+                  disabled={!overrideAllowed}
+                  onClick={() => overrideCtrl.triggerOverride()}
+                  className={`shrink-0 rounded-lg px-3 py-1 text-[12px] font-semibold transition disabled:opacity-40 ${
+                    overrideCtrl.armed
+                      ? 'border border-err bg-err/10 text-err'
+                      : 'bg-accent text-white hover:opacity-90'
+                  }`}
+                >
+                  {overrideCtrl.armed ? t('raceOverrideAuditArmed') : t('raceOverrideAudit')}
+                </button>
+              </Tip>
+            )
+          )}
+          <Tip content={t('raceDismissError')}>
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label={t('close')}
+              className="shrink-0 rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <X size={13} />
+            </button>
+          </Tip>
+        </div>
+      </div>
+      {overrideCtrl.guardOpen && (
+        <div
+          data-testid="race-override-repair-guard"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn"
+        >
+          <span className="min-w-0 flex-1 leading-snug">
+            {t(
+              overrideBlockedReason === 'builder_preparing'
+                ? 'raceOverrideBlockedPreparingHint'
+                : 'raceOverrideBlockedRunningHint',
+            )}
+          </span>
+          {overrideBlockedReason === 'builder_running' && builderActions?.showStop && (
+            <RaceStopButton
+              title={t('raceOverrideStopRepairTitle')}
+              idleLabel={t('raceOverrideStopRepair')}
+              busy={builderStopping}
+              resetKey={race.sessions.builder ?? race.id}
+              onConfirm={() => void stopRole('builder')}
+            />
+          )}
+        </div>
+      )}
+      {!overrideCtrl.guardOpen && overrideRejectNotice && (
+        <div
+          data-testid="race-override-reject-notice"
+          className={`rounded-lg px-3 py-1.5 text-[11.5px] leading-snug ${
+            overrideRejectNotice.kind === 'blocked' ? 'bg-warn/10 text-warn' : 'bg-err/10 text-err'
+          }`}
+        >
+          {t(
+            overrideRejectNotice.kind === 'blocked'
+              ? 'raceOverrideBlockedWorkspaceHint'
+              : 'raceOverrideFailedHint',
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -920,11 +1096,14 @@ export function AuditCard({
   review = false,
   layout,
   awaitingHighlight = false,
+  hideOverride = false,
 }: {
   race: RaceViewModel;
   review?: boolean;
   layout: 'dock' | 'done' | 'full';
   awaitingHighlight?: boolean;
+  /** 人工放行已提升至顶部介入卡时隐藏重复按钮；横幅关闭后自动回显。 */
+  hideOverride?: boolean;
 }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
@@ -1328,8 +1507,8 @@ export function AuditCard({
           onDismiss={dismissAuditorSteering}
         />
       )}
-      {!review && ((audit && !audit.passed && !race.delivered) || reopenAllowed) && (() => {
-        const overrideBtn = audit && !audit.passed && !race.delivered ? (
+      {!review && ((!hideOverride && audit && !audit.passed && !race.delivered) || reopenAllowed) && (() => {
+        const overrideBtn = !hideOverride && audit && !audit.passed && !race.delivered ? (
           overrideCtrl.isBlocked && overrideAllowed ? (
             <Tip content={t('raceOverrideBlockedTip')}>
               <button
@@ -1453,12 +1632,14 @@ export function BuilderSection({
   review = false,
   hideAudit = false,
   awaitingHighlight = false,
+  hideOverride = false,
   onOpenBattleReport,
 }: {
   race: RaceViewModel;
   review?: boolean;
   hideAudit?: boolean;
   awaitingHighlight?: boolean;
+  hideOverride?: boolean;
   onOpenBattleReport?: () => void;
 }): JSX.Element {
   const t = useT();
@@ -1581,7 +1762,7 @@ export function BuilderSection({
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
         {showBuilderLane && <div className="flex min-h-0 flex-1">{lane}</div>}
-        {race.audit && <AuditCard race={race} layout="done" awaitingHighlight={awaitingHighlight} />}
+        {race.audit && <AuditCard race={race} layout="done" awaitingHighlight={awaitingHighlight} hideOverride={hideOverride} />}
         <div className="flex shrink-0 items-center justify-between gap-4 rounded-2xl border border-line bg-bg-panel px-4 py-3 text-[13px] text-ink">
           <div className="min-w-0 flex-1">
             {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
@@ -1607,7 +1788,7 @@ export function BuilderSection({
     if (!showBuilderLane) {
       return (
         <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-          <AuditCard race={race} review={review} layout="full" />
+          <AuditCard race={race} review={review} layout="full" hideOverride={hideOverride} />
         </div>
       );
     }
@@ -1619,7 +1800,7 @@ export function BuilderSection({
         >
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">{lane}</div>
           <div className="flex min-h-0 min-w-0 flex-col max-lg:flex-none max-lg:max-h-[50%] lg:flex-1">
-            <AuditCard race={race} review={review} layout="full" />
+            <AuditCard race={race} review={review} layout="full" hideOverride={hideOverride} />
           </div>
         </div>
         {laneZoom}

@@ -356,9 +356,15 @@ export interface RaceTopbarSurfaceActions {
   canRestartPlanning: boolean;
 }
 
+export type RaceBannerErrorKind = 'generic' | 'builder_rejected_all';
+
 export interface RaceBannerSurfaceActions {
   /** 是否展示错误横幅（`!!vm.error && !errorDismissed`）。 */
   showError: boolean;
+  /** 横幅错误语义分流：普通故障红框 vs 执行者拒绝全部审计意见的暖色人工裁决卡。 */
+  errorKind?: RaceBannerErrorKind;
+  /** 人工放行是否已提升到顶部介入卡（为 true 时下方审计卡应隐藏重复按钮，关闭横幅后自动回显）。 */
+  showOverride: boolean;
   /** 是否展示打断恢复横幅（让位于错误横幅直至用户手动关闭错误横幅）。 */
   showHalted: boolean;
   showRevokeAdopt: boolean;
@@ -423,6 +429,20 @@ export interface RaceSurfaceActions {
 
 const ROLE_ORDER: readonly RaceRole[] = [...RACE_RUNTIME_ROLES];
 
+const BUILDER_REJECTED_ALL_ERROR_RE = /执行者拒绝全部审计意见|Builder rejected all audit issues/i;
+
+/** 判断当前错误是否仍为 `builder-rejected-all` 人工裁决态（严格绑定当前 error 文案，防止换执行者后网络报错误套）。 */
+export function isBuilderRejectedAllState(
+  vm: Pick<RaceViewModel<string>, 'stage' | 'error' | 'audit' | 'delivered'>,
+): boolean {
+  return (
+    vm.stage === 'repairing' &&
+    !vm.delivered &&
+    Boolean(vm.audit && !vm.audit.passed) &&
+    Boolean(vm.error && BUILDER_REJECTED_ALL_ERROR_RE.test(vm.error))
+  );
+}
+
 /** 纯表决策：根据权威 `RaceViewModel` 与平台/本地暂态计算各区域动作与让位关系。 */
 export function resolveRaceSurfaceActions<TEngine extends string>(
   vm: RaceViewModel<TEngine>,
@@ -432,6 +452,8 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
   const cmds = new Set(vm.availableCommands);
   const done = isTerminalStage(vm.stage);
   const showError = Boolean(vm.error && !errorDismissed);
+  const isBuilderRejectedAll = showError && isBuilderRejectedAllState(vm);
+  const showOverrideInBanner = isBuilderRejectedAll && cmds.has('overrideAudit');
   const showHalted = (vm.banner.kind === 'halted' || vm.banner.haltedAvailable) && !showError;
 
   const laneHeader: Partial<Record<RaceRole, RaceLaneHeaderSurfaceActions>> = {};
@@ -509,6 +531,8 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
     },
     banner: {
       showError,
+      ...(showError ? { errorKind: isBuilderRejectedAll ? 'builder_rejected_all' : 'generic' } : {}),
+      showOverride: showOverrideInBanner,
       showHalted,
       showRevokeAdopt: vm.banner.canRevokeAdopt,
       showResume: vm.banner.canResumeDirectly,

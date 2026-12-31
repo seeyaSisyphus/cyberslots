@@ -195,6 +195,62 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     expect(after.banner.showHalted).toBe(true);
   });
 
+  it('builder-rejected-all 介入态识别：repairing + 未通过审计 + 拒绝文案 → 提升人工放行至横幅；关闭横幅或普通错误回落常规', () => {
+    const rejected = makeViewModel({
+      stage: 'repairing',
+      interrupted: true,
+      error: '执行者拒绝全部审计意见，回合已停止，请人工介入',
+      audit: { passed: false, issues: ['问题 1'], body: 'detail' },
+      delivered: false,
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['问题 1'], body: 'detail' },
+          decision: 'reject_all',
+          startedAt: 1,
+          endedAt: 2,
+        },
+      ],
+    });
+    const openDesktop = resolveRaceSurfaceActions(rejected, { platform: 'desktop', errorDismissed: false });
+    expect(openDesktop.banner.showError).toBe(true);
+    expect(openDesktop.banner.errorKind).toBe('builder_rejected_all');
+    expect(openDesktop.banner.showOverride).toBe(true);
+
+    const openMobile = resolveRaceSurfaceActions(rejected, { platform: 'mobile', errorDismissed: false });
+    expect(openMobile.banner.errorKind).toBe('builder_rejected_all');
+    expect(openMobile.banner.showOverride).toBe(true);
+
+    // 关闭横幅后：showOverride 归 false，下方审计卡恢复显示兜底入口
+    const dismissed = resolveRaceSurfaceActions(rejected, { platform: 'mobile', errorDismissed: true });
+    expect(dismissed.banner.showError).toBe(false);
+    expect(dismissed.banner.showOverride).toBe(false);
+    expect(dismissed.banner.showHalted).toBe(true);
+
+    // 换执行者后若遇普通网络错误（即便历史台账留有 reject_all）→ 仍走 generic，不误标拒绝
+    const networkErr = makeViewModel({
+      stage: 'repairing',
+      interrupted: true,
+      error: 'network timeout',
+      audit: { passed: false, issues: ['问题 1'], body: 'detail' },
+      delivered: false,
+      repairHistory: rejected.repairHistory,
+    });
+    const netSurface = resolveRaceSurfaceActions(networkErr, { platform: 'desktop' });
+    expect(netSurface.banner.errorKind).toBe('generic');
+    expect(netSurface.banner.showOverride).toBe(false);
+
+    // 英文拒绝文案同样识别
+    const enRejected = makeViewModel({
+      stage: 'repairing',
+      interrupted: true,
+      error: 'Builder rejected all audit issues; turn stopped for manual review',
+      audit: { passed: false, issues: ['issue 1'], body: 'detail' },
+      delivered: false,
+    });
+    expect(resolveRaceSurfaceActions(enRejected, { platform: 'mobile' }).banner.errorKind).toBe('builder_rejected_all');
+  });
+
   it('契约 74/516：关键破坏性操作（重回规划/中止/人工放行/剔除）双端统一两步 3s 武装确认', () => {
     const vm = makeViewModel();
     const d = resolveRaceSurfaceActions(vm, { platform: 'desktop' }).stageBody;

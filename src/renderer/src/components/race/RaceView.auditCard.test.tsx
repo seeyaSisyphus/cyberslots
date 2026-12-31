@@ -21,7 +21,7 @@ import {
   type TestRaceGroupOverrides,
 } from '../../../../../test/raceViewModelFixture';
 
-import { AuditCard, BuilderSection } from './RaceView';
+import RaceView, { AuditCard, BuilderSection } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 
@@ -1170,5 +1170,79 @@ describe('AuditCard · 审计走针口径', () => {
     });
     const splitEl = await mount(<BuilderSection race={standardAuditVm} />);
     expect(splitEl.querySelector('[data-race-split="builder-audit"]')).not.toBeNull();
+  });
+
+  it('执行者拒绝全部审计意见：桌面顶部暖色裁决卡含理由与人工放行（去重下方审计卡），关闭后下方自动回显', async () => {
+    const origActiveId = useRaceStore.getState().activeRaceId;
+    const origRaces = useRaceStore.getState().races;
+    const origDismissed = useRaceStore.getState().errorDismissed;
+    const origOverride = useRaceStore.getState().overrideAudit;
+    const overrideSpy = vi.fn().mockResolvedValue(true);
+
+    const rejectedVm = makeTestRaceViewModel(
+      {
+        id: 'r-reject-desktop',
+        stage: 'repairing',
+        interrupted: true,
+        error: '执行者拒绝全部审计意见，回合已停止，请人工介入',
+        repairRound: 2,
+        maxRepairRounds: 5,
+        audit: failedAudit,
+        delivered: false,
+        sessions: { builder: 'b-1', auditor: 'a-1' },
+      },
+      { bodies: { auditBody: '## 审计详情\n- 问题 1' } },
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'idle' },
+        activities: { builder: '不同意全部问题：改动摘要不是本会话产出' },
+      },
+    );
+
+    useRaceStore.setState({
+      activeRaceId: rejectedVm.id,
+      races: { [rejectedVm.id]: rejectedVm },
+      errorDismissed: {},
+      overrideAudit: overrideSpy,
+    });
+    try {
+      const el = await mount(<RaceView raceId={rejectedVm.id} />);
+      const banner = el.querySelector('[data-testid="desktop-builder-rejected-banner"]');
+      expect(banner).not.toBeNull();
+      expect(banner!.textContent).toContain('执行者拒绝全部审计意见，等你裁决');
+      expect(banner!.textContent).toContain('不同意全部问题');
+      expect(banner!.textContent).toContain('调整角色');
+      expect(banner!.textContent).toContain('重试当前阶段');
+
+      const findOverrides = () =>
+        Array.from(el.querySelectorAll('button')).filter(
+          (b) => b.textContent?.includes('接受当前实现并交付') || b.textContent?.includes('确认放行'),
+        );
+      // 仅顶部横幅显示一次，审计卡内不重复
+      expect(findOverrides()).toHaveLength(1);
+      expect(banner!.contains(findOverrides()[0]!)).toBe(true);
+
+      // 3s 二段确认
+      await act(async () => {
+        findOverrides()[0]!.click();
+      });
+      expect(findOverrides()[0]!.textContent).toContain('确认放行？');
+      expect(overrideSpy).not.toHaveBeenCalled();
+
+      // 关闭横幅 → 下方审计卡自动回显人工放行按钮
+      const closeBtn = banner!.querySelector('button[aria-label="关闭"]') as HTMLButtonElement;
+      expect(closeBtn).not.toBeNull();
+      await act(async () => {
+        closeBtn.click();
+      });
+      expect(el.querySelector('[data-testid="desktop-builder-rejected-banner"]')).toBeNull();
+      expect(findOverrides()).toHaveLength(1);
+    } finally {
+      useRaceStore.setState({
+        activeRaceId: origActiveId,
+        races: origRaces,
+        errorDismissed: origDismissed,
+        overrideAudit: origOverride,
+      });
+    }
   });
 });
