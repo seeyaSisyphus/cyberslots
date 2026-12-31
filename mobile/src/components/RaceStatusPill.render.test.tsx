@@ -408,19 +408,42 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     });
     expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
 
-    // 原地展开的内容中呈现所有各环节产物
+    // 选手行合并方案与反驳为单行；零 emoji
+    const rows = Array.from(container.querySelectorAll('[data-mobile-race-artifact-row]')).map((el) =>
+      el.getAttribute('data-mobile-race-artifact-row'),
+    );
+    expect(rows).toEqual(['finalPlan', 'racerA', 'racerB', 'audit']);
     const text = container.textContent ?? '';
     expect(text).toContain('最终方案 v1');
-    expect(text).toContain('方案 A');
-    expect(text).toContain('方案 B');
-    expect(text).toContain('A 的反驳');
+    expect(text).toContain('选手 A');
+    expect(text).toContain('选手 B');
+    expect(text).toContain('方案');
+    expect(text).toContain('反驳');
     expect(text).toContain('独立审计');
+    expect(text).not.toContain('📋');
+    expect(text).not.toContain('🏎');
+    expect(text).not.toContain('⚔');
 
-    // 每行有「查看」与「引用到对话」；主行无 ↗ 双箭头，展开区底部给「打开赛马视图」直达入口
+    // 单文档行有「查看」与「引用」；主行无 ↗ 双箭头，展开区底部给「打开赛马视图」直达入口
     expect(container.querySelector('.lucide-arrow-up-right')).toBeNull();
     expect(text).toContain('查看');
-    expect(text).toContain('引用到对话');
+    expect(text).toContain('引用');
     expect(text).toContain('打开赛马视图');
+
+    // 选手 A 同时有方案和反驳：点「引用 ▾」菜单可选「引用反驳」
+    const triggerA = container.querySelector<HTMLButtonElement>('[data-mobile-race-quote-trigger="racerA"]')!;
+    expect(triggerA).not.toBeNull();
+    await act(async () => {
+      triggerA.click();
+    });
+    const menuA = document.querySelector('[data-mobile-race-quote-menu="racerA"]');
+    expect(menuA).not.toBeNull();
+    expect(menuA!.textContent).toContain('引用方案');
+    expect(menuA!.textContent).toContain('引用反驳');
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(document.querySelector('[data-mobile-race-quote-menu="racerA"]')).toBeNull();
 
     const openRaceBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('打开赛马视图'),
@@ -486,9 +509,9 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       container.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
     });
 
-    // 找到「引用到对话」按钮并点击两次
-    const quoteBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.includes('引用到对话'),
+    // 找到「引用」（aria-label="引用到对话"）按钮并点击两次
+    const quoteBtn = container.querySelector<HTMLButtonElement>(
+      '[data-mobile-race-artifact-row="finalPlan"] button[aria-label="引用到对话"]',
     );
     expect(quoteBtn).toBeTruthy();
 

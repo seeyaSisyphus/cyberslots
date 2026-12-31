@@ -6,17 +6,30 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeft, Eye, MessageSquarePlus } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ArrowLeft,
+  ChevronDown,
+  FileCheck2,
+  FileCode2,
+  FileText,
+  MessageSquarePlus,
+  Scale,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
 import { useT } from '../i18n';
 import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
+import { MOBILE_Z_CLASS } from '../layers/zIndex';
 import { RailChevron, RailHeaderRow, RailShell } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { BrandSpinner } from './BrandSpinner';
+import { EngineIcon } from './EngineIcon';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { OpenLocalFile } from './MobileMdLink';
 import { haptics } from '../services/haptics';
@@ -151,6 +164,38 @@ export function getMobileRaceArtifactEntries(
     });
   }
   return entries;
+}
+
+type MobileRailArtifactRow =
+  | { type: 'single'; entry: MobileRaceArtifactEntry }
+  | {
+      type: 'racer';
+      role: 'racerA' | 'racerB' | 'racerC';
+      plan?: MobileRaceArtifactEntry;
+      rebuttal?: MobileRaceArtifactEntry;
+    };
+
+/** 将移动端产物清单聚合成冷静单行：最终方案置顶，选手方案与反驳合为一行。 */
+function groupMobileArtifactRows(entries: readonly MobileRaceArtifactEntry[]): MobileRailArtifactRow[] {
+  const byKind = new Map<RemoteRaceArtifactKind, MobileRaceArtifactEntry>();
+  for (const e of entries) byKind.set(e.kind, e);
+  const rows: MobileRailArtifactRow[] = [];
+  const finalPlan = byKind.get('finalPlan');
+  if (finalPlan) rows.push({ type: 'single', entry: finalPlan });
+  for (const [role, planKind, rebKind] of [
+    ['racerA', 'planA', 'rebuttalA'],
+    ['racerB', 'planB', 'rebuttalB'],
+    ['racerC', 'planC', 'rebuttalC'],
+  ] as const) {
+    const plan = byKind.get(planKind);
+    const rebuttal = byKind.get(rebKind);
+    if (plan || rebuttal) rows.push({ type: 'racer', role, plan, rebuttal });
+  }
+  for (const kind of ['audit', 'preJudgeDetail', 'sourcePlan', 'contextSeed', 'stagedContext'] as const) {
+    const entry = byKind.get(kind);
+    if (entry) rows.push({ type: 'single', entry });
+  }
+  return rows;
 }
 
 /** 产物类别 → 对应赛马角色映射（RaceStatusPill 与 RacePage 抽屉共用；上下文摘录不归属单一角色）。 */
@@ -495,6 +540,41 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
     () => (race && canExpandInline ? getMobileRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
   );
+  const artifactRows = useMemo(() => groupMobileArtifactRows(artifacts), [artifacts]);
+  const [quoteMenu, setQuoteMenu] = useState<{
+    role: 'racerA' | 'racerB' | 'racerC';
+    plan: MobileRaceArtifactEntry;
+    rebuttal: MobileRaceArtifactEntry;
+    rect: DOMRect;
+  } | null>(null);
+  const quoteMenuRef = useRef<HTMLDivElement | null>(null);
+  // 折叠态或切场后收起浮层菜单。
+  useEffect(() => {
+    if (!open) setQuoteMenu(null);
+  }, [open, race?.id]);
+  useEffect(() => {
+    if (!quoteMenu) return;
+    const onPointerDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null;
+      if (target && quoteMenuRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-mobile-race-quote-trigger]')) return;
+      setQuoteMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setQuoteMenu(null);
+    };
+    const close = (): void => setQuoteMenu(null);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [quoteMenu]);
   // 一键继续的在途态：同 hook 规则，必须在 `if (!race) return null` 之前声明。
   const [resuming, setResuming] = useState(false);
 
@@ -671,59 +751,212 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
       {canExpandInline && (
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
-            <div className="space-y-1 px-3 pb-2 pt-1 border-t" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
-              <div className="space-y-1">
-                {artifacts.map((a) => (
-                  <div
-                    key={a.kind}
-                    className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] transition"
-                  >
-                    <span className="text-[12px] leading-none shrink-0">{a.icon}</span>
-                    <span className="shrink-0 font-medium text-ink max-w-[130px] truncate">{a.title}</span>
-                    {a.roleLabel && (
-                      <span
-                        className="shrink-0 rounded px-1 py-0.2 text-[9px] text-ink-faint"
-                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+            <div className="space-y-0.5 px-2.5 pb-1.5 pt-1 border-t" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
+              <div className="space-y-0.5">
+                {artifactRows.map((row) => {
+                  if (row.type === 'racer') {
+                    const cfg = race.roles[row.role];
+                    const primary = row.plan ?? row.rebuttal!;
+                    const hasBoth = Boolean(row.plan && row.rebuttal);
+                    const menuOpen = quoteMenu?.role === row.role;
+                    return (
+                      <div
+                        key={row.role}
+                        data-mobile-race-artifact-row={row.role}
+                        className="flex min-h-[32px] items-center gap-2 rounded-lg px-2 py-1 text-[11.5px]"
                       >
-                        {a.roleLabel}
-                      </span>
-                    )}
-                    <span className="min-w-0 flex-1" />
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        haptics.impact('light');
-                        setViewArtifactKind(a.kind);
-                      }}
-                      className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-[10px] text-ink-soft active:bg-bg-hover transition active:scale-95"
-                      style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            haptics.impact('light');
+                            setViewArtifactKind(primary.kind);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left active:opacity-75"
+                        >
+                          <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                            {cfg ? (
+                              <EngineIcon engine={cfg.engine} size={13} />
+                            ) : (
+                              <FileText size={13} className="text-ink-soft" />
+                            )}
+                          </span>
+                          <span className="truncate font-medium text-ink">
+                            {t(MOBILE_ROLE_KEYS[row.role])}
+                          </span>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {row.plan && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  haptics.impact('light');
+                                  setViewArtifactKind(row.plan!.kind);
+                                }}
+                                className="inline-flex h-6 items-center rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
+                              >
+                                {t('raceArtifactPlanShort')}
+                              </button>
+                            )}
+                            {row.rebuttal && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  haptics.impact('light');
+                                  setViewArtifactKind(row.rebuttal!.kind);
+                                }}
+                                className="inline-flex h-6 items-center rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
+                              >
+                                {t('raceArtifactRebuttalShort')}
+                              </button>
+                            )}
+                          </div>
+                          <div className="w-[54px] shrink-0">
+                            {hasBoth ? (
+                              <button
+                                type="button"
+                                data-mobile-race-quote-trigger={row.role}
+                                aria-haspopup="menu"
+                                aria-expanded={menuOpen}
+                                aria-label={t('raceQuoteToChat')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  haptics.impact('light');
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  setQuoteMenu((prev) =>
+                                    prev?.role === row.role
+                                      ? null
+                                      : { role: row.role, plan: row.plan!, rebuttal: row.rebuttal!, rect },
+                                  );
+                                }}
+                                className="inline-flex h-6 w-full items-center justify-center gap-0.5 rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
+                                style={menuOpen ? { background: 'var(--bg-hover)' } : undefined}
+                              >
+                                <span>{t('raceQuoteShort')}</span>
+                                <ChevronDown size={11} className="shrink-0 opacity-75" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={t('raceQuoteToChat')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  haptics.impact('light');
+                                  handleQuoteKind(primary.kind, primary.title);
+                                }}
+                                className="inline-flex h-6 w-full items-center justify-center gap-1 rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
+                              >
+                                <MessageSquarePlus size={11} className="shrink-0" />
+                                <span>{t('raceQuoteShort')}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const a = row.entry;
+                  const isHero = a.kind === 'finalPlan';
+                  const leadIcon =
+                    a.kind === 'finalPlan' ? (
+                      <FileCheck2 size={13} className="text-accent" />
+                    ) : a.kind === 'audit' ? (
+                      race.audit?.passed ? (
+                        <ShieldCheck size={13} className="text-ok" />
+                      ) : (
+                        <ShieldAlert size={13} className="text-err" />
+                      )
+                    ) : a.kind === 'preJudgeDetail' ? (
+                      <Scale size={13} className="text-ink-soft" />
+                    ) : a.kind === 'sourcePlan' ? (
+                      <FileCode2 size={13} className="text-ink-soft" />
+                    ) : (
+                      <FileText size={13} className="text-ink-soft" />
+                    );
+                  return (
+                    <div
+                      key={a.kind}
+                      data-mobile-race-artifact-row={a.kind}
+                      className="flex min-h-[32px] items-center gap-2 rounded-lg px-2 py-1 text-[11.5px]"
+                      style={
+                        isHero
+                          ? { background: 'color-mix(in srgb, var(--accent) 7%, transparent)' }
+                          : undefined
+                      }
                     >
-                      <Eye size={10} />
-                      <span>{t('raceArtifactView')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        haptics.impact('light');
-                        handleQuoteKind(a.kind, a.title);
-                      }}
-                      className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-[10px] font-medium text-accent active:bg-accent/20 transition active:scale-95"
-                      style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)' }}
-                    >
-                      <MessageSquarePlus size={10} />
-                      <span>{t('raceQuoteToChat')}</span>
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          haptics.impact('light');
+                          setViewArtifactKind(a.kind);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left active:opacity-75"
+                      >
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center">{leadIcon}</span>
+                        <span className={`shrink-0 truncate text-ink ${isHero ? 'font-semibold' : 'font-medium'}`}>
+                          {a.title}
+                        </span>
+                        {a.kind === 'finalPlan' && a.roleLabel && (
+                          <span className="min-w-0 truncate text-[10.5px] text-ink-faint">{a.roleLabel}</span>
+                        )}
+                        {a.kind === 'audit' && race.audit && (
+                          <span
+                            className="min-w-0 truncate text-[10.5px]"
+                            style={{ color: race.audit.passed ? 'var(--ok)' : 'var(--err)' }}
+                          >
+                            {race.audit.passed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+                          </span>
+                        )}
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            haptics.impact('light');
+                            setViewArtifactKind(a.kind);
+                          }}
+                          className="inline-flex h-6 shrink-0 items-center rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
+                        >
+                          {t('raceArtifactView')}
+                        </button>
+                        <div className="w-[54px] shrink-0">
+                          <button
+                            type="button"
+                            aria-label={t('raceQuoteToChat')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              haptics.impact('light');
+                              handleQuoteKind(a.kind, a.title);
+                            }}
+                            className={`inline-flex h-6 w-full items-center justify-center gap-1 rounded px-1.5 text-[11px] transition active:scale-95 ${
+                              isHero ? 'font-medium text-accent' : 'text-ink-soft active:bg-bg-hover'
+                            }`}
+                            style={
+                              isHero
+                                ? { background: 'color-mix(in srgb, var(--accent) 12%, transparent)' }
+                                : undefined
+                            }
+                          >
+                            <MessageSquarePlus size={11} className="shrink-0" />
+                            <span>{t('raceQuoteShort')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              {/* 展开区底部保留「打开赛马视图」通栏入口：完赛态删除主行 `↗` 后，
-                  仍需一处明确入口进赛马页（看完整赛程 / 审计 / 各选手产物）。 */}
+              {/* 展开区底部保留「打开赛马视图」通栏入口 */}
               <button
                 type="button"
                 onClick={handleOpenRace}
-                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[11px] font-medium text-ink-soft transition active:opacity-70"
+                className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-[11px] font-medium text-ink-soft transition active:opacity-70"
               >
                 <span>{t('racePillOpen')}</span>
                 <RailChevron className="shrink-0 text-ink-faint" />
@@ -733,6 +966,50 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
         </div>
       )}
       </SwipeRail>
+
+      {quoteMenu &&
+        createPortal(
+          <div
+            ref={quoteMenuRef}
+            role="menu"
+            data-mobile-race-quote-menu={quoteMenu.role}
+            className={`fixed ${MOBILE_Z_CLASS.highSheet} min-w-[116px] rounded-lg border border-line bg-bg p-1 shadow-lg`}
+            style={{
+              right: Math.max(8, window.innerWidth - quoteMenu.rect.right),
+              ...(window.innerHeight - quoteMenu.rect.bottom < 88
+                ? { bottom: window.innerHeight - quoteMenu.rect.top + 4 }
+                : { top: quoteMenu.rect.bottom + 4 }),
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                haptics.impact('light');
+                handleQuoteKind(quoteMenu.plan.kind, quoteMenu.plan.title);
+                setQuoteMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-[12px] text-ink-soft active:bg-bg-hover"
+            >
+              <MessageSquarePlus size={12} className="shrink-0 opacity-75" />
+              <span>{t('raceQuotePlan')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                haptics.impact('light');
+                handleQuoteKind(quoteMenu.rebuttal.kind, quoteMenu.rebuttal.title);
+                setQuoteMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-[12px] text-ink-soft active:bg-bg-hover"
+            >
+              <MessageSquarePlus size={12} className="shrink-0 opacity-75" />
+              <span>{t('raceQuoteRebuttal')}</span>
+            </button>
+          </div>,
+          document.body,
+        )}
 
       {/* 产物正文查看抽屉：点击具体产物的查看时弹出（与原地展开同口径） */}
       {canExpandInline && (
