@@ -170,4 +170,28 @@ describe('customAcpRuntime 随附 / 显式 / 系统 Node.js 运行时解析', ()
     });
     expect(hit).toBe(realSystemNode);
   });
+
+  it('extractNpmPackageInfoFromPath 与 inspectNpmPackageNameAsync 忽略 .bin/.pnpm 并优先读取包根 package.json', async () => {
+    const { extractNpmPackageInfoFromPath, inspectNpmPackageNameAsync } = await import('./customAcpRuntime');
+    const dotBinDir = join(rootDir, 'node_modules', '.bin');
+    const dotBinShim = join(dotBinDir, 'foo-acp.cmd');
+    mkdirSync(dotBinDir, { recursive: true });
+    writeFileSync(
+      dotBinShim,
+      '@ECHO off\r\nREM node_modules\\fake-comment-pkg\\cli.js\r\nnode "%~dp0\\..\\node_modules\\.pnpm\\@scope+real-pkg@1.2.3\\node_modules\\@scope\\real-pkg\\bin\\foo-acp" %*\r\n',
+      'utf8',
+    );
+    expect(extractNpmPackageInfoFromPath(dotBinShim)).toBeUndefined();
+    expect(await inspectNpmPackageNameAsync(dotBinShim, undefined, { platform: 'win32' })).toBe('@scope/real-pkg');
+
+    const pkgRoot = join(rootDir, 'node_modules', '@scope', 'real-pkg');
+    const distDir = join(pkgRoot, 'dist');
+    mkdirSync(distDir, { recursive: true });
+    writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: '@scope/real-pkg' }), 'utf8');
+    writeFileSync(join(distDir, 'package.json'), JSON.stringify({ name: 'dist-sub-marker', type: 'module' }), 'utf8');
+    const entry = join(distDir, 'cli.js');
+    writeFileSync(entry, '// cli\n', 'utf8');
+    expect(extractNpmPackageInfoFromPath(entry)?.root).toBe(pkgRoot);
+    expect(await inspectNpmPackageNameAsync(entry, entry, { platform: process.platform })).toBe('@scope/real-pkg');
+  });
 });

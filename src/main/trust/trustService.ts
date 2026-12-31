@@ -74,7 +74,7 @@ export interface KimiTrustBridge {
 
 /** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任桥。 */
 export interface CustomAcpTrustBridge {
-  isTrusted(profileId: string, cwd: string): boolean;
+  isTrusted(profileId: string, cwd: string): boolean | Promise<boolean>;
   confirm(profileId: string, cwd: string): Promise<void>;
   revoke?(profileId: string, cwd: string): Promise<void>;
 }
@@ -135,7 +135,7 @@ export class TrustService {
       if (!profileId || !this.customAcpBridge) return { trusted: false, source: 'store' };
       const normalizedCwd = cwd.trim() || CUSTOM_ACP_CHAT_ONLY_CWD;
       return {
-        trusted: this.customAcpBridge.isTrusted(profileId, normalizedCwd),
+        trusted: await this.customAcpBridge.isTrusted(profileId, normalizedCwd),
         source: 'store',
       };
     }

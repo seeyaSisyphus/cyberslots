@@ -537,12 +537,45 @@ const MAX_PKG_JSON_BYTES = 64 * 1024;
 const MAX_PKG_WALK_DEPTH = 6;
 const NODE_MODULES_PKG_RE = /[\\/]node_modules[\\/](@[a-z0-9._-]+[\\/][a-z0-9._-]+|[a-z0-9._-]+)(?:[\\/]|$)/gi;
 
-function extractNpmPackageFromPath(filePath: string): string | undefined {
-  let last: string | undefined;
+export interface NpmPackagePathInfo {
+  readonly name: string;
+  readonly root: string;
+}
+
+function isValidNpmPackageName(pkg: string): boolean {
+  const segments = pkg.split('/');
+  if (segments.length === 0 || segments.length > 2) return false;
+  return segments.every((seg) => seg.length > 0 && !seg.startsWith('.'));
+}
+
+/** 从路径中提取最内层合法 npm 包名及其 `node_modules/<pkg>` 根目录（跳过 `.bin` / `.pnpm` 等点目录）。 */
+export function extractNpmPackageInfoFromPath(filePath: string): NpmPackagePathInfo | undefined {
+  let last: NpmPackagePathInfo | undefined;
   for (const match of filePath.matchAll(NODE_MODULES_PKG_RE)) {
-    if (match[1]) last = match[1].replace(/\\/g, '/').toLowerCase();
+    const rawPkg = match[1];
+    if (!rawPkg || match.index === undefined) continue;
+    const name = rawPkg.replace(/\\/g, '/').toLowerCase();
+    if (!isValidNpmPackageName(name)) continue;
+    const root = filePath.slice(0, match.index + match[0].length).replace(/[\\/]+$/, '');
+    last = { name, root };
   }
   return last;
+}
+
+async function readPackageJsonName(pkgFile: string): Promise<string | undefined> {
+  try {
+    const st = await stat(pkgFile);
+    if (st.isFile() && st.size > 0 && st.size <= MAX_PKG_JSON_BYTES) {
+      const parsed = JSON.parse(await readFile(pkgFile, 'utf8')) as { name?: unknown };
+      if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        const name = parsed.name.trim().toLowerCase();
+        return isValidNpmPackageName(name) ? name : undefined;
+      }
+    }
+  } catch {
+    /* ignore missing/invalid package.json */
+  }
+  return undefined;
 }
 
 /**
@@ -556,29 +589,22 @@ export async function inspectNpmPackageNameAsync(
 ): Promise<string | undefined> {
   const platform = opts.platform ?? process.platform;
   const target = resolvedPath ?? candidatePath;
-  const fallbackFromPath = extractNpmPackageFromPath(target);
-  if (fallbackFromPath) {
+  const pkgInfo = extractNpmPackageInfoFromPath(target);
+  if (pkgInfo) {
     const ops = pathOpsFor(target, platform);
+    // 优先读取路径定位的包根目录 package.json，避免 dist/package.json 或 bin/package.json 覆盖真实包名。
+    const rootName = await readPackageJsonName(ops.join(pkgInfo.root, 'package.json'));
+    if (rootName) return rootName;
     let dir = ops.dirname(target);
     for (let depth = 0; depth < MAX_PKG_WALK_DEPTH; depth += 1) {
       if (!/[\\/]node_modules(?:[\\/]|$)/i.test(dir) || /[\\/]node_modules$/i.test(dir)) break;
-      const pkgFile = ops.join(dir, 'package.json');
-      try {
-        const st = await stat(pkgFile);
-        if (st.isFile() && st.size > 0 && st.size <= MAX_PKG_JSON_BYTES) {
-          const parsed = JSON.parse(await readFile(pkgFile, 'utf8')) as { name?: unknown };
-          if (typeof parsed.name === 'string' && parsed.name.trim()) {
-            return parsed.name.trim().toLowerCase();
-          }
-        }
-      } catch {
-        /* continue walking up */
-      }
+      const walkedName = await readPackageJsonName(ops.join(dir, 'package.json'));
+      if (walkedName) return walkedName;
       const parent = ops.dirname(dir);
       if (!parent || parent === dir) break;
       dir = parent;
     }
-    return fallbackFromPath;
+    return pkgInfo.name;
   }
   if (isShimScript(candidatePath)) {
     return extractShimNpmPackageHint(candidatePath, { env: opts.env ?? process.env, platform });

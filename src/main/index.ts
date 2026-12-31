@@ -1206,7 +1206,7 @@ function startApp(): void {
     // 在 SessionManager 构造前加载隔离侧车 custom-acp-profiles.json（不解密 encEnv，防启动 Keychain 弹窗）。
     customAcpProfileStore.load();
     trustService.setCustomAcpTrustBridge({
-      isTrusted: (profileId, cwd) => customAcpProfileStore.isTrustedGrant(profileId, cwd),
+      isTrusted: (profileId, cwd) => customAcpProfileStore.isTrustedGrantAsync(profileId, cwd),
       confirm: (profileId, cwd) => customAcpProfileStore.addTrustedGrant(profileId, cwd),
       revoke: (profileId, cwd) => customAcpProfileStore.removeTrustedGrant(profileId, cwd),
     });

@@ -446,4 +446,273 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(realItem!.commandPath).toBe(realBin);
     expect(realItem!.deprioritizedForwarder).toBeUndefined();
   });
+
+  it('启发层自动折叠与已命中预设同属一个 npm 包根的并列 *-acp / *-acp-server 入口（保留独立包、不同安装根、不可运行预设及已配置并列状态）', async () => {
+    const { mkdirSync } = await import('node:fs');
+
+    // 1) Windows npm shim 布局：codebuddy 与 codebuddy-acp-server 同属 @tencent-ai/codebuddy-code
+    const winNpmDir = join(rootDir, 'cb-win-npm');
+    const winCbPkgDir = join(winNpmDir, 'node_modules', '@tencent-ai', 'codebuddy-code');
+    const winOtherPkgDir = join(winNpmDir, 'node_modules', 'other-agent');
+    mkdirSync(join(winCbPkgDir, 'bin'), { recursive: true });
+    mkdirSync(join(winOtherPkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(winCbPkgDir, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    const winCbEntry = join(winCbPkgDir, 'bin', 'codebuddy');
+    writeFileSync(winCbEntry, '#!/usr/bin/env node\nconsole.log("cb");\n', 'utf8');
+    writeFileSync(join(winCbPkgDir, 'bin', 'codebuddy-acp-server'), '#!/usr/bin/env node\nconsole.log("cb-acp");\n', 'utf8');
+    writeFileSync(join(winNpmDir, 'codebuddy.cmd'), '@ECHO off\r\n"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n', 'utf8');
+    writeFileSync(
+      join(winNpmDir, 'codebuddy-acp-server.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy-acp-server" %*\r\n',
+      'utf8',
+    );
+    // 不同 npm 包的 *-acp-server 仍应保留
+    writeFileSync(join(winOtherPkgDir, 'package.json'), JSON.stringify({ name: 'other-agent', version: '1.0.0' }), 'utf8');
+    writeFileSync(join(winOtherPkgDir, 'bin', 'other-acp-server'), '#!/usr/bin/env node\nconsole.log("other");\n', 'utf8');
+    writeFileSync(join(winNpmDir, 'other-acp-server.cmd'), '@ECHO off\r\n"%~dp0\\node_modules\\other-agent\\bin\\other-acp-server" %*\r\n', 'utf8');
+
+    const winRes = await discoverLocalCustomAcp({
+      env: { PATH: winNpmDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    const winCb = winRes.items.find((item) => item.id === 'codebuddy');
+    expect(winCb?.commandPath).toBe(join(winNpmDir, 'codebuddy.cmd'));
+    expect(winCb?.resolvedPath).toBe(winCbEntry);
+    expect(winCb?.runnable).toBe(true);
+    expect(winRes.items.find((item) => item.commandName === 'codebuddy-acp-server')).toBeUndefined();
+    expect(winRes.items.find((item) => item.commandName === 'other-acp-server')?.kind).toBe('heuristic');
+
+    // 1b) 若用户此前已添加 codebuddy-acp-server，折叠后应把 alreadyAdded 关联回预设卡片
+    const withExistingSibling = await discoverLocalCustomAcp({
+      env: { PATH: winNpmDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [{ id: 'my-cb-sibling', command: join(winNpmDir, 'codebuddy-acp-server.cmd') }],
+      platform: 'win32',
+    });
+    const linkedPreset = withExistingSibling.items.find((item) => item.id === 'codebuddy');
+    expect(linkedPreset?.alreadyAdded).toBe(true);
+    expect(linkedPreset?.existingProfileId).toBe('my-cb-sibling');
+    expect(withExistingSibling.items.find((item) => item.commandName === 'codebuddy-acp-server')).toBeUndefined();
+
+    // 2) 预设 shim 不可运行（如含自定义 SET）或拒绝的 pnpm/.bin shim 时，绝不隐藏可运行的并列或无关启发入口
+    const rejDir = join(rootDir, 'cb-rejected-preset');
+    const rejCbPkg = join(rejDir, 'node_modules', '.pnpm', '@tencent-ai+codebuddy-code@2.192.0', 'node_modules', '@tencent-ai', 'codebuddy-code');
+    const otherPnpmPkg = join(rejDir, 'node_modules', '.pnpm', 'other-pkg@1.0.0', 'node_modules', 'other-pkg');
+    mkdirSync(join(rejCbPkg, 'bin'), { recursive: true });
+    mkdirSync(join(otherPnpmPkg, 'bin'), { recursive: true });
+    writeFileSync(join(rejCbPkg, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    writeFileSync(join(rejCbPkg, 'bin', 'codebuddy'), '#!/usr/bin/env node\nconsole.log("cb");\n', 'utf8');
+    writeFileSync(join(rejCbPkg, 'bin', 'codebuddy-acp-server'), '#!/usr/bin/env node\nconsole.log("cb-acp");\n', 'utf8');
+    writeFileSync(
+      join(rejDir, 'codebuddy.cmd'),
+      '@ECHO off\r\nSET CUSTOM_FLAG=1\r\nnode "%~dp0\\node_modules\\.pnpm\\@tencent-ai+codebuddy-code@2.192.0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(rejDir, 'codebuddy-acp-server.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\.pnpm\\@tencent-ai+codebuddy-code@2.192.0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy-acp-server" %*\r\n',
+      'utf8',
+    );
+    writeFileSync(join(otherPnpmPkg, 'package.json'), JSON.stringify({ name: 'other-pkg', version: '1.0.0' }), 'utf8');
+    writeFileSync(join(otherPnpmPkg, 'bin', 'other-pnpm-acp'), '#!/usr/bin/env node\nconsole.log("other");\n', 'utf8');
+    writeFileSync(
+      join(rejDir, 'other-pnpm-acp.cmd'),
+      '@ECHO off\r\nSET OTHER_FLAG=1\r\nnode "%~dp0\\node_modules\\.pnpm\\other-pkg@1.0.0\\node_modules\\other-pkg\\bin\\other-pnpm-acp" %*\r\n',
+      'utf8',
+    );
+    const rejRes = await discoverLocalCustomAcp({
+      env: { PATH: rejDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(rejRes.items.find((item) => item.id === 'codebuddy')?.runnable).toBe(false);
+    expect(rejRes.items.find((item) => item.commandName === 'codebuddy-acp-server')?.runnable).toBe(true);
+    expect(rejRes.items.find((item) => item.commandName === 'other-pnpm-acp')?.kind).toBe('heuristic');
+
+    // 3) 不同安装前缀下同包名的并列入口不误折叠
+    const secondPrefixDir = join(rootDir, 'cb-second-prefix');
+    const secondCbPkg = join(secondPrefixDir, 'node_modules', '@tencent-ai', 'codebuddy-code');
+    mkdirSync(join(secondCbPkg, 'bin'), { recursive: true });
+    writeFileSync(join(secondCbPkg, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    writeFileSync(join(secondCbPkg, 'bin', 'codebuddy-acp-server'), '#!/usr/bin/env node\nconsole.log("cb-acp");\n', 'utf8');
+    writeFileSync(
+      join(secondPrefixDir, 'codebuddy-acp-server.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy-acp-server" %*\r\n',
+      'utf8',
+    );
+    const crossPrefixRes = await discoverLocalCustomAcp({
+      env: { PATH: `${winNpmDir};${secondPrefixDir}`, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(crossPrefixRes.items.find((item) => item.commandName === 'codebuddy-acp-server')?.commandPath).toBe(
+      join(secondPrefixDir, 'codebuddy-acp-server.cmd'),
+    );
+
+    // 4) 仅有 codebuddy-acp-server（无 preset 主入口）时仍应作为启发候选回落发现
+    const onlySiblingDir = join(rootDir, 'cb-only-sibling');
+    const onlySiblingPkgDir = join(onlySiblingDir, 'node_modules', '@tencent-ai', 'codebuddy-code');
+    mkdirSync(join(onlySiblingPkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(onlySiblingPkgDir, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    writeFileSync(join(onlySiblingPkgDir, 'bin', 'codebuddy-acp-server'), '#!/usr/bin/env node\nconsole.log("cb-acp");\n', 'utf8');
+    writeFileSync(
+      join(onlySiblingDir, 'codebuddy-acp-server.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy-acp-server" %*\r\n',
+      'utf8',
+    );
+
+    const onlySiblingRes = await discoverLocalCustomAcp({
+      env: { PATH: onlySiblingDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(onlySiblingRes.items.find((item) => item.commandName === 'codebuddy-acp-server')?.kind).toBe('heuristic');
+
+    // 5) Windows 工具链环境变量覆盖（BUN_INSTALL / CARGO_HOME / VOLTA_HOME / PNPM_HOME / NPM_CONFIG_PREFIX）
+    const envRoot = join(rootDir, 'win-env-tools');
+    const bunDir = join(envRoot, 'bun');
+    const cargoDir = join(envRoot, 'cargo');
+    const voltaDir = join(envRoot, 'volta');
+    const pnpmEnvDir = join(envRoot, 'pnpm');
+    const npmPrefixDir = join(envRoot, 'npm-prefix');
+    mkdirSync(join(bunDir, 'bin'), { recursive: true });
+    mkdirSync(join(cargoDir, 'bin'), { recursive: true });
+    mkdirSync(join(voltaDir, 'bin'), { recursive: true });
+    mkdirSync(pnpmEnvDir, { recursive: true });
+    mkdirSync(npmPrefixDir, { recursive: true });
+    const bunHit = makeExe(join(bunDir, 'bin'), 'bun-env-acp.exe', 'MZ');
+    const cargoHit = makeExe(join(cargoDir, 'bin'), 'cargo-env-acp.exe', 'MZ');
+    const voltaHit = makeExe(join(voltaDir, 'bin'), 'volta-env-acp.exe', 'MZ');
+    const pnpmHit = makeExe(pnpmEnvDir, 'pnpm-env-acp.exe', 'MZ');
+    const npmHit = makeExe(npmPrefixDir, 'npm-env-acp.exe', 'MZ');
+    const winEnvRes = await discoverLocalCustomAcp({
+      env: {
+        PATH: '',
+        PATHEXT: '.EXE;.CMD',
+        BUN_INSTALL: bunDir,
+        CARGO_HOME: cargoDir,
+        VOLTA_HOME: voltaDir,
+        PNPM_HOME: pnpmEnvDir,
+        NPM_CONFIG_PREFIX: npmPrefixDir,
+      },
+      homeDir: join(envRoot, 'empty-home'),
+      skipFallbackDirs: false,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(winEnvRes.items.find((item) => item.commandName === 'bun-env-acp')?.commandPath).toBe(bunHit);
+    expect(winEnvRes.items.find((item) => item.commandName === 'cargo-env-acp')?.commandPath).toBe(cargoHit);
+    expect(winEnvRes.items.find((item) => item.commandName === 'volta-env-acp')?.commandPath).toBe(voltaHit);
+    expect(winEnvRes.items.find((item) => item.commandName === 'pnpm-env-acp')?.commandPath).toBe(pnpmHit);
+    expect(winEnvRes.items.find((item) => item.commandName === 'npm-env-acp')?.commandPath).toBe(npmHit);
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX symlink 布局折叠同包并列 *-acp-server 且保留独立与仅存启发入口', async () => {
+    const { mkdirSync, symlinkSync } = await import('node:fs');
+    const posixRoot = join(rootDir, 'posix-global');
+    const binDir = join(posixRoot, 'bin');
+    const cbPkgDir = join(posixRoot, 'lib', 'node_modules', '@tencent-ai', 'codebuddy-code');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(join(cbPkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(cbPkgDir, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    const posixCbReal = makeExe(join(cbPkgDir, 'bin'), 'codebuddy', '#!/usr/bin/env node\nconsole.log("cb");\n');
+    makeExe(join(cbPkgDir, 'bin'), 'codebuddy-acp-server', '#!/usr/bin/env node\nconsole.log("cb-acp");\n');
+    symlinkSync('../lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy', join(binDir, 'codebuddy'));
+    symlinkSync(
+      '../lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy-acp-server',
+      join(binDir, 'codebuddy-acp-server'),
+    );
+    makeExe(binDir, 'standalone-acp');
+
+    const posixRes = await discoverLocalCustomAcp({
+      env: { PATH: binDir },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'linux',
+    });
+    const posixCb = posixRes.items.find((item) => item.id === 'codebuddy');
+    expect(posixCb?.commandPath).toBe(join(binDir, 'codebuddy'));
+    expect(posixCb?.resolvedPath).toBe(posixCbReal);
+    expect(posixCb?.runnable).toBe(true);
+    expect(posixRes.items.find((item) => item.commandName === 'codebuddy-acp-server')).toBeUndefined();
+    expect(posixRes.items.find((item) => item.commandName === 'standalone-acp')?.kind).toBe('heuristic');
+
+    // POSIX 仅有 codebuddy-acp-server 时保留启发回落
+    const posixOnlyDir = join(rootDir, 'posix-only-sibling');
+    mkdirSync(posixOnlyDir, { recursive: true });
+    symlinkSync(join(cbPkgDir, 'bin', 'codebuddy-acp-server'), join(posixOnlyDir, 'codebuddy-acp-server'));
+    const posixOnlyRes = await discoverLocalCustomAcp({
+      env: { PATH: posixOnlyDir },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'linux',
+    });
+    expect(posixOnlyRes.items.find((item) => item.commandName === 'codebuddy-acp-server')?.kind).toBe('heuristic');
+  });
+
+  it('macOS (darwin) 自动发现隔离校验：~/Library/pnpm 回落、环境变量覆盖及同包软链折叠', async (ctx) => {
+    if (process.platform === 'win32') {
+      ctx.skip('POSIX/darwin discovery test');
+    }
+    const { mkdirSync, symlinkSync } = await import('node:fs');
+    const fakeHome = join(rootDir, 'mac-home');
+    const pnpmDir = join(fakeHome, 'Library', 'pnpm');
+    const customPnpmDir = join(fakeHome, 'custom-pnpm');
+    const customNpmPrefix = join(fakeHome, 'custom-npm');
+    const linuxPnpmDir = join(fakeHome, '.local', 'share', 'pnpm');
+    const npmGlobal = join(fakeHome, '.npm-global');
+    const binDir = join(npmGlobal, 'bin');
+    const cbPkgDir = join(npmGlobal, 'lib', 'node_modules', '@tencent-ai', 'codebuddy-code');
+    mkdirSync(pnpmDir, { recursive: true });
+    mkdirSync(customPnpmDir, { recursive: true });
+    mkdirSync(join(customNpmPrefix, 'bin'), { recursive: true });
+    mkdirSync(linuxPnpmDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(join(cbPkgDir, 'bin'), { recursive: true });
+
+    const darwinPnpmBin = makeExe(pnpmDir, 'darwin-only-acp');
+    const customPnpmBin = makeExe(customPnpmDir, 'custom-pnpm-acp');
+    const customNpmBin = makeExe(join(customNpmPrefix, 'bin'), 'custom-npm-acp');
+    makeExe(linuxPnpmDir, 'linux-only-acp');
+    writeFileSync(join(cbPkgDir, 'package.json'), JSON.stringify({ name: '@tencent-ai/codebuddy-code', version: '2.192.0' }), 'utf8');
+    const cbReal = makeExe(join(cbPkgDir, 'bin'), 'codebuddy', '#!/usr/bin/env node\nconsole.log("cb");\n');
+    makeExe(join(cbPkgDir, 'bin'), 'codebuddy-acp-server', '#!/usr/bin/env node\nconsole.log("cb-acp");\n');
+    symlinkSync('../lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy', join(binDir, 'codebuddy'));
+    symlinkSync(
+      '../lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy-acp-server',
+      join(binDir, 'codebuddy-acp-server'),
+    );
+
+    // 1) 同包折叠断言完全隔离（skipFallbackDirs: true），不受宿主机 /usr/local/bin 污染
+    const hermeticRes = await discoverLocalCustomAcp({
+      env: { PATH: binDir },
+      homeDir: fakeHome,
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'darwin',
+    });
+    const darwinCb = hermeticRes.items.find((item) => item.id === 'codebuddy');
+    expect(darwinCb?.commandPath).toBe(join(binDir, 'codebuddy'));
+    expect(darwinCb?.resolvedPath).toBe(cbReal);
+    expect(darwinCb?.runnable).toBe(true);
+    expect(hermeticRes.items.find((item) => item.commandName === 'codebuddy-acp-server')).toBeUndefined();
+
+    // 2) 回落目录与工具链环境变量覆盖（PNPM_HOME / NPM_CONFIG_PREFIX）
+    const fallbackRes = await discoverLocalCustomAcp({
+      env: { PATH: '', PNPM_HOME: customPnpmDir, NPM_CONFIG_PREFIX: customNpmPrefix },
+      homeDir: fakeHome,
+      skipFallbackDirs: false,
+      existingProfiles: [],
+      platform: 'darwin',
+    });
+    expect(fallbackRes.items.find((item) => item.commandName === 'darwin-only-acp')?.commandPath).toBe(darwinPnpmBin);
+    expect(fallbackRes.items.find((item) => item.commandName === 'custom-pnpm-acp')?.commandPath).toBe(customPnpmBin);
+    expect(fallbackRes.items.find((item) => item.commandName === 'custom-npm-acp')?.commandPath).toBe(customNpmBin);
+    expect(fallbackRes.items.find((item) => item.commandName === 'linux-only-acp')).toBeUndefined();
+  });
 });

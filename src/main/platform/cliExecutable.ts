@@ -724,7 +724,13 @@ export function unwrapPackageShim(shimPath: string, opts: CliResolveOptions = {}
 
 const SHIM_PROG_SET_RE = /(?:^|[(\s&|])@?set\s+"?_prog=([^"\r\n&|]+)"?/i;
 const SHIM_IF_EXIST_RE = /\b(?:if\s+exist|test-path)\s+(?:\(\s*)?["']([^"'\r\n]+)["']/i;
-const SHIM_NODE_MODULES_PKG_RE = /node_modules[\\/](@[a-z0-9._-]+[\\/][a-z0-9._-]+|[a-z0-9._-]+)/i;
+const SHIM_NODE_MODULES_PKG_RE = /node_modules[\\/](@[a-z0-9._-]+[\\/][a-z0-9._-]+|[a-z0-9._-]+)/gi;
+
+function isValidNpmPackageHint(raw: string): boolean {
+  const segments = raw.split('/');
+  if (segments.length === 0 || segments.length > 2) return false;
+  return segments.every((seg) => seg.length > 0 && !seg.startsWith('.'));
+}
 
 /**
  * 从纯包管理器 `.cmd`/`.bat`/`.ps1` shim 文本中提取锚定于 shim 目录的随附 JS 解释器路径
@@ -787,9 +793,20 @@ export function extractShimNpmPackageHint(shimPath: string, opts: CliResolveOpti
   const fileSystem = opts.fileSystem ?? nodeFileSystem;
   const text = readShimText(shimPath, fileSystem);
   if (!text) return undefined;
-  const match = text.match(SHIM_NODE_MODULES_PKG_RE);
-  if (!match?.[1]) return undefined;
-  return match[1].replace(/\\/g, '/').toLowerCase();
+  const scriptKind = scriptKindOf(shimPath);
+  let lastValid: string | undefined;
+  for (const rawLine of activeShimLines(text)) {
+    const line = scriptKind === 'ps1' ? stripPsInlineComment(rawLine) : rawLine;
+    if (!line) continue;
+    for (const match of line.matchAll(SHIM_NODE_MODULES_PKG_RE)) {
+      if (!match[1]) continue;
+      const normalized = match[1].replace(/\\/g, '/').toLowerCase();
+      if (isValidNpmPackageHint(normalized)) {
+        lastValid = normalized;
+      }
+    }
+  }
+  return lastValid;
 }
 
 /**

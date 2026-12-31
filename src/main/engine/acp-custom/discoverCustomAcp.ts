@@ -29,7 +29,11 @@ import {
   type CustomAcpCatalogPreset,
 } from '@shared/customAcpCatalog';
 import { customAcpProfileStore } from '../../config/customAcpProfileStore';
-import { findBundledNodeRuntimeAsync, inspectNpmPackageNameAsync } from '../../config/customAcpRuntime';
+import {
+  extractNpmPackageInfoFromPath,
+  findBundledNodeRuntimeAsync,
+  inspectNpmPackageNameAsync,
+} from '../../config/customAcpRuntime';
 import {
   extractShimSuggestedTarget,
   isBareCommand,
@@ -64,6 +68,18 @@ export interface DiscoverCustomAcpOptions {
 function defaultInstallDirs(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv): string[] {
   const dirs: string[] = [];
   if (platform === 'win32') {
+    const bunInstall = env.BUN_INSTALL?.trim();
+    const cargoHome = env.CARGO_HOME?.trim();
+    const voltaHome = env.VOLTA_HOME?.trim();
+    const pnpmHome = env.PNPM_HOME?.trim();
+    const npmPrefix = env.NPM_CONFIG_PREFIX?.trim() || env.npm_config_prefix?.trim();
+    const joinWin = (base: string, sub: string): string => (base.startsWith('/') ? posix.join(base, sub) : win32.join(base, sub));
+    if (voltaHome) dirs.push(joinWin(voltaHome, 'bin'));
+    if (cargoHome) dirs.push(joinWin(cargoHome, 'bin'));
+    if (bunInstall) dirs.push(joinWin(bunInstall, 'bin'));
+    if (pnpmHome) dirs.push(pnpmHome);
+    if (npmPrefix) dirs.push(npmPrefix);
+
     const localAppData = env.LOCALAPPDATA?.trim() || win32.join(home, 'AppData', 'Local');
     const appData = env.APPDATA?.trim() || win32.join(home, 'AppData', 'Roaming');
     dirs.push(
@@ -84,6 +100,17 @@ function defaultInstallDirs(platform: NodeJS.Platform, home: string, env: NodeJS
     );
     return dirs;
   }
+
+  const bunInstall = env.BUN_INSTALL?.trim();
+  const cargoHome = env.CARGO_HOME?.trim();
+  const voltaHome = env.VOLTA_HOME?.trim();
+  const pnpmHome = env.PNPM_HOME?.trim();
+  const npmPrefix = env.NPM_CONFIG_PREFIX?.trim() || env.npm_config_prefix?.trim();
+  if (voltaHome) dirs.push(posix.join(voltaHome, 'bin'));
+  if (cargoHome) dirs.push(posix.join(cargoHome, 'bin'));
+  if (bunInstall) dirs.push(posix.join(bunInstall, 'bin'));
+  if (pnpmHome) dirs.push(pnpmHome);
+  if (npmPrefix) dirs.push(posix.join(npmPrefix, 'bin'));
 
   dirs.push(
     posix.join(home, '.volta', 'bin'),
@@ -372,6 +399,17 @@ export async function discoverLocalCustomAcp(
   const items: DiscoveredCustomAcpCandidate[] = [];
   const seenPresetIds = new Set<string>();
   const seenCanonicalPaths = new Set<string>();
+  interface PresetFoldTarget {
+    readonly itemIndex: number;
+    readonly commandPath: string;
+    readonly resolvedPath: string;
+    readonly packageRoot: string;
+    npmPkg?: string;
+    npmPkgChecked: boolean;
+    rootKey?: string;
+  }
+  const presetFoldTargets: PresetFoldTarget[] = [];
+  let foldTargetByRootKey: Map<string, PresetFoldTarget[]> | undefined;
   const allocatedIds = new Set<string>(existingProfiles.map((p) => p.id));
 
   // 1) 主力层：匹配精选目录（第一梯队优先）。
@@ -383,6 +421,8 @@ export async function discoverLocalCustomAcp(
           commandPath: string;
           resolved: ReturnType<typeof resolveCandidateEntry>;
           deprioritizedForwarder: boolean;
+          npmPkg?: string;
+          npmPkgChecked: boolean;
         }
       | undefined;
     let fallbackMatch: typeof matched;
@@ -392,22 +432,39 @@ export async function discoverLocalCustomAcp(
         const hit = await pickMatchInDir(listing.dir, listing.files, cmd, platform);
         if (!hit) continue;
         const resolved = resolveCandidateEntry(hit, preset.args, opts, platform);
+        let npmPkg: string | undefined;
+        let npmPkgChecked = false;
         if (preset.expectedNpmPackages?.length || preset.rejectedNpmPackages?.length) {
-          const npmPkg = await inspectNpmPackageNameAsync(hit, resolved.resolvedPath, {
+          npmPkg = await inspectNpmPackageNameAsync(hit, resolved.resolvedPath, {
             env: opts.env ?? process.env,
             platform,
           });
+          npmPkgChecked = true;
           if (!matchesPresetPackageConstraints(preset, npmPkg)) {
             continue;
           }
         }
         if (matchesDeprioritizedPath(preset, hit)) {
           if (!fallbackMatch) {
-            fallbackMatch = { commandName: cmd, commandPath: hit, resolved, deprioritizedForwarder: true };
+            fallbackMatch = {
+              commandName: cmd,
+              commandPath: hit,
+              resolved,
+              deprioritizedForwarder: true,
+              npmPkg,
+              npmPkgChecked,
+            };
           }
           continue;
         }
-        matched = { commandName: cmd, commandPath: hit, resolved, deprioritizedForwarder: false };
+        matched = {
+          commandName: cmd,
+          commandPath: hit,
+          resolved,
+          deprioritizedForwarder: false,
+          npmPkg,
+          npmPkgChecked,
+        };
         break;
       }
       if (matched) break;
@@ -429,6 +486,7 @@ export async function discoverLocalCustomAcp(
       canonicalKey,
     );
     allocatedIds.add(preset.id);
+    const itemIndex = items.length;
     items.push(
       presetToCandidate(
         preset,
@@ -440,22 +498,60 @@ export async function discoverLocalCustomAcp(
         chosen.deprioritizedForwarder,
       ),
     );
+    // 仅当预设本身可运行、非转发器且真实路径位于明确 npm 包根目录时，才参与同包并列启发入口折叠。
+    if (resolved.runnable && !chosen.deprioritizedForwarder && resolved.resolvedPath) {
+      const pkgInfo = extractNpmPackageInfoFromPath(resolved.resolvedPath);
+      if (pkgInfo) {
+        presetFoldTargets.push({
+          itemIndex,
+          commandPath: chosen.commandPath,
+          resolvedPath: resolved.resolvedPath,
+          packageRoot: pkgInfo.root,
+          npmPkg: chosen.npmPkg,
+          npmPkgChecked: chosen.npmPkgChecked,
+        });
+      }
+    }
   }
+
+  const ensureFoldTargetIndex = async (): Promise<Map<string, PresetFoldTarget[]>> => {
+    if (foldTargetByRootKey) return foldTargetByRootKey;
+    const map = new Map<string, PresetFoldTarget[]>();
+    for (const target of presetFoldTargets) {
+      if (!target.npmPkgChecked) {
+        target.npmPkg = await inspectNpmPackageNameAsync(target.commandPath, target.resolvedPath, {
+          env: opts.env ?? process.env,
+          platform,
+        });
+        target.npmPkgChecked = true;
+      }
+      if (!target.npmPkg) continue;
+      target.rootKey = await canonicalPathKeyAsync(target.packageRoot);
+      const bucket = map.get(target.rootKey);
+      if (bucket) bucket.push(target);
+      else map.set(target.rootKey, [target]);
+    }
+    foldTargetByRootKey = map;
+    return map;
+  };
 
   // 2) 启发层：匹配未在内置 8 引擎和预设目录中的 `*-acp` / `*-acp-server` 文件（绝不自动运行）。
   let heuristicCount = 0;
+  let heuristicProbeCount = 0;
+  const maxHeuristicProbes = MAX_HEURISTIC_ITEMS * 4;
   for (const listing of dirListings) {
-    if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+    if (heuristicCount >= MAX_HEURISTIC_ITEMS || heuristicProbeCount >= maxHeuristicProbes) break;
     const joinFn = platform === 'win32' && !listing.dir.startsWith('/') ? win32.join : join;
     for (const names of listing.files.values()) {
-      if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+      if (heuristicCount >= MAX_HEURISTIC_ITEMS || heuristicProbeCount >= maxHeuristicProbes) break;
       for (const fileName of names) {
-        if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+        if (heuristicCount >= MAX_HEURISTIC_ITEMS || heuristicProbeCount >= maxHeuristicProbes) break;
         if (!HEURISTIC_ACP_RE.test(fileName)) continue;
         const baseName = stripWindowsExeExt(fileName, platform);
         const lowerBase = baseName.toLowerCase();
         if (BUILT_IN_ENGINE_EXCLUDED_COMMANDS.has(lowerBase)) continue;
         if (KNOWN_CUSTOM_ACP_COMMANDS.has(lowerBase)) continue;
+        heuristicProbeCount += 1;
 
         const fullPath = joinFn(listing.dir, fileName);
         if (!(await isRunnableFile(fullPath, platform))) continue;
@@ -463,13 +559,8 @@ export async function discoverLocalCustomAcp(
         if (!isExecutableFile(fullPath, platform)) continue;
 
         const resolved = resolveCandidateEntry(fullPath, [], opts, platform);
-        const detectedNodeRuntime = await detectCandidateNodeRuntime(fullPath, resolved, opts, platform);
         const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? fullPath);
         if (seenCanonicalPaths.has(canonicalKey)) continue;
-        seenCanonicalPaths.add(canonicalKey);
-
-        const candidateId = slugifyCustomAcpProfileId(baseName, allocatedIds);
-        allocatedIds.add(candidateId);
         const existingProfileId = findExistingProfileId(
           existingIndex,
           baseName,
@@ -478,6 +569,43 @@ export async function discoverLocalCustomAcp(
           resolved.resolvedPath,
           canonicalKey,
         );
+        if (presetFoldTargets.length > 0 && resolved.resolvedPath) {
+          const pkgInfo = extractNpmPackageInfoFromPath(resolved.resolvedPath);
+          if (pkgInfo) {
+            const index = await ensureFoldTargetIndex();
+            const rootKey = await canonicalPathKeyAsync(pkgInfo.root);
+            const candidates = index.get(rootKey);
+            if (candidates?.length) {
+              const heuristicNpmPkg = await inspectNpmPackageNameAsync(fullPath, resolved.resolvedPath, {
+                env: opts.env ?? process.env,
+                platform,
+              });
+              const matchedTarget = heuristicNpmPkg
+                ? candidates.find((t) => t.npmPkg === heuristicNpmPkg)
+                : undefined;
+              if (matchedTarget) {
+                seenCanonicalPaths.add(canonicalKey);
+                // 若用户之前已添加过该并列入口，将 alreadyAdded 关联回预设卡片，避免诱导重复添加。
+                if (existingProfileId) {
+                  const presetItem = items[matchedTarget.itemIndex];
+                  if (presetItem && !presetItem.alreadyAdded) {
+                    items[matchedTarget.itemIndex] = {
+                      ...presetItem,
+                      alreadyAdded: true,
+                      existingProfileId,
+                    };
+                  }
+                }
+                continue;
+              }
+            }
+          }
+        }
+        seenCanonicalPaths.add(canonicalKey);
+        const detectedNodeRuntime = await detectCandidateNodeRuntime(fullPath, resolved, opts, platform);
+
+        const candidateId = slugifyCustomAcpProfileId(baseName, allocatedIds);
+        allocatedIds.add(candidateId);
         items.push({
           id: candidateId,
           label: baseName,

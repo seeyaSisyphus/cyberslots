@@ -678,7 +678,10 @@ export function registerEngineIpc({
   );
   handle(
     IPC.customAcpGetTrustSummary,
-    (_e, profileId: string, cwd: string) => customAcpProfileStore.getTrustSummary(profileId, cwd),
+    async (_e, profileId: string, cwd: string) => {
+      await waitForDarwinLoginShellEnv();
+      return customAcpProfileStore.getTrustSummary(profileId, cwd);
+    },
     'custom-acp',
   );
 }

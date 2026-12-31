@@ -12,7 +12,8 @@
 import { app, safeStorage } from 'electron';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, posix } from 'node:path';
 
 import {
   CUSTOM_ACP_CHAT_ONLY_CWD,
@@ -59,7 +60,8 @@ import {
   type CustomAcpRuntimeSource,
 } from './customAcpRuntime';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomic, writeJsonAtomicSync } from '../util/atomicFile';
-import { isPathWithin, pathKeyOf } from '../util/pathFlavor';
+import { isPathWithin, pathKeyOf, pathOps } from '../util/pathFlavor';
+import { canonicalPathOrAncestorOf, isPathWithinPhysical, physicalPathKeyDarwinAsync } from '../util/pathIdentity';
 
 export const CUSTOM_ACP_STORE_FILENAME = 'custom-acp-profiles.json';
 const STORE_VERSION = 1;
@@ -177,10 +179,44 @@ function defaultDataDir(): string {
   return app.getPath('userData');
 }
 
-function normalizeTrustCwdKey(cwd: string): string {
+function expandPosixTilde(raw: string, platform: NodeJS.Platform, env?: NodeJS.ProcessEnv): string {
+  if (platform === 'win32' || (raw !== '~' && !raw.startsWith('~/'))) return raw;
+  const home = env?.HOME?.trim() || homedir();
+  if (!home) return raw;
+  return raw === '~' ? home : posix.join(home, raw.slice(2));
+}
+
+function normalizeDarwinFixedSystemPrefix(p: string): string {
+  // 仅词法映射 macOS 固定 OS 系统符号链接（/var、/tmp、/etc -> /private/$1），绝不对持久化路径动态 realpath。
+  return p.replace(/^\/(var|tmp|etc)(?=\/|$)/, '/private/$1');
+}
+
+function normalizeDriveRootKey(raw: string): string {
+  // pathKeyOf('C:\\') 去尾斜杠后产出 'c:'；再回喂 pathKeyOf 会被当作盘符相对路径（Windows cwd 或 POSIX 相对名）。
+  return /^[a-zA-Z]:$/.test(raw) ? `${raw.toLowerCase()}/` : raw;
+}
+
+function normalizePersistedTrustCwdKey(cwd: string, platform: NodeJS.Platform): string {
   const trimmed = cwd.trim();
   if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
-  return pathKeyOf(trimmed);
+  if (/^[a-zA-Z]:$/.test(trimmed)) return `${trimmed.toLowerCase()}/`;
+  const key = normalizeDriveRootKey(pathKeyOf(trimmed));
+  if (platform !== 'darwin') return key;
+  return pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC'));
+}
+
+function normalizePersistedTrustRealKey(filePath: string, platform: NodeJS.Platform): string {
+  const key = pathKeyOf(filePath);
+  if (platform !== 'darwin') return key;
+  return pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC'));
+}
+
+async function normalizeIncomingTrustCwdKeyAsync(cwd: string, platform: NodeJS.Platform): Promise<string> {
+  const trimmed = cwd.trim();
+  if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
+  if (platform !== 'darwin') return normalizeDriveRootKey(pathKeyOf(trimmed));
+  const key = await physicalPathKeyDarwinAsync(trimmed);
+  return pathKeyOf(normalizeDarwinFixedSystemPrefix(key).normalize('NFC'));
 }
 
 function canonicalNativeRealpath(filePath: string): string {
@@ -774,9 +810,9 @@ export class CustomAcpProfileStore {
       // 若 command 或 nodeRuntime 变更，清掉旧路径/旧运行时关联的信任（保留不同 profile 的记录）。
       if (existing && (commandChanged || nodeRuntimeChanged)) {
         const nextReal = !nodeRuntimeChanged ? this.resolveExecutablePathOnly(command, args, nextNodeRuntime) : undefined;
-        const nextRealKey = nextReal?.ok ? pathKeyOf(nextReal.realPath) : undefined;
+        const nextRealKey = nextReal?.ok ? normalizePersistedTrustRealKey(nextReal.realPath, this.platform) : undefined;
         this.state.trustedGrants = this.state.trustedGrants.filter(
-          (g) => g.profileId !== id || (nextRealKey !== undefined && pathKeyOf(g.realPath) === nextRealKey),
+          (g) => g.profileId !== id || (nextRealKey !== undefined && normalizePersistedTrustRealKey(g.realPath, this.platform) === nextRealKey),
         );
       }
 
@@ -894,9 +930,9 @@ export class CustomAcpProfileStore {
       return { ok: false, code: 'spawn-failed', message: 'Executable path is invalid or uses a forbidden UNC path.' };
     }
     const env = this.baseEnv();
-    let candidate = trimmed;
-    if (isBareCommand(trimmed)) {
-      const onPath = resolveCommandOnPath(trimmed, {
+    let candidate = expandPosixTilde(trimmed, this.platform, env);
+    if (isBareCommand(candidate)) {
+      const onPath = resolveCommandOnPath(candidate, {
         env,
         platform: this.platform,
       });
@@ -904,9 +940,9 @@ export class CustomAcpProfileStore {
         return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
       }
       candidate = onPath;
-    } else if (!isAbsolute(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    } else if (!isAbsolute(candidate) && !/^[A-Za-z]:[\\/]/.test(candidate)) {
       return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
-    } else if (!(isJsOrNodeShebangEntry(trimmed, { rejectUnc: true }) ? isRegularFile(trimmed) : isExecutableFile(trimmed, this.platform))) {
+    } else if (!(isJsOrNodeShebangEntry(candidate, { rejectUnc: true }) ? isRegularFile(candidate) : isExecutableFile(candidate, this.platform))) {
       return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
     }
 
@@ -1136,18 +1172,31 @@ export class CustomAcpProfileStore {
     };
   }
 
-  /** 校验 `(profileId, realPath, cwdKey)` 精确信任（绝不退化为全局 trusted-dirs.json）。 */
-  isTrustedGrant(profileId: string, cwd: string): boolean {
+  private matchesTrustGrant(
+    g: PersistedTrustGrant,
+    profileId: string,
+    realKey: string,
+    cwdKey: string,
+  ): boolean {
+    return (
+      g.profileId === profileId &&
+      normalizePersistedTrustRealKey(g.realPath, this.platform) === realKey &&
+      normalizePersistedTrustCwdKey(g.cwdKey, this.platform) === cwdKey
+    );
+  }
+
+  /** 异步校验 `(profileId, realPath, cwdKey)` 精确信任：先异步归一传入 cwd，再同步核验最新 profile 与冻结持久化记录（防 await 期间态变竞态，零同步 cwd I/O）。 */
+  async isTrustedGrantAsync(profileId: string, cwd: string): Promise<boolean> {
     this.ensureLoaded();
+    const initial = this.state.profiles.find((p) => p.id === profileId);
+    if (!initial || !initial.enabled || initial.needsRebind) return false;
+    const cwdKey = await normalizeIncomingTrustCwdKeyAsync(cwd, this.platform);
     const profile = this.state.profiles.find((p) => p.id === profileId);
     if (!profile || !profile.enabled || profile.needsRebind) return false;
     const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
     if (!resolved.ok) return false;
-    const realKey = pathKeyOf(resolved.realPath);
-    const cwdKey = normalizeTrustCwdKey(cwd);
-    return this.state.trustedGrants.some(
-      (g) => g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey,
-    );
+    const realKey = normalizePersistedTrustRealKey(resolved.realPath, this.platform);
+    return this.state.trustedGrants.some((g) => this.matchesTrustGrant(g, profileId, realKey, cwdKey));
   }
 
   async addTrustedGrant(profileId: string, cwd: string): Promise<void> {
@@ -1164,11 +1213,9 @@ export class CustomAcpProfileStore {
       if (!resolved.ok) {
         throw new Error(`Custom ACP executable cannot be resolved for trust grant: ${resolved.message}`);
       }
-      const realKey = pathKeyOf(resolved.realPath);
-      const cwdKey = normalizeTrustCwdKey(cwd);
-      const exists = this.state.trustedGrants.some(
-        (g) => g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey,
-      );
+      const cwdKey = await normalizeIncomingTrustCwdKeyAsync(cwd, this.platform);
+      const realKey = normalizePersistedTrustRealKey(resolved.realPath, this.platform);
+      const exists = this.state.trustedGrants.some((g) => this.matchesTrustGrant(g, profileId, realKey, cwdKey));
       if (exists) return;
       this.state.trustedGrants.push({
         profileId,
@@ -1180,7 +1227,7 @@ export class CustomAcpProfileStore {
     });
   }
 
-  /** 精确撤销单条 `(profileId, realPath, cwdKey)` 授权（仅供新建/派生回滚事务撤销本次新增项）。 */
+  /** 精确撤销 `(profileId, realPath, cwdKey)` 的全部等价授权记录（供新建/派生回滚补偿 fail-closed 使用）。 */
   async removeTrustedGrant(profileId: string, cwd: string): Promise<void> {
     this.ensureLoaded();
     await this.withStateTransaction(async () => {
@@ -1189,11 +1236,11 @@ export class CustomAcpProfileStore {
       if (!profile) return;
       const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
       if (!resolved.ok) return;
-      const realKey = pathKeyOf(resolved.realPath);
-      const cwdKey = normalizeTrustCwdKey(cwd);
+      const cwdKey = await normalizeIncomingTrustCwdKeyAsync(cwd, this.platform);
+      const realKey = normalizePersistedTrustRealKey(resolved.realPath, this.platform);
       const before = this.state.trustedGrants.length;
       this.state.trustedGrants = this.state.trustedGrants.filter(
-        (g) => !(g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey),
+        (g) => !this.matchesTrustGrant(g, profileId, realKey, cwdKey),
       );
       if (this.state.trustedGrants.length !== before) {
         await this.persistLocked();
@@ -1234,7 +1281,7 @@ export class CustomAcpProfileStore {
 export function rebaseCustomAcpProfilesFile(
   targetDir: string,
   oldRoot: string,
-  _opts?: { caseInsensitive?: boolean },
+  opts?: { caseInsensitive?: boolean; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform },
 ): boolean {
   const file = join(targetDir, CUSTOM_ACP_STORE_FILENAME);
   let kind: 'missing' | 'regular';
@@ -1249,11 +1296,31 @@ export function rebaseCustomAcpProfilesFile(
     if (parsed.version !== STORE_VERSION || !Array.isArray(parsed.profiles)) return false;
     let changed = false;
     const reboundIds = new Set<string>();
+    const platform = opts?.platform ?? process.platform;
+    const env = opts?.env ?? process.env;
+    const usePhysical = opts?.caseInsensitive !== undefined || platform === 'darwin';
+    const physOpts = {
+      platform,
+      ...(opts?.caseInsensitive !== undefined ? { caseInsensitive: opts.caseInsensitive } : {}),
+    };
+    const expandedOldRoot = expandPosixTilde(oldRoot, platform, env);
+    const isInsideOldRoot = (candidate: string): boolean => {
+      const expanded = expandPosixTilde(candidate, platform, env);
+      if (pathOps(expanded) !== pathOps(expandedOldRoot)) return false;
+      if (usePhysical) {
+        return isPathWithinPhysical(expanded, expandedOldRoot, physOpts);
+      }
+      // 非 darwin：解符号链接/junction 做物理包含判定，但不做 NFC 折叠，保留跨平台 flavor 守卫。
+      return (
+        isPathWithin(expanded, expandedOldRoot) ||
+        isPathWithin(canonicalPathOrAncestorOf(expanded), canonicalPathOrAncestorOf(expandedOldRoot))
+      );
+    };
     for (const profile of parsed.profiles) {
       if (!profile || typeof profile.command !== 'string') continue;
       const cmd = stripSurroundingQuotes(profile.command);
       const runtime = typeof profile.nodeRuntime === 'string' ? stripSurroundingQuotes(profile.nodeRuntime) : '';
-      if ((cmd && isPathWithin(cmd, oldRoot)) || (runtime && isPathWithin(runtime, oldRoot))) {
+      if ((cmd && isInsideOldRoot(cmd)) || (runtime && isInsideOldRoot(runtime))) {
         profile.needsRebind = true;
         delete profile.lastProbe;
         reboundIds.add(profile.id);

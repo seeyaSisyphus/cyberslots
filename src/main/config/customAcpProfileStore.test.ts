@@ -1,7 +1,8 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as pathIdentity from '../util/pathIdentity';
 
 import { CUSTOM_ACP_CHAT_ONLY_CWD } from '@shared/customAcp';
 import {
@@ -207,20 +208,20 @@ describe('CustomAcpProfileStore', () => {
     const id = snap.profiles[0]!.id;
     const wsDir = join(rootDir, 'project-a');
 
-    expect(store.isTrustedGrant(id, wsDir)).toBe(false);
-    expect(store.isTrustedGrant(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await store.isTrustedGrantAsync(id, wsDir)).toBe(false);
+    expect(await store.isTrustedGrantAsync(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
 
     await store.addTrustedGrant(id, wsDir);
-    expect(store.isTrustedGrant(id, wsDir)).toBe(true);
-    expect(store.isTrustedGrant(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await store.isTrustedGrantAsync(id, wsDir)).toBe(true);
+    expect(await store.isTrustedGrantAsync(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
 
     await store.addTrustedGrant(id, CUSTOM_ACP_CHAT_ONLY_CWD);
-    expect(store.isTrustedGrant(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await store.isTrustedGrantAsync(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
 
     // 修改可执行文件路径 → 自动吊销旧路径的信任授权
     await store.upsert({ id, label: 'TrustOne', command: exeB, args: ['--acp'], enabled: true });
-    expect(store.isTrustedGrant(id, wsDir)).toBe(false);
-    expect(store.isTrustedGrant(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await store.isTrustedGrantAsync(id, wsDir)).toBe(false);
+    expect(await store.isTrustedGrantAsync(id, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
   });
 
   it('数据目录迁移 rebaseCustomAcpProfilesFile：位于旧目录内的配置置 needsRebind 并吊销信任', async () => {
@@ -248,9 +249,9 @@ describe('CustomAcpProfileStore', () => {
     const reloaded = new CustomAcpProfileStore({ dataDir: () => newDataDir, safeStorage: createMockSafeStorage(true) });
     reloaded.load();
     expect(reloaded.getTargetState(insideId)).toBe('needs-rebind');
-    expect(reloaded.isTrustedGrant(insideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await reloaded.isTrustedGrantAsync(insideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
     expect(reloaded.getTargetState(outsideId)).toBe('active');
-    expect(reloaded.isTrustedGrant(outsideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await reloaded.isTrustedGrantAsync(outsideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
   });
 
   it('自定义 defaultModel / defaultEffort 持久化：undefined 保留、空串清空、不失效信任', async () => {
@@ -280,7 +281,7 @@ describe('CustomAcpProfileStore', () => {
     expect(s2.profiles[0]!.defaultModel).toBe('model-alpha');
     expect(s2.profiles[0]!.defaultEffort).toBe('high');
     // 停用态运行时拒绝授权判定，但底层信任记录未被清空
-    expect(store.isTrustedGrant('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await store.isTrustedGrantAsync('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
 
     // 重新启用并显式空串清空默认值：原信任记录依然有效
     const s3 = await store.upsert({
@@ -294,7 +295,7 @@ describe('CustomAcpProfileStore', () => {
     });
     expect(s3.profiles[0]!.defaultModel).toBeUndefined();
     expect(s3.profiles[0]!.defaultEffort).toBeUndefined();
-    expect(store.isTrustedGrant('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await store.isTrustedGrantAsync('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
   });
 
   it('写盘失败回滚内存，后续成功写入不会夹带失败操作；旧探针按 configRevision 丢弃', async () => {
@@ -377,7 +378,7 @@ describe('CustomAcpProfileStore', () => {
     }
 
     await store.addTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD);
-    expect(store.isTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await store.isTrustedGrantAsync('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
 
     // 显式设置 nodeRuntime：切换运行时吊销旧信任、递增 configRevision 并进入信任披露
     const withRuntime = await store.upsert({
@@ -390,7 +391,7 @@ describe('CustomAcpProfileStore', () => {
     });
     expect(withRuntime.profiles[0]!.nodeRuntime).toBe(customNode);
     expect(withRuntime.profiles[0]!.configRevision).toBe(2);
-    expect(store.isTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(await store.isTrustedGrantAsync('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
     expect(store.getTrustSummary('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)?.commandDisplay).toContain(customNode);
 
     const explicitResolved = store.resolveForSpawn('mcode');
@@ -520,5 +521,290 @@ describe('CustomAcpProfileStore', () => {
     const reloaded = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
     reloaded.load();
     expect(reloaded.getProfile('copilot-custom')?.promptUsageMode).toBe('per-turn');
+  });
+
+  it('macOS 信任目录规范化：异步物理归一、冻结持久化键防软链重指向转移、NFC/NFD 与 <chat-only> 非空洞校验', async (ctx) => {
+    if (process.platform === 'win32') {
+      ctx.skip('POSIX symlink and darwin path semantics');
+    }
+    const store = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(true),
+      platform: 'darwin',
+    });
+    await store.upsert({
+      id: 'darwin-cli',
+      label: 'Darwin CLI',
+      command: exeA,
+      args: ['--acp'],
+      enabled: true,
+    });
+
+    const realProj = join(rootDir, 'real-proj');
+    const secretProj = join(rootDir, 'secret-proj');
+    const linkProj = join(rootDir, 'link-proj');
+    mkdirSync(realProj, { recursive: true });
+    mkdirSync(secretProj, { recursive: true });
+    symlinkSync(realProj, linkProj, 'dir');
+
+    // 1) 通过软链授信时，落盘冻结为物理路径，可通过真路径命中与撤销
+    await store.addTrustedGrant('darwin-cli', linkProj);
+    expect(await store.isTrustedGrantAsync('darwin-cli', realProj)).toBe(true);
+    expect(await store.isTrustedGrantAsync('darwin-cli', linkProj)).toBe(true);
+    const saved = JSON.parse(readFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), 'utf8')) as {
+      trustedGrants: Array<{ cwdKey: string }>;
+    };
+    expect(saved.trustedGrants[0]?.cwdKey).toBe(
+      realpathSync.native(realProj).replace(/^\/(var|tmp|etc)(?=\/|$)/, '/private/$1').normalize('NFC'),
+    );
+    // 软链重指向 secretProj 后绝不得转移既有授权
+    unlinkSync(linkProj);
+    symlinkSync(secretProj, linkProj, 'dir');
+    expect(await store.isTrustedGrantAsync('darwin-cli', secretProj)).toBe(false);
+    expect(await store.isTrustedGrantAsync('darwin-cli', linkProj)).toBe(false);
+    expect(await store.isTrustedGrantAsync('darwin-cli', realProj)).toBe(true);
+    await store.removeTrustedGrant('darwin-cli', realProj);
+    expect(await store.isTrustedGrantAsync('darwin-cli', realProj)).toBe(false);
+
+    // 2) 旧版持久化记录含任意用户软链 cwdKey 或 realPath 时，重指向绝不得转移授权
+    unlinkSync(linkProj);
+    symlinkSync(secretProj, linkProj, 'dir');
+    const legacyExeLink = join(rootDir, 'legacy-exe-link.sh');
+    symlinkSync(exeB, legacyExeLink);
+    const raw = JSON.parse(readFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), 'utf8')) as {
+      trustedGrants: Array<{ profileId: string; realPath: string; cwdKey: string; grantedAt: number }>;
+    };
+    raw.trustedGrants = [
+      { profileId: 'darwin-cli', realPath: legacyExeLink, cwdKey: realProj, grantedAt: Date.now() },
+      { profileId: 'darwin-cli', realPath: exeA, cwdKey: linkProj, grantedAt: Date.now() },
+    ];
+    writeFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), JSON.stringify(raw), 'utf8');
+    const legacyStore = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(true),
+      platform: 'darwin',
+    });
+    legacyStore.load();
+    // 持久化 cwdKey 不做动态 realpath：不会把授权转给 secretProj
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', secretProj)).toBe(false);
+    // 持久化 realPath 不做动态 realpath：command 切到 exeB 时既不会放行也不会漏删旧授权
+    await legacyStore.upsert({
+      id: 'darwin-cli',
+      label: 'Darwin CLI',
+      command: exeB,
+      args: ['--acp'],
+      enabled: true,
+    });
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', realProj)).toBe(false);
+    const afterPrune = JSON.parse(readFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), 'utf8')) as {
+      trustedGrants: Array<{ realPath: string }>;
+    };
+    expect(afterPrune.trustedGrants.some((g) => g.realPath === legacyExeLink)).toBe(false);
+
+    // 3) 实际落盘目录上的 darwin NFC / NFD 等价（不依赖不存在路径）
+    const nfcDir = join(rootDir, 'caf\u00e9-dir');
+    const nfdDir = join(rootDir, 'cafe\u0301-dir');
+    mkdirSync(nfdDir, { recursive: true });
+    await legacyStore.addTrustedGrant('darwin-cli', nfdDir);
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', nfcDir)).toBe(true);
+    await legacyStore.removeTrustedGrant('darwin-cli', nfcDir);
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', nfdDir)).toBe(false);
+
+    // 4) 纯聊天 sentinel 原样落盘，且不会被当成相对 process.cwd() 的目录
+    await legacyStore.addTrustedGrant('darwin-cli', CUSTOM_ACP_CHAT_ONLY_CWD);
+    const chatSaved = JSON.parse(readFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), 'utf8')) as {
+      trustedGrants: Array<{ cwdKey: string }>;
+    };
+    expect(chatSaved.trustedGrants.some((g) => g.cwdKey === CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+    expect(await legacyStore.isTrustedGrantAsync('darwin-cli', join(process.cwd(), CUSTOM_ACP_CHAT_ONLY_CWD))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('Linux 下 NFC 与 NFD 目录/可执行文件保持严格区分', async () => {
+    const nfcDir = join(rootDir, 'lin-caf\u00e9');
+    const nfdDir = join(rootDir, 'lin-cafe\u0301');
+    mkdirSync(nfcDir, { recursive: true });
+    mkdirSync(nfdDir, { recursive: true });
+    const nfcExe = makeDummyExe(rootDir, 'cli-caf\u00e9.sh');
+    const nfdExe = makeDummyExe(rootDir, 'cli-cafe\u0301.sh');
+
+    const store = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(true),
+      platform: 'linux',
+    });
+    await store.upsert({ id: 'u-cli', label: 'Unicode CLI', command: nfcExe, args: ['--acp'], enabled: true });
+    await store.addTrustedGrant('u-cli', nfcDir);
+    expect(await store.isTrustedGrantAsync('u-cli', nfcDir)).toBe(true);
+    expect(await store.isTrustedGrantAsync('u-cli', nfdDir)).toBe(false);
+    await store.removeTrustedGrant('u-cli', nfdDir);
+    expect(await store.isTrustedGrantAsync('u-cli', nfcDir)).toBe(true);
+    // 切换至 NFD 可执行文件时不得沿用 NFC 授权
+    await store.upsert({ id: 'u-cli', label: 'Unicode CLI', command: nfdExe, args: ['--acp'], enabled: true });
+    expect(await store.isTrustedGrantAsync('u-cli', nfcDir)).toBe(false);
+    expect(nfcExe).not.toBe(nfdExe);
+
+    // rebaseCustomAcpProfilesFile 在非 darwin 且未传 caseInsensitive 时保持 NFC/NFD 严格区分，但仍识别符号链接 oldRoot
+    const migDir = join(rootDir, 'lin-mig');
+    mkdirSync(migDir, { recursive: true });
+    const nfdRootExe = makeDummyExe(nfdDir, 'sibling.sh');
+    const migStore = new CustomAcpProfileStore({ dataDir: () => migDir, safeStorage: createMockSafeStorage(true) });
+    await migStore.upsert({ id: 'sib', label: 'Sibling', command: nfdRootExe, args: [], enabled: true });
+    expect(rebaseCustomAcpProfilesFile(migDir, nfcDir, { platform: 'linux' })).toBe(false);
+
+    const nfdLink = join(rootDir, 'lin-nfd-link');
+    symlinkSync(nfdDir, nfdLink, 'dir');
+    expect(rebaseCustomAcpProfilesFile(migDir, nfdLink, { platform: 'linux' })).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX ~/ 展开与 rebaseCustomAcpProfilesFile 大小写隔离及 ~/ 迁移', async () => {
+    const oldRoot = join(rootDir, 'OldUserData');
+    mkdirSync(oldRoot, { recursive: true });
+    const nestedExe = makeDummyExe(oldRoot, 'inside-cli.sh');
+
+    const migrateDir = join(rootDir, 'migrate');
+    mkdirSync(migrateDir, { recursive: true });
+    const migStore = new CustomAcpProfileStore({
+      dataDir: () => migrateDir,
+      safeStorage: createMockSafeStorage(true),
+      env: { ...process.env, HOME: rootDir },
+    });
+    await migStore.upsert({ id: 'tilde-mig', label: 'Tilde Mig', command: '~/OldUserData/inside-cli.sh', args: [], enabled: true });
+    expect(migStore.resolveForSpawn('tilde-mig').ok).toBe(true);
+    const workDir = join(rootDir, 'work');
+    mkdirSync(workDir, { recursive: true });
+    await migStore.addTrustedGrant('tilde-mig', workDir);
+    expect(await migStore.isTrustedGrantAsync('tilde-mig', workDir)).toBe(true);
+
+    // 验证 ~/ 形式在迁移时命中 oldRoot 并吊销信任（使用 platform: 'darwin' 校验 physOpts 透传）
+    expect(rebaseCustomAcpProfilesFile(migrateDir, oldRoot, { platform: 'darwin', env: { ...process.env, HOME: rootDir } })).toBe(true);
+    const migReloaded = new CustomAcpProfileStore({
+      dataDir: () => migrateDir,
+      safeStorage: createMockSafeStorage(true),
+      env: { ...process.env, HOME: rootDir },
+    });
+    migReloaded.load();
+    expect(migReloaded.getProfile('tilde-mig')?.needsRebind).toBe(true);
+    expect(await migReloaded.isTrustedGrantAsync('tilde-mig', workDir)).toBe(false);
+    expect(nestedExe).toContain('OldUserData');
+
+    // 使用未落盘目录校验 caseInsensitive: false vs true（避免 macOS 默认 APFS realpath 折叠已存在目录）
+    const missingDir = join(rootDir, 'missing-mig');
+    mkdirSync(missingDir, { recursive: true });
+    const missingOldRoot = join(rootDir, 'MissingOldUserData');
+    const missingStoreFile = join(missingDir, CUSTOM_ACP_STORE_FILENAME);
+    writeFileSync(
+      missingStoreFile,
+      JSON.stringify({
+        version: 1,
+        groupAnchor: {},
+        profiles: [
+          {
+            id: 'missing-tilde',
+            label: 'Missing Tilde',
+            command: '~/MissingOldUserData/inside-cli.sh',
+            args: [],
+            enabled: true,
+            order: 0,
+            icon: { kind: 'monogram', text: 'MT' },
+            colorToken: 'slate',
+            generation: 'gen-1',
+            configRevision: 1,
+          },
+        ],
+        trustedGrants: [],
+      }),
+      'utf8',
+    );
+    expect(rebaseCustomAcpProfilesFile(missingDir, missingOldRoot.toLowerCase(), { caseInsensitive: false, env: { ...process.env, HOME: rootDir } })).toBe(false);
+    expect(rebaseCustomAcpProfilesFile(missingDir, missingOldRoot.toLowerCase(), { caseInsensitive: true, env: { ...process.env, HOME: rootDir } })).toBe(true);
+  });
+
+  it('Windows 盘符根 / 尾斜杠 / UNC 形态信任键与延迟 darwin 异步归一并发竞态防护', async () => {
+    const winStore = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(true),
+      platform: 'win32',
+    });
+    await winStore.upsert({ id: 'win-cli', label: 'Win CLI', command: exeA, args: [], enabled: true });
+    await winStore.addTrustedGrant('win-cli', 'C:\\');
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'c:/')).toBe(true);
+    await winStore.removeTrustedGrant('win-cli', 'C:/');
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'C:\\')).toBe(false);
+    await winStore.addTrustedGrant('win-cli', 'C:\\Repo\\');
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'c:/repo')).toBe(true);
+    expect(await winStore.isTrustedGrantAsync('win-cli', '\\\\server\\share\\repo')).toBe(false);
+    await winStore.removeTrustedGrant('win-cli', 'C:/REPO/');
+    expect(await winStore.isTrustedGrantAsync('win-cli', 'C:\\Repo')).toBe(false);
+
+    // 并发 add -> remove -> add 按互斥顺序落定且仅保留 1 条记录
+    const targetDir = join(rootDir, 'race-dir');
+    mkdirSync(targetDir, { recursive: true });
+    await Promise.all([
+      winStore.addTrustedGrant('win-cli', targetDir),
+      winStore.removeTrustedGrant('win-cli', targetDir),
+      winStore.addTrustedGrant('win-cli', targetDir),
+    ]);
+    const savedWin = JSON.parse(readFileSync(join(rootDir, CUSTOM_ACP_STORE_FILENAME), 'utf8')) as {
+      trustedGrants: Array<{ profileId: string; cwdKey: string }>;
+    };
+    expect(savedWin.trustedGrants.filter((g) => g.profileId === 'win-cli')).toHaveLength(1);
+
+    // 延迟 darwin 异步 cwd 归一：确认待决 add 绑定 exeA（不误授给并发切到的 exeB），且待决 isTrustedGrantAsync 在切换后返回 false
+    let releaseAdd!: () => void;
+    let releaseCheck!: () => void;
+    let markAddEntered!: () => void;
+    let markCheckEntered!: () => void;
+    const addEntered = new Promise<void>((resolve) => {
+      markAddEntered = resolve;
+    });
+    const checkEntered = new Promise<void>((resolve) => {
+      markCheckEntered = resolve;
+    });
+    let callIdx = 0;
+    const realFn = pathIdentity.physicalPathKeyDarwinAsync;
+    const spy = vi.spyOn(pathIdentity, 'physicalPathKeyDarwinAsync').mockImplementation(async (p: string) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        markAddEntered();
+        await new Promise<void>((resolve) => {
+          releaseAdd = resolve;
+        });
+      } else if (callIdx === 4) {
+        markCheckEntered();
+        await new Promise<void>((resolve) => {
+          releaseCheck = resolve;
+        });
+      }
+      return realFn(p);
+    });
+    try {
+      const macDir = join(rootDir, 'race-mac-data');
+      mkdirSync(macDir, { recursive: true });
+      const macStore = new CustomAcpProfileStore({
+        dataDir: () => macDir,
+        safeStorage: createMockSafeStorage(true),
+        platform: 'darwin',
+      });
+      await macStore.upsert({ id: 'mac-race', label: 'Mac Race', command: exeA, args: [], enabled: true });
+
+      const pendingAdd = macStore.addTrustedGrant('mac-race', targetDir);
+      await addEntered;
+      const pendingSwitch = macStore.upsert({ id: 'mac-race', label: 'Mac Race', command: exeB, args: [], enabled: true });
+      releaseAdd();
+      await Promise.all([pendingAdd, pendingSwitch]);
+      // callIdx=2: add 绑定了 exeA，随后的 upsert 切到 exeB 已吊销旧授权
+      expect(await macStore.isTrustedGrantAsync('mac-race', targetDir)).toBe(false);
+
+      // callIdx=3: 再次授信 exeB；callIdx=4: isTrustedGrantAsync 挂起期间停用 profile → 恢复后必须返回 false
+      await macStore.addTrustedGrant('mac-race', targetDir);
+      const pendingCheck = macStore.isTrustedGrantAsync('mac-race', targetDir);
+      await checkEntered;
+      await macStore.upsert({ id: 'mac-race', label: 'Mac Race', command: exeB, args: [], enabled: false });
+      releaseCheck();
+      expect(await pendingCheck).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
