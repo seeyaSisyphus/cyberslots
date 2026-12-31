@@ -610,4 +610,58 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(createPayload?.designateComment).toBe('保留异常边界测试');
     useRemoteStore.setState({ raceFireClone: null });
   });
+
+  it('审计槽位未配置 effort（空串）时显式上送 effort: ""，防止服务端回落遗留 defaults.roles.auditor.effort', async () => {
+    const { client } = await import('../store/remoteStore');
+    const prevImpl = defaultImpl;
+    const spy = vi.spyOn(client, 'call').mockImplementation((method, params) => {
+      if (method === 'race.defaults') {
+        return Promise.resolve({
+          enableRacerC: false,
+          defaultPreJudgeMode: 'off',
+          roles: {
+            racerA: { engine: 'codex', modelId: 'gpt-5' },
+            racerB: { engine: 'codex', modelId: 'gpt-5' },
+            judge: { engine: 'codex', modelId: 'gpt-5' },
+            builder: { engine: 'codex', modelId: 'gpt-5' },
+            auditor: { engine: 'codex', modelId: 'no-effort-model', effort: '' },
+          },
+        });
+      }
+      if (method === 'engine.settingsCatalog') {
+        return Promise.resolve({
+          codex: {
+            models: [
+              { value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] },
+              { value: 'no-effort-model', label: 'No Effort Model' },
+            ],
+          },
+        });
+      }
+      if (method === 'race.create') {
+        createPayload = params as Record<string, unknown>;
+        return Promise.resolve({ raceId: 'r1', race: { id: 'r1' } });
+      }
+      return prevImpl(method, params);
+    });
+
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    type(host.querySelector('textarea')!, '检查审计空 effort 透传');
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'))!;
+    click(submitBtn);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    const payloadRoles = createPayload?.roles as Record<string, Record<string, unknown>> | undefined;
+    expect(payloadRoles?.auditor).toBeDefined();
+    expect(payloadRoles?.auditor).toHaveProperty('effort', '');
+    spy.mockRestore();
+  });
 });
