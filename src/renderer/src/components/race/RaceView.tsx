@@ -689,7 +689,7 @@ function BuilderRejectedBanner({
           <CircleAlert size={14} className="mt-0.5 shrink-0 text-warn" />
           <div className="min-w-0 flex-1">
             <div className="font-medium leading-snug text-warn">{t('raceBuilderRejectedTitle')}</div>
-            <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-ink-soft">
+            <div className="mt-0.5 line-clamp-2 pb-0.5 text-[11.5px] leading-normal text-ink-soft">
               {builderActivity || t('raceBuilderRejectedHint')}
             </div>
           </div>

@@ -138,7 +138,12 @@ describe("Wave 3 Remediation E2E 回归", () => {
 
     const p = svc.execute("s1", "click", { uid: 1, repeat: 3, intervalMs: 0 });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
-    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual([
+      "allow",
+      "allow_session",
+      "reject",
+      "allow_session_all",
+    ]);
     svc.answerPermission(requests(send)[0]!.requestId, "allow");
     const res = await p;
     expect(res.isError).toBeUndefined();

@@ -1037,7 +1037,12 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
       responseFilePath: outFile,
     });
     await vi.waitFor(() => expect(permRequests).toHaveLength(1));
-    expect(permRequests[0]!.options.map((o) => o.optionId)).toEqual(["allow", "allow_session", "reject"]);
+    expect(permRequests[0]!.options.map((o) => o.optionId)).toEqual([
+      "allow",
+      "allow_session",
+      "reject",
+      "allow_session_all",
+    ]);
     expect(permRequests[0]!.title).toContain("[写入工作区]");
     svc.answerPermission(permRequests[0]!.requestId, "allow_session");
 

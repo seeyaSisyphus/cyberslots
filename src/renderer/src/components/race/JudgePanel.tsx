@@ -20,7 +20,6 @@ import {
 } from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, type RaceViewModel, type RaceViewRoleConfig } from '@shared/raceViewModel';
 import { sliceInheritedHistory } from '@shared/raceContext';
-import type { EngineId } from '@shared/types';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
