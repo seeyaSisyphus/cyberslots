@@ -9,6 +9,7 @@ import {
   assignAuditPresetOrdinals,
   buildAuditRoleBinding,
   currentAuditReportRound,
+  isAuditRolePresetComplete,
   mergeSubAudits,
   migrateAuditorDefaultToGeneralPreset,
   resetBuiltinAuditRolePresetCopy,
@@ -130,6 +131,43 @@ describe('raceAuditRoles', () => {
     ]);
   });
 
+  it('keeps blank/incomplete custom presets on sanitize/resolve while marking usability via isAuditRolePresetComplete', () => {
+    expect(isAuditRolePresetComplete({ id: 'builtin:general', builtin: true, name: '', focusPrompt: '' })).toBe(true);
+    expect(isAuditRolePresetComplete({ id: 'custom:empty' })).toBe(false);
+    expect(isAuditRolePresetComplete({ id: 'custom:name-only', name: 'Only Name', focusPrompt: '   ' })).toBe(false);
+    expect(isAuditRolePresetComplete({ id: 'custom:prompt-only', name: '   ', focusPrompt: 'Only Prompt' })).toBe(false);
+    expect(isAuditRolePresetComplete({ id: 'custom:ready', name: 'Perf', focusPrompt: 'Check perf' })).toBe(true);
+
+    const cleaned = sanitizeAuditRolePresets([
+      { id: 'custom:blank' },
+      { id: 'custom:half', name: 'Half' },
+      { id: 'custom:ready', name: 'Ready', focusPrompt: 'Check ready' },
+    ]);
+    expect(cleaned).toEqual([
+      { id: 'custom:blank' },
+      { id: 'custom:half', name: 'Half' },
+      { id: 'custom:ready', name: 'Ready', focusPrompt: 'Check ready' },
+    ]);
+
+    const resolved = resolveEffectiveAuditRolePresets(cleaned, 'zh');
+    expect(resolved.find((p) => p.id === 'custom:blank')).toMatchObject({
+      builtin: false,
+      name: '',
+      description: '',
+      focusPrompt: '',
+    });
+    expect(resolved.find((p) => p.id === 'custom:half')).toMatchObject({
+      builtin: false,
+      name: 'Half',
+      focusPrompt: '',
+    });
+
+    // 已选中的待补全自定义预设在 sanitizeAuditorPresetIds 中应被保留，避免被静默回退为综合审计。
+    expect(
+      sanitizeAuditorPresetIds(['custom:half'], cleaned, { allowDuplicates: false, fallbackToGeneral: true }),
+    ).toEqual(['custom:half']);
+  });
+
   it('caps custom presets at 20 and migrates omp-rpc legacy engine id', () => {
     const raw = Array.from({ length: MAX_CUSTOM_AUDIT_ROLE_PRESETS + 3 }, (_, i) => ({
       id: `custom:${i}`,
@@ -187,11 +225,27 @@ describe('raceAuditRoles', () => {
     expect(second.auditRolePresets[0]?.defaultEngine).toBe('claude');
   });
 
-  it('resolves model fallback without leaking modelId across engines', () => {
+  it('resolves model fallback without leaking modelId across engines or overriding bound engine default', () => {
     expect(resolveAuditorRoleConfig({ defaultEngine: 'claude' }, { engine: 'codex', modelId: 'gpt-5', effort: 'high' })).toEqual({
       engine: 'claude',
       modelId: '',
     });
+    // 已显式绑定引擎（即使是同一引擎）且省略 defaultModelId/defaultEffort 时，不得回落到遗留 roles.auditor 旧模型
+    expect(resolveAuditorRoleConfig({ defaultEngine: 'codex' }, { engine: 'codex', modelId: 'old-legacy', effort: 'max' })).toEqual({
+      engine: 'codex',
+      modelId: '',
+    });
+    expect(
+      resolveAuditorRoleConfig(
+        { defaultEngine: 'codex', defaultEffort: 'low' },
+        { engine: 'codex', modelId: 'old-legacy', effort: 'max' },
+      ),
+    ).toEqual({
+      engine: 'codex',
+      modelId: '',
+      effort: 'low',
+    });
+    // 未绑定任何引擎时才回落 roles.auditor
     expect(resolveAuditorRoleConfig({}, { engine: 'codex', modelId: 'gpt-5', effort: 'high' })).toEqual({
       engine: 'codex',
       modelId: 'gpt-5',

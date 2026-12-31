@@ -59,6 +59,8 @@ export interface RaceAuditRolePickerConfig {
   label: string;
   /** 当前选中预设 id。 */
   value: string;
+  /** 当前选中预设是否待补全（缺标题或专注提示词）。 */
+  incomplete?: boolean;
   /** 可选预设列表。 */
   options: readonly { value: string; label: string; description?: string; disabled?: boolean }[];
   onChange: (presetId: string) => void;
@@ -332,6 +334,14 @@ export function RaceRoleConfigList({
                           className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
                         >
                           <span className="min-w-0 truncate">{presetPicker.label}</span>
+                          {presetPicker.incomplete && (
+                            <span
+                              data-mobile-audit-picker-incomplete=""
+                              className="shrink-0 whitespace-nowrap rounded-full bg-warn/10 px-1.5 text-[9.5px] font-medium text-warn"
+                            >
+                              {t('raceAuditRoleIncompleteBadge')}
+                            </span>
+                          )}
                           <ChevronDown size={11} className="shrink-0 text-ink-faint" />
                         </button>
                       )

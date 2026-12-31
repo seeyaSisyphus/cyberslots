@@ -14,6 +14,7 @@ import {
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
   buildAuditRoleBinding,
+  isAuditRolePresetComplete,
   resolveAuditorRoleConfig,
   type AuditLang,
   type AuditorRole,
@@ -131,7 +132,10 @@ export function createInitialAuditorSlots(params: {
     if (!allowDuplicates && picked.includes(rawId)) continue;
     picked.push(rawId);
   }
-  if (picked.length === 0) picked.push(presets[0]?.id ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID);
+  if (picked.length === 0) {
+    const firstComplete = presets.find((p) => isAuditRolePresetComplete(p));
+    picked.push(firstComplete?.id ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID);
+  }
 
   const slots: AuditorSlotDraft[] = [];
   for (let i = 0; i < picked.length; i++) {
@@ -180,11 +184,12 @@ export function resizeAuditorSlots(params: {
     return current.slice(0, target).map((s, idx) => ({ ...s, role: AUDITOR_ROLES[idx]! }));
   }
   const next = current.map((s, idx) => ({ ...s, role: AUDITOR_ROLES[idx]! }));
+  const completePresets = presets.filter((p) => isAuditRolePresetComplete(p));
   while (next.length < target) {
     const role = AUDITOR_ROLES[next.length]!;
     const presetId = pickNextAuditorPresetId(
       next.map((s) => s.presetId),
-      presets,
+      completePresets.length > 0 ? completePresets : presets,
       allowDuplicates,
     );
     next.push(
@@ -305,6 +310,9 @@ export function useRaceAuditorSelectionController(options: UseRaceAuditorSelecti
       return prev.map((slot) => {
         if (slot.role !== role) return slot;
         const preset = o.presets.find((p) => p.id === presetId);
+        if (slot.presetId !== presetId && preset && !isAuditRolePresetComplete(preset)) {
+          return slot;
+        }
         if (slot.configDirty) {
           return { ...slot, presetId };
         }

@@ -25,6 +25,10 @@ import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
+  auditRolePresetDisplayName,
+  buildAuditRolePresetOptions,
+  canPickAuditRolePreset,
+  isAuditRolePresetComplete,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
   type AuditorRole,
@@ -50,6 +54,7 @@ import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../
 import { onRaceDistillEvent } from '../store/distillEventBus';
 import { RaceDistillReceipt } from './MobileRaceDistillReceipt';
 import type { RaceDistillJobSnapshot } from '@shared/raceDistill';
+import { haptics } from '../services/haptics';
 import { addImageFiles, triggerImagePicker } from '../services/images';
 import {
   addDocumentFiles,
@@ -302,6 +307,7 @@ export default function RaceFireSheet({
   distillInvalidateAnchorRef.current = distill.invalidateAnchor;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [auditManagerOpen, setAuditManagerOpen] = useState(false);
+  const [auditManagerTargetId, setAuditManagerTargetId] = useState<string | null>(null);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const { catalog, loading: catalogLoading, error: catalogError } = useEngineSettingsCatalogState(open);
@@ -515,25 +521,34 @@ export default function RaceFireSheet({
     () => assignAuditPresetOrdinals(auditorCtrl.slots.map((s) => s.presetId)),
     [auditorCtrl.slots],
   );
+  const incompleteAuditorPreset = launch.showAuditorSection
+    ? auditorCtrl.slots
+        .map((slot) => resolvedAuditPresets.find((p) => p.id === slot.presetId))
+        .find((preset) => preset && !isAuditRolePresetComplete(preset))
+    : undefined;
   const auditRolePickers = useMemo<Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>>(() => {
     const out: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>> = {};
     auditorCtrl.slots.forEach((slot, idx) => {
       const preset = resolvedAuditPresets.find((p) => p.id === slot.presetId) ?? resolvedAuditPresets[0];
-      const baseName = preset?.name ?? slot.presetId;
+      const baseName = auditRolePresetDisplayName(preset, t('raceAuditRoleUnnamed'), slot.presetId);
       const ord = auditorOrdinals[idx];
       out[slot.role] = {
         value: slot.presetId,
         label: ord ? `${baseName} #${ord}` : baseName,
-        options: resolvedAuditPresets.map((p) => ({
-          value: p.id,
-          label: p.name,
-          description: p.description,
-        })),
-        onChange: (nextPresetId) => auditorCtrl.setPreset(slot.role, nextPresetId),
+        incomplete: Boolean(preset && !isAuditRolePresetComplete(preset)),
+        options: buildAuditRolePresetOptions(resolvedAuditPresets, {
+          currentId: slot.presetId,
+          unnamedLabel: t('raceAuditRoleUnnamed'),
+          incompleteBadge: t('raceAuditRoleIncompleteBadge'),
+        }),
+        onChange: (nextPresetId) => {
+          if (!canPickAuditRolePreset(resolvedAuditPresets, slot.presetId, nextPresetId)) return;
+          auditorCtrl.setPreset(slot.role, nextPresetId);
+        },
       };
     });
     return out;
-  }, [auditorCtrl, auditorOrdinals, resolvedAuditPresets]);
+  }, [auditorCtrl, auditorOrdinals, resolvedAuditPresets, t]);
   const degradedEngineIds = useMemo(
     () => [
       ...visibleNonAuditorRoles.map((role) => roles[role]?.engine),
@@ -607,18 +622,28 @@ export default function RaceFireSheet({
   const hasCwdTarget = Boolean(hostCwd || cloneSource?.cwdGroupId || sessionId);
   const voiceInFlight = sttActive || isVoiceBusy();
   const sheetLoading = loading || catalogLoading || seedInitialLoading;
-  const canFire = launch.canSubmit({
-    prompt: voiceInFlight ? '__voice__' : prompt,
-    preJudgeMode,
-    designateStrategy: validDesignateStrategy,
-    checkedContextCount: checkedTurnIds.length,
-    hostChanges,
-    hasCwd: hasCwdTarget,
-    busy: sending || sheetLoading,
-  });
+  const canFire =
+    !incompleteAuditorPreset &&
+    launch.canSubmit({
+      prompt: voiceInFlight ? '__voice__' : prompt,
+      preJudgeMode,
+      designateStrategy: validDesignateStrategy,
+      checkedContextCount: checkedTurnIds.length,
+      hostChanges,
+      hasCwd: hasCwdTarget,
+      busy: sending || sheetLoading,
+    });
 
   const submit = async (forceConcurrentWrite = false): Promise<void> => {
     if (sending || sheetLoading) return;
+    if (incompleteAuditorPreset) {
+      showToast(
+        t('raceAuditRoleLaunchIncompleteHint', {
+          name: incompleteAuditorPreset.name.trim() || t('raceAuditRoleUnnamed'),
+        }),
+      );
+      return;
+    }
     let promptText = prompt.trim();
     if (isVoiceBusy()) {
       // 录音中（含收尾冲刷窗口）直接发令：同步结算全部识别文本后组装 payload
@@ -1394,6 +1419,29 @@ export default function RaceFireSheet({
                   }}
                 />
               )}
+              {incompleteAuditorPreset && (
+                <div
+                  data-mobile-fire-audit-incomplete=""
+                  className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
+                >
+                  <span className="min-w-0 truncate">
+                    {t('raceAuditRoleLaunchIncompleteHint', {
+                      name: incompleteAuditorPreset.name.trim() || t('raceAuditRoleUnnamed'),
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.impact('light');
+                      setAuditManagerTargetId(incompleteAuditorPreset.id);
+                      setAuditManagerOpen(true);
+                    }}
+                    className="shrink-0 whitespace-nowrap rounded-lg bg-bg/75 px-2 py-1 text-[11px] font-medium text-warn transition active:scale-95"
+                  >
+                    {t('raceAuditRoleGoComplete')}
+                  </button>
+                </div>
+              )}
               {launch.showRepairBudgetSection && (
                 <div
                   className="flex items-center justify-between gap-2 px-3 py-2"
@@ -1468,12 +1516,16 @@ export default function RaceFireSheet({
 
       <MobileAuditRoleManagerSheet
         open={open && auditManagerOpen}
-        onClose={() => setAuditManagerOpen(false)}
+        onClose={() => {
+          setAuditManagerOpen(false);
+          setAuditManagerTargetId(null);
+        }}
         rawPresets={rawAuditPresets}
         lang={locale}
         engines={engines}
         catalog={catalog}
         engineDefaults={settings?.engineDefaults}
+        initialPresetId={auditManagerTargetId}
         onCommit={(patch) => {
           void updateSettings({ race: patch }).then(() => refreshRaceDefaults());
         }}

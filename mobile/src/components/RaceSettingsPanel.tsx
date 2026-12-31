@@ -5,6 +5,10 @@ import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, sanitizeRaceMaxRepa
 import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  auditRolePresetDisplayName,
+  buildAuditRolePresetOptions,
+  canPickAuditRolePreset,
+  isAuditRolePresetComplete,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
   type AuditorRole,
@@ -90,6 +94,7 @@ export function RaceSettingsPanel({
   const locale = useI18nStore((s) => s.locale);
   const engineDefaults = useRemoteStore((s) => s.settings?.engineDefaults);
   const [managerOpen, setManagerOpen] = useState(false);
+  const [managerTargetId, setManagerTargetId] = useState<string | null>(null);
 
   const rawAuditPresets = race?.auditRolePresets;
   const resolvedPresets = useMemo(
@@ -131,6 +136,14 @@ export function RaceSettingsPanel({
     return out;
   }, [activeAuditorSlots, t]);
 
+  const incompleteDefaultPreset = useMemo(() => {
+    for (const id of activePresetIds) {
+      const preset = resolvedPresets.find((p) => p.id === id);
+      if (preset && !isAuditRolePresetComplete(preset)) return preset;
+    }
+    return undefined;
+  }, [activePresetIds, resolvedPresets]);
+
   const auditRolePickers = useMemo<Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>>(() => {
     const out: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>> = {};
     activeAuditorSlots.forEach((role, idx) => {
@@ -138,14 +151,16 @@ export function RaceSettingsPanel({
       const preset = resolvedPresets.find((p) => p.id === curId) ?? resolvedPresets[0];
       out[role] = {
         value: curId,
-        label: preset?.name ?? curId,
-        options: resolvedPresets.map((p) => ({
-          value: p.id,
-          label: p.name,
-          description: p.description,
-          disabled: activePresetIds.some((otherId, otherIdx) => otherIdx !== idx && otherId === p.id),
-        })),
+        label: auditRolePresetDisplayName(preset, t('raceAuditRoleUnnamed'), curId),
+        incomplete: Boolean(preset && !isAuditRolePresetComplete(preset)),
+        options: buildAuditRolePresetOptions(resolvedPresets, {
+          currentId: curId,
+          unnamedLabel: t('raceAuditRoleUnnamed'),
+          incompleteBadge: t('raceAuditRoleIncompleteBadge'),
+          disabledIds: activePresetIds,
+        }),
         onChange: (nextPresetId) => {
+          if (!canPickAuditRolePreset(resolvedPresets, curId, nextPresetId)) return;
           if (activePresetIds.some((otherId, otherIdx) => otherIdx !== idx && otherId === nextPresetId)) {
             return;
           }
@@ -156,7 +171,7 @@ export function RaceSettingsPanel({
       };
     });
     return out;
-  }, [activeAuditorSlots, activePresetIds, commit, resolvedPresets]);
+  }, [activeAuditorSlots, activePresetIds, commit, resolvedPresets, t]);
 
   if (!race) {
     return (
@@ -216,8 +231,15 @@ export function RaceSettingsPanel({
       return;
     }
     const next = [...activePresetIds];
+    const completePresets = resolvedPresets.filter((p) => isAuditRolePresetComplete(p));
     while (next.length < nextCount) {
-      next.push(pickNextAuditorPresetId(next, resolvedPresets, false));
+      next.push(
+        pickNextAuditorPresetId(
+          next,
+          completePresets.length > 0 ? completePresets : resolvedPresets,
+          false,
+        ),
+      );
     }
     commit({ race: { defaultAuditorPresetIds: next } });
   };
@@ -375,6 +397,7 @@ export function RaceSettingsPanel({
               data-mobile-settings-manage-audit-roles=""
               onClick={() => {
                 haptics.impact('light');
+                setManagerTargetId(null);
                 setManagerOpen(true);
               }}
               className="inline-flex items-center gap-0.5 text-[11px] text-ink-soft transition active:opacity-70"
@@ -404,6 +427,29 @@ export function RaceSettingsPanel({
             rowDataAttr="data-race-role"
             onChangeRole={handleAuditorRoleChange}
           />
+          {incompleteDefaultPreset && (
+            <div
+              data-mobile-settings-audit-incomplete=""
+              className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
+            >
+              <span className="min-w-0 truncate">
+                {t('raceAuditRoleLaunchIncompleteHint', {
+                  name: incompleteDefaultPreset.name.trim() || t('raceAuditRoleUnnamed'),
+                })}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.impact('light');
+                  setManagerTargetId(incompleteDefaultPreset.id);
+                  setManagerOpen(true);
+                }}
+                className="shrink-0 whitespace-nowrap rounded-lg bg-bg/75 px-2 py-1 text-[11px] font-medium text-warn transition active:scale-95"
+              >
+                {t('raceAuditRoleGoComplete')}
+              </button>
+            </div>
+          )}
           <div
             className="flex items-center justify-between gap-2 px-3 py-2"
             style={{ borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }}
@@ -422,12 +468,16 @@ export function RaceSettingsPanel({
 
       <MobileAuditRoleManagerSheet
         open={managerOpen}
-        onClose={() => setManagerOpen(false)}
+        onClose={() => {
+          setManagerOpen(false);
+          setManagerTargetId(null);
+        }}
         rawPresets={rawAuditPresets}
         lang={locale}
         engines={engines}
         catalog={catalog}
         engineDefaults={engineDefaults}
+        initialPresetId={managerTargetId}
         onCommit={(patch) => commit({ race: patch })}
       />
     </>

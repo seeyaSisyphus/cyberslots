@@ -1182,6 +1182,11 @@ export interface MobileOnlyTranslations {
     racePillFinished: string;
     racePillRunningShort: string;
    raceQuoteToChat: string;
+    raceQuoteShort: string;
+    raceQuotePlan: string;
+    raceQuoteRebuttal: string;
+    raceArtifactPlanShort: string;
+    raceArtifactRebuttalShort: string;
     raceQuotedToChat: string;
     raceArtifactView: string;
     /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
@@ -1663,6 +1668,11 @@ export interface MobileOnlyTranslations {
     raceAuditSettledWait: string;
     raceAuditNoBody: string;
     raceAuditRoleSaveHint: string;
+    raceAuditRoleUnnamed: string;
+    raceAuditRoleIncompleteBadge: string;
+    raceAuditRoleIncompleteHint: string;
+    raceAuditRoleLaunchIncompleteHint: string;
+    raceAuditRoleGoComplete: string;
   // Export
   exportChat: string;
   exportLocation: string;

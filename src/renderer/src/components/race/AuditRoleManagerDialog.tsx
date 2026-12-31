@@ -16,6 +16,7 @@ import {
   MAX_AUDIT_ROLE_DESC_CHARS,
   MAX_AUDIT_ROLE_NAME_CHARS,
   MAX_AUDIT_ROLE_PROMPT_CHARS,
+  isAuditRolePresetComplete,
   type AuditLang,
   type RaceAuditRolePreset,
 } from '@shared/raceAuditRoles';
@@ -42,6 +43,7 @@ export interface AuditRoleManagerDialogProps {
   rawPresets?: readonly RaceAuditRolePreset[];
   lang: AuditLang;
   availability?: PartialEngineMap<boolean> | null;
+  initialPresetId?: string | null;
   onCommit: (patch: AuditRolePresetCommitPatch) => void;
 }
 
@@ -51,6 +53,7 @@ export default function AuditRoleManagerDialog({
   rawPresets,
   lang,
   availability,
+  initialPresetId,
   onCommit,
 }: AuditRoleManagerDialogProps): JSX.Element {
   const t = useT();
@@ -86,13 +89,19 @@ export default function AuditRoleManagerDialog({
   const prevOpenRef = useRef(false);
   useEffect(() => {
     if (open && !prevOpenRef.current) {
-      const first = ctrl.presets[0];
-      if (first) ctrl.selectPreset(first.id);
+      ctrl.resetAll(initialPresetId ?? undefined);
       setBindingExpanded(false);
+    } else if (!open && prevOpenRef.current) {
+      ctrl.flushPending();
     }
     prevOpenRef.current = open;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, initialPresetId]);
+
+  const handleClose = (): void => {
+    ctrl.flushPending();
+    onClose();
+  };
 
   useEffect(() => {
     setBindingExpanded(Boolean(ctrl.draft.defaultEngine));
@@ -130,7 +139,8 @@ export default function AuditRoleManagerDialog({
   };
 
   const renderItem = (p: (typeof ctrl.presets)[number]): JSX.Element => {
-    const active = !ctrl.draft.isNew && ctrl.selectedId === p.id;
+    const active = ctrl.selectedId === p.id;
+    const incomplete = !isAuditRolePresetComplete(p);
     return (
       <button
         key={p.id}
@@ -144,7 +154,17 @@ export default function AuditRoleManagerDialog({
         <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
           {p.defaultEngine ? <EngineIcon engine={p.defaultEngine} size={13} /> : <Shield size={12} strokeWidth={1.7} />}
         </span>
-        <span className="min-w-0 flex-1 truncate">{p.name}</span>
+        <span className={`min-w-0 flex-1 truncate ${p.name.trim() ? '' : 'text-ink-faint'}`}>
+          {p.name.trim() || t('raceAuditRoleUnnamed')}
+        </span>
+        {incomplete && (
+          <span
+            data-audit-preset-incomplete=""
+            className="shrink-0 whitespace-nowrap rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn"
+          >
+            {t('raceAuditRoleIncompleteBadge')}
+          </span>
+        )}
       </button>
     );
   };
@@ -152,7 +172,7 @@ export default function AuditRoleManagerDialog({
   return (
     <DialogFrame
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       mode="window"
       z="z-[55]"
       source="race.auditRoleManager"
@@ -169,7 +189,7 @@ export default function AuditRoleManagerDialog({
         <IconButton
           bare
           label={t('close')}
-          onClick={onClose}
+          onClick={handleClose}
           className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           <X size={15} />
@@ -238,7 +258,7 @@ export default function AuditRoleManagerDialog({
                   </button>
                 </Tip>
               )}
-              {!ctrl.draft.builtin && !ctrl.draft.isNew && (
+              {!ctrl.draft.builtin && (
                 <button
                   type="button"
                   onClick={() => deleteConfirm.trigger()}
@@ -267,6 +287,15 @@ export default function AuditRoleManagerDialog({
           />
 
           <div className="my-4 h-px bg-line/50" />
+
+          {!ctrl.activeDraftComplete && (
+            <div
+              data-audit-preset-incomplete-hint=""
+              className="mb-3 shrink-0 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] leading-relaxed text-warn"
+            >
+              {t('raceAuditRoleIncompleteHint')}
+            </div>
+          )}
 
           <div className="flex min-h-0 flex-1 flex-col gap-2">
             <div className="flex items-center justify-between gap-2 text-[11px] text-ink-faint">
@@ -377,19 +406,10 @@ export default function AuditRoleManagerDialog({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-xl px-3.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             {t('close')}
-          </button>
-          <button
-            type="button"
-            disabled={!ctrl.canSave || (!ctrl.isDirty && !ctrl.draft.isNew)}
-            onClick={() => ctrl.save()}
-            data-audit-preset-save=""
-            className="rounded-xl bg-accent px-4 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:bg-bg-panel disabled:text-ink-faint"
-          >
-            {t('raceSaveConfig')}
           </button>
         </div>
       </DialogFooter>

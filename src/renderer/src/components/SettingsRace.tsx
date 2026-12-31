@@ -22,6 +22,7 @@ import {
 import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  isAuditRolePresetComplete,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
   type AuditorRole,
@@ -57,6 +58,7 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   const engineOrder = useEngineOrder();
   const race = settings.race ?? { enableRacerC: false, roles: {} };
   const [managerOpen, setManagerOpen] = useState(false);
+  const [managerTargetId, setManagerTargetId] = useState<string | null>(null);
   const rawAuditPresets = race.auditRolePresets;
   const effectiveAuditPresets = useMemo(
     () => resolveEffectiveAuditRolePresets(rawAuditPresets, lang),
@@ -117,14 +119,20 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   activeAuditorSlots.forEach((slotRole, idx) => {
     const presetId = defaultAuditorPresetIds[idx] ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
     const preset = effectiveAuditPresets.find((p) => p.id === presetId);
-    const sameEngine = !preset?.defaultEngine || preset.defaultEngine === fallbackAuditorCfg.engine;
-    roleValues[slotRole] = {
-      engine: preset?.defaultEngine ?? fallbackAuditorCfg.engine,
-      modelId: preset?.defaultModelId ?? (sameEngine ? (fallbackAuditorCfg.modelId ?? '') : ''),
-      effort:
-        preset?.defaultEffort ??
-        (sameEngine && preset?.defaultModelId === undefined ? (fallbackAuditorCfg.effort ?? '') : ''),
-    };
+    const hasBoundEngine = Boolean(preset?.defaultEngine);
+    // 预设已显式绑定引擎时，缺省 defaultModelId/defaultEffort 代表该引擎默认配置，
+    // 不得回落到遗留的 roles.auditor 旧模型（否则选中引擎默认模型清为空串后会反弹回旧模型）。
+    roleValues[slotRole] = hasBoundEngine
+      ? {
+          engine: preset!.defaultEngine!,
+          modelId: preset?.defaultModelId ?? '',
+          effort: preset?.defaultEffort ?? '',
+        }
+      : {
+          engine: fallbackAuditorCfg.engine,
+          modelId: fallbackAuditorCfg.modelId ?? '',
+          effort: fallbackAuditorCfg.effort ?? '',
+        };
     const slotAria = activeAuditorSlots.length === 1 ? t('raceRoleAuditor') : t('raceAuditorSlotTitle', { n: idx + 1 });
     auditorRoleInlines[slotRole] = (
       <AuditRolePicker
@@ -143,14 +151,27 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     );
   });
 
+  const incompleteDefaultPreset = useMemo(() => {
+    for (const id of defaultAuditorPresetIds) {
+      const preset = effectiveAuditPresets.find((p) => p.id === id);
+      if (preset && !isAuditRolePresetComplete(preset)) return preset;
+    }
+    return undefined;
+  }, [defaultAuditorPresetIds, effectiveAuditPresets]);
+
   const handleAuditorCountChange = (nextCount: 1 | 2 | 3): void => {
     if (nextCount === defaultAuditorPresetIds.length) return;
     const next = [...defaultAuditorPresetIds];
+    const completePresets = effectiveAuditPresets.filter((p) => isAuditRolePresetComplete(p));
     if (nextCount < next.length) {
       next.length = nextCount;
     } else {
       while (next.length < nextCount) {
-        const picked = pickNextAuditorPresetId(next, effectiveAuditPresets, false);
+        const picked = pickNextAuditorPresetId(
+          next,
+          completePresets.length > 0 ? completePresets : effectiveAuditPresets,
+          false,
+        );
         if (next.includes(picked)) break;
         next.push(picked);
       }
@@ -369,7 +390,10 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
               </div>
               <button
                 type="button"
-                onClick={() => setManagerOpen(true)}
+                onClick={() => {
+                  setManagerTargetId(null);
+                  setManagerOpen(true);
+                }}
                 data-race-manage-audit-presets=""
                 className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
@@ -390,6 +414,28 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
             roleInline={auditorRoleInlines}
             onChange={onRowChange}
           />
+          {incompleteDefaultPreset && (
+            <div
+              data-race-settings-audit-incomplete=""
+              className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
+            >
+              <span className="min-w-0 truncate">
+                {t('raceAuditRoleLaunchIncompleteHint', {
+                  name: incompleteDefaultPreset.name.trim() || t('raceAuditRoleUnnamed'),
+                })}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setManagerTargetId(incompleteDefaultPreset.id);
+                  setManagerOpen(true);
+                }}
+                className="shrink-0 whitespace-nowrap rounded-lg bg-bg/75 px-2 py-1 text-[11px] font-medium text-warn transition hover:bg-bg"
+              >
+                {t('raceAuditRoleGoComplete')}
+              </button>
+            </div>
+          )}
           <div
             data-settings-row
             data-settings-hint={t('raceRepairBudgetDefaultHint')}
@@ -412,10 +458,14 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
 
       <AuditRoleManagerDialog
         open={managerOpen}
-        onClose={() => setManagerOpen(false)}
+        onClose={() => {
+          setManagerOpen(false);
+          setManagerTargetId(null);
+        }}
         rawPresets={rawAuditPresets}
         lang={lang}
         availability={raceAvailability}
+        initialPresetId={managerTargetId}
         onCommit={(patch) => {
           commit({
             race: {

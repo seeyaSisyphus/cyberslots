@@ -269,7 +269,91 @@ function sanitizePresetModelBinding(
   return out;
 }
 
-/** 落盘/迁移期消毒 `auditRolePresets`（内置仅保留合法覆写项；自定义最多 20 条，非法项丢弃）。 */
+/** 预设是否可用于赛马：内置预设清空即回落默认文案、始终可用；自定义预设须同时有标题与专注提示词。 */
+export function isAuditRolePresetComplete(
+  preset: Pick<RaceAuditRolePreset, 'id' | 'builtin' | 'name' | 'focusPrompt'>,
+): boolean {
+  if (preset.builtin || isBuiltinAuditPresetId(preset.id)) return true;
+  return Boolean(preset.name?.trim() && preset.focusPrompt?.trim());
+}
+
+/** 展示用名称：空名称的自定义预设统一显示兜底文案。 */
+export function auditRolePresetDisplayName(
+  preset: Pick<ResolvedAuditRolePreset, 'name'> | undefined,
+  unnamedLabel: string,
+  fallbackId = '',
+): string {
+  if (!preset) return fallbackId;
+  return preset.name.trim() || unnamedLabel;
+}
+
+/** 构造审计预设下拉项（禁用未选中的待补全项与重复项，统一追加「待补全」标注）。 */
+export function buildAuditRolePresetOptions(
+  presets: readonly ResolvedAuditRolePreset[],
+  opts: {
+    currentId: string;
+    unnamedLabel: string;
+    incompleteBadge: string;
+    disabledIds?: readonly string[];
+  },
+): Array<{ value: string; label: string; description: string; disabled: boolean; incomplete: boolean }> {
+  const dupSet = opts.disabledIds?.length ? new Set(opts.disabledIds) : null;
+  return presets.map((p) => {
+    const incomplete = !isAuditRolePresetComplete(p);
+    const baseName = p.name.trim() || opts.unnamedLabel;
+    return {
+      value: p.id,
+      label: incomplete ? `${baseName} (${opts.incompleteBadge})` : baseName,
+      description: p.description,
+      disabled: Boolean(dupSet?.has(p.id) && p.id !== opts.currentId) || (incomplete && p.id !== opts.currentId),
+      incomplete,
+    };
+  });
+}
+
+/** 构造单槽位审计预设选择器的展示模型（双端共用，防各处重复计算禁用与待补全态）。 */
+export function buildAuditRolePickerState(
+  presets: readonly ResolvedAuditRolePreset[],
+  currentId: string,
+  opts: {
+    unnamedLabel: string;
+    incompleteBadge: string;
+    displayName?: string;
+    disabledIds?: readonly string[];
+  },
+): {
+  value: string;
+  label: string;
+  incomplete: boolean;
+  options: Array<{ value: string; label: string; description: string; disabled: boolean; incomplete: boolean }>;
+} {
+  const current = presets.find((p) => p.id === currentId);
+  const baseName = auditRolePresetDisplayName(current, opts.unnamedLabel, currentId);
+  return {
+    value: currentId,
+    label: opts.displayName ?? baseName,
+    incomplete: Boolean(current && !isAuditRolePresetComplete(current)),
+    options: buildAuditRolePresetOptions(presets, {
+      currentId,
+      unnamedLabel: opts.unnamedLabel,
+      incompleteBadge: opts.incompleteBadge,
+      disabledIds: opts.disabledIds,
+    }),
+  };
+}
+
+/** 是否允许将槽位切换到目标预设（保留当前已选中项；切到其他预设须已补全）。 */
+export function canPickAuditRolePreset(
+  presets: readonly ResolvedAuditRolePreset[],
+  currentId: string,
+  nextId: string,
+): boolean {
+  if (nextId === currentId) return true;
+  const target = presets.find((p) => p.id === nextId);
+  return !target || isAuditRolePresetComplete(target);
+}
+
+/** 落盘/迁移期消毒 `auditRolePresets`（内置仅保留合法覆写项；自定义最多 20 条，允许暂存空白/待补全项，非法 ID 丢弃）。 */
 export function sanitizeAuditRolePresets(
   rawPresets: unknown,
   hooks?: {
@@ -308,14 +392,13 @@ export function sanitizeAuditRolePresets(
     }
 
     if (customCount >= MAX_CUSTOM_AUDIT_ROLE_PRESETS) continue;
-    if (!name || !focusPrompt) continue;
     customCount++;
     seen.add(id);
     out.push({
       id,
-      name,
+      ...(name !== undefined ? { name } : {}),
       ...(description !== undefined ? { description } : {}),
-      focusPrompt,
+      ...(focusPrompt !== undefined ? { focusPrompt } : {}),
       ...model,
     });
   }
@@ -344,14 +427,14 @@ export function resolveEffectiveAuditRolePresets(
   for (const p of rawPresets ?? []) {
     if (BUILTIN_AUDIT_ROLE_PRESET_MAP.has(p.id)) {
       overrides.set(p.id, p);
-    } else if (p.name && p.focusPrompt) {
+    } else {
       customs.push({
         id: p.id,
         builtin: false,
         hasCopyOverride: false,
-        name: p.name,
+        name: p.name ?? '',
         description: p.description ?? '',
-        focusPrompt: p.focusPrompt,
+        focusPrompt: p.focusPrompt ?? '',
         ...(p.defaultEngine ? { defaultEngine: p.defaultEngine } : {}),
         ...(p.defaultModelId ? { defaultModelId: p.defaultModelId } : {}),
         ...(p.defaultEffort ? { defaultEffort: p.defaultEffort } : {}),
@@ -472,27 +555,29 @@ export function migrateAuditorDefaultToGeneralPreset(
   return { auditRolePresets: [entry, ...existing], migrated: true };
 }
 
-/** 根据预设绑定与底层 `roles.auditor` 兜底解析实际发令配置（切换不同引擎时绝不串联旧引擎 modelId）。 */
+/** 根据预设绑定与底层 `roles.auditor` 兜底解析实际发令配置（切换不同引擎或已显式绑定引擎时绝不串联旧 `roles.auditor` 模型）。 */
 export function resolveAuditorRoleConfig(
   preset: Pick<RaceAuditRolePreset, 'defaultEngine' | 'defaultModelId' | 'defaultEffort'> | undefined,
   fallback: { engine: EngineId; modelId: string; effort?: string },
 ): { engine: EngineId; modelId: string; effort?: string } {
-  const engine = preset?.defaultEngine ?? fallback.engine;
-  const sameEngine = engine === fallback.engine;
-  const modelId =
-    preset?.defaultModelId !== undefined
-      ? preset.defaultModelId
-      : sameEngine
-        ? fallback.modelId
-        : '';
+  // 预设已显式绑定引擎时，缺省 defaultModelId/defaultEffort 表示该引擎默认模型/思考档，
+  // 不得再回落到历史遗留的 roles.auditor 旧模型（否则选回引擎默认模型会反弹回旧值）。
+  if (preset?.defaultEngine) {
+    return {
+      engine: preset.defaultEngine,
+      modelId: preset.defaultModelId ?? '',
+      ...(preset.defaultEffort ? { effort: preset.defaultEffort } : {}),
+    };
+  }
+  const modelId = preset?.defaultModelId ?? fallback.modelId;
   const effort =
     preset?.defaultEffort !== undefined
       ? preset.defaultEffort
-      : sameEngine && preset?.defaultModelId === undefined
+      : preset?.defaultModelId === undefined
         ? fallback.effort
         : undefined;
   return {
-    engine,
+    engine: fallback.engine,
     modelId,
     ...(effort ? { effort } : {}),
   };

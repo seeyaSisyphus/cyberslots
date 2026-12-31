@@ -29,6 +29,7 @@ import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
+  isAuditRolePresetComplete,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
   type AuditorRole,
@@ -231,6 +232,7 @@ export default function RaceSetup(): JSX.Element | null {
   const [maxRepairRounds, setMaxRepairRounds] = useState<RaceMaxRepairRounds>(DEFAULT_MAX_REPAIR_ROUNDS);
   const [starting, setStarting] = useState(false);
   const [presetManagerOpen, setPresetManagerOpen] = useState(false);
+  const [presetManagerTargetId, setPresetManagerTargetId] = useState<string | null>(null);
   const rawAuditPresets = raceDefaults?.auditRolePresets;
   const effectiveAuditPresets = useMemo(
     () => resolveEffectiveAuditRolePresets(rawAuditPresets, lang),
@@ -411,12 +413,10 @@ export default function RaceSetup(): JSX.Element | null {
   const auditorRoleInlines: Partial<Record<RaceRole, JSX.Element>> = {};
   auditorCtrl.slots.forEach((slot, idx) => {
     const label = activeAuditorRolesList.length === 1 ? t('raceRoleAuditor') : t('raceAuditorSlotTitle', { n: idx + 1 });
-    const presetName = effectiveAuditPresets.find((p) => p.id === slot.presetId)?.name ?? slot.presetId;
-    const ord = auditorOrdinals[idx];
     auditorRoleInlines[slot.role] = (
       <AuditRolePicker
         inlineRole
-        displayName={ord ? `${presetName} #${ord}` : presetName}
+        ordinal={auditorOrdinals[idx]}
         value={slot.presetId}
         presets={effectiveAuditPresets}
         ariaLabel={label}
@@ -432,15 +432,22 @@ export default function RaceSetup(): JSX.Element | null {
   const validDesignateStrategies = launch.validDesignateStrategies;
   const convergedDesignateStrategy =
     designateStrategy && validDesignateStrategies.includes(designateStrategy) ? designateStrategy : undefined;
-  const canSubmitFire = launch.canSubmit({
-    prompt,
-    preJudgeMode,
-    designateStrategy: convergedDesignateStrategy,
-    checkedContextCount: checkedTurnIds.length,
-    hostChanges,
-    hasCwd: Boolean(cwd || activeMeta?.id),
-    busy: starting,
-  });
+  const incompleteAuditorPreset = launch.showAuditorSection
+    ? auditorCtrl.slots
+        .map((slot) => effectiveAuditPresets.find((p) => p.id === slot.presetId))
+        .find((preset) => preset && !isAuditRolePresetComplete(preset))
+    : undefined;
+  const canSubmitFire =
+    !incompleteAuditorPreset &&
+    launch.canSubmit({
+      prompt,
+      preJudgeMode,
+      designateStrategy: convergedDesignateStrategy,
+      checkedContextCount: checkedTurnIds.length,
+      hostChanges,
+      hasCwd: Boolean(cwd || activeMeta?.id),
+      busy: starting,
+    });
   const sourcePlanLabel =
     launch.mode === 'build_audit' ? t('raceSourcePlanBuildLabel') : t('raceSourcePlanCritiqueLabel');
 
@@ -465,6 +472,9 @@ export default function RaceSetup(): JSX.Element | null {
 
   const fire = async (forceConcurrentWrite = false): Promise<void> => {
     const text = prompt.trim();
+    if (incompleteAuditorPreset) {
+      return;
+    }
     if (
       !launch.canSubmit({
         prompt: text,
@@ -1088,7 +1098,10 @@ export default function RaceSetup(): JSX.Element | null {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setPresetManagerOpen(true)}
+                        onClick={() => {
+                          setPresetManagerTargetId(null);
+                          setPresetManagerOpen(true);
+                        }}
                         data-race-setup-manage-presets=""
                         className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                       >
@@ -1111,6 +1124,29 @@ export default function RaceSetup(): JSX.Element | null {
                     roleInline={auditorRoleInlines}
                     onChange={onRowChange}
                   />
+                )}
+                {incompleteAuditorPreset && (
+                  <div
+                    data-race-setup-audit-incomplete=""
+                    className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
+                  >
+                    <span className="min-w-0 truncate">
+                      {t('raceAuditRoleLaunchIncompleteHint', {
+                        name: incompleteAuditorPreset.name.trim() || t('raceAuditRoleUnnamed'),
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPresetManagerTargetId(incompleteAuditorPreset.id);
+                        setPresetManagerOpen(true);
+                      }}
+                      data-race-setup-complete-preset=""
+                      className="shrink-0 whitespace-nowrap rounded-lg bg-bg/75 px-2 py-1 text-[11px] font-medium text-warn transition hover:bg-bg"
+                    >
+                      {t('raceAuditRoleGoComplete')}
+                    </button>
+                  </div>
                 )}
                 {launch.showRepairBudgetSection && (
                   <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/50 px-1.5 pt-2.5">
@@ -1158,10 +1194,14 @@ export default function RaceSetup(): JSX.Element | null {
         {probeSessionId && <RaceHostChangesProbe sessionId={probeSessionId} onChange={setHostChanges} />}
         <AuditRoleManagerDialog
           open={presetManagerOpen}
-          onClose={() => setPresetManagerOpen(false)}
+          onClose={() => {
+            setPresetManagerOpen(false);
+            setPresetManagerTargetId(null);
+          }}
           rawPresets={rawAuditPresets}
           lang={lang}
           availability={availability}
+          initialPresetId={presetManagerTargetId}
           onCommit={(patch) => {
             const cur = useChatStore.getState().settings;
             const curRace = cur?.race ?? { enableRacerC: false, roles: {} };

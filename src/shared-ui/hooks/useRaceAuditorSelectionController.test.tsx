@@ -72,6 +72,10 @@ describe('useRaceAuditorSelectionController', () => {
           defaultModelId: 'k2',
           defaultEffort: 'high',
         },
+        {
+          id: 'custom:incomplete',
+          name: '待补全角色',
+        },
       ],
       'zh',
     );
@@ -104,6 +108,28 @@ describe('useRaceAuditorSelectionController', () => {
     // allowDuplicates: false 拒绝重复选择
     act(() => ctrl.get().setPreset('auditor', 'builtin:edge'));
     expect(ctrl.get().slots[0]!.presetId).toBe('builtin:security');
+
+    // 不允许切换到待补全的自定义预设
+    act(() => ctrl.get().setPreset('auditor', 'custom:incomplete'));
+    expect(ctrl.get().slots[0]!.presetId).toBe('builtin:security');
+  });
+
+  it('skips incomplete custom presets when auto-adding slots and keeps explicit incomplete selections', () => {
+    const presets = resolveEffectiveAuditRolePresets(
+      [{ id: 'custom:incomplete', name: '未写提示词' }],
+      'zh',
+    );
+    const ctrl = mount({
+      presets,
+      fallback: { engine: 'codex', modelId: 'gpt-5' },
+      engineOrder: ['codex', 'claude', 'kimi'],
+      allowDuplicates: false,
+      initialPresetIds: ['custom:incomplete'],
+    });
+    expect(ctrl.get().slots[0]!.presetId).toBe('custom:incomplete');
+
+    act(() => ctrl.get().setCount(2));
+    expect(ctrl.get().slots[1]!.presetId).toBe('builtin:general');
   });
 
   it('allows duplicate presets when allowDuplicates=true and assigns ordinals in bindings map', () => {

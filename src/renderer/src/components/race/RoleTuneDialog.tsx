@@ -32,6 +32,7 @@ import {
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
   buildAuditRoleBinding,
+  canPickAuditRolePreset,
   isAuditorRole,
   resolveEffectiveAuditRolePresets,
   type AuditorRole,
@@ -663,6 +664,8 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const handleRosterPresetChange = (role: AuditorRole, presetId: string): void => {
     if (savingRef.current || isDoneLocked || !canEditAuditorPersona) return;
     const preset = effectiveAuditPresets.find((p) => p.id === presetId);
+    const slot = auditorSlots.find((s) => s.role === role);
+    if (slot && !canPickAuditRolePreset(effectiveAuditPresets, slot.presetId, presetId)) return;
     setAuditorSlots((prev) =>
       prev.map((s) => {
         if (s.role !== role) return s;
@@ -676,19 +679,15 @@ export default function RoleTuneDialog(): JSX.Element | null {
         };
       }),
     );
-    if (preset?.defaultEngine) {
-      setDrafts((prev) => {
-        const slot = auditorSlots.find((s) => s.role === role);
-        if (!slot || slot.configDirty) return prev;
-        return {
-          ...(prev ?? {}),
-          [role]: {
-            engine: preset.defaultEngine!,
-            modelId: preset.defaultModelId ?? '',
-            effort: preset.defaultEffort ?? '',
-          },
-        };
-      });
+    if (preset?.defaultEngine && slot && !slot.configDirty) {
+      setDrafts((prev) => ({
+        ...(prev ?? {}),
+        [role]: {
+          engine: preset.defaultEngine!,
+          modelId: preset.defaultModelId ?? '',
+          effort: preset.defaultEffort ?? '',
+        },
+      }));
     }
     setRosterDirty(true);
   };
@@ -1006,14 +1005,11 @@ export default function RoleTuneDialog(): JSX.Element | null {
               if (!view.tuneRoles.includes(slot.role)) return;
               const slotAria =
                 auditorSlots.length === 1 ? t('raceRoleAuditor') : t('raceAuditorSlotTitle', { n: idx + 1 });
-              const presetName =
-                effectiveAuditPresets.find((p) => p.id === slot.presetId)?.name ?? slot.presetId;
-              const ord = auditorOrdinals[idx];
               auditorRoleInlines[slot.role] = (
                 <AuditRolePicker
                   inlineRole
                   disabled={inputsDisabled}
-                  displayName={ord ? `${presetName} #${ord}` : presetName}
+                  ordinal={auditorOrdinals[idx]}
                   value={slot.presetId}
                   presets={effectiveAuditPresets}
                   ariaLabel={slotAria}

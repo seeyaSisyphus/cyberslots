@@ -29,6 +29,8 @@ import {
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
   buildAuditRoleBinding,
+  buildAuditRolePickerState,
+  canPickAuditRolePreset,
   isAuditorRole,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
@@ -996,41 +998,27 @@ export default function RaceTuneSheet({
   const auditRolePickers = useMemo<Partial<Record<RaceRole, RaceAuditRolePickerConfig>>>(() => {
     const out: Partial<Record<RaceRole, RaceAuditRolePickerConfig>> = {};
     for (const slot of auditorCtrl.slots) {
-      const preset = resolvedAuditPresets.find((p) => p.id === slot.presetId) ?? resolvedAuditPresets[0];
       out[slot.role] = {
-        value: slot.presetId,
-        label: preset?.name ?? slot.presetId,
-        options: resolvedAuditPresets.map((p) => ({
-          value: p.id,
-          label: p.name,
-          description: p.description,
-        })),
+        ...buildAuditRolePickerState(resolvedAuditPresets, slot.presetId, {
+          unnamedLabel: t('raceAuditRoleUnnamed'),
+          incompleteBadge: t('raceAuditRoleIncompleteBadge'),
+        }),
         onChange: (nextPresetId) => {
-          if (savingRef.current || isDoneLocked) return;
+          if (savingRef.current || isDoneLocked || !canPickAuditRolePreset(resolvedAuditPresets, slot.presetId, nextPresetId)) return;
           auditorCtrl.setPreset(slot.role, nextPresetId);
-          if (!canEditAuditorRoster && !slot.configDirty) {
-            const nextPreset = resolvedAuditPresets.find((p) => p.id === nextPresetId);
-            if (nextPreset?.defaultEngine) {
-              setDrafts((prev) =>
-                prev[slot.role]
-                  ? {
-                      ...prev,
-                      [slot.role]: {
-                        ...prev[slot.role]!,
-                        engine: nextPreset.defaultEngine as EngineId,
-                        modelId: nextPreset.defaultModelId ?? '',
-                        effort: nextPreset.defaultEffort ?? '',
-                      },
-                    }
-                  : prev,
-              );
-            }
-          }
+          if (canEditAuditorRoster || slot.configDirty) return;
+          const nextPreset = resolvedAuditPresets.find((p) => p.id === nextPresetId);
+          if (!nextPreset?.defaultEngine) return;
+          setDrafts((prev) =>
+            prev[slot.role]
+              ? { ...prev, [slot.role]: { ...prev[slot.role]!, engine: nextPreset.defaultEngine as EngineId, modelId: nextPreset.defaultModelId ?? '', effort: nextPreset.defaultEffort ?? '' } }
+              : prev,
+          );
         },
       };
     }
     return out;
-  }, [auditorCtrl, canEditAuditorRoster, resolvedAuditPresets]);
+  }, [auditorCtrl, canEditAuditorRoster, isDoneLocked, resolvedAuditPresets, t]);
   const roleMeta = useMemo<Partial<Record<RaceRole, RaceRoleItemMeta>>>(() => {
     const out: Partial<Record<RaceRole, RaceRoleItemMeta>> = {};
     for (const role of tuneRoles) {

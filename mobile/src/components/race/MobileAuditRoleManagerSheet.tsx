@@ -15,6 +15,7 @@ import {
   MAX_AUDIT_ROLE_DESC_CHARS,
   MAX_AUDIT_ROLE_NAME_CHARS,
   MAX_AUDIT_ROLE_PROMPT_CHARS,
+  isAuditRolePresetComplete,
   type AuditLang,
   type RaceAuditRolePreset,
 } from '@shared/raceAuditRoles';
@@ -49,6 +50,7 @@ export interface MobileAuditRoleManagerSheetProps {
   engines: readonly EngineInfo[];
   catalog: RemoteEngineSettingsCatalog;
   engineDefaults?: RaceEngineDefaultsMap;
+  initialPresetId?: string | null;
   onCommit: (patch: AuditRolePresetCommitPatch) => void;
 }
 
@@ -60,6 +62,7 @@ export function MobileAuditRoleManagerSheet({
   engines,
   catalog,
   engineDefaults,
+  initialPresetId,
   onCommit,
 }: MobileAuditRoleManagerSheetProps): JSX.Element {
   const t = useT();
@@ -86,23 +89,34 @@ export function MobileAuditRoleManagerSheet({
     timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
     confirmMode: 'two-step-3s',
     resetKey: ctrl.draft.id,
-    disabled: ctrl.draft.builtin || ctrl.draft.isNew,
+    disabled: ctrl.draft.builtin,
     onConfirm: () => {
       ctrl.deleteCustom(ctrl.draft.id);
       setView('list');
     },
   });
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (!open) {
+    if (open && !prevOpenRef.current) {
+      ctrl.resetAll(initialPresetId ?? undefined);
+      setView(initialPresetId ? 'edit' : 'list');
+      setPromptQuery('');
+      setModelPicker(null);
+    } else if (!open && prevOpenRef.current) {
+      ctrl.flushPending();
       setView('list');
       setPromptQuery('');
       setModelPicker(null);
-      return;
     }
-    setView('list');
-    setModelPicker(null);
-  }, [open]);
+    prevOpenRef.current = open;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialPresetId]);
+
+  const handleClose = (): void => {
+    ctrl.flushPending();
+    onClose();
+  };
 
   useEffect(() => {
     if (open && view === 'prompt-picker' && !promptLoaded) {
@@ -119,7 +133,7 @@ export function MobileAuditRoleManagerSheet({
       setView('list');
       return;
     }
-    onClose();
+    handleClose();
   };
 
   useBackIntercept(open && modelPicker === null, handleBack, { modal: 'mobile-audit-role-manager' });
@@ -175,58 +189,64 @@ export function MobileAuditRoleManagerSheet({
     });
   };
 
-  const handleSave = (): void => {
-    if (ctrl.save()) {
-      haptics.notification('success');
-      setView('list');
-    }
-  };
-
   const builtinPresets = ctrl.presets.filter((p) => p.builtin);
   const customPresets = ctrl.presets.filter((p) => !p.builtin);
 
-  const renderPresetListItem = (p: (typeof ctrl.presets)[number]): JSX.Element => (
-    <button
-      key={p.id}
-      type="button"
-      data-mobile-audit-preset={p.id}
-      onClick={() => {
-        haptics.impact('light');
-        ctrl.selectPreset(p.id);
-        setView('edit');
-      }}
-      className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
-    >
-      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-bg-hover/80 text-ink-faint">
-        {p.defaultEngine ? <EngineIcon engine={p.defaultEngine} size={13} /> : <Shield size={12} strokeWidth={1.7} />}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-medium text-ink">{p.name}</div>
-        {p.description && (
-          <p className="mt-0.5 truncate text-[11px] text-ink-faint">{p.description}</p>
-        )}
-      </div>
-      <ChevronRight size={14} className="shrink-0 text-ink-faint" />
-    </button>
-  );
+  const renderPresetListItem = (p: (typeof ctrl.presets)[number]): JSX.Element => {
+    const incomplete = !isAuditRolePresetComplete(p);
+    return (
+      <button
+        key={p.id}
+        type="button"
+        data-mobile-audit-preset={p.id}
+        onClick={() => {
+          haptics.impact('light');
+          ctrl.selectPreset(p.id);
+          setView('edit');
+        }}
+        className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
+      >
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-bg-hover/80 text-ink-faint">
+          {p.defaultEngine ? <EngineIcon engine={p.defaultEngine} size={13} /> : <Shield size={12} strokeWidth={1.7} />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className={`min-w-0 truncate text-[13px] font-medium ${p.name.trim() ? 'text-ink' : 'text-ink-faint'}`}>
+              {p.name.trim() || t('raceAuditRoleUnnamed')}
+            </span>
+            {incomplete && (
+              <span
+                data-mobile-audit-preset-incomplete=""
+                className="shrink-0 whitespace-nowrap rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn"
+              >
+                {t('raceAuditRoleIncompleteBadge')}
+              </span>
+            )}
+          </div>
+          {p.description && (
+            <p className="mt-0.5 truncate text-[11px] text-ink-faint">{p.description}</p>
+          )}
+        </div>
+        <ChevronRight size={14} className="shrink-0 text-ink-faint" />
+      </button>
+    );
+  };
 
   const headerTitle =
     view === 'prompt-picker'
       ? t('promptsTitle')
       : view === 'edit'
-        ? ctrl.draft.isNew
-          ? t('raceAuditRoleNewCustom')
-          : t('raceAuditRolePresetListBack')
+        ? t('raceAuditRolePresetListBack')
         : t('raceAuditRoleManagerTitle');
 
   return (
     <>
       <Sheet
         open={open}
-        onClose={onClose}
+        onClose={handleClose}
         dock
         fullHeight
-        dismissable={modelPicker === null}
+        dismissable={false}
         cardClassName="h-[100dvh] flex flex-col"
       >
         <div
@@ -259,7 +279,7 @@ export function MobileAuditRoleManagerSheet({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label={t('close')}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           >
@@ -337,7 +357,7 @@ export function MobileAuditRoleManagerSheet({
                     <span>{t('raceAuditRoleResetDefault')}</span>
                   </button>
                 )}
-                {!ctrl.draft.builtin && !ctrl.draft.isNew && (
+                {!ctrl.draft.builtin && (
                   <button
                     type="button"
                     onClick={() => deleteConfirm.trigger()}
@@ -365,6 +385,15 @@ export function MobileAuditRoleManagerSheet({
               />
 
               <div className="my-4 h-px bg-line/50" />
+
+              {!ctrl.activeDraftComplete && (
+                <div
+                  data-mobile-audit-preset-incomplete-hint=""
+                  className="mb-3 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] leading-relaxed text-warn"
+                >
+                  {t('raceAuditRoleIncompleteHint')}
+                </div>
+              )}
 
               <div className="flex flex-1 flex-col gap-2">
                 <div className="flex items-center justify-between gap-2 text-[11px] text-ink-faint">
@@ -493,24 +522,6 @@ export function MobileAuditRoleManagerSheet({
             </div>
           )}
         </div>
-
-        {view === 'edit' && (
-          <div className="shrink-0 px-4 pb-4 pt-2">
-            <button
-              type="button"
-              disabled={!ctrl.canSave || (!ctrl.isDirty && !ctrl.draft.isNew)}
-              onClick={handleSave}
-              data-mobile-audit-preset-save=""
-              className={`flex h-10 w-full items-center justify-center rounded-xl text-[13px] font-semibold transition active:scale-[0.99] ${
-                ctrl.canSave && (ctrl.isDirty || ctrl.draft.isNew)
-                  ? 'bg-accent text-white shadow-sm'
-                  : 'bg-bg-panel text-ink-faint'
-              }`}
-            >
-              {t('save')}
-            </button>
-          </div>
-        )}
       </Sheet>
 
       <EnginePickerSheet

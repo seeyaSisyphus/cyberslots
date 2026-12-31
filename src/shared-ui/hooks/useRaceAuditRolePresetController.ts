@@ -4,16 +4,19 @@
  * 纪律：
  *  - 内置预设支持直接编辑文案覆写与模型绑定；「恢复默认」**仅清除文案覆写**，保留模型绑定；
  *  - 自定义预设上限 `MAX_CUSTOM_AUDIT_ROLE_PRESETS`（20 条），提示词上限 `MAX_AUDIT_ROLE_PROMPT_CHARS`（4000 字）；
+ *  - 全量实时保存（含空白/待补全自定义预设）：文本字段防抖后落盘，切项/删项/关窗/卸载立即 flush；
+ *  - 新建自定义创建空白预设，若已存在完全空白的自定义预设则直接聚焦复用，避免连点堆叠空项；
  *  - 删除自定义预设时通过 `onCommit({ deleteAuditRolePresetIds: [id] })` 交给主进程原子摘除 default/remembered 引用。
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BUILTIN_AUDIT_ROLE_PRESET_MAP,
   MAX_AUDIT_ROLE_DESC_CHARS,
   MAX_AUDIT_ROLE_NAME_CHARS,
   MAX_AUDIT_ROLE_PROMPT_CHARS,
   MAX_CUSTOM_AUDIT_ROLE_PRESETS,
+  isAuditRolePresetComplete,
   resetBuiltinAuditRolePresetCopy,
   resolveEffectiveAuditRolePresets,
   type AuditLang,
@@ -21,6 +24,8 @@ import {
   type ResolvedAuditRolePreset,
 } from '@shared/raceAuditRoles';
 import type { EngineId } from '@shared/types';
+
+export const AUDIT_ROLE_AUTOSAVE_DEBOUNCE_MS = 250;
 
 export interface AuditRolePresetDraft {
   id: string;
@@ -44,6 +49,7 @@ export interface UseRaceAuditRolePresetControllerOptions {
   lang: AuditLang;
   onCommit: (patch: AuditRolePresetCommitPatch) => void;
   idFactory?: () => string;
+  debounceMs?: number;
 }
 
 function defaultIdFactory(): string {
@@ -77,6 +83,18 @@ export function createEmptyCustomPresetDraft(id: string): AuditRolePresetDraft {
   };
 }
 
+export function isDraftCompletelyBlank(draft: AuditRolePresetDraft): boolean {
+  return (
+    !draft.builtin &&
+    !draft.name.trim() &&
+    !draft.description.trim() &&
+    !draft.focusPrompt.trim() &&
+    !draft.defaultEngine &&
+    !draft.defaultModelId.trim() &&
+    !draft.defaultEffort.trim()
+  );
+}
+
 export function toPersistedAuditRolePreset(
   draft: AuditRolePresetDraft,
   lang: AuditLang,
@@ -107,11 +125,26 @@ export function toPersistedAuditRolePreset(
 
   return {
     id: draft.id,
-    name,
+    ...(name ? { name } : {}),
     ...(description ? { description } : {}),
-    focusPrompt,
+    ...(focusPrompt ? { focusPrompt } : {}),
     ...model,
   };
+}
+
+function sameDraftFields(a: AuditRolePresetDraft, b: AuditRolePresetDraft): boolean {
+  return (
+    a.name === b.name &&
+    a.description === b.description &&
+    a.focusPrompt === b.focusPrompt &&
+    (a.defaultEngine ?? '') === (b.defaultEngine ?? '') &&
+    a.defaultModelId === b.defaultModelId &&
+    a.defaultEffort === b.defaultEffort
+  );
+}
+
+function buildDraftMap(presets: readonly ResolvedAuditRolePreset[]): Record<string, AuditRolePresetDraft> {
+  return Object.fromEntries(presets.map((preset) => [preset.id, buildAuditRolePresetDraft(preset)]));
 }
 
 export function useRaceAuditRolePresetController({
@@ -119,125 +152,268 @@ export function useRaceAuditRolePresetController({
   lang,
   onCommit,
   idFactory = defaultIdFactory,
+  debounceMs = AUDIT_ROLE_AUTOSAVE_DEBOUNCE_MS,
 }: UseRaceAuditRolePresetControllerOptions) {
-  const presets = useMemo(
+  const persistedPresets = useMemo(
     () => resolveEffectiveAuditRolePresets(rawPresets, lang),
     [rawPresets, lang],
   );
+  const [drafts, setDrafts] = useState<Readonly<Record<string, AuditRolePresetDraft>>>(() =>
+    buildDraftMap(persistedPresets),
+  );
+  const [selectedId, setSelectedId] = useState<string>(() => persistedPresets[0]?.id ?? 'builtin:general');
+
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  const pendingCommitsRef = useRef<Map<string, RaceAuditRolePreset>>(new Map());
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevPersistedRef = useRef<Map<string, AuditRolePresetDraft>>(
+    new Map(persistedPresets.map((p) => [p.id, buildAuditRolePresetDraft(p)])),
+  );
+
+  const flushPending = useCallback(() => {
+    if (pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    if (pendingCommitsRef.current.size === 0) return;
+    const batch = [...pendingCommitsRef.current.values()];
+    pendingCommitsRef.current.clear();
+    onCommitRef.current({ auditRolePresets: batch });
+  }, []);
+
+  const cancelPendingFor = useCallback((id: string) => {
+    pendingCommitsRef.current.delete(id);
+    if (pendingCommitsRef.current.size === 0 && pendingTimerRef.current !== null) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleCommit = useCallback(
+    (preset: RaceAuditRolePreset, immediate = false) => {
+      pendingCommitsRef.current.set(preset.id, preset);
+      if (immediate || debounceMs <= 0) {
+        flushPending();
+        return;
+      }
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+      }
+      pendingTimerRef.current = setTimeout(() => {
+        pendingTimerRef.current = null;
+        flushPending();
+      }, debounceMs);
+    },
+    [debounceMs, flushPending],
+  );
+
+  useEffect(() => () => flushPending(), [flushPending]);
+
+  useEffect(() => {
+    const prevPersisted = prevPersistedRef.current;
+    const nextPersisted = new Map(persistedPresets.map((p) => [p.id, buildAuditRolePresetDraft(p)]));
+    prevPersistedRef.current = nextPersisted;
+
+    setDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, AuditRolePresetDraft> = { ...prev };
+      for (const [id, incoming] of nextPersisted) {
+        if (pendingCommitsRef.current.has(id)) continue;
+        const before = prevPersisted.get(id);
+        const current = next[id];
+        if (!current) {
+          next[id] = incoming;
+          changed = true;
+        } else if (!before || !sameDraftFields(before, incoming)) {
+          next[id] = incoming;
+          changed = true;
+        }
+      }
+      for (const oldId of prevPersisted.keys()) {
+        if (!nextPersisted.has(oldId) && !pendingCommitsRef.current.has(oldId) && oldId in next) {
+          delete next[oldId];
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      draftsRef.current = next;
+      return next;
+    });
+  }, [persistedPresets]);
+
+  const presets = useMemo<ResolvedAuditRolePreset[]>(
+    () =>
+      Object.values(drafts).map((draft) => {
+        const builtin = BUILTIN_AUDIT_ROLE_PRESET_MAP.get(draft.id);
+        return {
+          id: draft.id,
+          builtin: draft.builtin,
+          hasCopyOverride: Boolean(
+            builtin &&
+              (draft.name !== builtin.name[lang] ||
+                draft.description !== builtin.description[lang] ||
+                draft.focusPrompt !== builtin.focusPrompt[lang]),
+          ),
+          name: draft.name,
+          description: draft.description,
+          focusPrompt: draft.focusPrompt,
+          ...(draft.defaultEngine ? { defaultEngine: draft.defaultEngine } : {}),
+          defaultModelId: draft.defaultModelId,
+          defaultEffort: draft.defaultEffort,
+        };
+      }),
+    [drafts, lang],
+  );
   const customCount = useMemo(() => presets.filter((p) => !p.builtin).length, [presets]);
   const canCreate = customCount < MAX_CUSTOM_AUDIT_ROLE_PRESETS;
-
-  const [selectedId, setSelectedId] = useState<string>(() => presets[0]?.id ?? 'builtin:general');
-  const [draft, setDraft] = useState<AuditRolePresetDraft>(() =>
-    presets[0] ? buildAuditRolePresetDraft(presets[0]) : createEmptyCustomPresetDraft(idFactory()),
-  );
-
-  const selectedPreset = useMemo(
-    () => (draft.isNew ? undefined : presets.find((p) => p.id === selectedId)),
-    [draft.isNew, presets, selectedId],
-  );
+  const firstDraft = presets[0] ? drafts[presets[0].id] : undefined;
+  const activeDraft = drafts[selectedId] ?? firstDraft ?? createEmptyCustomPresetDraft(selectedId);
+  const selectedPreset = presets.find((p) => p.id === activeDraft.id);
+  const activeDraftComplete = isAuditRolePresetComplete(activeDraft);
 
   const selectPreset = useCallback(
     (id: string) => {
-      const target = presets.find((p) => p.id === id);
-      if (!target) return;
-      setSelectedId(target.id);
-      setDraft(buildAuditRolePresetDraft(target));
+      if (!draftsRef.current[id]) return;
+      if (id !== selectedIdRef.current) flushPending();
+      selectedIdRef.current = id;
+      setSelectedId(id);
     },
-    [presets],
+    [flushPending],
   );
 
-  const startCreate = useCallback(() => {
-    if (!canCreate) return false;
-    const id = idFactory();
-    setSelectedId(id);
-    setDraft(createEmptyCustomPresetDraft(id));
-    return true;
-  }, [canCreate, idFactory]);
-
-  const patchDraft = useCallback((patch: Partial<Omit<AuditRolePresetDraft, 'id' | 'isNew' | 'builtin'>>) => {
-    setDraft((prev) => ({ ...prev, ...patch }));
-  }, []);
-
-  const canSave = draft.name.trim().length > 0 && draft.focusPrompt.trim().length > 0;
-
-  const isDirty = useMemo(() => {
-    if (draft.isNew) {
-      return Boolean(draft.name.trim() || draft.description.trim() || draft.focusPrompt.trim() || draft.defaultEngine);
+  const startCreate = useCallback((): string | null => {
+    const existingBlank = Object.values(draftsRef.current).find((d) => isDraftCompletelyBlank(d));
+    if (existingBlank) {
+      if (existingBlank.id !== selectedIdRef.current) flushPending();
+      selectedIdRef.current = existingBlank.id;
+      setSelectedId(existingBlank.id);
+      return existingBlank.id;
     }
-    if (!selectedPreset) return false;
-    return (
-      draft.name.trim() !== selectedPreset.name ||
-      draft.description.trim() !== selectedPreset.description ||
-      draft.focusPrompt.trim() !== selectedPreset.focusPrompt ||
-      (draft.defaultEngine ?? '') !== (selectedPreset.defaultEngine ?? '') ||
-      draft.defaultModelId.trim() !== (selectedPreset.defaultModelId ?? '') ||
-      draft.defaultEffort.trim() !== (selectedPreset.defaultEffort ?? '')
-    );
-  }, [draft, selectedPreset]);
-
-  const save = useCallback((): boolean => {
-    if (!canSave) return false;
-    if (draft.isNew && !canCreate) return false;
-    const entry = toPersistedAuditRolePreset(draft, lang);
-    onCommit({ auditRolePresets: [entry] });
-    setSelectedId(entry.id);
-    setDraft((prev) => ({
-      ...prev,
+    if (!canCreate) return null;
+    flushPending();
+    const id = idFactory();
+    const created: AuditRolePresetDraft = {
+      ...createEmptyCustomPresetDraft(id),
       isNew: false,
-      name: prev.name.trim(),
-      description: prev.description.trim(),
-      focusPrompt: prev.focusPrompt.trim(),
-      defaultModelId: prev.defaultModelId.trim(),
-      defaultEffort: prev.defaultEffort.trim(),
-    }));
-    return true;
-  }, [canCreate, canSave, draft, lang, onCommit]);
+    };
+    const nextDrafts = { ...draftsRef.current, [id]: created };
+    draftsRef.current = nextDrafts;
+    setDrafts(nextDrafts);
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    onCommitRef.current({ auditRolePresets: [toPersistedAuditRolePreset(created, lang)] });
+    return id;
+  }, [canCreate, flushPending, idFactory, lang]);
+
+  const patchDraft = useCallback(
+    (patch: Partial<Omit<AuditRolePresetDraft, 'id' | 'isNew' | 'builtin'>>) => {
+      const targetId = draftsRef.current[selectedIdRef.current]
+        ? selectedIdRef.current
+        : activeDraft.id;
+      const base = draftsRef.current[targetId] ?? activeDraft;
+      const next: AuditRolePresetDraft = { ...base, ...patch, isNew: false };
+      const nextDrafts = { ...draftsRef.current, [targetId]: next };
+      draftsRef.current = nextDrafts;
+      setDrafts(nextDrafts);
+      const hasTextField = 'name' in patch || 'description' in patch || 'focusPrompt' in patch;
+      scheduleCommit(toPersistedAuditRolePreset(next, lang), !hasTextField);
+    },
+    [activeDraft, lang, scheduleCommit],
+  );
+
+  const resetAll = useCallback(
+    (nextSelectedId?: string) => {
+      flushPending();
+      const next = buildDraftMap(persistedPresets);
+      draftsRef.current = next;
+      setDrafts(next);
+      const target =
+        nextSelectedId && next[nextSelectedId]
+          ? nextSelectedId
+          : (persistedPresets[0]?.id ?? 'builtin:general');
+      selectedIdRef.current = target;
+      setSelectedId(target);
+    },
+    [flushPending, persistedPresets],
+  );
 
   /** 恢复默认：仅清除内置预设文案覆写，完整保留用户配置的模型绑定。 */
   const resetCopy = useCallback(
     (id?: string): boolean => {
-      const targetId = id ?? draft.id;
+      const targetId = id ?? selectedIdRef.current;
       const builtin = BUILTIN_AUDIT_ROLE_PRESET_MAP.get(targetId);
       if (!builtin) return false;
+      cancelPendingFor(targetId);
+      const current = draftsRef.current[targetId];
       const existing = (rawPresets ?? []).find((p) => p.id === targetId);
-      const base: RaceAuditRolePreset = existing ?? { id: targetId, builtin: true };
+      const base: RaceAuditRolePreset = existing
+        ? {
+            ...existing,
+            ...(current?.defaultEngine
+              ? {
+                  defaultEngine: current.defaultEngine,
+                  ...(current.defaultModelId.trim() ? { defaultModelId: current.defaultModelId.trim() } : {}),
+                  ...(current.defaultEffort.trim() ? { defaultEffort: current.defaultEffort.trim() } : {}),
+                }
+              : { defaultEngine: undefined, defaultModelId: undefined, defaultEffort: undefined }),
+          }
+        : {
+            id: targetId,
+            builtin: true,
+            ...(current?.defaultEngine
+              ? {
+                  defaultEngine: current.defaultEngine,
+                  ...(current.defaultModelId.trim() ? { defaultModelId: current.defaultModelId.trim() } : {}),
+                  ...(current.defaultEffort.trim() ? { defaultEffort: current.defaultEffort.trim() } : {}),
+                }
+              : {}),
+          };
       const cleared = resetBuiltinAuditRolePresetCopy(base);
-      onCommit({ auditRolePresets: [cleared] });
-      if (draft.id === targetId) {
-        setDraft((prev) => ({
-          ...prev,
-          name: builtin.name[lang],
-          description: builtin.description[lang],
-          focusPrompt: builtin.focusPrompt[lang],
-        }));
-      }
+      const nextDraft: AuditRolePresetDraft = {
+        ...(current ?? {
+          id: targetId,
+          isNew: false,
+          builtin: true,
+          defaultModelId: '',
+          defaultEffort: '',
+        }),
+        name: builtin.name[lang],
+        description: builtin.description[lang],
+        focusPrompt: builtin.focusPrompt[lang],
+      };
+      const nextDrafts = { ...draftsRef.current, [targetId]: nextDraft };
+      draftsRef.current = nextDrafts;
+      setDrafts(nextDrafts);
+      onCommitRef.current({ auditRolePresets: [cleared] });
       return true;
     },
-    [draft.id, lang, onCommit, rawPresets],
+    [cancelPendingFor, lang, rawPresets],
   );
 
   const deleteCustom = useCallback(
     (id?: string): boolean => {
-      const targetId = id ?? draft.id;
-      if (BUILTIN_AUDIT_ROLE_PRESET_MAP.has(targetId)) return false;
-      if (draft.isNew && draft.id === targetId) {
-        const fallback = presets[0];
-        if (fallback) {
-          setSelectedId(fallback.id);
-          setDraft(buildAuditRolePresetDraft(fallback));
-        }
-        return true;
-      }
-      onCommit({ deleteAuditRolePresetIds: [targetId] });
-      const fallback = presets.find((p) => p.id !== targetId) ?? presets[0];
-      if (fallback) {
+      const targetId = id ?? selectedIdRef.current;
+      const target = draftsRef.current[targetId];
+      if (!target || BUILTIN_AUDIT_ROLE_PRESET_MAP.has(targetId)) return false;
+      cancelPendingFor(targetId);
+      const nextDrafts = { ...draftsRef.current };
+      delete nextDrafts[targetId];
+      draftsRef.current = nextDrafts;
+      setDrafts(nextDrafts);
+      const fallback = Object.values(nextDrafts)[0];
+      if (fallback && selectedIdRef.current === targetId) {
+        selectedIdRef.current = fallback.id;
         setSelectedId(fallback.id);
-        setDraft(buildAuditRolePresetDraft(fallback));
       }
+      onCommitRef.current({ deleteAuditRolePresetIds: [targetId] });
       return true;
     },
-    [draft.id, draft.isNew, onCommit, presets],
+    [cancelPendingFor],
   );
 
   return {
@@ -245,15 +421,15 @@ export function useRaceAuditRolePresetController({
     customCount,
     maxCustom: MAX_CUSTOM_AUDIT_ROLE_PRESETS,
     canCreate,
-    selectedId,
+    selectedId: activeDraft.id,
     selectedPreset,
-    draft,
-    canSave,
-    isDirty,
+    draft: activeDraft,
+    activeDraftComplete,
     selectPreset,
     startCreate,
     patchDraft,
-    save,
+    flushPending,
+    resetAll,
     resetCopy,
     deleteCustom,
   };
