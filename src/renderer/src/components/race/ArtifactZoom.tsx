@@ -42,6 +42,7 @@ export default function ArtifactZoom({
   tabs,
   initialTabId,
   allowSideBySide = false,
+  initialSideBySide = false,
   onQuote,
   onQuoteTab,
   onClose,
@@ -56,16 +57,21 @@ export default function ArtifactZoom({
   initialTabId?: string;
   /** 是否在当前分组存在 >=2 项时允许切换宽幅并排对比视图（全高独立滚动列，单列最小 340px）。 */
   allowSideBySide?: boolean;
+  /** 打开时是否直接进入并排对比视图（当当前分组 >=2 项时生效）。 */
+  initialSideBySide?: boolean;
   onQuote?: () => void;
   onQuoteTab?: (tab: ArtifactZoomTab) => void;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
   const [activeTabId, setActiveTabId] = useState<string>(() => initialTabId ?? tabs?.[0]?.id ?? '');
-  const [sideBySide, setSideBySide] = useState(false);
+  const [sideBySide, setSideBySide] = useState<boolean>(initialSideBySide);
   useEffect(() => {
     if (initialTabId) setActiveTabId(initialTabId);
   }, [initialTabId]);
+  useEffect(() => {
+    setSideBySide(Boolean(initialSideBySide));
+  }, [initialSideBySide]);
   const activeTab = tabs?.length ? (tabs.find((tb) => tb.id === activeTabId) ?? tabs[0]) : undefined;
   const activeGroup = activeTab?.compareGroup;
   const compareGroupTabs = tabs?.length

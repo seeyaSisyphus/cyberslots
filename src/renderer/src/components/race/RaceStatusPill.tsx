@@ -14,8 +14,18 @@
  * 桌面 pill 仅做只读视图投影与事件派发。
  */
 
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpRight,
+  Columns2,
+  FileCheck2,
+  FileCode2,
+  FileText,
+  MessageSquarePlus,
+  Scale,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
 
 import type { RacePillActionKind, RacePillKind } from '@shared/raceView';
 import {
@@ -45,12 +55,13 @@ import { persistRaceRailDismissed, useRaceRailDismissed } from '../../store/race
 import { useRaceStore } from '../../store/raceStore';
 import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
-import { EngineIcon } from '../EngineIcon';
+import { EngineIcon, engineLabel } from '../EngineIcon';
+import PopoverSurface from '../PopoverSurface';
 import { RaceHorse } from '../RaceHorse';
-import { RailHeaderRow, RailLeadIcon, RailRow } from '../railRow';
+import { RailHeaderRow, RailLeadIcon, RailRow, railRowClass } from '../railRow';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
-import ArtifactZoom, { formatRaceRoleSubtitle } from './ArtifactZoom';
+import ArtifactZoom, { formatRaceRoleSubtitle, type ArtifactZoomTab } from './ArtifactZoom';
 import type { RaceChipStatus } from './RacePitWall';
 export type RacePillTone = 'running' | 'attention' | 'error' | 'done';
 
@@ -209,46 +220,46 @@ export function getRaceArtifactEntries(race: RaceViewModel, t: (key: MsgKey, par
   if (art?.planA) {
     entries.push({
       kind: 'planA',
-      title: t('raceZoomPlanTitle', { letter: 'A' }),
-      roleLabel: race.roles.racerA ? `${race.roles.racerA.engine}` : undefined,
+      title: `${t('raceRoleRacerA')} · ${t('raceArtifactPlanShort')}`,
+      roleLabel: race.roles.racerA ? engineLabel(race.roles.racerA.engine) : undefined,
       text: art.planA,
-      icon: '🏎️',
+      icon: '',
     });
   }
   if (art?.planB) {
     entries.push({
       kind: 'planB',
-      title: t('raceZoomPlanTitle', { letter: 'B' }),
-      roleLabel: race.roles.racerB ? `${race.roles.racerB.engine}` : undefined,
+      title: `${t('raceRoleRacerB')} · ${t('raceArtifactPlanShort')}`,
+      roleLabel: race.roles.racerB ? engineLabel(race.roles.racerB.engine) : undefined,
       text: art.planB,
-      icon: '🏎️',
+      icon: '',
     });
   }
   if (art?.planC && race.roles?.racerC) {
     entries.push({
       kind: 'planC',
-      title: t('raceZoomPlanTitle', { letter: 'C' }),
-      roleLabel: `${race.roles.racerC.engine}`,
+      title: `${t('raceRoleRacerC')} · ${t('raceArtifactPlanShort')}`,
+      roleLabel: engineLabel(race.roles.racerC.engine),
       text: art.planC,
-      icon: '🏎️',
+      icon: '',
     });
   }
   if (art?.rebuttalA) {
     entries.push({
       kind: 'rebuttalA',
-      title: t('raceZoomRebuttalTitle', { letter: 'A' }),
+      title: `${t('raceRoleRacerA')} · ${t('raceArtifactRebuttalShort')}`,
       roleLabel: t('raceRoleRacerA'),
       text: art.rebuttalA,
-      icon: '⚔️',
+      icon: '',
     });
   }
   if (art?.rebuttalB) {
     entries.push({
       kind: 'rebuttalB',
-      title: t('raceZoomRebuttalTitle', { letter: 'B' }),
+      title: `${t('raceRoleRacerB')} · ${t('raceArtifactRebuttalShort')}`,
       roleLabel: t('raceRoleRacerB'),
       text: art.rebuttalB,
-      icon: '⚔️',
+      icon: '',
     });
   }
   // 三选手赛马的 C 位反驳（rebutKeyOf 产出 rebuttalC）：漏登会让 C 的反驳在
@@ -256,10 +267,10 @@ export function getRaceArtifactEntries(race: RaceViewModel, t: (key: MsgKey, par
   if (art?.rebuttalC && race.roles?.racerC) {
     entries.push({
       kind: 'rebuttalC',
-      title: t('raceZoomRebuttalTitle', { letter: 'C' }),
+      title: `${t('raceRoleRacerC')} · ${t('raceArtifactRebuttalShort')}`,
       roleLabel: t('raceRoleRacerC'),
       text: art.rebuttalC,
-      icon: '⚔️',
+      icon: '',
     });
   }
   if (race.audit && (bodies?.auditBody || race.audit.issues.length > 0)) {
@@ -271,16 +282,16 @@ export function getRaceArtifactEntries(race: RaceViewModel, t: (key: MsgKey, par
       title: t('raceStageAuditing'),
       roleLabel: race.audit.passed ? t('raceResultAuditPassed') : t('raceResultAuditFailed'),
       text: auditText,
-      icon: '🛡️',
+      icon: '',
     });
   }
   if (race.preJudgeRecommendation && (bodies?.preJudgeDetail || race.preJudgeRecommendation.summary)) {
     entries.push({
       kind: 'preJudge',
-      title: t('racePreJudgeDetailTitle'),
+      title: t('racePreJudgeDetailLabel'),
       roleLabel: race.preJudgeRecommendation.summary,
       text: bodies?.preJudgeDetail || race.preJudgeRecommendation.summary,
-      icon: '⚖️',
+      icon: '',
     });
   }
   return entries;
@@ -363,10 +374,54 @@ function PillStatusIcon({
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-line" />;
 }
 
-/** 产物摘要行：压平空白后超 50 字才截断加省略号（短文本不挂假省略）。 */
-function artifactSummaryPreview(text: string): string {
-  const flat = text.replace(/\s+/g, ' ');
-  return flat.length > 50 ? `${flat.slice(0, 50)}…` : flat;
+type RailArtifactRow =
+  | { type: 'single'; entry: RaceArtifactEntry }
+  | {
+      type: 'racer';
+      role: 'racerA' | 'racerB' | 'racerC';
+      plan?: RaceArtifactEntry;
+      rebuttal?: RaceArtifactEntry;
+    };
+
+/** 将各环节产物聚合成冷静易扫的 Rail 行：最终方案置顶，选手方案与反驳合为一行。 */
+function groupArtifactRowsForRail(entries: readonly RaceArtifactEntry[]): RailArtifactRow[] {
+  const byKind = new Map<RaceArtifactEntry['kind'], RaceArtifactEntry>();
+  for (const e of entries) byKind.set(e.kind, e);
+  const rows: RailArtifactRow[] = [];
+  const finalPlan = byKind.get('finalPlan');
+  if (finalPlan) rows.push({ type: 'single', entry: finalPlan });
+  for (const [role, planKind, rebKind] of [
+    ['racerA', 'planA', 'rebuttalA'],
+    ['racerB', 'planB', 'rebuttalB'],
+    ['racerC', 'planC', 'rebuttalC'],
+  ] as const) {
+    const plan = byKind.get(planKind);
+    const rebuttal = byKind.get(rebKind);
+    if (plan || rebuttal) rows.push({ type: 'racer', role, plan, rebuttal });
+  }
+  for (const kind of ['audit', 'preJudge', 'sourcePlan'] as const) {
+    const entry = byKind.get(kind);
+    if (entry) rows.push({ type: 'single', entry });
+  }
+  return rows;
+}
+
+function artifactCompareGroup(kind: RaceArtifactEntry['kind']): string {
+  if (kind === 'planA' || kind === 'planB' || kind === 'planC') return 'plan';
+  if (kind === 'rebuttalA' || kind === 'rebuttalB' || kind === 'rebuttalC') return 'rebuttal';
+  return kind;
+}
+
+/** 紧凑角色元信息 = 「引擎展示名 · 模型别名」（不含思考档，供 Rail 单行安静展示）。 */
+function formatCompactRoleMeta(
+  cfg: Pick<RaceViewRoleConfig, 'engine' | 'modelId'> | undefined,
+  modelLabel: (engine: EngineId | undefined, modelId: string | undefined, projectedLabel?: string) => string,
+  defaultModelLabel: string,
+  projectedLabel?: string,
+): string | undefined {
+  if (!cfg) return undefined;
+  const model = modelLabel(cfg.engine, cfg.modelId, projectedLabel) || defaultModelLabel;
+  return `${engineLabel(cfg.engine)} · ${model}`;
 }
 
 /** 产物对应的角色配置与预投影展示名，用于放大弹窗头部展示引擎/模型/思考档。 */
@@ -411,7 +466,14 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   // 「继续」在途态：按钮从「纯导航」变成「真动作」后，连点不再无害 —— 必须在
   // early return 之前声明（React Hook 规则），并与手机端同款禁用。
   const [resuming, setResuming] = useState(false);
-  const [zoomedArtifact, setZoomedArtifact] = useState<RaceArtifactEntry | null>(null);
+  const [zoomState, setZoomState] = useState<{ tabId: RaceArtifactEntry['kind']; sideBySide: boolean } | null>(null);
+  const [quoteMenu, setQuoteMenu] = useState<{
+    role: 'racerA' | 'racerB' | 'racerC';
+    plan: RaceArtifactEntry;
+    rebuttal: RaceArtifactEntry;
+  } | null>(null);
+  const quoteMenuRef = useRef<HTMLDivElement | null>(null);
+  const quoteAnchorRef = useRef<HTMLElement | null>(null);
   const error = race?.error;
   const isDone = race?.stage === 'done';
   const isDoneDeliverable = Boolean(race && isDone && raceHasDoneDeliverable(race));
@@ -426,15 +488,43 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     instanceKey: race?.id,
     canExpand,
   });
+  // 折叠态或切场后收起浮层菜单，避免悬空残留。
+  useEffect(() => {
+    if (!open) setQuoteMenu(null);
+  }, [open, race?.id]);
+  // 浮层引用菜单：Esc 关闭（位置跟随、祖先滚动关闭与外部点击遮罩由 PopoverSurface 统一托管）。
+  useEffect(() => {
+    if (!quoteMenu) return;
+    const onPointerDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null;
+      if (target && quoteMenuRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-race-quote-trigger]')) return;
+      setQuoteMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setQuoteMenu(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [quoteMenu]);
   // 展开产物/打开放大弹窗时按需懒加载本场引擎目录（折叠态保持零拉取）。
   const raceEngines = useMemo(
     () => [...new Set(Object.values(race?.roles ?? {}).map((r) => r?.engine).filter((e): e is EngineId => Boolean(e)))],
     [race?.roles],
   );
-  useEngineCatalogs(Boolean(race && (open || zoomedArtifact) && raceEngines.length > 0), raceEngines);
+  useEngineCatalogs(Boolean(race && (open || zoomState) && raceEngines.length > 0), raceEngines);
   const artifacts = useMemo(
     () => (race && canExpandInline ? getRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
+  );
+  const artifactRows = useMemo(() => groupArtifactRowsForRail(artifacts), [artifacts]);
+  const planEntries = useMemo(
+    () => artifacts.filter((a) => a.kind === 'planA' || a.kind === 'planB' || a.kind === 'planC'),
+    [artifacts],
   );
 
   // 走针只在权威 stageClock.running 时启动（等人工/无在飞回合停表）。
@@ -660,54 +750,236 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         }}
       />
 
-      {/* 原地展开区：完赛显示产物清单（含底部通栏赛马视图入口），未完赛由芯片组控制显示成员态势 */}
+      {/* 原地展开区：完赛显示产物清单（含底部赛马视图与并排对比入口），未完赛由芯片组控制显示成员态势 */}
       <CollapsibleGroup expanded={open}>
-        <div className={open ? 'border-t border-line/40 pb-2 pt-1.5' : 'pb-2 pt-1.5'}>
+        <div className={open ? 'border-t border-line/40 pb-1.5 pt-1.5' : 'pb-1.5 pt-1.5'}>
           {canExpandInline ? (
-            <div className="space-y-1">
-              {artifacts.map((a) => (
-                <RailRow key={a.kind} className="rounded-md text-ui">
+            <div className="space-y-0.5">
+              {artifactRows.map((row) => {
+                if (row.type === 'racer') {
+                  const cfg = race.roles[row.role];
+                  const projected = race.roleViews[row.role]?.displayModelLabel;
+                  const meta = formatCompactRoleMeta(cfg, modelLabel, t('raceDefaultModel'), projected);
+                  const primary = row.plan ?? row.rebuttal!;
+                  const hasBoth = Boolean(row.plan && row.rebuttal);
+                  const menuOpen = quoteMenu?.role === row.role;
+                  return (
+                    <div
+                      key={row.role}
+                      data-race-artifact-row={row.role}
+                      className={railRowClass('min-h-[30px] rounded-lg py-1 text-ui')}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setZoomState({ tabId: primary.kind, sideBySide: false })}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <RailLeadIcon>
+                          {cfg ? (
+                            <EngineIcon engine={cfg.engine} size={13} />
+                          ) : (
+                            <FileText size={13} className="text-ink-soft" />
+                          )}
+                        </RailLeadIcon>
+                        <span className="shrink-0 text-[12px] font-medium text-ink">
+                          {t(raceRoleKey(row.role))}
+                        </span>
+                        {meta && (
+                          <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">
+                            {meta}
+                          </span>
+                        )}
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <div className="flex shrink-0 items-center justify-end gap-0.5">
+                          {row.plan && (
+                            <button
+                              type="button"
+                              onClick={() => setZoomState({ tabId: row.plan!.kind, sideBySide: false })}
+                              className="inline-flex h-[22px] items-center rounded px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                            >
+                              {t('raceArtifactPlanShort')}
+                            </button>
+                          )}
+                          {row.rebuttal && (
+                            <button
+                              type="button"
+                              onClick={() => setZoomState({ tabId: row.rebuttal!.kind, sideBySide: false })}
+                              className="inline-flex h-[22px] items-center rounded px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                            >
+                              {t('raceArtifactRebuttalShort')}
+                            </button>
+                          )}
+                        </div>
+                        <div className="w-[62px] shrink-0">
+                          {hasBoth ? (
+                            <button
+                              type="button"
+                              data-race-quote-trigger={row.role}
+                              aria-haspopup="menu"
+                              aria-expanded={menuOpen}
+                              aria-label={t('raceQuoteToChat')}
+                              title={t('raceQuoteToChat')}
+                              onClick={(e) => {
+                                quoteAnchorRef.current = e.currentTarget;
+                                setQuoteMenu((prev) =>
+                                  prev?.role === row.role
+                                    ? null
+                                    : { role: row.role, plan: row.plan!, rebuttal: row.rebuttal! },
+                                );
+                              }}
+                              className={`inline-flex h-[22px] w-full items-center justify-center gap-0.5 rounded px-1.5 text-[11px] transition active:scale-95 ${
+                                menuOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                              }`}
+                            >
+                              <span>{t('raceQuoteShort')}</span>
+                              <svg
+                                width="8"
+                                height="8"
+                                viewBox="0 0 8 8"
+                                fill="none"
+                                aria-hidden="true"
+                                className={`ml-0.5 shrink-0 opacity-75 transition-transform ${menuOpen ? 'rotate-180' : ''}`}
+                              >
+                                <path
+                                  d="M1 2.5L4 5.5L7 2.5"
+                                  stroke="currentColor"
+                                  strokeWidth="1.25"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </svg>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={t('raceQuoteToChat')}
+                              title={t('raceQuoteToChat')}
+                              onClick={() => handleQuoteArtifact(primary)}
+                              className="inline-flex h-[22px] w-full items-center justify-center gap-1 rounded px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                            >
+                              <MessageSquarePlus size={11} className="shrink-0" />
+                              <span>{t('raceQuoteShort')}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                const a = row.entry;
+                const isHero = a.kind === 'finalPlan';
+                const { cfg, displayModelLabel } = roleForArtifactKind(race, a.kind);
+                const roleMeta = formatCompactRoleMeta(cfg, modelLabel, t('raceDefaultModel'), displayModelLabel);
+                const leadIcon =
+                  a.kind === 'finalPlan' ? (
+                    <FileCheck2 size={13} className="text-accent" />
+                  ) : a.kind === 'audit' ? (
+                    race.audit?.passed ? (
+                      <ShieldCheck size={13} className="text-ok" />
+                    ) : (
+                      <ShieldAlert size={13} className="text-err" />
+                    )
+                  ) : a.kind === 'preJudge' ? (
+                    <Scale size={13} className="text-ink-soft" />
+                  ) : (
+                    <FileCode2 size={13} className="text-ink-soft" />
+                  );
+                return (
+                  <div
+                    key={a.kind}
+                    data-race-artifact-row={a.kind}
+                    className={railRowClass(
+                      isHero
+                        ? 'min-h-[30px] rounded-lg bg-accent/[0.06] py-1 text-ui hover:bg-accent/[0.09]'
+                        : 'min-h-[30px] rounded-lg py-1 text-ui',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setZoomState({ tabId: a.kind, sideBySide: false })}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <RailLeadIcon>{leadIcon}</RailLeadIcon>
+                      <span className={`shrink-0 text-[12px] text-ink ${isHero ? 'font-semibold' : 'font-medium'}`}>
+                        {a.title}
+                      </span>
+                      {a.kind === 'finalPlan' && (
+                        <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">
+                          {roleMeta ? `${t('raceRoleJudge')} · ${roleMeta}` : t('raceRoleJudge')}
+                        </span>
+                      )}
+                      {a.kind === 'audit' && race.audit && (
+                        <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">
+                          <span className={race.audit.passed ? 'text-ok' : 'text-err'}>
+                            {race.audit.passed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+                          </span>
+                          {multiAuditor
+                            ? ` · ${t('raceAuditCountChip', { n: activeAuditors.length })}`
+                            : roleMeta
+                              ? ` · ${roleMeta}`
+                              : ''}
+                        </span>
+                      )}
+                      {a.kind === 'preJudge' && race.preJudgeRecommendation?.summary && (
+                        <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">
+                          {race.preJudgeRecommendation.summary}
+                        </span>
+                      )}
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex shrink-0 items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setZoomState({ tabId: a.kind, sideBySide: false })}
+                          className="inline-flex h-[22px] items-center rounded px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                        >
+                          {t('raceArtifactView')}
+                        </button>
+                      </div>
+                      <div className="w-[62px] shrink-0">
+                        <button
+                          type="button"
+                          aria-label={t('raceQuoteToChat')}
+                          title={t('raceQuoteToChat')}
+                          onClick={() => handleQuoteArtifact(a)}
+                          className={`inline-flex h-[22px] w-full items-center justify-center gap-1 rounded px-1.5 text-[11px] transition active:scale-95 ${
+                            isHero
+                              ? 'bg-accent/12 font-medium text-accent hover:bg-accent/20'
+                              : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                          }`}
+                        >
+                          <MessageSquarePlus size={11} className="shrink-0" />
+                          <span>{t('raceQuoteShort')}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              <div className={railRowClass('mt-1 border-t border-line/35 pb-0 pt-1 hover:bg-transparent')}>
+                <button
+                  type="button"
+                  onClick={goRace}
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-left text-[11.5px] font-medium text-ink-soft transition hover:text-ink"
+                >
                   <RailLeadIcon>
-                    <span className="text-[13px] leading-none">{a.icon}</span>
+                    <ArrowUpRight size={12} className="text-ink-faint" />
                   </RailLeadIcon>
-                  <span className="shrink-0 text-[12px] font-medium text-ink">{a.title}</span>
-                  {a.roleLabel && (
-                    <span className="shrink-0 rounded border border-line bg-bg-input px-1.5 py-0.5 text-[9.5px] text-ink-faint">
-                      {a.roleLabel}
-                    </span>
-                  )}
-                  <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint/70">
-                    {artifactSummaryPreview(a.text)}
-                  </span>
+                  <span className="truncate">{t('raceStatusActionOpen')}</span>
+                </button>
+                {planEntries.length >= 2 && (
                   <button
                     type="button"
-                    onClick={() => setZoomedArtifact(a)}
-                    className="flex h-5 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-2 text-[10.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                    onClick={() => setZoomState({ tabId: planEntries[0]!.kind, sideBySide: true })}
+                    className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded px-2 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
                   >
-                    <Eye size={11} />
-                    <span>{t('raceArtifactView')}</span>
+                    <Columns2 size={12} className="shrink-0" />
+                    <span>{t('raceComparePlans')}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleQuoteArtifact(a)}
-                    className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent/10 px-2 text-[10.5px] font-medium text-accent transition hover:bg-accent/20 active:scale-95"
-                  >
-                    <MessageSquarePlus size={11} />
-                    <span>{t('raceQuoteToChat')}</span>
-                  </button>
-                </RailRow>
-              ))}
-              <RailRow
-                as="button"
-                onClick={goRace}
-                className="rounded-md text-ui text-ink-soft hover:text-ink"
-              >
-                <RailLeadIcon>
-                  <ArrowUpRight size={12} className="text-ink-faint" />
-                </RailLeadIcon>
-                <span className="text-[12px] font-medium">{t('raceStatusActionOpen')}</span>
-                <span className="min-w-0 flex-1" />
-              </RailRow>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-1">
@@ -770,17 +1042,95 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         </div>
       </CollapsibleGroup>
 
-      {/* 产物只读放大弹窗 */}
-      {zoomedArtifact && (() => {
-        const { cfg, displayModelLabel } = roleForArtifactKind(race, zoomedArtifact.kind);
+      {/* 选手行「引用 ▾」浮层菜单（锚定 PopoverSurface：防 CollapsibleGroup 裁切，靠近底缘自动向上展开） */}
+      {quoteMenu && (
+        <PopoverSurface
+          open
+          anchorRef={quoteAnchorRef}
+          align="bottom-end"
+          gap={4}
+          fitViewport
+          flipMinBelow={88}
+          panelRef={quoteMenuRef}
+          onScrollDismiss={() => setQuoteMenu(null)}
+        >
+          <div
+            role="menu"
+            data-race-quote-menu={quoteMenu.role}
+            className="min-w-[116px] rounded-lg border border-line bg-bg p-1 shadow-lg"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                handleQuoteArtifact(quoteMenu.plan);
+                setQuoteMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <MessageSquarePlus size={12} className="shrink-0 opacity-75" />
+              <span>{t('raceQuotePlan')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                handleQuoteArtifact(quoteMenu.rebuttal);
+                setQuoteMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <MessageSquarePlus size={12} className="shrink-0 opacity-75" />
+              <span>{t('raceQuoteRebuttal')}</span>
+            </button>
+          </div>
+        </PopoverSurface>
+      )}
+
+      {/* 产物只读放大弹窗：直连多标签与并排对比 */}
+      {zoomState && artifacts.length > 0 && (() => {
+        const order: RaceArtifactEntry['kind'][] = [
+          'finalPlan',
+          'planA',
+          'planB',
+          'planC',
+          'rebuttalA',
+          'rebuttalB',
+          'rebuttalC',
+          'audit',
+          'preJudge',
+          'sourcePlan',
+        ];
+        const byKind = new Map(artifacts.map((a) => [a.kind, a]));
+        const tabs: ArtifactZoomTab[] = [];
+        for (const k of order) {
+          const entry = byKind.get(k);
+          if (!entry) continue;
+          const { cfg, displayModelLabel } = roleForArtifactKind(race, entry.kind);
+          tabs.push({
+            id: entry.kind,
+            label: entry.title,
+            engine: cfg?.engine,
+            subtitle: formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'), displayModelLabel),
+            compareGroup: artifactCompareGroup(entry.kind),
+            ...(entry.kind === 'audit' && race.audit ? { tone: race.audit.passed ? 'pass' : 'fail' } : {}),
+            text: entry.text,
+          });
+        }
+        const initialTab = tabs.find((tb) => tb.id === zoomState.tabId) ?? tabs[0]!;
         return (
           <ArtifactZoom
-            title={zoomedArtifact.title}
-            engine={cfg?.engine}
-            subtitle={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'), displayModelLabel)}
-            text={zoomedArtifact.text}
-            onQuote={() => handleQuoteArtifact(zoomedArtifact)}
-            onClose={() => setZoomedArtifact(null)}
+            title={race.prompt}
+            text={initialTab.text}
+            tabs={tabs}
+            initialTabId={initialTab.id}
+            allowSideBySide
+            initialSideBySide={zoomState.sideBySide}
+            onQuoteTab={(tab) => {
+              const target = byKind.get(tab.id as RaceArtifactEntry['kind']);
+              if (target) handleQuoteArtifact(target);
+            }}
+            onClose={() => setZoomState(null)}
           />
         );
       })()}

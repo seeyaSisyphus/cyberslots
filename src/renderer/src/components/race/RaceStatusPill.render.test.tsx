@@ -673,7 +673,11 @@ describe('RaceStatusPill · 完赛态极简交互与入口收口（主行删 ↗
     });
     expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('最终方案 v1');
-    expect(container.textContent).toContain('选手 A · 方案');
+    expect(container.textContent).toContain('选手 A');
+    expect(container.textContent).toContain('方案');
+    expect(container.textContent).not.toContain('📋');
+    expect(container.textContent).not.toContain('🏎');
+    expect(container.textContent).not.toContain('# 最终方案正文');
 
     const openRowBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('打开赛马视图'),
@@ -683,6 +687,99 @@ describe('RaceStatusPill · 完赛态极简交互与入口收口（主行删 ↗
       openRowBtn?.click();
     });
     expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+  });
+
+  it('完赛产物清单合并方案与反驳为单行、无 raw Markdown/emoji、支持引用菜单与多标签并排对比', async () => {
+    const addSelSpy = vi.spyOn(useChatStore.getState(), 'addSelection').mockImplementation(() => undefined);
+    const race = makeRace({
+      id: 'r-merged',
+      stage: 'done',
+      delivered: true,
+      finalPlan: '## 一、最终方案\n\n### 目标与结论',
+      finalPlanVersion: 2,
+      artifacts: {
+        planA: '## 方案 A\n\n正文 A',
+        planB: '## 方案 B\n\n正文 B',
+        planC: '## 方案 C\n\n正文 C',
+        rebuttalA: '## ⚔ 反驳 A',
+        rebuttalB: '## ⚔ 反驳 B',
+        rebuttalC: '## ⚔ 反驳 C',
+      },
+      audit: { passed: true, issues: [], body: '## 审计通过' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-header] button')?.click();
+    });
+
+    const rows = Array.from(container.querySelectorAll('[data-race-artifact-row]')).map((el) =>
+      el.getAttribute('data-race-artifact-row'),
+    );
+    expect(rows).toEqual(['finalPlan', 'racerA', 'racerB', 'racerC', 'audit']);
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('## ');
+    expect(text).not.toContain('📋');
+    expect(text).not.toContain('🏎');
+    expect(text).not.toContain('⚔');
+
+    // 选手行合并方案与反驳，点击「引用 ▾」可分别引用方案或反驳
+    const quoteTrigger = container.querySelector<HTMLButtonElement>('[data-race-quote-trigger="racerA"]')!;
+    expect(quoteTrigger).not.toBeNull();
+    await act(async () => {
+      quoteTrigger.click();
+    });
+    const menu = document.querySelector('[data-race-quote-menu="racerA"]');
+    expect(menu).not.toBeNull();
+    const quoteRebBtn = Array.from(menu!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('引用反驳'),
+    )!;
+    await act(async () => {
+      quoteRebBtn.click();
+    });
+    expect(addSelSpy).toHaveBeenCalledWith(
+      'parent-1',
+      expect.objectContaining({
+        kind: 'race_artifact',
+        raceId: 'r-merged',
+        artifactKind: 'rebuttalA',
+        title: '选手 A · 反驳',
+      }),
+    );
+
+    // 点击「方案」打开多标签 ArtifactZoom（含并排切换），并支持从底部直接「并排对比方案」
+    const racerARow = container.querySelector('[data-race-artifact-row="racerA"]')!;
+    const planBtn = Array.from(racerARow.querySelectorAll('button')).find((b) => b.textContent?.trim() === '方案')!;
+    await act(async () => {
+      planBtn.click();
+    });
+    expect(document.querySelector('[data-artifact-zoom-layout="single"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-tab="planB"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-tab="rebuttalA"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-tab="finalPlan"]')).not.toBeNull();
+
+    await act(async () => {
+      (document.querySelector('button[aria-label*="关闭"]') as HTMLButtonElement).click();
+    });
+
+    const compareBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('并排对比方案'),
+    )!;
+    expect(compareBtn).toBeTruthy();
+    await act(async () => {
+      compareBtn.click();
+    });
+    expect(document.querySelector('[data-artifact-zoom-layout="side-by-side"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-column="planA"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-column="planB"]')).not.toBeNull();
+    expect(document.querySelector('[data-artifact-column="planC"]')).not.toBeNull();
   });
 
   it('终态未交付（需人工处理）不走原地展开，点击主行直达赛马视图', async () => {
