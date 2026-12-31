@@ -25,13 +25,13 @@ import {
   type ComposerLayout,
   type ComposerPlacement,
 } from '@shared/composerLayout';
-import { effortLabel } from '@shared/format';
 import { normalizeEngineId } from '@shared/domain/engine';
 import { permissionModesFor } from '@shared/permissionModes';
 
 import { useI18nStore, useT } from '../../i18n';
 import type { SessionRuntimeView } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
+import { resolveMobileEffortDisplay } from '../../components/EffortPicker';
 import { resolveMobileSessionModelPresentation } from '../../components/SessionToolbar';
 
 export { MOBILE_COMPOSER_BAR_METRICS } from '@shared/composerLayout';
@@ -148,15 +148,9 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
   const modelProviderLabel = widthMeasured ? modelPresentation.providerLabelForLayout : '';
 
   const effortAvailable = runtime?.thinking?.available.filter(Boolean) ?? [];
-  const currentEffort = runtime?.thinking?.current ?? '';
   /** 单档也带后缀（与桌面底栏同口径）：值域非空即视为有思考深度面。 */
   const hasEffort = effortAvailable.length >= 1;
-  const effortFollowDefault = !currentEffort || !effortAvailable.includes(currentEffort);
-  const effortName = hasEffort
-    ? effortFollowDefault
-      ? t('engineDefaultFollow')
-      : effortLabel(currentEffort)
-    : '';
+  const effortName = hasEffort ? resolveMobileEffortDisplay(runtime?.thinking).label : '';
 
   const permissionModes = runtime?.modes?.available?.length
     ? runtime.modes.available

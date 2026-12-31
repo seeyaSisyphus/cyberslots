@@ -28,7 +28,9 @@ import {
   antigravityWarmupOutcomeMeta,
   antigravityWarmupTargetSlots,
   mergeAntigravityWarmupPatch,
-  resolveWarmupChannelSelection,
+  normalizeWarmupChannelEffort,
+  normalizeWarmupChannelModelId,
+  resolveWarmupChannelUiState,
   sanitizeAntigravityWarmup,
   type AntigravityWarmupChannelResult,
   type AntigravityWarmupSettingsPatch,
@@ -326,22 +328,29 @@ export function AntigravityWarmupSection({
           <div className="divide-y divide-line/40">
             {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
               const chCfg = warmup.channels[channel] ?? { enabled: true };
-              const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel, canonicalHiddenSlugs);
-              const currentModelId = chCfg.modelId ? (resolved?.modelId ?? '') : '';
+              const uiState = resolveWarmupChannelUiState(chCfg, allModels, channel, canonicalHiddenSlugs);
+              const { resolved, defaultModelId, modelDefaultEffort, effortChoices, effectiveEffort } = uiState;
+              const currentModelId = resolved?.modelId ?? '';
               const bucketModels = applyHiddenModels(
                 antigravityWarmupModelOptions(allModels, channel),
                 canonicalHiddenSlugs,
                 currentModelId,
               );
-              const modelItems = withCurrent(
-                [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
-                currentModelId,
-                (value) => ({ value, label: value }),
-                '',
-              );
-              const efforts = resolved?.efforts ?? [];
-              const effortChoices =
-                chCfg.effort && !efforts.includes(chCfg.effort) ? [chCfg.effort, ...efforts] : efforts;
+              const modelItems = resolved
+                ? withCurrent(bucketModels, currentModelId, (value) => ({ value, label: value }))
+                : withCurrent(
+                    [{ value: '', label: '—' }, ...bucketModels],
+                    chCfg.modelId ?? '',
+                    (value) => ({ value, label: value }),
+                    '',
+                  );
+              const showEffortEmptyOption = effortChoices.length === 0 || !effectiveEffort;
+              const showActiveSlotHint =
+                chCfg.enabled &&
+                multiAccount &&
+                targetSlots.length > 1 &&
+                resolved !== undefined &&
+                !resolved.explicitModel;
               const label = antigravityWarmupChannelLabel(channel);
 
               return (
@@ -359,8 +368,14 @@ export function AntigravityWarmupSection({
                             searchPlaceholder={t('ocSearchModel')}
                             emptyText={t('ocNoMatch')}
                             onChange={(modelId) => {
-                              if (modelId === currentModelId) return;
-                              commit({ channels: { [channel]: { modelId, effort: '' } } });
+                              const normalizedModelId = normalizeWarmupChannelModelId(modelId, defaultModelId);
+                              if (
+                                modelId === currentModelId &&
+                                normalizedModelId === (chCfg.modelId?.trim() ?? '')
+                              ) {
+                                return;
+                              }
+                              commit({ channels: { [channel]: { modelId: normalizedModelId, effort: '' } } });
                             }}
                             className="h-7 w-full rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line-strong focus:border-accent"
                           />
@@ -368,14 +383,21 @@ export function AntigravityWarmupSection({
                         <div className="w-28 shrink-0">
                           <Select
                             aria-label={`${label} · ${t('antigravityWarmupEffort')}`}
-                            value={chCfg.effort ?? ''}
+                            value={effectiveEffort}
                             disabled={effortChoices.length === 0}
                             onChange={(effort) => {
-                              commit({ channels: { [channel]: { effort } } });
+                              const normalizedEffort = normalizeWarmupChannelEffort(effort, modelDefaultEffort);
+                              if (
+                                effort === effectiveEffort &&
+                                normalizedEffort === (chCfg.effort?.trim() ?? '')
+                              ) {
+                                return;
+                              }
+                              commit({ channels: { [channel]: { effort: normalizedEffort } } });
                             }}
                             className="h-7 w-full rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line-strong focus:border-accent disabled:cursor-default disabled:opacity-45"
                           >
-                            <option value="">{t('antigravityWarmupEffortDefault')}</option>
+                            {showEffortEmptyOption && <option value="">—</option>}
                             {effortChoices.map((ef) => (
                               <option key={ef} value={ef}>
                                 {effortLabel(ef)}
@@ -397,6 +419,11 @@ export function AntigravityWarmupSection({
                   {chCfg.enabled && !activeCatalogLoading && bucketModels.length === 0 && (
                     <div className="mt-1.5 text-[10px] leading-4 text-ink-faint sm:pl-[124px]">
                       {t('antigravityWarmupNoBucketModels')}
+                    </div>
+                  )}
+                  {showActiveSlotHint && (
+                    <div className="mt-1 text-[10px] leading-4 text-ink-faint sm:pl-[124px]">
+                      {t('antigravityWarmupActiveSlotHint', { slot: pool?.activeSlot ?? 1 })}
                     </div>
                   )}
                 </div>

@@ -375,7 +375,7 @@ export function formatComposerEffortDisplay(
   t: (k: MsgKey) => string,
 ): string {
   if (!resolvedEffort) return '';
-  if (!resolvedEffort.explicit) return t('effortFollowDefault');
+  if (!resolvedEffort.explicit) return '—';
   return EFFORT_KEYS[resolvedEffort.value] ? t(EFFORT_KEYS[resolvedEffort.value]!) : resolvedEffort.value;
 }
 

@@ -360,9 +360,9 @@ describe('AntigravityWarmupSection (Desktop)', () => {
       }));
     };
     const claudeOptions = await optionsFor('Claude / GPT');
-    expect(claudeOptions.map((option) => option.value)).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
+    expect(claudeOptions.map((option) => option.value)).toEqual(['claude-sonnet-4-6', 'claude-opus-4-6']);
     expect(claudeOptions.find((option) => option.value === 'claude-sonnet-4-6')?.text).toContain('Claude Sonnet 4.6');
-    expect((await optionsFor('Gemini')).map((option) => option.value)).toEqual(['', 'gemini-4-argon']);
+    expect((await optionsFor('Gemini')).map((option) => option.value)).toEqual(['gemini-4-argon']);
   });
 
   it('当前账号缺桶时不主动跨号补采备用槽目录，且对当前目录严格按桶过滤 <Select> 模型与思考深度', async () => {
@@ -400,21 +400,35 @@ describe('AntigravityWarmupSection (Desktop)', () => {
 
     // 当前目录含全桶模型时，打开 Claude / GPT 的模型 Select：仅包含 Claude / GPT 模型，不含 Gemini 3 Flash
     await act(async () => {
-      root.render(<AntigravityWarmupSection pool={freeActivePool} activeModels={sampleModels} />);
+      root.render(
+        <AntigravityWarmupSection
+          pool={freeActivePool}
+          activeModels={[
+            ...sampleModels,
+            { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'high'], defaultEffort: 'low' },
+          ]}
+        />,
+      );
     });
     await flush();
 
+    expect(container.textContent).not.toContain('自动选该桶首个模型');
+    expect(container.textContent).not.toContain('跟随模型默认');
     const claudeModelTrigger = container.querySelector('[aria-label="Claude / GPT · 模型"]') as HTMLButtonElement;
     expect(claudeModelTrigger).toBeTruthy();
+    expect(claudeModelTrigger.textContent).toContain('Claude Sonnet 4.6');
     await act(async () => {
       claudeModelTrigger.click();
     });
-    const listText = document.body.textContent ?? '';
+    const list = [...document.body.querySelectorAll('[data-model-list]')].at(-1);
+    expect(list).toBeTruthy();
+    const listText = list?.textContent ?? '';
     expect(listText).toContain('Claude Sonnet 4.6');
+    expect(listText).toContain('Claude Opus 4.6');
     expect(listText).not.toContain('Gemini 3 Flash');
 
-    const claudeOpt = [...document.body.querySelectorAll('[data-idx]')].find((el) =>
-      el.textContent?.includes('Claude Sonnet 4.6'),
+    const claudeOpt = [...list!.querySelectorAll('[data-idx]')].find((el) =>
+      el.textContent?.includes('Claude Opus 4.6'),
     ) as HTMLElement | undefined;
     expect(claudeOpt).toBeTruthy();
     await act(async () => {
@@ -424,7 +438,7 @@ describe('AntigravityWarmupSection (Desktop)', () => {
       expect.objectContaining({
         antigravityWarmup: expect.objectContaining({
           channels: expect.objectContaining({
-            thirdParty: expect.objectContaining({ modelId: 'claude-sonnet-4-6' }),
+            thirdParty: expect.objectContaining({ modelId: 'claude-opus-4-6' }),
           }),
         }),
       }),
@@ -442,5 +456,79 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     });
     await flush();
     expect(container.querySelectorAll('[role="checkbox"]')).toHaveLength(0);
+  });
+
+  it('反例回归：陈旧不支持 effort 回落默认档、选回首模型归一空串、多账号自动提示与空桶显示 —', async () => {
+    const saveSettings = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        antigravityWarmup: {
+          enabled: true,
+          slots: [1, 2],
+          prompt: 'hi',
+          channels: {
+            thirdParty: { enabled: true, effort: 'max' },
+            gemini: { enabled: true },
+          },
+        },
+      } as never,
+      saveSettings,
+    });
+    mockDesktopApi();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const models: AntigravityCatalogModelView[] = [
+      { slug: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+    ];
+    await act(async () => {
+      root.render(<AntigravityWarmupSection pool={multiPool} activeModels={models} />);
+    });
+    await flush();
+
+    // 陈旧不支持 effort='max' 必须回落显示 High（绝不冒充 Max），且多账号自动态明确提示当前目录来源
+    const effortTrigger = container.querySelector('[aria-label="Claude / GPT · 思考深度"]') as HTMLButtonElement;
+    expect(effortTrigger.textContent).toContain('High');
+    expect(effortTrigger.textContent).not.toContain('Max');
+    expect(container.textContent).toContain('当前按账号 #1 目录解析');
+
+    // Gemini 空桶不显示旧文案「自动选该桶首个模型」，改显示 —
+    expect(container.textContent).not.toContain('自动选该桶首个模型');
+    expect(container.textContent).not.toContain('跟随模型默认');
+    const geminiTrigger = container.querySelector('[aria-label="Gemini · 模型"]') as HTMLButtonElement;
+    expect(geminiTrigger.textContent?.trim()).toBe('—');
+
+    // Option 2：从非首模型 Opus 切回首模型 Sonnet → 写空串 ''
+    await act(async () => {
+      useChatStore.setState({
+        settings: {
+          language: 'zh',
+          antigravityWarmup: {
+            enabled: true,
+            slots: [1, 2],
+            prompt: 'hi',
+            channels: { thirdParty: { enabled: true, modelId: 'claude-opus-4-6' }, gemini: { enabled: false } },
+          },
+        } as never,
+      });
+    });
+    const claudeTrigger = container.querySelector('[aria-label="Claude / GPT · 模型"]') as HTMLButtonElement;
+    await act(async () => claudeTrigger.click());
+    const sonnetOpt = [...document.body.querySelectorAll('[data-model-option]')].find(
+      (el) => el.getAttribute('data-value') === 'claude-sonnet-4-6',
+    ) as HTMLElement;
+    await act(async () => sonnetOpt.click());
+    expect(saveSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        antigravityWarmup: expect.objectContaining({
+          channels: expect.objectContaining({
+            thirdParty: { enabled: true },
+          }),
+        }),
+      }),
+    );
   });
 });

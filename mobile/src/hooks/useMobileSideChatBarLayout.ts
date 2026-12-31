@@ -15,7 +15,7 @@ import {
   resolveComposerShowProviderHost,
   type ComposerBarLayoutResult,
 } from '@shared/composerLayout';
-import { effortLabel } from '@shared/format';
+import { resolveMobileEffortDisplay } from '../components/EffortPicker';
 import { resolveMobileSessionModelPresentation } from '../components/SessionToolbar';
 import { useI18nStore, useT } from '../i18n';
 import type { SessionRuntimeView } from '../rpc/protocol';
@@ -76,13 +76,10 @@ export function useMobileSideChatBarLayout(input: {
     customFallbackLabel: t('composerSettingsProviderCustomFallback'),
   });
   const effortAvailable = input.runtime?.thinking?.available.filter(Boolean) ?? [];
-  const currentEffort = input.runtime?.thinking?.current ?? '';
   /** 单档也带后缀（与桌面底栏同口径）：值域非空即视为有思考深度面。 */
   const effortName =
     effortAvailable.length >= 1
-      ? !currentEffort || !effortAvailable.includes(currentEffort)
-        ? t('engineDefaultFollow')
-        : effortLabel(currentEffort)
+      ? resolveMobileEffortDisplay(input.runtime?.thinking).label
       : '';
   const hasContextRing = Boolean(input.runtime?.usage && input.runtime.usage.size > 0);
   const effectiveCardWidth = cardWidth > 0 ? cardWidth : 347;

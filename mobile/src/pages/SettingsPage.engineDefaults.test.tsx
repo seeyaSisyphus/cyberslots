@@ -32,7 +32,12 @@ const realUpdateSettings = useRemoteStore.getState().updateSettings;
 
 const CATALOG = {
   codex: {
-    models: [{ value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] }],
+    models: [
+      { value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+      { value: 'o3', label: 'O3', efforts: ['low', 'high'], defaultEffort: 'high' },
+    ],
+    defaultModelId: 'gpt-5',
+    defaultEffort: 'medium',
     defaultEfforts: ['low', 'medium', 'high', 'xhigh'],
   },
 };
@@ -182,33 +187,79 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     expect(document.body.textContent).not.toContain('模型目录加载失败');
   });
 
-  it('未选默认模型时思考深度走引擎级兜底；清空发空串，且只提交被改引擎', async () => {
+  it('未选默认模型时直接显示引擎实际默认模型与思考档；选回默认发空串清空，且只提交被改引擎', async () => {
     callSpy.mockResolvedValue(CATALOG);
     await openEngines();
 
-    const [modelTrigger, effortTrigger] = buttonsIn(host, '跟随引擎默认');
+    expect(host.textContent).not.toContain('跟随引擎默认');
+    const modelTrigger = buttonsIn(host, 'GPT-5')[0];
+    const effortTrigger = buttonsIn(host, 'medium')[0];
     expect(modelTrigger).toBeTruthy();
     expect(effortTrigger).toBeTruthy();
-    // 旧实现：selectedModel 未命中 → engineEfforts=[] → 整行 disabled，档位根本改不了
     expect(effortTrigger?.disabled).toBe(false);
 
     await click(effortTrigger);
     await click(sheetButtons('思考深度', 'xhigh')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { codex: { effort: 'xhigh' } } });
 
-    await click(buttonsIn(host, '跟随引擎默认')[0]);
-    await click(sheetButtons('默认模型', 'GPT-5')[0]);
+    await click(buttonsIn(host, 'GPT-5')[0]);
+    await click(sheetButtons('默认模型', 'O3')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({
-      engineDefaults: { codex: { modelId: 'gpt-5', effort: '' } },
+      engineDefaults: { codex: { modelId: 'o3', effort: '' } },
     });
 
-    // 改回「跟随引擎默认」：空串（不是 undefined —— 后者 JSON 丢键，服务端保留旧值 = 回弹）
-    await click(buttonsIn(host, 'GPT-5')[0]);
-    await click(sheetButtons('默认模型', '跟随引擎默认')[0]);
+    // 当前已覆写为 O3 → 选回引擎自身默认 GPT-5：写空串显式清空（不是 undefined）
+    await act(async () => {
+      useRemoteStore.setState({
+        settings: baseSettings({ engineDefaults: { codex: { modelId: 'o3', effort: 'high' } } }),
+      });
+    });
+    await flush();
+    await click(buttonsIn(host, 'O3')[0]);
+    await click(sheetButtons('默认模型', 'GPT-5')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { codex: { modelId: '', effort: '' } } });
+    // 选回 GPT-5 后思考档已回落至其默认档位 medium（且已是无覆写态），再点选 medium 属幂等无写
+    updateSettings.mockClear();
+    await click(buttonsIn(host, 'medium')[0]);
+    await click(sheetButtons('思考深度', 'medium')[0]);
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    // 显式冗余覆写恰好等于默认模型 + 陈旧不支持 effort='max'：
+    // 1) gpt-5 值域为 low/medium/high/xhigh，effort 按契约 734 钳位显示为 xhigh（不显示 max）；
+    // 2) 再选 GPT-5 仍可清回 modelId=''，不会被同值 guard 拦截。
+    updateSettings.mockClear();
+    await act(async () => {
+      useRemoteStore.setState({
+        settings: baseSettings({ engineDefaults: { codex: { modelId: 'gpt-5', effort: 'max' } } }),
+      });
+    });
+    await flush();
+    expect(buttonsIn(host, 'xhigh')[0]).toBeTruthy();
+    expect(buttonsIn(host, 'max')).toHaveLength(0);
+    await click(buttonsIn(host, 'GPT-5')[0]);
+    await click(sheetButtons('默认模型', 'GPT-5')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { codex: { modelId: '', effort: '' } } });
+
+    // 旧桌面宿主缺 defaultModelId 且已有旧覆写时，必须保留 '' → '—' 清除入口
+    callSpy.mockResolvedValue({
+      codex: {
+        models: [{ value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] }],
+        defaultEfforts: ['low', 'high'],
+      },
+    });
+    await act(async () => {
+      root.unmount();
+      root = createRoot(host);
+      useRemoteStore.setState({
+        settings: baseSettings({ engineDefaults: { codex: { modelId: 'legacy-old' } } }),
+      });
+    });
+    await openEngines();
+    await click(buttonsIn(host, 'legacy-old')[0]);
+    expect(sheetButtons('默认模型', '—')[0]).toBeTruthy();
   });
 
-  it('引擎默认模型：wire provider 分组 + 短名 + 「跟随引擎默认」哨兵在首位（kimi 无 `/` 别名也归组）', async () => {
+  it('引擎默认模型：wire provider 分组 + 短名 + 无「跟随引擎默认」哨兵（kimi 无 `/` 别名也归组）', async () => {
     // kimi 的模型 id 是 config.toml 别名键（`GLM 5.3` 可无 `/`）：只靠 slug 前缀分组
     // 会拆出一个无组头的中间块，权威分组键必须来自 wire 的 `provider`。
     useRemoteStore.setState({
@@ -221,6 +272,7 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
           { value: 'GLM 5.3', label: 'GLM 5.3', efforts: [], provider: 'wb', providerLabel: 'WorkBuddy' },
           { value: 'Kimi K3', label: 'Kimi K3', efforts: [], provider: 'kimi', providerLabel: 'Kimi' },
         ],
+        defaultModelId: 'Kimi K3',
         defaultEfforts: [],
       },
     });
@@ -230,21 +282,22 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
 
     const list = document.body.querySelector('[data-model-list]');
     expect(list).toBeTruthy();
-    // 首个分组容器 = 无 provider 的「跟随引擎默认」哨兵（无组头）；其余按 wire provider 分组。
+    expect(list!.textContent).not.toContain('跟随引擎默认');
+    // 直接按 wire provider 分组，无空哨兵容器。
     const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
-    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['', 'wb', 'kimi']);
-    expect(groups.map((g) => g.getAttribute('data-group-count'))).toEqual(['1', '2', '1']);
-    expect(groups[1]!.textContent).toContain('WorkBuddy');
-    expect(groups[2]!.textContent).toContain('Kimi');
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['wb', 'kimi']);
+    expect(groups.map((g) => g.getAttribute('data-group-count'))).toEqual(['2', '1']);
+    expect(groups[0]!.textContent).toContain('WorkBuddy');
+    expect(groups[1]!.textContent).toContain('Kimi');
 
     // 行内只留短名（组头已表达 provider）
     const labels = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => (el.textContent ?? '').trim());
     expect(labels).toContain('deepseek-flash');
     expect(labels).not.toContain('wb / deepseek-flash');
 
-    // 「跟随引擎默认」= 空串哨兵恒在首位；当前值恰一行且勾在 GLM 5.3 上。
+    // 无空串哨兵；当前值恰一行且勾在 GLM 5.3 上。
     const values = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => el.getAttribute('data-value'));
-    expect(values[0]).toBe('');
+    expect(values).not.toContain('');
     const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
     expect(currentRows).toHaveLength(1);
     expect(currentRows[0]!.getAttribute('data-value')).toBe('GLM 5.3');
@@ -308,7 +361,7 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     // 点 Explorer 的触发器（同屏多个角色行，取紧跟 Explorer 标签的那个）
     const trigger = Array.from(host.querySelectorAll('button')).find((b) => {
       const row = b.closest('div');
-      return (row?.parentElement?.textContent ?? '').includes('Explorer') && (b.textContent ?? '').includes('跟随引擎默认');
+      return (row?.parentElement?.textContent ?? '').includes('Explorer') && (b.textContent ?? '').includes('引擎默认');
     });
     expect(trigger).toBeTruthy();
     await click(trigger);
@@ -410,7 +463,7 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     await click(roleTrigger('强制覆盖'));
     expect(callSpy).toHaveBeenLastCalledWith('settings.update', { kimiSubagentModel: { model: 'kimi-alias', force: true } });
     await click(roleTrigger('子代理模型'));
-    await click(sheetButtons('子代理模型', '跟随引擎默认')[0]);
+    await click(sheetButtons('子代理模型', '引擎默认')[0]);
     expect(callSpy).toHaveBeenLastCalledWith('settings.update', { kimiSubagentModel: { model: 'inherit', force: false } });
     expect(roleTrigger('强制覆盖')?.disabled).toBe(true);
     expect(roleTrigger('强制覆盖')?.getAttribute('aria-pressed')).toBe('false');
@@ -784,38 +837,40 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     },
   };
 
-  it('dsh：渲染「默认模式」行，「跟随引擎默认」带上实际生效的模式名（不写含糊文案）', async () => {
+  it('dsh：渲染「默认模式」行，直接显示实际生效的模式名（无「跟随引擎默认」哨兵）', async () => {
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'] }) });
     callSpy.mockResolvedValue(DSH_CATALOG);
     await openEngines();
-    // 未配置时实际跑 isDefault（standard）→ 空值档必须显示它的名字，
-    // 否则用户看不出「跟随默认」到底跟随到什么。
-    // **契约更新（2026-10-03）**：fixture 的 standard 项不带 label，此前回落到裸 id
-    //（'standard'）；现由 `@shared/dshPresets` 按 id 解析成「标准模式」—— 与动态清单
-    // 同一条口径（内置四档在 roster 里本就没有 name）。
     expect(host.textContent).toContain('模式');
-    expect(buttonsIn(host, '跟随引擎默认（标准模式）').length).toBeGreaterThan(0);
+    expect(host.textContent).not.toContain('跟随引擎默认');
+    expect(buttonsIn(host, '标准模式').length).toBeGreaterThan(0);
   });
 
-  it('dsh：选中具体模式提交该引擎条目（空串 = 显式清空，不是 undefined）', async () => {
+  it('dsh：选中具体模式提交该引擎条目（选回默认发空串显式清空，不是 undefined）', async () => {
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'] }) });
     callSpy.mockResolvedValue(DSH_CATALOG);
     await openEngines();
 
-    await click(buttonsIn(host, '跟随引擎默认（标准模式）')[0]);
+    await click(buttonsIn(host, '标准模式')[0]);
+    expect(sheetText('模式')).not.toContain('跟随引擎默认');
     await click(sheetButtons('模式', '极简模式')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: 'minimal' } } });
 
-    // 改回「跟随引擎默认」：空串（undefined 会 JSON 丢键 → 服务端保留旧值 = 回弹）
+    // 选回默认模式「标准模式」：空串（undefined 会 JSON 丢键 → 服务端保留旧值 = 回弹）
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['dsh'], engineDefaults: { dsh: { agentPreset: 'minimal' } } }),
+    });
+    await flush();
     await click(buttonsIn(host, '极简模式')[0]);
-    await click(sheetButtons('模式', '跟随引擎默认（标准模式）')[0]);
+    await click(sheetButtons('模式', '标准模式')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: '' } } });
   });
 
   it('非 dsh 引擎不渲染「默认模式」行（preset 是 dsh 独有概念）', async () => {
     callSpy.mockResolvedValue(CATALOG);
     await openEngines();
-    expect(buttonsIn(host, '跟随引擎默认').length).toBeGreaterThan(0); // 模型/思考档仍在
+    expect(buttonsIn(host, 'GPT-5').length).toBeGreaterThan(0);
+    expect(host.textContent).not.toContain('跟随引擎默认');
     expect(host.textContent).not.toContain('模式');
   });
   it('下发证据档：有档位才渲染，ack → 「引擎已回执」/ assumed → 「未回执」（主进程 SSOT）', async () => {

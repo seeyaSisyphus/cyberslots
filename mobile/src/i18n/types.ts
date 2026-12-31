@@ -1865,6 +1865,7 @@ export interface MobileOnlyTranslations {
   antigravityWarmupModelAuto: string;
   antigravityWarmupEffortDefault: string;
   antigravityWarmupNoBucketModels: string;
+  antigravityWarmupActiveSlotHint: string;
   antigravityWarmupRunNow: string;
   antigravityWarmupRunning: string;
   antigravityWarmupLastRun: string;

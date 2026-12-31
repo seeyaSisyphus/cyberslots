@@ -1832,6 +1832,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   antigravityWarmupModelAuto: 'Auto (first in bucket)',
   antigravityWarmupEffortDefault: 'Model default',
   antigravityWarmupNoBucketModels: 'No models for this bucket in current catalog (will resolve from each enabled account at runtime).',
+  antigravityWarmupActiveSlotHint: "Resolved from account #{slot}'s catalog; other enabled accounts resolve from their own catalogs at runtime.",
   antigravityWarmupRunNow: 'Warm up now',
   antigravityWarmupRunning: 'Warming up…',
   antigravityWarmupLastRun: 'Last run: {time}',

@@ -21,6 +21,32 @@ const SHOW_ALL_MOBILE_EFFORT_LABELS: Partial<Record<SharedEngineId, boolean>> = 
 export const showsAllEffortLabels = (engine?: string): boolean =>
   Boolean(engine && Object.hasOwn(SHOW_ALL_MOBILE_EFFORT_LABELS, engine));
 
+/**
+ * 统一解析移动端思考深度展示值与滑轨下标（保留 followDefault 写回语义）：
+ * - 已显选 / 引擎回报有效 current 时原样展示；
+ * - 未显选或未回报有效 current（`''`）时如实显示 `—`，绝不拿预览档位冒充实际运行档位。
+ */
+export function resolveMobileEffortDisplay(
+  thinking: { current: string; available: string[] } | undefined,
+): { followDefault: boolean; index: number; value: string; label: string } {
+  const available = thinking?.available.filter(Boolean) ?? [];
+  const current = thinking?.current ?? '';
+  const followDefault = !current || !available.includes(current);
+  if (!available.length) {
+    return { followDefault: true, index: 0, value: '', label: '' };
+  }
+  if (!followDefault) {
+    const index = available.indexOf(current);
+    return { followDefault: false, index, value: current, label: effortLabel(current) };
+  }
+  return {
+    followDefault: true,
+    index: 0,
+    value: '',
+    label: '—',
+  };
+}
+
 /** 星尘能量舱滑轨 — 拖拽局部预览、pointerup 单次提交（@shared-ui 状态机）。 */
 export function EffortSlider({
   index,
@@ -96,7 +122,7 @@ export function EffortSlider({
       aria-label={ariaLabel ?? t('thinking')}
       aria-valuemin={0}
       aria-valuemax={steps}
-      aria-valuenow={followDefault ? undefined : displayIndex}
+      aria-valuenow={valueText === '—' || (!valueText && followDefault) ? undefined : displayIndex}
       aria-valuetext={valueText}
       aria-disabled={disabled || undefined}
       onKeyDown={(e) => {
@@ -203,9 +229,8 @@ export function EffortPicker({
   if (!runtime?.thinking) return null;
   const available = runtime.thinking.available.filter(Boolean);
   const current = runtime.thinking.current;
-  const followDefault = !current || !available.includes(current);
-  const index = followDefault ? 0 : available.indexOf(current);
-  const label = followDefault ? t('engineDefaultFollow') : effortLabel(current);
+  const effortDisplay = resolveMobileEffortDisplay(runtime.thinking);
+  const { followDefault, index, label } = effortDisplay;
   const previewLabel =
     previewIdx !== null && available[previewIdx] ? effortLabel(available[previewIdx]!) : label;
   const buttonClass = compact

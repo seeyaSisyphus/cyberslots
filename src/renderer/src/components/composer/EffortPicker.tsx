@@ -143,7 +143,7 @@ export function EffortPicker({
 
   const { value: effort, options: efforts, index: idx, explicit } = resolved;
   const showFollowDefault = spec.followDefaultLabel && !explicit;
-  const displayLabel = showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort);
+  const displayLabel = showFollowDefault ? '—' : labelForEffort(effort);
   const previewLabel =
     previewIdx !== null && efforts[previewIdx] ? labelForEffort(efforts[previewIdx]!) : displayLabel;
 

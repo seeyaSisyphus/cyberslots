@@ -154,8 +154,9 @@ describe('会话子代理模型视图', () => {
     // task 是真跟随主模型（@task）：文案走中性的「引擎默认」，不得被误标成别名档位
     expect(rowText('Task')).toContain('引擎默认');
     expect(rowText('Task')).not.toContain('（@');
-    // 提示语里的「不覆盖」= 引擎默认：错填 langAuto 会显示成「跟随系统」
-    expect(text).toContain('选「跟随引擎默认」');
+    // 提示语里的「不覆盖」= 引擎默认（与行值文案一致）：不得再写「跟随引擎默认」或「跟随系统」
+    expect(text).toContain('选「引擎默认」');
+    expect(text).not.toContain('跟随引擎默认');
     expect(text).not.toContain('跟随系统');
   });
 

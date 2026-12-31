@@ -20,7 +20,7 @@ import {
   changeMobileSubagentModel,
 } from '../services/sessionSettingController';
 import { BrandSpinner } from './BrandSpinner';
-import { EffortPicker, EffortSlider, showsAllEffortLabels } from './EffortPicker';
+import { EffortPicker, EffortSlider, resolveMobileEffortDisplay, showsAllEffortLabels } from './EffortPicker';
 import { ModeSwitch } from './ModeSwitch';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
 import { ModelList } from './ModelList';
@@ -570,11 +570,12 @@ export function ModelEffortPicker({
   const hasEffort = effortAvailable.length >= 1;
   const showEffortInBar = hasEffort && !hideEffort;
   const currentEffort = runtime.thinking?.current ?? '';
-  const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
-  const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
-  const effortName = followDefaultEffort ? t('engineDefaultFollow') : effortLabel(currentEffort);
+  const effortDisplay = resolveMobileEffortDisplay(runtime.thinking);
+  const followDefaultEffort = effortDisplay.followDefault;
+  const effortIndex = effortDisplay.index;
+  const effortName = effortDisplay.label;
   const previewEffortValue =
-    previewIdx !== null && effortAvailable[previewIdx] ? effortAvailable[previewIdx]! : currentEffort;
+    previewIdx !== null && effortAvailable[previewIdx] ? effortAvailable[previewIdx]! : effortDisplay.value;
   const previewEffortName =
     previewIdx !== null && effortAvailable[previewIdx] ? effortLabel(effortAvailable[previewIdx]!) : effortName;
 
@@ -1138,7 +1139,7 @@ export function ModelEffortPicker({
               <div className="px-3 pb-1 text-[11px] leading-relaxed text-ink-faint">
                 {subagentsGlobal || subagentsUnified
                   ? t('subagentGlobalScopeHint', { engine: engineLabel })
-                  : t('subagentHint', { follow: t('engineDefaultFollow') })}
+                  : t('subagentHint', { follow: t('subagentFollowMain') })}
               </div>
 
               {/* unified（kimi）：单一统一模型，只读真值一行 —— 与桌面 Composer 的

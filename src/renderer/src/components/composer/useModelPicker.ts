@@ -374,12 +374,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
   };
 
   const effortItemLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-  const showFollowDefault = resolved ? !resolved.explicit : false;
-  const effortDisplay = resolved
-    ? showFollowDefault
-      ? t('effortFollowDefault')
-      : effortItemLabel(resolved.value)
-    : '';
+  const effortDisplay = resolved ? (resolved.explicit ? effortItemLabel(resolved.value) : '—') : '';
 
   const pick = (id: string): void => {
     if (disabled) return;

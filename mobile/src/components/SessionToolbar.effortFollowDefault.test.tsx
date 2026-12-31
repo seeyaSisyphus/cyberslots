@@ -67,8 +67,8 @@ function mockSliderRect(el: HTMLElement, width: number): void {
   });
 }
 
-describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
-  it('ModelEffortPicker：followDefault 态显示「跟随引擎默认」、具备 slider 无障碍属性，点第 0 档及拖回第 0 档均正常下发 low', async () => {
+describe('SessionToolbar — Claude 未显选态思考深度滑轨', () => {
+  it('ModelEffortPicker：followDefault 态如实显示 — 且休息态 aria-valuenow 为 null；拖拽预览同步更新 aria-valuenow 与 aria-valuetext，松手提交 low', async () => {
     act(() => {
       root.render(
         React.createElement(ModelEffortPicker, {
@@ -84,11 +84,12 @@ describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(document.body.textContent).toContain('跟随引擎默认');
+    expect(document.body.textContent).toContain('—');
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
 
     const slider = document.querySelector('[role="slider"]') as HTMLDivElement | null;
     expect(slider).not.toBeNull();
-    expect(slider!.getAttribute('aria-valuetext')).toBe('跟随引擎默认');
+    expect(slider!.getAttribute('aria-valuetext')).toBe('—');
     expect(slider!.getAttribute('aria-valuenow')).toBeNull();
     mockSliderRect(slider!, 300);
 
@@ -103,20 +104,22 @@ describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
     expect(setEffort).toHaveBeenCalledTimes(1);
     expect(setEffort).toHaveBeenLastCalledWith('session.setEffort', { sessionId: 's1', effort: 'low' }, 60_000);
 
-    // 2) 拖拽局部预览、松手单次提交：在 RPC 尚未回写 props（仍处于 followDefault=true, index=0）时，
-    //    按下第 2 档（high）并左滑回第 0 档（low）：pointerdown/pointermove 仅更新预览文案，pointerup 才下发 1 次 'low'
+    // 2) 拖拽局部预览、松手单次提交：按下第 2 档（high）并左滑回第 0 档（low）：
+    //    预览期同步暴露具体 aria-valuenow（2 → 0）与 aria-valuetext，pointerup 才下发 1 次 'low'
     setEffort.mockClear();
     act(() => {
       slider!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 200 }));
     });
     expect(setEffort).not.toHaveBeenCalled();
     expect(slider!.getAttribute('aria-valuetext')).toBe('High');
+    expect(slider!.getAttribute('aria-valuenow')).toBe('2');
 
     act(() => {
       slider!.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 5 }));
     });
     expect(setEffort).not.toHaveBeenCalled();
     expect(slider!.getAttribute('aria-valuetext')).toBe('Low');
+    expect(slider!.getAttribute('aria-valuenow')).toBe('0');
 
     await act(async () => {
       slider!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 5 }));
@@ -175,7 +178,9 @@ describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
     });
 
     const trigger = host.querySelector('button')!;
-    expect(trigger.textContent).toContain('跟随引擎默认');
+    expect(trigger.textContent).toContain('—');
+    expect(trigger.textContent).not.toContain('High');
+    expect(trigger.textContent).not.toContain('跟随引擎默认');
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });

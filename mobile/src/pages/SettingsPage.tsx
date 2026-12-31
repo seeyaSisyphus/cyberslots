@@ -9,12 +9,14 @@ import { formatBuildTime } from '@shared/dates';
 import {
   BUILTIN_SUBAGENT_ROLES,
   builtinAgentSwitchKey,
+  builtinRoleInheritAlias,
   engineBuiltinAgents,
   mergedSubagentRoles,
   restoreClaudeSubagentPresets,
 } from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { resolveEngineTargetDefaults } from '@shared/engineTargetDefaults';
 import { canonicalizeEngineModelId, canonicalizeEngineModelIds, resolveWireModelGroup } from '@shared/engineModelCatalog';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
@@ -355,11 +357,15 @@ function SubagentRolesSection({
   const subagentModelEntries: WireModelOption[] = models.filter((m) =>
     isValidSubagentModel(engine as SharedEngineId, m.value),
   );
+  const inheritLabelFor = (slug: string): string => {
+    const alias = builtinRoleInheritAlias(engine, slug);
+    return alias ? t('subagentInheritUsesRole', { role: alias }) : t('subagentFollowMain');
+  };
   /** 当前角色模型即使被隐藏也保留：目录已被服务端按展示黑名单过滤，缺了它选择器
-   *  只剩「跟随引擎默认」，用户既看不到原模型也无法改回（与模型选择器同口径）。 */
-  const optionsFor = (current: string): ModelOption[] =>
+   *  只剩「引擎默认」，用户既看不到原模型也无法改回（与模型选择器同口径）。 */
+  const optionsFor = (slug: string, current: string): ModelOption[] =>
     modelOptionsFromWire(
-      [{ value: 'inherit', label: t('engineDefaultFollow') }, ...subagentModelEntries],
+      [{ value: 'inherit', label: inheritLabelFor(slug) }, ...subagentModelEntries],
       {
         current,
         hidden: hiddenModelSlugs(settings, engine),
@@ -431,9 +437,9 @@ function SubagentRolesSection({
               title={r.displayName}
               value={r.model}
               disabled={!modelsAvailable || restoring}
-              options={optionsFor(r.model)}
+              options={optionsFor(r.slug, r.model)}
               onChange={(model) => setModel(r.slug, model)}
-              placeholder={t('engineDefaultFollow')}
+              placeholder={inheritLabelFor(r.slug)}
               className="max-w-[190px]"
               listStyle="model"
             />
@@ -470,7 +476,7 @@ function KimiSubagentSection({
   // 哨兵 `inherit` 恒在首位；当前已存别名即使不在目录里，也由 `withCurrent` 补在其后。
   const options = modelOptionsFromWire(
     [
-      { value: 'inherit', label: t('engineDefaultFollow') },
+      { value: 'inherit', label: t('subagentFollowMain') },
       ...models.filter((m) => m.value !== 'inherit' && isValidSubagentModel('kimi', m.value)),
     ],
     {
@@ -891,11 +897,33 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     ...engineModels.map((model) => model.value),
   ])];
   const selectedModelId = canonicalizeEngineModelId(selectedEngine, engineDef.modelId ?? '', canonicalModelIds);
-  const selectedModel = wireModels.find((m) => m.value === selectedModelId);
-  // 未选具体模型（跟随引擎默认 / 模型不在目录里）时用引擎级兜底档位：
-  //  codex/omp/claude 桌面端在同样场景下可选档位，手机端缺这层兜底会整行禁用。
-  // 隐藏当前模型从管理行补回 efforts，已命中目录且无档位时不回落通用档位。
-  const engineEfforts = selectedModel?.efforts ?? catalog?.[selectedEngine]?.defaultEfforts ?? [];
+  const rawDefaultModelId = catalog?.[selectedEngine]?.defaultModelId ?? '';
+  const canonicalDefaultModelId = canonicalizeEngineModelId(selectedEngine, rawDefaultModelId, canonicalModelIds);
+  const hasCatalogDefault = Boolean(canonicalDefaultModelId && wireModels.some((m) => m.value === canonicalDefaultModelId));
+  const effectiveModelId = selectedModelId || (hasCatalogDefault ? canonicalDefaultModelId : '');
+  // 未选具体模型（未覆盖 / 模型不在目录里）时用引擎级兜底档位；
+  // 思考档统一经契约 734 单一真源 resolveEngineTargetDefaults 解析（陈旧档位自动钳位/回落，不冒充有效值）。
+  const resolvedTarget = resolveEngineTargetDefaults({
+    target: { modelId: selectedModelId || undefined, effort: engineDef.effort },
+    ...(hasCatalogDefault ? { engineDefaults: { modelId: canonicalDefaultModelId }, catalogDefaultModelId: canonicalDefaultModelId } : {}),
+    canonicalizeModelId: (id) => canonicalizeEngineModelId(selectedEngine, id, canonicalModelIds),
+    effortsForModel: (id) => {
+      const entry = wireModels.find((m) => m.value === id);
+      if (entry) return entry.efforts ?? [];
+      return catalog?.[selectedEngine]?.defaultEfforts ?? [];
+    },
+    catalogDefaultEffortForModel: (id) => {
+      const entry = wireModels.find((m) => m.value === id);
+      if (entry?.defaultEffort) return entry.defaultEffort;
+      return !selectedModelId ? catalog?.[selectedEngine]?.defaultEffort : undefined;
+    },
+    catalogKnown: wireModels.length > 0,
+    modelEffortsKnown: (id) => wireModels.some((m) => m.value === id),
+    unknownEffortPolicy: 'fallback-when-supported',
+  });
+  const engineEfforts = resolvedTarget.efforts;
+  const resolvedDefaultEffort = resolvedTarget.defaultEffort;
+  const effectiveEffort = resolvedTarget.effectiveEffort ?? '';
   // 引擎级子代理配置面：能力表单一真源（per-role / unified / none）。
   // `none`（含 Pi）整块不渲染 —— 即使设置里残留了该引擎的角色行也不出入口。
   const subagentCap = subagentCapability(selectedEngine);
@@ -1322,30 +1350,39 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     <SettingRow label={t('engineDefaultModel')}>
                       <MobileSelect
                         title={t('engineDefaultModel')}
-                        value={selectedModelId}
+                        value={effectiveModelId}
                         options={modelOptionsFromWire(
-                          // 「跟随引擎默认」= 空串，由本处自行注入并恒在首位；`current`
-                          // 指向目录里已消失或被隐藏的 modelId 时优先从 visibility.rows 还原短名与 provider（3A）。
-                          [{ value: '', label: t('engineDefaultFollow') }, ...wireModels],
+                          // 直接显示实际默认模型（无「跟随引擎默认」哨兵）；默认值不可解析时保留空值清除入口。
+                          !hasCatalogDefault && Boolean(engineDef.modelId?.trim())
+                            ? [{ value: '', label: '—' }, ...wireModels]
+                            : wireModels,
                           {
-                            current: selectedModelId,
+                            current: effectiveModelId,
                             hidden: canonicalVisibilityHidden ?? [],
-                            sentinelValue: '',
+                            ...(!hasCatalogDefault && Boolean(engineDef.modelId?.trim()) ? { sentinelValue: '' } : {}),
                             visibilityRows: catalog?.[selectedEngine]?.visibility?.rows,
                             resolveGroup: (value) => resolveWireModelGroup(selectedEngine, value),
                           },
                         )}
                         onChange={(modelId) => {
-                          // 同值重选只保留现有配置：SelectSheet 会回调 onChange，若在这里
-                          // 无条件把 effort 置空，会把用户已配置的档位（含隐藏当前模型）清掉。
-                          if (canonicalizeEngineModelId(selectedEngine, modelId, canonicalModelIds) === selectedModelId) return;
+                          const canonical = canonicalizeEngineModelId(selectedEngine, modelId, canonicalModelIds);
+                          const normalized = hasCatalogDefault && canonical === canonicalDefaultModelId ? '' : modelId;
+                          // 同值 guard 必须同时核对原始 engineDef.modelId：允许清掉「显式等于默认值」的冗余覆写。
+                          if (canonical === effectiveModelId && normalized === (engineDef.modelId?.trim() ?? '')) return;
                           // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
                           //  避免覆盖另一端刚改的其它引擎默认值。
-                          // 空串 = 显式清空（跟随引擎默认）：写成 undefined 会在 JSON 序列化时
-                          //  丢键，服务端按「未提供」保留旧值 → 界面回弹，即用户看到的「设置失败」。
-                          commit({ engineDefaults: { [selectedEngine]: { modelId, effort: '' } } });
+                          // 选回引擎自身默认时写空串显式清空（写成 undefined 会在 JSON 序列化时
+                          //  丢键，服务端按「未提供」保留旧值 → 界面回弹）。
+                          commit({
+                            engineDefaults: {
+                              [selectedEngine]: {
+                                modelId: normalized,
+                                effort: '',
+                              },
+                            },
+                          });
                         }}
-                        placeholder={t('engineDefaultFollow')}
+                        placeholder="—"
                         className="max-w-[200px]"
                         listStyle="model"
                       />
@@ -1353,25 +1390,29 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     <SettingRow label={t('engineDefaultEffort')}>
                       <MobileSelect
                         title={t('engineDefaultEffort')}
-                        value={engineDef.effort ?? ''}
+                        value={effectiveEffort}
                         disabled={!engineEfforts.length}
-                        options={[
-                          { value: '', label: t('engineDefaultFollow') },
-                          ...engineEfforts.map((ef) => ({
-                            value: ef,
-                            label: ef,
-                          })),
-                        ]}
+                        options={engineEfforts.map((ef) => ({
+                          value: ef,
+                          label: ef,
+                        }))}
                         onChange={(effort) => {
-                          commit({ engineDefaults: { [selectedEngine]: { effort } } });
+                          const normalized = resolvedDefaultEffort && effort === resolvedDefaultEffort ? '' : effort;
+                          if (effort === effectiveEffort && normalized === (engineDef.effort?.trim() ?? '')) return;
+                          commit({
+                            engineDefaults: {
+                              [selectedEngine]: {
+                                effort: normalized,
+                              },
+                            },
+                          });
                         }}
-                        placeholder={t('engineDefaultFollow')}
+                        placeholder="—"
                         className="max-w-[140px]"
                       />
                     </SettingRow>
                     {/* dsh 专属：默认模式（agent preset）。仅 dsh 渲染 —— 其余引擎无此概念。
-                        「跟随引擎默认」档的文案带上实际会用的那个（isDefault），
-                        否则用户看不出未配置时到底跑哪种模式。 */}
+                        未配置时直接选中实际生效的 isDefault 项，不再显示「跟随引擎默认」。 */}
                     {engineSupportsAgentPreset(selectedEngine) && enginePresets.length > 0 && (
                       <SettingRow
                         label={t('agentPreset')}
@@ -1391,24 +1432,25 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                           value={
                             engineDef.agentPreset && enginePresets.some((p) => p.id === engineDef.agentPreset)
                               ? engineDef.agentPreset
-                              : ''
+                              : (defaultPreset?.id ?? '')
                           }
-                          options={[
-                            {
-                              value: '',
-                              label: defaultPreset
-                                ? t('agentPresetFollowNamed', { name: dshPresetLabel(defaultPreset, currentLocale) })
-                                : t('engineDefaultFollow'),
-                            },
-                            ...enginePresets.map((p) => ({ value: p.id, label: dshPresetLabel(p, currentLocale) })),
-                          ]}
+                          options={enginePresets.map((p) => ({
+                            value: p.id,
+                            label: dshPresetLabel(p, currentLocale),
+                          }))}
                           onChange={(agentPreset) => {
-                            // 空串 = 显式清空（回落 dsh 侧 roster 默认）：与服务端
+                            // 选回 roster 默认时写空串显式清空（与服务端
                             // mergeEngineDefaultsPatch 的「空串删除字段」语义一致，
-                            // 不可写 undefined（JSON 丢键 → 服务端当「未提供」保留旧值）。
-                            commit({ engineDefaults: { [selectedEngine]: { agentPreset } } });
+                            // 不可写 undefined）。
+                            commit({
+                              engineDefaults: {
+                                [selectedEngine]: {
+                                  agentPreset: defaultPreset && agentPreset === defaultPreset.id ? '' : agentPreset,
+                                },
+                              },
+                            });
                           }}
-                          placeholder={t('engineDefaultFollow')}
+                          placeholder="—"
                           className="max-w-[200px]"
                         />
                       </SettingRow>

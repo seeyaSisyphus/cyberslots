@@ -27,7 +27,9 @@ import {
   antigravityWarmupModelOptions,
   antigravityWarmupOutcomeMeta,
   antigravityWarmupTargetSlots,
-  resolveWarmupChannelSelection,
+  normalizeWarmupChannelEffort,
+  normalizeWarmupChannelModelId,
+  resolveWarmupChannelUiState,
   sanitizeAntigravityWarmup,
   type AntigravityWarmupChannelResult,
   type AntigravityWarmupSettings,
@@ -397,30 +399,36 @@ export function AntigravityWarmup({
         <div className="space-y-2.5">
           {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
             const chCfg = warmup.channels[channel] ?? { enabled: true };
-            const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel, hiddenSlugs);
-            const currentModelId = chCfg.modelId ? (resolved?.modelId ?? '') : '';
+            const uiState = resolveWarmupChannelUiState(chCfg, allModels, channel, hiddenSlugs);
+            const { resolved, defaultModelId, modelDefaultEffort, effortChoices, effectiveEffort } = uiState;
+            const currentModelId = resolved?.modelId ?? '';
             const bucketModels = applyHiddenModels(
               antigravityWarmupModelOptions(allModels, channel),
               hiddenSlugs,
               currentModelId,
             );
-            const modelOptions = [
-              ...withCurrent(
-                [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
-                currentModelId,
-                (value) => ({ value, label: value }),
-                '',
-              ),
-            ];
-            const efforts = resolved?.efforts ?? [];
-            const effortChoices =
-              chCfg.effort && !efforts.includes(chCfg.effort)
-                ? [chCfg.effort, ...efforts]
-                : efforts;
+            const modelOptions = resolved
+              ? [...withCurrent(bucketModels, currentModelId, (value) => ({ value, label: value }))]
+              : [
+                  ...withCurrent(
+                    [{ value: '', label: '—' }, ...bucketModels],
+                    chCfg.modelId ?? '',
+                    (value) => ({ value, label: value }),
+                    '',
+                  ),
+                ];
             const effortOptions = [
-              { value: '', label: t('antigravityWarmupEffortDefault') },
+              ...(!effectiveEffort && effortChoices.length > 0
+                ? [{ value: '', label: '—' }]
+                : []),
               ...effortChoices.map((ef) => ({ value: ef, label: effortLabel(ef) })),
             ];
+            const showActiveSlotHint =
+              chCfg.enabled &&
+              multiAccount &&
+              targetSlots.length > 1 &&
+              resolved !== undefined &&
+              !resolved.explicitModel;
             const label = antigravityWarmupChannelLabel(channel);
 
             return (
@@ -430,7 +438,9 @@ export function AntigravityWarmup({
                   subtitle={
                     chCfg.enabled && bucketModels.length === 0
                       ? t('antigravityWarmupNoBucketModels')
-                      : undefined
+                      : showActiveSlotHint
+                        ? t('antigravityWarmupActiveSlotHint', { slot: pool?.activeSlot ?? 1 })
+                        : undefined
                   }
                 >
                   <Toggle
@@ -452,11 +462,16 @@ export function AntigravityWarmup({
                         value={currentModelId}
                         options={modelOptions}
                         onChange={(modelId) => {
-                          // 同值重选保持当前档位，避免隐藏当前模型被点回时把已配置 effort 清空。
-                          if (modelId === currentModelId) return;
-                          commitWarmup({ channels: { [channel]: { modelId, effort: '' } } });
+                          const normalizedModelId = normalizeWarmupChannelModelId(modelId, defaultModelId);
+                          if (
+                            modelId === currentModelId &&
+                            normalizedModelId === (chCfg.modelId?.trim() ?? '')
+                          ) {
+                            return;
+                          }
+                          commitWarmup({ channels: { [channel]: { modelId: normalizedModelId, effort: '' } } });
                         }}
-                        placeholder={t('antigravityWarmupModelAuto')}
+                        placeholder="—"
                         className="max-w-[210px] text-ink"
                       />
                     </SettingRow>
@@ -464,13 +479,20 @@ export function AntigravityWarmup({
                       <MobileSelect
                         variant="ghost"
                         title={`${label} · ${t('antigravityWarmupEffort')}`}
-                        value={chCfg.effort ?? ''}
+                        value={effectiveEffort}
                         disabled={effortChoices.length === 0}
                         options={effortOptions}
                         onChange={(effort) => {
-                          commitWarmup({ channels: { [channel]: { effort } } });
+                          const normalizedEffort = normalizeWarmupChannelEffort(effort, modelDefaultEffort);
+                          if (
+                            effort === effectiveEffort &&
+                            normalizedEffort === (chCfg.effort?.trim() ?? '')
+                          ) {
+                            return;
+                          }
+                          commitWarmup({ channels: { [channel]: { effort: normalizedEffort } } });
                         }}
-                        placeholder={t('antigravityWarmupEffortDefault')}
+                        placeholder="—"
                         className="max-w-[150px] text-ink-soft"
                       />
                     </SettingRow>

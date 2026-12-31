@@ -79,9 +79,10 @@ function baseSettings(over: Partial<PublicSettings> = {}): PublicSettings {
 }
 
 const sampleModels: RemoteEngineModelOption[] = [
-  { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', efforts: ['low', 'high'] },
-  { value: 'gemini-3-flash', label: 'Gemini 3 Flash', efforts: ['low', 'medium'] },
-  { value: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['medium', 'high'] },
+  { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' },
+  { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+  { value: 'gemini-3-flash', label: 'Gemini 3 Flash', efforts: ['low', 'medium'], defaultEffort: 'low' },
+  { value: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['medium', 'high'], defaultEffort: 'medium' },
 ];
 
 const multiPool: AntigravityAccountPoolSnapshot = {
@@ -210,42 +211,44 @@ describe('AntigravityWarmup (mobile)', () => {
     // 关闭 1 个通道后，仅剩 1 组 模型 + 思考深度 行
     expect(container.textContent?.match(/思考深度/g)).toHaveLength(1);
 
-    // 点开 Claude / GPT 模型 MobileSelect（走 SelectSheet + ModelList）选定具体模型
+    // 点开 Claude / GPT 模型 MobileSelect（走 SelectSheet + ModelList）：直接显示首个实际模型，不再显示「自动选该桶首个模型」
+    expect(container.textContent).not.toContain('自动选该桶首个模型');
+    expect(container.textContent).not.toContain('跟随模型默认');
     const claudeModelTrigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
-      (btn) => btn.textContent?.includes('自动选该桶首个模型'),
+      (btn) => btn.textContent?.includes('Claude Sonnet 4.6'),
     )!;
     await act(async () => {
       claudeModelTrigger.click();
     });
     expect(document.body.querySelector('[data-model-list]')).toBeTruthy();
     const claudeOption = document.body.querySelector<HTMLButtonElement>(
-      '[data-model-option="claude-sonnet-4-6"]',
+      '[data-model-option="claude-opus-4-6"]',
     )!;
     await act(async () => {
       claudeOption.click();
     });
     expect(committed.at(-1)).toEqual({
-      antigravityWarmup: { channels: { thirdParty: { modelId: 'claude-sonnet-4-6', effort: '' } } },
+      antigravityWarmup: { channels: { thirdParty: { modelId: 'claude-opus-4-6', effort: '' } } },
     });
 
-    // 点开思考深度 MobileSelect → 契约 107（中性墨色 text-ink-soft + effortLabel 显示 High）
+    // 点开思考深度 MobileSelect → 契约 107（中性墨色 text-ink-soft + 切到 claude-opus-4-6 后直接显示其默认档 Medium）
     const effortTriggers = [...container.querySelectorAll<HTMLButtonElement>('button')].filter(
-      (btn) => btn.textContent?.includes('跟随模型默认'),
+      (btn) => btn.textContent?.includes('Medium'),
     );
     expect(effortTriggers.length).toBeGreaterThan(0);
     expect(effortTriggers[0]!.className).toContain('text-ink-soft');
     await act(async () => {
       effortTriggers[0]!.click();
     });
-    const highOpt = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
-      (btn) => btn.textContent?.includes('High'),
+    const lowOpt = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.includes('Low'),
     )!;
-    expect(highOpt).toBeTruthy();
+    expect(lowOpt).toBeTruthy();
     await act(async () => {
-      highOpt.click();
+      lowOpt.click();
     });
     expect(committed.at(-1)).toEqual({
-      antigravityWarmup: { channels: { thirdParty: { effort: 'high' } } },
+      antigravityWarmup: { channels: { thirdParty: { effort: 'low' } } },
     });
 
     // 修改预热词并失焦保存；再修改但不失焦直接点「立即预热」，验证也会先冲刷再执行
@@ -336,7 +339,7 @@ describe('AntigravityWarmup (mobile)', () => {
     document.body.appendChild(container);
     const root = createRoot(container);
     roots.push(root);
-    const models = [...sampleModels, { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', efforts: ['low'] }];
+    const models = sampleModels;
     await act(async () => {
       root.render(
         <AntigravityWarmup
@@ -358,8 +361,8 @@ describe('AntigravityWarmup (mobile)', () => {
       expect(list).toBeTruthy();
       return [...list!.querySelectorAll('[data-model-option]')].map((node) => node.getAttribute('data-value') ?? '');
     };
-    expect(await optionsFor('Claude Sonnet 4.6')).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(await optionsFor('Gemini 4 Argon')).toEqual(['', 'gemini-4-argon']);
+    expect(await optionsFor('Claude Sonnet 4.6')).toEqual(['claude-sonnet-4-6', 'claude-opus-4-6']);
+    expect(await optionsFor('Gemini 4 Argon')).toEqual(['gemini-4-argon']);
   });
 
   it('单账号平台隐藏多账号选择卡，并响应实时 antigravity.warmup 状态推送', async () => {
@@ -518,5 +521,76 @@ describe('AntigravityWarmup (mobile)', () => {
       root.unmount();
     });
     expect(commit).toHaveBeenLastCalledWith({ antigravityWarmup: { prompt: 'editing-now' } });
+  });
+
+  it('反例回归：陈旧 effort 回落默认、缺 defaultEffort/空桶显 —、选回首模型归一空串及多账号提示', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const commit = vi.fn();
+    useRemoteStore.setState({
+      settings: baseSettings({
+        antigravityWarmup: {
+          enabled: true,
+          slots: [1, 2],
+          prompt: 'hi',
+          channels: {
+            thirdParty: { enabled: true, modelId: 'claude-opus-4-6', effort: 'max' },
+            gemini: { enabled: true },
+          },
+        },
+      }),
+      antigravityWarmupStatus: null,
+    });
+    callMock.mockResolvedValue({ running: false, activeSlots: [1, 2], accounts: [] });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // 刻意提供缺 defaultEffort 的模型，并让 Gemini 桶为空
+    const models: RemoteEngineModelOption[] = [
+      { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', efforts: ['low', 'medium'] },
+    ];
+    await act(async () => {
+      root.render(<AntigravityWarmup pool={multiPool} models={models} commit={commit} />);
+    });
+    await flush();
+
+    // 不得出现旧文案
+    expect(container.textContent).not.toContain('自动选该桶首个模型');
+    expect(container.textContent).not.toContain('跟随模型默认');
+
+    // Opus 缺 defaultEffort 且旧 effort='max' 不支持 → 显示 —（绝不冒充 Max），Gemini 空桶亦显示 —
+    const dashButtons = [...container.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (b) => (b.textContent ?? '').trim() === '—',
+    );
+    expect(dashButtons.length).toBeGreaterThanOrEqual(2);
+
+    // 切回首模型 Sonnet → Option 2 归一化为空串 ''
+    const opusTrigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Claude Opus 4.6'),
+    )!;
+    await act(async () => opusTrigger.click());
+    const sonnetOpt = document.body.querySelector<HTMLButtonElement>('[data-model-option="claude-sonnet-4-6"]')!;
+    await act(async () => sonnetOpt.click());
+    expect(commit).toHaveBeenLastCalledWith({
+      antigravityWarmup: { channels: { thirdParty: { modelId: '', effort: '' } } },
+    });
+
+    // 多账号自动态（未锁模型）→ 显示当前解析目录来源账号提示
+    await act(async () => {
+      useRemoteStore.setState({
+        settings: baseSettings({
+          antigravityWarmup: {
+            enabled: true,
+            slots: [1, 2],
+            prompt: 'hi',
+            channels: { thirdParty: { enabled: true }, gemini: { enabled: false } },
+          },
+        }),
+      });
+    });
+    expect(container.textContent).toContain('当前按账号 #1 目录解析');
   });
 });

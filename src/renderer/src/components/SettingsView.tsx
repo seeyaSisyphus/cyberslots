@@ -14,6 +14,7 @@ import type { AppSettings, BrowserAutomationLevel, ContextMenuStatus, EngineConf
 import { BROWSER_LOCAL_DEV_WHITELIST_PRESET, MCP_TOOL_SUPPORT } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
 import { ACP_MANIFEST, engineManifest, engineSystemPromptInjection, isCustomAcpEngine, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
+import { resolveEngineTargetDefaults } from '@shared/engineTargetDefaults';
 import { canonicalizeEngineModelId, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
@@ -1729,18 +1730,38 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const singleEngineScope = useMemo(() => [engine] as const, [engine]);
-  const { effectiveModelOptions, effortOptions, dshCatalog } = useEngineCatalogs(true, singleEngineScope);
+  const { effectiveModelOptions, defaultModel, defaultEffort, effortOptions, modelKnown, dshCatalog } = useEngineCatalogs(true, singleEngineScope);
   const dshCatalogLoading = useChatStore((s) => s.dshCatalogLoading);
   const def = settings?.engineDefaults?.[engine] ?? {};
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
   const dshPending = engineUsesDshCatalog(engine) && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && (dshCatalog.models?.length ?? 0) > 0);
-  // 哨兵「跟随引擎默认」置顶；被隐藏的当前模型仍保留完整展示名与 group/groupLabel（3A）。
-  const modelItems = effectiveModelOptions(engine, {
-    current: def.modelId,
-    sentinel: { value: '', label: dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow') },
+  // 直接显示实际生效的默认模型（无「跟随引擎默认」哨兵）；默认值不可解析时保留空值清除入口，
+  // 被隐藏的当前模型仍保留完整展示名与 group/groupLabel（3A）。
+  const baseModelItems = effectiveModelOptions(engine, { current: def.modelId });
+  const baseModelValues = baseModelItems.map((item) => item.value);
+  const canonicalDefaultModelId = canonicalizeEngineModelId(engine, defaultModel(engine), baseModelValues);
+  const hasCatalogDefault = Boolean(canonicalDefaultModelId && baseModelItems.some((item) => item.value === canonicalDefaultModelId));
+  const canonicalModelId = canonicalizeEngineModelId(engine, def.modelId ?? '', baseModelValues);
+  const effectiveModelId = canonicalModelId || (hasCatalogDefault ? canonicalDefaultModelId : '');
+  const modelItems = dshPending
+    ? [{ value: '', label: t('dshCatalogLoading') }]
+    : hasCatalogDefault
+      ? baseModelItems
+      : [{ value: '', label: isCustomAcpEngine(engine) ? t('customAcpCliDefaultModel') : '—' }, ...baseModelItems];
+  // 思考档统一经契约 734 单一真源 resolveEngineTargetDefaults 解析（陈旧档位自动钳位/回落，不冒充有效值）。
+  const resolvedTarget = resolveEngineTargetDefaults({
+    target: { modelId: canonicalModelId || undefined, effort: def.effort },
+    ...(hasCatalogDefault ? { engineDefaults: { modelId: canonicalDefaultModelId }, catalogDefaultModelId: canonicalDefaultModelId } : {}),
+    canonicalizeModelId: (id) => canonicalizeEngineModelId(engine, id, baseModelValues),
+    effortsForModel: (id) => (id ? effortOptions(engine, id) : []),
+    catalogDefaultEffortForModel: (id) => (id ? defaultEffort(engine, id) : undefined),
+    catalogKnown: baseModelItems.length > 0,
+    modelEffortsKnown: (id) => (id ? modelKnown(engine, id) : false),
+    unknownEffortPolicy: 'fallback-when-supported',
   });
-  const canonicalModelId = canonicalizeEngineModelId(engine, def.modelId ?? '', modelItems.map((item) => item.value));
-  const efforts = effortOptions(engine, canonicalModelId);
+  const effortChoices = resolvedTarget.efforts;
+  const resolvedDefaultEffort = resolvedTarget.defaultEffort;
+  const effectiveEffort = resolvedTarget.effectiveEffort ?? '';
   // 未配置时的「实际会用什么」：剔除仅限 chat 会话的预设后再取 isDefault 项（实测 = standard）。
   // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
   const defaultPresetCandidates = filterDshPresetsForContext(dshCatalog?.presets, false);
@@ -1777,10 +1798,15 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('model')}</span>
           <Select
-            value={canonicalModelId}
+            value={effectiveModelId}
             onChange={(v) => {
-              if (v === canonicalModelId) return;
-              patch({ modelId: v, effort: '' });
+              const normalized = hasCatalogDefault && v === canonicalDefaultModelId ? '' : v;
+              // 同值 guard 必须同时核对原始 def.modelId：允许清掉「显式等于默认值」的冗余覆写。
+              if (v === effectiveModelId && normalized === (def.modelId?.trim() ?? '')) return;
+              patch({
+                modelId: normalized,
+                effort: '',
+              });
             }}
             disabled={dshPending}
             items={modelItems}
@@ -1795,17 +1821,24 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
           <Select
-            value={def.effort ?? ''}
-            onChange={(v) => patch({ effort: v })}
-            disabled={!efforts.length}
+            value={dshPending ? '' : effectiveEffort}
+            onChange={(v) => {
+              const normalized = resolvedDefaultEffort && v === resolvedDefaultEffort ? '' : v;
+              if (v === effectiveEffort && normalized === (def.effort?.trim() ?? '')) return;
+              patch({ effort: normalized });
+            }}
+            disabled={dshPending || !effortChoices.length}
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           >
-            <option value="">{dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow')}</option>
-            {efforts.map((e) => (
-              <option key={e} value={e}>
-                {effortLabel(e)}
-              </option>
-            ))}
+            {dshPending || !effortChoices.length || !effectiveEffort ? (
+              <option value="">{dshPending ? t('dshCatalogLoading') : '—'}</option>
+            ) : null}
+            {!dshPending &&
+              effortChoices.map((e) => (
+                <option key={e} value={e}>
+                  {effortLabel(e)}
+                </option>
+              ))}
           </Select>
         </label>
         {/* dsh 专属：agent preset（标准/极简/…）。仅 dsh 渲染 —— 其余引擎无此概念。

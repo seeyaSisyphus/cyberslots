@@ -224,7 +224,7 @@ export function EffortSlider({
       aria-label={ariaLabel ?? t('effort')}
       aria-valuemin={0}
       aria-valuemax={steps}
-      aria-valuenow={followDefault ? undefined : displayIndex}
+      aria-valuenow={valueText === '—' || (!valueText && followDefault) ? undefined : displayIndex}
       aria-valuetext={valueText}
       aria-disabled={disabled || undefined}
       onKeyDown={(e) => {

@@ -1832,6 +1832,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   antigravityWarmupModelAuto: '自动选该桶首个模型',
   antigravityWarmupEffortDefault: '跟随模型默认',
   antigravityWarmupNoBucketModels: '当前账号未返回该桶模型（若备用账号有权限，将在预热时按该账号目录自动解析）。',
+  antigravityWarmupActiveSlotHint: '当前按账号 #{slot} 目录解析，其余勾选账号预热时按各自可用模型解析。',
   antigravityWarmupRunNow: '立即预热',
   antigravityWarmupRunning: '预热中…',
   antigravityWarmupLastRun: '上次预热：{time}',

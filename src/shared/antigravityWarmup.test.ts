@@ -23,7 +23,10 @@ import {
   hasDueWarmupChannelReset,
   isWarmedInObservedCycle,
   mergeAntigravityWarmupPatch,
+  normalizeWarmupChannelEffort,
+  normalizeWarmupChannelModelId,
   resolveWarmupChannelSelection,
+  resolveWarmupChannelUiState,
   sanitizeAntigravityWarmup,
 } from './antigravityWarmup';
 
@@ -152,6 +155,46 @@ describe('antigravityWarmup shared helpers', () => {
       'gemini',
       ['gemini-4-argon'],
     )).toMatchObject({ modelId: 'gemini-4-argon', effort: 'high', efforts: ['low', 'high'], explicitModel: true });
+  });
+
+  it('resolveWarmupChannelUiState 严格对齐运行时解析：陈旧不支持档位回落默认，默认归一化为空串', () => {
+    const models = [
+      { slug: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'low' },
+      { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium'] },
+    ];
+    // 陈旧不支持档位 max → 回落默认 low，且候选不包含 max
+    const stale = resolveWarmupChannelUiState({ enabled: true, effort: 'max' }, models, 'thirdParty');
+    expect(stale.defaultModelId).toBe('claude-sonnet-4-6');
+    expect(stale.modelKnownInCatalog).toBe(true);
+    expect(stale.modelDefaultEffort).toBe('low');
+    expect(stale.effortChoices).toEqual(['low', 'high']);
+    expect(stale.effectiveEffort).toBe('low');
+
+    // 目录内无 defaultEffort 的模型 → effectiveEffort 为 ''
+    const noDefEffort = resolveWarmupChannelUiState(
+      { enabled: true, modelId: 'claude-opus-4-6' },
+      models,
+      'thirdParty',
+    );
+    expect(noDefEffort.modelDefaultEffort).toBeUndefined();
+    expect(noDefEffort.effectiveEffort).toBe('');
+
+    // 空桶/全隐藏 → resolved 为 undefined，defaultModelId 与 effectiveEffort 为 ''
+    const hiddenAll = resolveWarmupChannelUiState(
+      { enabled: true },
+      models,
+      'thirdParty',
+      ['claude-sonnet-4-6', 'claude-opus-4-6'],
+    );
+    expect(hiddenAll.resolved).toBeUndefined();
+    expect(hiddenAll.defaultModelId).toBe('');
+    expect(hiddenAll.effectiveEffort).toBe('');
+
+    // Option 2 归一化：选回首模型 / 默认档位 → ''
+    expect(normalizeWarmupChannelModelId('claude-sonnet-4-6', 'claude-sonnet-4-6')).toBe('');
+    expect(normalizeWarmupChannelModelId('claude-opus-4-6', 'claude-sonnet-4-6')).toBe('claude-opus-4-6');
+    expect(normalizeWarmupChannelEffort('low', 'low')).toBe('');
+    expect(normalizeWarmupChannelEffort('high', 'low')).toBe('high');
   });
 
   it('周限额刷新判定：处理账号缺桶、5h 耗尽、已滚动及同周期幂等去重', () => {

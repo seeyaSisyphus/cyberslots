@@ -110,14 +110,17 @@ describe('SessionToolbar — 单档位思考深度（pi / omp 仅 high）', () =
     expect(document.querySelector('[role="slider"]')).toBeNull();
   });
 
-  it('单档且引擎未报当前档：底栏与抽屉都显示「跟随引擎默认」+ 单档提示，仍不渲染滑轨', () => {
+  it('单档且引擎未报当前档：底栏与抽屉如实显示 — + 单档提示（不拿预览值冒充实际档位），仍不渲染滑轨', () => {
     renderPicker({ ...baseRuntime, thinking: { current: '', available: ['high'] } });
-    expect(host.textContent ?? '').toContain('跟随引擎默认');
+    expect(host.textContent ?? '').toContain('—');
+    expect(host.textContent ?? '').not.toContain('High');
+    expect(host.textContent ?? '').not.toContain('跟随引擎默认');
 
     openDrawer();
     const text = document.body.textContent ?? '';
     expect(text).toContain('该模型只有一个思考深度');
-    expect(countOf(text, '跟随引擎默认')).toBe(2);
+    expect(countOf(text, '—')).toBe(2);
+    expect(text).not.toContain('跟随引擎默认');
     expect(document.querySelector('[role="slider"]')).toBeNull();
   });
 

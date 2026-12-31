@@ -311,6 +311,71 @@ export function resolveWarmupChannelSelection(
   return { modelId: first.slug, effort, efforts: [...first.efforts], explicitModel: false };
 }
 
+export interface WarmupChannelUiState {
+  resolved: ReturnType<typeof resolveWarmupChannelSelection>;
+  /** 当前账号可见桶内排第一的模型 ID（空串 = 该桶无可见模型）。 */
+  defaultModelId: string;
+  /** 解析出的模型是否命中当前账号目录（区分能力已知 vs 缺席/旧自定义模型）。 */
+  modelKnownInCatalog: boolean;
+  /** 解析模型在目录中的默认思考档位（无声明 = undefined）。 */
+  modelDefaultEffort?: string;
+  /** 思考档位候选：目录已知时严格取目录 efforts，绝不混入不支持的陈旧 cfg.effort。 */
+  effortChoices: string[];
+  /** 与运行时一致的有效思考档位（无可靠默认/未设时为 ''）。 */
+  effectiveEffort: string;
+}
+
+/**
+ * 双端 Warmup 通道选择器 UI 状态单一真源：
+ * - 展示值与 `resolveWarmupChannelSelection` 严格一致（绝不把不支持的陈旧 effort 当成有效值）；
+ * - 暴露 `defaultModelId` / `modelDefaultEffort` 供「选回默认即归空串 `''`」归一化。
+ */
+export function resolveWarmupChannelUiState(
+  cfg: AntigravityWarmupChannelConfig | undefined,
+  models: readonly AntigravityCatalogModelView[],
+  channel: AntigravityQuotaChannel,
+  hiddenSlugs?: readonly string[],
+): WarmupChannelUiState {
+  const available = antigravityModelsForChannel(models, channel);
+  const availableSlugs = available.map((model) => model.slug);
+  const hidden = new Set((hiddenSlugs ?? []).map((id) => antigravityCanonicalModelId(id, availableSlugs)));
+  const defaultModelId = available.find((model) => !hidden.has(model.slug))?.slug ?? '';
+  const resolved = resolveWarmupChannelSelection(cfg, models, channel, hiddenSlugs);
+  const catalogEntry = resolved ? available.find((model) => model.slug === resolved.modelId) : undefined;
+  const modelKnownInCatalog = Boolean(catalogEntry);
+  const effortChoices = catalogEntry
+    ? [...catalogEntry.efforts]
+    : resolved?.effort
+      ? [resolved.effort]
+      : [];
+  const effectiveEffort =
+    resolved?.effort && (effortChoices.length === 0 || effortChoices.includes(resolved.effort))
+      ? resolved.effort
+      : '';
+  return {
+    resolved,
+    defaultModelId,
+    modelKnownInCatalog,
+    ...(catalogEntry?.defaultEffort ? { modelDefaultEffort: catalogEntry.defaultEffort } : {}),
+    effortChoices,
+    effectiveEffort,
+  };
+}
+
+/** 选回桶内默认首模型时归一为空串 `''`（自动随目录首模型更新）。 */
+export function normalizeWarmupChannelModelId(modelId: string, defaultModelId: string): string {
+  const clean = modelId.trim();
+  if (!clean) return '';
+  return defaultModelId && clean === defaultModelId ? '' : clean;
+}
+
+/** 选回当前模型默认思考档时归一为空串 `''`（自动随模型默认档位更新）。 */
+export function normalizeWarmupChannelEffort(effort: string, modelDefaultEffort?: string): string {
+  const clean = effort.trim();
+  if (!clean) return '';
+  return modelDefaultEffort && clean === modelDefaultEffort ? '' : clean;
+}
+
 export type ChannelWarmupEvaluation =
   | { action: 'warm'; nextWakeAt?: number }
   | { action: 'skip'; outcome: 'skipped-tier' | 'skipped-cooldown'; nextWakeAt?: number };
@@ -595,12 +660,13 @@ export function computeWarmupSlotAutoWakeAt(
 
 /** 将远端 wire 模型条目转为共享 Antigravity 目录视图，供移动端直接复用分桶与默认档位解析。 */
 export function antigravityWarmupCatalogFromWire(
-  models: ReadonlyArray<{ value: string; label: string; efforts?: readonly string[] }>,
+  models: ReadonlyArray<{ value: string; label: string; efforts?: readonly string[]; defaultEffort?: string }>,
 ): AntigravityCatalogModelView[] {
   return models.map((model) => ({
     slug: model.value,
     displayName: model.label,
     efforts: model.efforts ? [...model.efforts] : [],
+    ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
   }));
 }
 
