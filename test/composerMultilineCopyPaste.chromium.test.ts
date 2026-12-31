@@ -337,13 +337,18 @@ describe('真实 Chromium：Composer 多行正文 + 胶囊 + 图片附件 Ctrl+A
     });
   }, 60_000);
 
+  // 收尾阶段要关 Chromium 进程 + 本地 HTTP server；满载 runner 上这两步会明显超过默认 10s
+  // hookTimeout（清理超时会把已通过的用例整体判失败），故与 beforeAll 一致给足 60s。
   afterAll(async () => {
     await page?.evaluate(() => (window as unknown as { __testApi?: { unmount?: () => void } }).__testApi?.unmount?.()).catch(() => undefined);
     await context?.close().catch(() => undefined);
     await browser?.close().catch(() => undefined);
-    if (server) await new Promise<void>((r) => server.close(() => r()));
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
-  });
+  }, 60_000);
 
   beforeEach(async () => {
     await page.evaluate(() => (window as unknown as { __testApi: { resetApp: (k?: string) => void } }).__testApi.resetApp('enter'));
