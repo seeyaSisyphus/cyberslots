@@ -543,12 +543,16 @@ export async function buildAndFreezeStagedInputs(
         ),
       );
     }
+    const assistantPolicy =
+      effectiveRecipe.assistantPolicy ??
+      (effectiveRecipe.mode === 'user-only' ? 'exclude-all' : 'default-isolated');
     const built = buildStagedTranscript({
       messages: seedSourceMessages,
       includedIds: effectiveRecipe.includedIds,
       includeAssistantIds: effectiveRecipe.includeAssistantIds ? new Set(effectiveRecipe.includeAssistantIds) : undefined,
       stripAssistantIds: effectiveRecipe.stripAssistantIds ? new Set(effectiveRecipe.stripAssistantIds) : undefined,
       defaultStrippedIds: effectiveRecipe.defaultStrippedIds ? new Set(effectiveRecipe.defaultStrippedIds) : undefined,
+      assistantPolicy,
       editedTexts: effectiveRecipe.editedTexts,
       imageIndicesByTurn,
       directImageIndices,

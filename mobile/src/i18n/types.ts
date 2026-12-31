@@ -1289,6 +1289,8 @@ export interface MobileOnlyTranslations {
     raceSeedAssistantOnFiles: string;
     raceSeedAssistantOff: string;
     raceSeedAssistantHint: string;
+    raceSeedDefaultIsolatedNotice: string;
+    raceSeedIncludeAllAssistant: string;
     raceSeedKindAck: string;
     raceSeedKindOp: string;
     raceSeedKindVague: string;

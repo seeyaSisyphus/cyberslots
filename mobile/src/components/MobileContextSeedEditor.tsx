@@ -17,7 +17,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
-import { projectSeedTurnRowView } from '@shared/raceRequirementContext';
+import { estimateStagedSeedChars, projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -61,6 +61,10 @@ interface Props {
   onToggleAll: (checked: boolean) => void;
   /** 单独开关某一轮的助手分析（仅 conversation 模式序列化时生效）。 */
   onToggleAssistant?: (id: string) => void;
+  /** 已勾选轮次中被系统默认隔离的实施汇报轮数（收起态也明示防静默丢轮）。 */
+  defaultIsolatedCount?: number;
+  /** 一键带上全部被系统默认隔离的实施汇报轮次。 */
+  onIncludeAllAssistant?: () => void;
 }
 
 export default function MobileContextSeedEditor({
@@ -77,6 +81,8 @@ export default function MobileContextSeedEditor({
   onEdit,
   onToggleAll,
   onToggleAssistant,
+  defaultIsolatedCount = 0,
+  onIncludeAllAssistant,
 }: Props): JSX.Element | null {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
@@ -99,12 +105,14 @@ export default function MobileContextSeedEditor({
   if (items.length === 0) return null;
 
   const checkedCount = items.filter((it) => it.checked).length;
-  const chars = serializeContextSeed(items, lang, mode).length;
+  const isStaged = recipients.includes('builder');
+  const chars = isStaged
+    ? estimateStagedSeedChars(items, lang, mode)
+    : serializeContextSeed(items, lang, mode).length;
   // 只有宿主轮次真的带回了助手产出时才展示双模式分段；否则保持单模式块头。
   const hasAssistantContext = hasSeedAssistantContext(items);
   /** 说明图标的收件人清单取自共享契约表（后端改分发时 UI 自动跟随）。 */
   const roleLabel = (role: string): string => t(`raceRole${role[0]!.toUpperCase()}${role.slice(1)}` as MobileMsgKey);
-  const isStaged = recipients.includes('builder');
   const excluded = isStaged ? [] : SEED_EXCLUDED_ROLES.filter((role) => !recipients.includes(role));
   const receiverLabels = {
     to: recipients.map(roleLabel).join(' · '),
@@ -201,6 +209,25 @@ export default function MobileContextSeedEditor({
       {hasAssistantContext && (
         <div className="px-3 pb-2 pl-[58px] text-[10.5px] leading-snug" style={{ color: 'var(--ink-faint)' }}>
           {t('raceContextModeHint')}
+        </div>
+      )}
+      {enabled && hasAssistantContext && mode === 'conversation' && defaultIsolatedCount > 0 && (
+        <div
+          data-seed-default-isolated
+          className="flex flex-wrap items-center gap-2 px-3 pb-2 pl-[58px] text-[10.5px]"
+          style={{ color: 'var(--ink-soft)' }}
+        >
+          <span>{t('raceSeedDefaultIsolatedNotice', { n: defaultIsolatedCount })}</span>
+          {onIncludeAllAssistant && (
+            <button
+              type="button"
+              onClick={onIncludeAllAssistant}
+              className="inline-flex min-h-[44px] items-center rounded px-1.5 font-medium transition active:opacity-75"
+              style={{ color: 'var(--accent)' }}
+            >
+              {t('raceSeedIncludeAllAssistant')}
+            </button>
+          )}
         </div>
       )}
 

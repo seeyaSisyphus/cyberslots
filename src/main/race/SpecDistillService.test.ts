@@ -609,3 +609,75 @@ describe('buildRaceDistillPrompt（4 模式侧重与红队规则）', () => {
     expect(fullEn).toContain('Asymmetric adoption');
   });
 });
+
+describe('SpecDistillService · 通道 A assistantPolicy 透传', () => {
+  const HOST_MSGS = [
+    { kind: 'user' as const, id: 'u1', turnId: 1, text: '第1轮要求', createdAt: 1 },
+    { kind: 'text' as const, id: 'a1', turnId: 1, text: '第1轮实施汇报内容', streaming: false, createdAt: 2 },
+    { kind: 'user' as const, id: 'u2', turnId: 2, text: '第2轮追加', createdAt: 3 },
+    { kind: 'text' as const, id: 'a2', turnId: 2, text: '第2轮末轮助手回复', streaming: false, createdAt: 4 },
+  ];
+
+  async function runDistill(recipe: Record<string, unknown>, runId: string): Promise<string> {
+    const rig = createRig({
+      hostMessages: HOST_MSGS,
+      onPrompt: (_sid, _text, emit) => {
+        emit({ type: 'text.delta', turnId: 1, text: '## 目标\n完成任务' });
+        emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+    });
+    const { taskId } = await rig.service.start({
+      hostSessionId: 'host-session-1',
+      mode: 'build_audit',
+      launchRunId: runId,
+      contextRecipe: JSON.stringify(recipe),
+    });
+    await vi.waitFor(() => {
+      expect(rig.events.some((e) => e.taskId === taskId && e.status === 'done')).toBe(true);
+    });
+    return rig.promptCalls[0]!.text;
+  }
+
+  it('user-only → exclude-all，不泄露任何轮次助手正文或实施汇报回填', async () => {
+    const text = await runDistill(
+      { version: 1, mode: 'user-only', includedIds: ['u1', 'u2'], defaultStrippedIds: ['u1'] },
+      'policy-uo',
+    );
+    expect(text).toContain('第1轮要求');
+    expect(text).toContain('第2轮追加');
+    expect(text).not.toContain('第1轮实施汇报内容');
+    expect(text).not.toContain('第2轮末轮助手回复');
+  });
+
+  it('default-isolated → 通道 A 按 4 条件定向回填非末轮默认隔离汇报，不回填末轮', async () => {
+    const text = await runDistill(
+      {
+        version: 1,
+        mode: 'conversation',
+        assistantPolicy: 'default-isolated',
+        includedIds: ['u1', 'u2'],
+        defaultStrippedIds: ['u1', 'u2'],
+      },
+      'policy-def',
+    );
+    expect(text).toContain('前任助手实施汇报');
+    expect(text).toContain('第1轮实施汇报内容');
+    expect(text).not.toContain('第2轮末轮助手回复');
+  });
+
+  it('include-all → 解除 defaultStrippedIds，但仍保留手动 stripAssistantIds', async () => {
+    const text = await runDistill(
+      {
+        version: 1,
+        mode: 'conversation',
+        assistantPolicy: 'include-all',
+        includedIds: ['u1', 'u2'],
+        defaultStrippedIds: ['u1'],
+        stripAssistantIds: ['u2'],
+      },
+      'policy-inc',
+    );
+    expect(text).toContain('第1轮实施汇报内容');
+    expect(text).not.toContain('第2轮末轮助手回复');
+  });
+});

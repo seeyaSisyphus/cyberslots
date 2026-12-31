@@ -23,6 +23,7 @@ import {
   type SeedSourceMessage,
 } from './raceSeed';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import type { RaceAssistantPolicy } from './raceContext';
 
 export { classifySeedToolCallWrite } from './raceSeed';
 
@@ -47,6 +48,54 @@ function stripInvolvedFilesLines(text: string): string {
 
 function approxCharCount(text: string): number {
   return text.replace(/\s+/g, '').length;
+}
+
+/** 分阶段模式预览字符估算（与 `buildStagedTranscript` 同源口径：剥离 `涉及文件：` 行与无 `finalPlan` 赛马卡审计摘要，按 `STAGED_CHANNEL_B_MAX` 钳位）。 */
+export function estimateStagedSeedChars(
+  items: readonly RaceSeedItem[],
+  lang: SeedLang,
+  mode: 'user-only' | 'conversation',
+): number {
+  const sections: string[] = [];
+  let turnNum = 0;
+  for (const it of items) {
+    if (!it.checked) continue;
+    const parts: string[] = [];
+    const text = it.text.trim();
+    if (!it.isRaceResult && text) {
+      const label =
+        lang === 'en' ? `[Turn ${turnNum + 1} · Historical User Request]` : `[第 ${turnNum + 1} 轮 · 历史用户提问]`;
+      parts.push(`${label}\n${text}`);
+    }
+    if (mode === 'conversation' && it.includeAssistant !== false && it.assistantText?.trim()) {
+      if (it.isRaceResult) {
+        if (it.hasRaceFinalPlan) {
+          const clean = stripInvolvedFilesLines(it.assistantText);
+          if (clean) {
+            const label =
+              lang === 'en'
+                ? `[Turn ${turnNum + 1} · Historical Race Result]`
+                : `[第 ${turnNum + 1} 轮 · 历史赛马交付卡]`;
+            parts.push(`${label}\n${clean}`);
+          }
+        }
+      } else {
+        const clean = stripInvolvedFilesLines(it.assistantText);
+        if (clean) {
+          const label =
+            lang === 'en' ? `[Turn ${turnNum + 1} · Prior Assistant Analysis]` : `[第 ${turnNum + 1} 轮 · 前任助手分析]`;
+          parts.push(`${label}\n${clean}`);
+        }
+      }
+    }
+    if (parts.length > 0) {
+      sections.push(parts.join('\n\n'));
+      turnNum += 1;
+    }
+  }
+  if (sections.length === 0) return 0;
+  const tagOverhead = '<originating_conversation-00000000>\n\n</originating_conversation-00000000>'.length;
+  return Math.min(STAGED_CHANNEL_B_MAX, tagOverhead + sections.join('\n\n').length);
 }
 
 function clipHeadTail(text: string, maxChars: number, headRatio = 0.25): string {
@@ -171,6 +220,8 @@ export interface StagedTranscriptInput {
   stripAssistantIds?: ReadonlySet<string>;
   /** 系统按默认策略隔离助手回复的轮次 id（通道 A 按 4 条件定向回填实施汇报）。 */
   defaultStrippedIds?: ReadonlySet<string>;
+  /** 助手正文隔离总策略（exclude-all = 仅用户要求；include-all = 解除默认隔离；default-isolated = 维持逐轮分层）。 */
+  assistantPolicy?: RaceAssistantPolicy;
   /** 用户在编辑器中改写过的轮次文本。 */
   editedTexts?: Readonly<Record<string, string>>;
   /** 与有序 `RaceAttachmentManifest` 对齐的每轮图片序号（`[图 N]`）。 */
@@ -388,6 +439,16 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
   const includeSet = input.includeAssistantIds;
   const stripSet = input.stripAssistantIds;
   const defaultStripSet = input.defaultStrippedIds;
+  const excludeAll = input.assistantPolicy === 'exclude-all';
+  const includeAll = input.assistantPolicy === 'include-all';
+  const resolveTurnVisibility = (id: string): { manuallyStripped: boolean; defaultStripped: boolean } => {
+    if (excludeAll) return { manuallyStripped: true, defaultStripped: false };
+    const explicitlyIncluded = includeSet?.has(id) === true;
+    const manuallyStripped = !explicitlyIncluded && stripSet?.has(id) === true;
+    const defaultStripped =
+      !includeAll && !explicitlyIncluded && !manuallyStripped && defaultStripSet?.has(id) === true;
+    return { manuallyStripped, defaultStripped };
+  };
   // 计算最后一个确实会被输出的后续轮次下标（排除无正文/无图/被剥离的空赛马末轮）
   let lastEmittableIdx = -1;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -395,9 +456,7 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
     const hasImg = (input.imageIndicesByTurn?.get(t.id)?.length ?? 0) > 0;
     const hasUser = Boolean(t.userText || hasImg || !t.isRaceResult);
     const hasQa = t.askUserQa.length > 0;
-    const expInc = includeSet?.has(t.id) === true;
-    const manStrip = !expInc && stripSet?.has(t.id) === true;
-    const defStrip = !expInc && !manStrip && defaultStripSet?.has(t.id) === true;
+    const { manuallyStripped: manStrip, defaultStripped: defStrip } = resolveTurnVisibility(t.id);
     const hasVisibleRaceCard = t.isRaceResult && !manStrip && !defStrip && Boolean(t.raceFinalPlan);
     const hasVisibleAssistant = !manStrip && !defStrip && t.assistantTexts.length > 0;
     if (hasUser || hasQa || hasVisibleRaceCard || hasVisibleAssistant) {
@@ -429,9 +488,7 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
       parts.push(...t.askUserQa.map((qa) => escapeNonceClosingTag(qa, tagName)));
     }
 
-    const explicitlyIncluded = includeSet?.has(t.id) === true;
-    const manuallyStripped = !explicitlyIncluded && stripSet?.has(t.id) === true;
-    const defaultStripped = !explicitlyIncluded && !manuallyStripped && defaultStripSet?.has(t.id) === true;
+    const { manuallyStripped, defaultStripped } = resolveTurnVisibility(t.id);
 
     // 历史赛马交付卡：无 finalPlan 时绝不回落 auditSummary
     if (t.isRaceResult && !manuallyStripped && !defaultStripped) {

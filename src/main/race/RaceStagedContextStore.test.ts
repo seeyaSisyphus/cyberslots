@@ -745,4 +745,86 @@ describe('RaceStagedContextStore & buildAndFreezeStagedInputs', () => {
       warnSpy.mockRestore();
     }
   });
+
+  it('分阶段通道 B 遵守 mode 与 assistantPolicy（user-only 不泄助手正文，include-all 解除默认隔离但保留手动剥离）', async () => {
+    const srcDir = makeTmp();
+    const store = new RaceStagedContextStore(join(makeTmp(), 'race-staged'));
+    const hostMessages = [
+      { kind: 'user' as const, id: 'u1', turnId: 1, text: '第一轮问题', createdAt: 1 },
+      { kind: 'text' as const, id: 'a1', turnId: 1, text: '第一轮排查分析', streaming: false, createdAt: 2 },
+      { kind: 'user' as const, id: 'u2', turnId: 2, text: '第二轮问题', createdAt: 3 },
+      { kind: 'text' as const, id: 'a2', turnId: 2, text: '第二轮讨论回复', streaming: false, createdAt: 4 },
+    ];
+    const baseReq = {
+      mode: 'build_audit' as const,
+      prompt: '执行任务',
+      cwd: srcDir,
+      parentSessionId: 'host-policy',
+      roles: {
+        racerA: { engine: 'codex' as const, modelId: 'm' },
+        racerB: { engine: 'codex' as const, modelId: 'm' },
+        judge: { engine: 'codex' as const, modelId: 'm' },
+        builder: { engine: 'codex' as const, modelId: 'm' },
+        auditor: { engine: 'codex' as const, modelId: 'm' },
+      },
+    };
+    const fakeSessions = { getMessages: () => hostMessages } as unknown as SessionQueryPort;
+
+    // 1. user-only（无显式 assistantPolicy）→ 排除全部助手回复
+    await buildAndFreezeStagedInputs({
+      preparedId: 'policy-user-only',
+      req: {
+        ...baseReq,
+        contextRecipe: { version: 1, mode: 'user-only', includedIds: ['u1', 'u2'] },
+      },
+      sessions: fakeSessions,
+      stagedStore: store,
+    });
+    const userOnlyBlock = (await store.readStagedBundle('policy-user-only'))?.stagedContextBlock ?? '';
+    expect(userOnlyBlock).toContain('第一轮问题');
+    expect(userOnlyBlock).toContain('第二轮问题');
+    expect(userOnlyBlock).not.toContain('第一轮排查分析');
+    expect(userOnlyBlock).not.toContain('第二轮讨论回复');
+
+    // 2. conversation + default-isolated → 仅隔离 defaultStrippedIds
+    await buildAndFreezeStagedInputs({
+      preparedId: 'policy-default-isolated',
+      req: {
+        ...baseReq,
+        contextRecipe: {
+          version: 1,
+          mode: 'conversation',
+          assistantPolicy: 'default-isolated',
+          includedIds: ['u1', 'u2'],
+          defaultStrippedIds: ['u1'],
+        },
+      },
+      sessions: fakeSessions,
+      stagedStore: store,
+    });
+    const defaultBlock = (await store.readStagedBundle('policy-default-isolated'))?.stagedContextBlock ?? '';
+    expect(defaultBlock).not.toContain('第一轮排查分析');
+    expect(defaultBlock).toContain('第二轮讨论回复');
+
+    // 3. conversation + include-all → 解除 defaultStrippedIds，但仍尊重手动 stripAssistantIds
+    await buildAndFreezeStagedInputs({
+      preparedId: 'policy-include-all',
+      req: {
+        ...baseReq,
+        contextRecipe: {
+          version: 1,
+          mode: 'conversation',
+          assistantPolicy: 'include-all',
+          includedIds: ['u1', 'u2'],
+          defaultStrippedIds: ['u1'],
+          stripAssistantIds: ['u2'],
+        },
+      },
+      sessions: fakeSessions,
+      stagedStore: store,
+    });
+    const includeAllBlock = (await store.readStagedBundle('policy-include-all'))?.stagedContextBlock ?? '';
+    expect(includeAllBlock).toContain('第一轮排查分析');
+    expect(includeAllBlock).not.toContain('第二轮讨论回复');
+  });
 });

@@ -3,6 +3,7 @@ import {
   buildStagedTranscript,
   countPendingConfirmItems,
   deriveRaceDisplayPrompt,
+  estimateStagedSeedChars,
   evaluateRaceLaunchReadiness,
   findPendingConfirmRange,
   normalizeDistilledSpec,
@@ -361,5 +362,186 @@ describe('raceRequirementContext', () => {
     // 仅有 ## 待确认项（无任何实质需求节）也判为 invalid，防空白规格写回主框
     const pendingOnly = '## 待确认项\n- [ ] 缺少目标正文的孤立项';
     expect(normalizeDistilledSpec(pendingOnly, 'zh').validHeading).toBe(false);
+  });
+
+  it('ignores scope bookkeeping writes and pure read-only pwsh queries in race seed classification while keeping real product writes', () => {
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's1',
+        toolKind: 'edit',
+        toolName: 'Write',
+        locations: ['.dev/scope-session-abc123.json'],
+      }).writes,
+    ).toBe(false);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's2',
+        toolKind: 'edit',
+        toolName: 'Edit',
+        content: {
+          diff: { path: 'D:\\repo\\.dev\\scope-session-abc123.json' },
+        },
+        locations: ['D:\\repo\\.dev\\scope-session-abc123.json'],
+      }).writes,
+    ).toBe(false);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's3',
+        toolKind: 'execute',
+        command: 'node scripts/scope-guard.mjs --init',
+      }).writes,
+    ).toBe(false);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's4',
+        toolKind: 'execute',
+        command: 'npm run scope:check',
+      }).writes,
+    ).toBe(false);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's5',
+        toolKind: 'execute',
+        command: 'Get-ChildItem src | Select-String "raceSeed"',
+      }).writes,
+    ).toBe(false);
+
+    // 混合产品文件或延迟 diff 或写盘命令必须仍判写
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 'w1',
+        toolKind: 'edit',
+        toolName: 'Edit',
+        locations: ['.dev/scope-session-abc123.json'],
+        content: { patch: '--- a/.dev/scope-session-abc123.json\n+++ b/.dev/scope-session-abc123.json\n--- a/src/app.ts\n+++ b/src/app.ts\n' },
+      }).writes,
+    ).toBe(true);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 'w2',
+        toolKind: 'edit',
+        diffDeferred: true,
+        locations: ['.dev/scope-session-abc123.json'],
+      }).writes,
+    ).toBe(true);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 'w3',
+        toolKind: 'execute',
+        command: 'node scripts/scope-guard.mjs --init && echo hi > src/a.ts',
+      }).writes,
+    ).toBe(true);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 'w4',
+        toolKind: 'execute',
+        command: 'node scripts/scope-guard.mjs --init -e "fs.writeFileSync(1,2)"',
+      }).writes,
+    ).toBe(true);
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 's6',
+        toolKind: 'execute',
+        command: 'node ./scripts/scope-guard.mjs --init --scope ./.dev/scope-session-abc.json',
+      }).writes,
+    ).toBe(false);
+    // 越界脚本路径、非 bookkeeping --scope、缺参/吞参数与 *** Move to: 必须仍判写
+    for (const badCmd of [
+      'node scripts/scope-guard.mjs --init --scope ../outside.json',
+      'node scripts/scope-guard.mjs --init --scope src/a.ts',
+      'node scripts/scope-guard.mjs --init --scope --check',
+      'node scripts/scope-guard.mjs --init --scope',
+      'node ../outside/scripts/scope-guard.mjs --init',
+      'node /tmp/untrusted/scripts/scope-guard.mjs --init',
+    ]) {
+      expect(classifySeedToolCallWrite({ kind: 'tool_call', id: badCmd, toolKind: 'execute', command: badCmd }).writes, badCmd).toBe(true);
+    }
+    expect(
+      classifySeedToolCallWrite({
+        kind: 'tool_call',
+        id: 'w-move',
+        toolKind: 'edit',
+        locations: ['.dev/scope-session-x.json'],
+        content: { patch: '*** Begin Patch\n*** Update File: .dev/scope-session-x.json\n*** Move to: src/evil.ts\n*** End Patch' },
+      }).writes,
+    ).toBe(true);
+
+    // estimateStagedSeedChars 与 buildStagedTranscript 同口径：排除无 finalPlan 审计摘要与涉及文件行
+    const auditOnlySeed = buildSeedItems(
+      [
+        { kind: 'user', id: 'u1', turnId: 1, text: '看下原因' },
+        { kind: 'text', id: 'a1', turnId: 1, text: '涉及文件：src/a.ts\n\n简短分析' },
+        {
+          kind: 'race_result',
+          id: 'rr1',
+          turnId: -1,
+          text: 'summary',
+          raceResult: {
+            raceId: 'r-aud',
+            prompt: '审计历史',
+            version: 0,
+            delivered: true,
+            deliveryKind: 'audit',
+            auditSummary: '很长很长的审计摘要正文'.repeat(20),
+          },
+        },
+      ],
+      '',
+      'zh',
+    );
+    const stagedConvChars = estimateStagedSeedChars(auditOnlySeed, 'zh', 'conversation');
+    const stagedUserChars = estimateStagedSeedChars(auditOnlySeed, 'zh', 'user-only');
+    expect(stagedConvChars).toBeGreaterThan(stagedUserChars);
+    expect(stagedConvChars).toBeLessThan(150);
+
+    // 端到端复现：第 1 轮仅只读 pwsh + 流程声明文件 + scope-guard，不被误判写盘轮
+    const msgs: SeedSourceMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '查原因' },
+      { kind: 'tool_call', id: 't1', turnId: 1, toolKind: 'execute', command: 'Get-Content src/a.ts | Select-String foo' },
+      { kind: 'tool_call', id: 't2', turnId: 1, toolKind: 'execute', command: 'node scripts/scope-guard.mjs --init' },
+      { kind: 'tool_call', id: 't3', turnId: 1, toolKind: 'edit', toolName: 'Edit', locations: ['.dev/scope-session-host.json'] },
+      { kind: 'tool_call', id: 't4', turnId: 1, toolKind: 'execute', command: 'npm run scope:check' },
+      { kind: 'text', id: 'a1', turnId: 1, text: '根因分析正文' },
+      { kind: 'user', id: 'u2', turnId: 2, text: '整理成现象和原因' },
+      { kind: 'text', id: 'a2', turnId: 2, text: '整理后的摘要' },
+    ];
+    const items = buildSeedItems(msgs, '', 'zh');
+    expect(items[0]!.hasWriteTools).toBeUndefined();
+    expect(items[1]!.hasWriteTools).toBeUndefined();
+
+    // assistantPolicy: exclude-all / include-all 在 buildStagedTranscript 严格生效
+    const excluded = buildStagedTranscript({
+      messages: msgs,
+      includedIds: ['u1', 'u2'],
+      assistantPolicy: 'exclude-all',
+      channel: 'channel-b',
+      nonce: '11223344',
+      lang: 'zh',
+    });
+    expect(excluded.block).not.toContain('前任助手分析');
+    expect(excluded.block).not.toContain('根因分析正文');
+    expect(excluded.block).not.toContain('整理后的摘要');
+
+    const included = buildStagedTranscript({
+      messages: msgs,
+      includedIds: ['u1', 'u2'],
+      defaultStrippedIds: new Set(['u1']),
+      assistantPolicy: 'include-all',
+      channel: 'channel-b',
+      nonce: '11223344',
+      lang: 'zh',
+    });
+    expect(included.block).toContain('[第 1 轮 · 前任助手分析]\n根因分析正文');
+    expect(included.block).toContain('[第 2 轮 · 前任助手分析]\n整理后的摘要');
   });
 });

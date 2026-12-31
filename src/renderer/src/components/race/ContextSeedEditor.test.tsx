@@ -296,4 +296,19 @@ describe('ContextSeedEditor', () => {
     expect(userOnly.className).not.toContain('seg-pill');
     expect(userOnly.className).toContain('enabled:hover:text-ink');
   });
+
+  it('收起态在 conversation 且存在默认隔离轮次时明示轮数并提供一键全部带上', () => {
+    const onIncludeAllAssistant = vi.fn<() => void>();
+    render({
+      items: seedItemsWithAssistant(),
+      mode: 'conversation',
+      defaultIsolatedCount: 2,
+      onIncludeAllAssistant,
+    });
+    expect(container.textContent ?? '').toContain(translate('raceSeedDefaultIsolatedNotice', { n: '2' }));
+    const includeAllBtn = buttonByText(translate('raceSeedIncludeAllAssistant'));
+    expect(includeAllBtn).toBeTruthy();
+    click(includeAllBtn!);
+    expect(onIncludeAllAssistant).toHaveBeenCalledTimes(1);
+  });
 });

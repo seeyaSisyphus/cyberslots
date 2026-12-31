@@ -225,11 +225,14 @@ export default function RaceFireSheet({
     seedItems,
     seedMode,
     setSeedMode,
+    assistantPolicy,
+    defaultIsolatedCount,
     checkedTurnIds,
     onToggleSeedItem: handleToggleSeed,
     onEditSeedItem: handleEditSeed,
     onToggleAllSeedItems: handleToggleAllSeeds,
     onToggleSeedAssistant: handleToggleSeedAssistant,
+    onIncludeAllAssistant: handleIncludeAllAssistant,
   } = useRaceSeedController({
     open,
     sourceMessages: seedHistory.messages,
@@ -280,7 +283,7 @@ export default function RaceFireSheet({
     onPromptChange: setPrompt,
     onProgrammaticPromptWrite: setPrompt,
     getContextRecipe: () => {
-      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode);
+      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode, { assistantPolicy });
       return recipe ? JSON.stringify(recipe) : undefined;
     },
     getWithContext: () => withContext,
@@ -708,7 +711,7 @@ export default function RaceFireSheet({
         effectiveDesignateCheck?.status === 'valid' ? effectiveDesignateCheck.strategy : undefined;
       let contextRecipe =
         hasSeedHistory || !withContext || seedMode === 'conversation'
-          ? buildRaceContextRecipe(seedItems, withContext, seedMode)
+          ? buildRaceContextRecipe(seedItems, withContext, seedMode, { assistantPolicy })
           : undefined;
       if (contextRecipe && launch.critiqueSourceMessageId && launch.hasSourcePlan && seedMessages.length > 0) {
         const msgIdx = seedMessages.findIndex((m) => m.id === launch.critiqueSourceMessageId);
@@ -1157,6 +1160,8 @@ export default function RaceFireSheet({
             onEdit={handleEditSeed}
             onToggleAll={handleToggleAllSeeds}
             onToggleAssistant={handleToggleSeedAssistant}
+            defaultIsolatedCount={defaultIsolatedCount}
+            onIncludeAllAssistant={handleIncludeAllAssistant}
           />
 
           {/* 阶段 1：规划竞速（单行四列，去行间线） */}

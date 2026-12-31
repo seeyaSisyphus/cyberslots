@@ -772,4 +772,57 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(latestPayload()?.designateStrategy).toBe('adoptA');
     expect(latestPayload()?.designateComment).toBe('只保留注释');
   });
+
+  it('build_audit 发令透传 contextRecipe.assistantPolicy（default-isolated / include-all / exclude-all）', async () => {
+    const stagedMessages = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '先改按钮' },
+      { kind: 'tool_call', id: 'tc1', turnId: 1, toolKind: 'edit', toolName: 'Edit', locations: ['src/btn.ts'], status: 'completed' },
+      { kind: 'text', id: 'a1', turnId: 1, text: '已改按钮样式', streaming: false },
+      { kind: 'user', id: 'u2', turnId: 2, text: '确认颜色' },
+      { kind: 'text', id: 'a2', turnId: 2, text: '红色没问题', streaming: false },
+    ];
+    const fireAndReadRecipe = async (setup: () => void): Promise<Record<string, unknown>> => {
+      raceCreatePayload = undefined;
+      useChatStore.setState({ ui: { s1: { messages: stagedMessages } } as never });
+      renderSetup();
+      act(() => {
+        useRaceStore.getState().openSetup();
+      });
+      await flush();
+      clickButtonByText('执行并审计');
+      await flush();
+      setup();
+      await flush();
+      await act(async () => {
+        fireButton().click();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const rec = (raceCreatePayload as Record<string, unknown> | undefined)?.contextRecipe as
+        | Record<string, unknown>
+        | undefined;
+      expect(rec).toBeDefined();
+      return rec!;
+    };
+
+    const defRecipe = await fireAndReadRecipe(() => {
+      expect(document.body.textContent).toContain('已默认隔离 1 轮实施汇报');
+    });
+    expect(defRecipe.mode).toBe('conversation');
+    expect(defRecipe.assistantPolicy).toBe('default-isolated');
+    expect(defRecipe.defaultStrippedIds).toEqual(['u1']);
+
+    const incRecipe = await fireAndReadRecipe(() => {
+      clickButtonByText('全部带上');
+    });
+    expect(incRecipe.mode).toBe('conversation');
+    expect(incRecipe.assistantPolicy).toBe('include-all');
+    expect(incRecipe.defaultStrippedIds).toBeUndefined();
+    expect(incRecipe.includeAssistantIds).toEqual(['u1']);
+
+    const excRecipe = await fireAndReadRecipe(() => {
+      clickButtonByText('仅我的要求');
+    });
+    expect(excRecipe.mode).toBe('user-only');
+    expect(excRecipe.assistantPolicy).toBe('exclude-all');
+  });
 });

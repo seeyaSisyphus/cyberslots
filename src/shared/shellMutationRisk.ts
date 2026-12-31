@@ -12,6 +12,55 @@ export const READ_ONLY_BASE_COMMANDS = new Set([
   'stat', 'file', 'du', 'df',
 ]);
 
+/** 明确只读的 PowerShell cmdlet（不含 Measure-Command/Where-Object/ForEach-Object 等可执行脚本块 cmdlet）。 */
+export const READ_ONLY_PWSH_CMDLETS = new Set([
+  'get-childitem', 'get-content', 'get-item', 'get-itemproperty', 'get-location',
+  'get-command', 'get-process', 'get-ciminstance', 'get-wmiobject', 'get-service',
+  'get-date', 'get-host', 'get-alias', 'get-member', 'get-help', 'get-filehash',
+  'get-variable', 'get-history', 'get-eventlog', 'get-winevent',
+  'get-nettcpconnection', 'get-module', 'get-culture', 'get-psdrive',
+  'get-executionpolicy', 'get-acl', 'get-unique',
+  'select-string', 'select-object', 'measure-object', 'test-path',
+  'test-connection', 'test-netconnection', 'compare-object',
+  'format-table', 'format-list', 'format-wide', 'format-hex',
+  'out-string', 'out-null', 'out-host', 'write-output', 'write-host',
+  'convertto-json', 'convertfrom-json', 'sort-object', 'group-object',
+]);
+
+function hasPwshDynamicExec(segment: readonly string[]): boolean {
+  return segment.some(
+    (tok) =>
+      tok.includes('$(') ||
+      tok.includes('@(') ||
+      tok.includes('(') ||
+      tok.includes(')') ||
+      tok.includes('[') ||
+      tok.includes(']') ||
+      tok.includes('{') ||
+      tok.includes('}') ||
+      tok.includes('`') ||
+      tok.includes('::'),
+  );
+}
+
+/** Windows `sort /O out.txt` 写文件参数（避开 Linux `sort /opt/file.txt` 路径误伤）。 */
+function hasSortOutputFlag(rawBase: string, rest: readonly string[]): boolean {
+  const isWinSortExe = !rawBase.includes('/') && !rawBase.includes('\\') && rawBase === 'sort.exe';
+  return rest.some((token) => {
+    if (SORT_OUTPUT_FLAG_RE.test(token)) return true;
+    const lower = token.toLowerCase();
+    if (lower === '/o' || /^\/o:/.test(lower)) return true;
+    return isWinSortExe && /^\/o.+/.test(lower);
+  });
+}
+
+function normalizeBareExe(base: string): string {
+  if (!base.includes('/') && !base.includes('\\') && base.endsWith('.exe')) {
+    return base.slice(0, -4);
+  }
+  return base;
+}
+
 /** 只要出现即视为可能写盘的基础命令（未知命令同样保守视为可能写）。 */
 export const WRITE_BASE_COMMANDS = new Set([
   'rm', 'mv', 'cp', 'install', 'ln', 'touch', 'mkdir', 'truncate', 'dd',
@@ -222,12 +271,54 @@ export function stripNonShellHeredocBodies(command: string): string {
   return out.join('\n');
 }
 
+/** 单个命令片段是否可能写盘（不含整行重定向检查）。 */
+export function segmentMayWrite(segment: string[]): boolean {
+  const parsed = baseCommand(segment);
+  if (!parsed) return false;
+  const base = normalizeBareExe(parsed.base);
+  const { rest } = parsed;
+  if (base === 'git') {
+    const sub = gitSubcommand(rest);
+    if (sub === null) return true;
+    if (sub === 'config') {
+      const idx = rest.findIndex((token) => token.toLowerCase() === 'config');
+      const after = idx >= 0 ? rest.slice(idx + 1) : [];
+      return !after.includes('--get');
+    }
+    if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true;
+    if (rest.some((token) => GIT_OUTPUT_FLAG_RE.test(token))) return true;
+    return false;
+  }
+  if (CONDITIONAL_LINT_FORMAT_COMMANDS.has(base)) {
+    return rest.some((token) => LINT_WRITE_FLAG_RE.test(token));
+  }
+  if (WRITE_BASE_COMMANDS.has(base)) return true;
+  if (base === 'sed' || base === 'perl') {
+    return rest.some((token) => IN_PLACE_FLAG_RE.test(token));
+  }
+  if (base === 'find') {
+    return rest.some((token) => FIND_EXEC_FLAGS.has(token) || FIND_WRITE_FLAGS.has(token));
+  }
+  if (base === 'sort') {
+    if (hasSortOutputFlag(parsed.base, rest)) return true;
+    return hasPwshDynamicExec(rest);
+  }
+  if (base === 'where' || base === 'diff') {
+    return hasPwshDynamicExec(rest);
+  }
+  if (READ_ONLY_PWSH_CMDLETS.has(base)) {
+    return hasPwshDynamicExec(rest);
+  }
+  return !READ_ONLY_BASE_COMMANDS.has(base);
+}
+
 /**
  * 该 shell 命令是否可能写工作区文件。
  *
  * 判定顺序：出现重定向（`>` / `>>`）→ 可能写；逐片段看基础命令：
  * 明确只读白名单（find 额外检查 -delete/-exec；sed/perl 额外检查 -i；
- * eslint/oxlint/prettier 仅在含 `--fix`/`-w`/`--write` 时视为写）→ 只读；
+ * eslint/oxlint/prettier 仅在含 `--fix`/`-w`/`--write` 时视为写；
+ * PowerShell 只读 cmdlet 额外拒绝脚本块与子表达式）→ 只读；
  * 写类命令/未知命令 → 可能写。整条命令都只读才返回 false。
  */
 export function commandMayWrite(command: string): boolean {
@@ -236,40 +327,7 @@ export function commandMayWrite(command: string): boolean {
   const tokens = tokenizeShell(trimmed);
   if (tokens.some((token) => token === '>' || token === '>>')) return true;
   for (const segment of shellSegments(tokens)) {
-    const parsed = baseCommand(segment);
-    if (!parsed) continue;
-    const { base, rest } = parsed;
-    if (base === 'git') {
-      const sub = gitSubcommand(rest);
-      if (sub === null) return true;
-      if (sub === 'config') {
-        const idx = rest.findIndex((token) => token.toLowerCase() === 'config');
-        const after = idx >= 0 ? rest.slice(idx + 1) : [];
-        if (!after.includes('--get')) return true;
-        continue;
-      }
-      if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true;
-      if (rest.some((token) => GIT_OUTPUT_FLAG_RE.test(token))) return true;
-      continue;
-    }
-    if (CONDITIONAL_LINT_FORMAT_COMMANDS.has(base)) {
-      if (rest.some((token) => LINT_WRITE_FLAG_RE.test(token))) return true;
-      continue;
-    }
-    if (WRITE_BASE_COMMANDS.has(base)) return true;
-    if (base === 'sed' || base === 'perl') {
-      if (rest.some((token) => IN_PLACE_FLAG_RE.test(token))) return true;
-      continue;
-    }
-    if (base === 'find') {
-      if (rest.some((token) => FIND_EXEC_FLAGS.has(token) || FIND_WRITE_FLAGS.has(token))) return true;
-      continue;
-    }
-    if (base === 'sort') {
-      if (rest.some((token) => SORT_OUTPUT_FLAG_RE.test(token))) return true;
-      continue;
-    }
-    if (!READ_ONLY_BASE_COMMANDS.has(base)) return true;
+    if (segmentMayWrite(segment)) return true;
   }
   return false;
 }

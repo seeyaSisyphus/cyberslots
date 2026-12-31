@@ -1275,9 +1275,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   );
 }
 
-/** 赛马角色会话面包屑：角色会话被侧栏隐藏（赛马寄生设计），从赛马视图
- *  「↗ 打开执行会话」等入口跳进来后，靠这条横幅看清自己在哪、
- *  一键回赛马视图或回发起该赛马的宿主对话。 */
+/** 赛马角色会话面包屑：角色会话被侧栏隐藏（赛马寄生设计），经深链或历史状态
+ *  进入角色会话后，靠这条横幅看清自己在哪、一键回赛马视图或回宿主对话。 */
 function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {  const t = useT();
   const race = useRaceStore((s) => s.races[raceId]);
   const openRace = useRaceStore((s) => s.openRace);

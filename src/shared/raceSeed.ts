@@ -27,7 +27,15 @@ import type {
 } from './domain/session';
 import { isRaceResultOverridden } from './raceResultReport';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
-import { commandMayWrite, isReadOnlySubagentRole } from './shellMutationRisk';
+import {
+  baseCommand,
+  commandMayWrite,
+  isReadOnlySubagentRole,
+  segmentMayWrite,
+  shellSegments,
+  stripNonShellHeredocBodies,
+  tokenizeShell,
+} from './shellMutationRisk';
 
 export type SeedLang = 'zh' | 'en';
 
@@ -391,6 +399,99 @@ interface SeedRound {
 }
 
 const TODO_WRITE_NAME_RE = /\btodo\b|todowrite|todo_write/i;
+/** 仅在赛马摘录轮次分类中忽略的流程声明文件（changeTracker 仍照常追踪真实磁盘写入）。 */
+const SCOPE_BOOKKEEPING_PATH_RE = /(?:^|[\\/])\.dev[\\/]scope(?:-session-[A-Za-z0-9_-]+)?\.json$/i;
+const RELATIVE_SCOPE_BOOKKEEPING_PATH_RE = /^(?:\.[\\/])?\.dev[\\/]scope(?:-session-[A-Za-z0-9_-]+)?\.json$/i;
+
+function isScopeBookkeepingPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return false;
+  return SCOPE_BOOKKEEPING_PATH_RE.test(trimmed);
+}
+
+function isRelativeScopeBookkeepingPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('-') || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return false;
+  return RELATIVE_SCOPE_BOOKKEEPING_PATH_RE.test(trimmed);
+}
+
+function extractPatchPaths(patch: string): string[] | null {
+  const paths: string[] = [];
+  for (const line of patch.split(/\r?\n/)) {
+    const m = /^(?:[+-]{3} (?:[ab]\/)?|\*\*\* (?:Update|Add|Delete) File: |\*\*\* Move to:\s*)([^\t\r\n]+)$/.exec(line);
+    if (!m) continue;
+    const p = m[1]!.trim();
+    if (!p || p === '/dev/null') continue;
+    paths.push(p);
+  }
+  return paths.length > 0 ? paths : null;
+}
+
+function isScopeBookkeepingOnlyWrite(m: SeedSourceMessage, paths: readonly string[]): boolean {
+  if (m.patchDeferred === true || m.diffDeferred === true) return false;
+  if (paths.length === 0 || !paths.every((p) => isScopeBookkeepingPath(p))) return false;
+  const rawPatch =
+    typeof m.content?.patch === 'string' && m.content.patch.trim()
+      ? m.content.patch
+      : typeof m.patch === 'string' && m.patch.trim()
+        ? m.patch
+        : undefined;
+  if (rawPatch) {
+    const patchPaths = extractPatchPaths(rawPatch);
+    if (!patchPaths || !patchPaths.every((p) => isScopeBookkeepingPath(p))) return false;
+  }
+  return true;
+}
+
+function isScopeGuardSegment(segment: string[]): boolean {
+  const parsed = baseCommand(segment);
+  if (!parsed) return false;
+  const rawBase = parsed.base;
+  const base =
+    !rawBase.includes('/') && !rawBase.includes('\\') && rawBase.endsWith('.exe')
+      ? rawBase.slice(0, -4)
+      : rawBase;
+  const { rest } = parsed;
+  if (base === 'npm') {
+    return rest.length === 2 && rest[0] === 'run' && rest[1] === 'scope:check';
+  }
+  if (base === 'node') {
+    if (rest.length < 2) return false;
+    const script = rest[0]!.replace(/\\/g, '/').toLowerCase();
+    if (script !== 'scripts/scope-guard.mjs' && script !== './scripts/scope-guard.mjs') return false;
+    let hasAction = false;
+    for (let i = 1; i < rest.length; i += 1) {
+      const tok = rest[i]!;
+      if (tok === '--init' || tok === '--check' || tok === '--refresh-baseline') {
+        if (hasAction) return false;
+        hasAction = true;
+        continue;
+      }
+      if (tok === '--scope' && i + 1 < rest.length) {
+        const target = rest[i + 1]!;
+        if (!isRelativeScopeBookkeepingPath(target)) return false;
+        i += 1;
+        continue;
+      }
+      return false;
+    }
+    return hasAction;
+  }
+  return false;
+}
+
+/** 赛马摘录轮次用：在 `commandMayWrite` 基础上忽略纯流程声明命令（scope-guard / scope:check）。 */
+function commandMayWriteProduct(command: string): boolean {
+  if (!commandMayWrite(command)) return false;
+  const trimmed = stripNonShellHeredocBodies(command).trim();
+  if (!trimmed) return false;
+  const tokens = tokenizeShell(trimmed);
+  if (tokens.some((token) => token === '>' || token === '>>')) return true;
+  for (const segment of shellSegments(tokens)) {
+    if (segmentMayWrite(segment) && !isScopeGuardSegment(segment)) return true;
+  }
+  return false;
+}
 
 /** 跨端同构写盘工具判定（兼容桌面嵌套 content 与手机顶层 deferred 字段）。 */
 export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boolean; paths: string[] } {
@@ -416,6 +517,7 @@ export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boole
   ) {
     pushPath(nestedDiffPath ?? diffPath);
     for (const loc of m.locations ?? []) pushPath(loc);
+    if (isScopeBookkeepingOnlyWrite(m, paths)) return { writes: false, paths: [] };
     return { writes: true, paths };
   }
   const toolKind = m.toolKind?.toLowerCase() ?? '';
@@ -423,6 +525,7 @@ export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boole
     const label = `${m.toolName ?? ''} ${m.title ?? ''}`;
     if (TODO_WRITE_NAME_RE.test(label)) return { writes: false, paths: [] };
     for (const loc of m.locations ?? []) pushPath(loc);
+    if (isScopeBookkeepingOnlyWrite(m, paths)) return { writes: false, paths: [] };
     return { writes: true, paths };
   }
   if (toolKind === 'execute') {
@@ -430,7 +533,7 @@ export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boole
     if (m.commandDeferred === true && !cmd?.trim()) {
       return { writes: true, paths: [] };
     }
-    const writes = cmd ? commandMayWrite(cmd) : false;
+    const writes = cmd ? commandMayWriteProduct(cmd) : false;
     if (writes) for (const loc of m.locations ?? []) pushPath(loc);
     return { writes, paths };
   }

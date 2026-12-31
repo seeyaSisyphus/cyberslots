@@ -627,4 +627,59 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
       callMock.mockImplementation(defaultImpl);
     }
   });
+
+  it('build_audit 默认隔离提示与「全部带上」热区生效，并透传 contextRecipe.assistantPolicy', async () => {
+    const stagedMessages = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '先改按钮' },
+      { kind: 'tool_call', id: 'tc1', turnId: 1, toolKind: 'edit', toolName: 'Edit', locations: ['src/btn.ts'], status: 'completed' },
+      { kind: 'text', id: 'a1', turnId: 1, text: '已改按钮样式', streaming: false },
+      { kind: 'user', id: 'u2', turnId: 2, text: '确认颜色' },
+      { kind: 'text', id: 'a2', turnId: 2, text: '红色没问题', streaming: false },
+    ] as unknown as RemoteMessage[];
+    const callMock = client.call as unknown as ReturnType<typeof vi.fn>;
+
+    const fireBuildAudit = async (setup: () => void): Promise<Record<string, unknown>> => {
+      callMock.mockClear();
+      for (const r of roots.splice(0)) act(() => { r.unmount(); });
+      await render(stagedMessages, false);
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('执行并审计'))!);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      setup();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('发令'))!);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const createCall = callMock.mock.calls.find((c) => c[0] === 'race.create');
+      expect(createCall).toBeTruthy();
+      return ((createCall![1] as { contextRecipe?: Record<string, unknown> }).contextRecipe ?? {});
+    };
+
+    const defRecipe = await fireBuildAudit(() => {
+      const notice = host.querySelector('[data-seed-default-isolated]');
+      expect(notice).not.toBeNull();
+      expect(notice?.textContent).toContain('已默认隔离 1 轮实施汇报');
+      const includeAllBtn = [...notice!.querySelectorAll('button')].find((b) => b.textContent?.includes('全部带上'));
+      expect(includeAllBtn).toBeDefined();
+      expect(includeAllBtn!.className).toContain('min-h-[44px]');
+    });
+    expect(defRecipe.mode).toBe('conversation');
+    expect(defRecipe.assistantPolicy).toBe('default-isolated');
+
+    const incRecipe = await fireBuildAudit(() => {
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('全部带上'))!);
+    });
+    expect(incRecipe.mode).toBe('conversation');
+    expect(incRecipe.assistantPolicy).toBe('include-all');
+
+    const excRecipe = await fireBuildAudit(() => {
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('仅我的要求'))!);
+    });
+    expect(excRecipe.mode).toBe('user-only');
+    expect(excRecipe.assistantPolicy).toBe('exclude-all');
+  });
 });

@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import type { RaceAssistantPolicy } from '@shared/raceContext';
 import { raceFlowSpec, type RaceWorkflowMode } from '@shared/raceFlow';
 import {
   buildSeedItems,
@@ -122,18 +123,28 @@ export function useRaceSeedController({
     for (const id of [...assistantTouched.current]) {
       if (!liveIds.has(id)) assistantTouched.current.delete(id);
     }
-    setSeedItems((prev) => {
-      const merged = shouldMerge ? mergeSeedItems(prev, fresh) : fresh;
-      const isolated = applyDefaultTurnIsolation(merged, workflowModeRef.current, assistantTouched.current);
-      return reclassifySeedItems(isolated, promptRef.current, seedTouched.current);
-    });
+    const mergedBase = shouldMerge ? mergeSeedItems(seedItemsRef.current, fresh) : fresh;
+    const isolated = applyDefaultTurnIsolation(mergedBase, workflowModeRef.current, assistantTouched.current);
+    const classified = reclassifySeedItems(isolated, promptRef.current, seedTouched.current);
+    seedItemsRef.current = classified;
+    setSeedItems(classified);
+    if (!modeTouched.current) {
+      const stagedAuto = raceFlowSpec(workflowModeRef.current).defaultSeedPolicy === 'staged-auto';
+      setSeedModeState(stagedAuto && hasSeedAssistantContext(classified) ? 'conversation' : 'user-only');
+    }
     seedOpened.current = true;
   }, [open, prebuiltItems, sourceMessages, gapIndex, lang]);
 
-  // 切换工作流模式时对未手动碰过的轮次重算默认隔离（保留 manual 选择）。
+  // 切换工作流模式时对未手动碰过的轮次重算默认隔离（保留 manual 选择）；未手动切档时对齐模式默认。
   useEffect(() => {
     if (!open) return;
+    const isolated = applyDefaultTurnIsolation(seedItemsRef.current, workflowMode, assistantTouched.current);
+    seedItemsRef.current = isolated;
     setSeedItems((prev) => applyDefaultTurnIsolation(prev, workflowMode, assistantTouched.current));
+    if (!modeTouched.current) {
+      const stagedAuto = raceFlowSpec(workflowMode).defaultSeedPolicy === 'staged-auto';
+      setSeedModeState(stagedAuto && hasSeedAssistantContext(isolated) ? 'conversation' : 'user-only');
+    }
   }, [open, workflowMode]);
 
   // 助手产出消失（窗口回退）时退回仅我的要求。
@@ -183,6 +194,45 @@ export function useRaceSeedController({
     setSeedItems((prev) => toggleSeedItemAssistant(prev, id));
   }, []);
 
+  const onIncludeAllAssistant = useCallback((): void => {
+    const targetIds = seedItemsRef.current
+      .filter((it) => it.assistantText && it.includeAssistant === false && it.assistantIsolationSource === 'default')
+      .map((it) => it.id);
+    if (targetIds.length === 0) return;
+    for (const id of targetIds) assistantTouched.current.add(id);
+    const idSet = new Set(targetIds);
+    setSeedItems((prev) =>
+      prev.map((it) =>
+        idSet.has(it.id) ? { ...it, includeAssistant: true, assistantIsolationSource: 'manual' as const } : it,
+      ),
+    );
+  }, []);
+
+  const defaultIsolatedCount = useMemo(
+    () =>
+      seedMode === 'conversation'
+        ? seedItems.filter(
+            (it) =>
+              it.checked &&
+              Boolean(it.assistantText) &&
+              it.includeAssistant === false &&
+              it.assistantIsolationSource === 'default',
+          ).length
+        : 0,
+    [seedItems, seedMode],
+  );
+
+  const isolateByDefault = raceFlowSpec(workflowMode).defaultSeedPolicy === 'staged-auto';
+  const assistantPolicy: RaceAssistantPolicy | undefined = !withContext
+    ? undefined
+    : seedMode === 'user-only'
+      ? 'exclude-all'
+      : isolateByDefault
+        ? defaultIsolatedCount > 0
+          ? 'default-isolated'
+          : 'include-all'
+        : undefined;
+
   const checkedTurnIds = useMemo(
     () => (withContext ? seedItems.filter((it) => it.checked).map((it) => it.id) : []),
     [seedItems, withContext],
@@ -194,6 +244,8 @@ export function useRaceSeedController({
     seedItems,
     seedMode,
     setSeedMode,
+    assistantPolicy,
+    defaultIsolatedCount,
     checkedTurnIds,
     enabledTouchedRef: enabledTouched,
     modeTouchedRef: modeTouched,
@@ -202,5 +254,6 @@ export function useRaceSeedController({
     onEditSeedItem,
     onToggleAllSeedItems,
     onToggleSeedAssistant,
+    onIncludeAllAssistant,
   };
 }

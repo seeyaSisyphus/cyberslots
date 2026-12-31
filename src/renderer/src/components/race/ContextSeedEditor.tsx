@@ -15,7 +15,7 @@ import { useState } from 'react';
 import { ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
-import { projectSeedTurnRowView } from '@shared/raceRequirementContext';
+import { estimateStagedSeedChars, projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -70,6 +70,10 @@ interface Props {
   onToggleAll: (checked: boolean) => void;
   /** 单独开关某一轮的助手分析（仅 conversation 模式序列化时生效）。 */
   onToggleAssistant?: (id: string) => void;
+  /** 已勾选轮次中被系统默认隔离的实施汇报轮数（收起态也明示防静默丢轮）。 */
+  defaultIsolatedCount?: number;
+  /** 一键带上全部被系统默认隔离的实施汇报轮次。 */
+  onIncludeAllAssistant?: () => void;
   /** 嵌入式底座态（挂在发令台左栏底部时去外框圆角，仅留顶部分隔线）。 */
   embedded?: boolean;
 }
@@ -86,6 +90,8 @@ export default function ContextSeedEditor({
   onEdit,
   onToggleAll,
   onToggleAssistant,
+  defaultIsolatedCount = 0,
+  onIncludeAllAssistant,
   embedded = false,
 }: Props): JSX.Element {
   const t = useT();
@@ -93,11 +99,13 @@ export default function ContextSeedEditor({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [previewOpenId, setPreviewOpenId] = useState<string | null>(null);
   const checkedCount = items.filter((it) => it.checked).length;
-  const chars = serializeContextSeed(items, lang, mode).length;
+  const isStaged = recipients.includes('builder');
+  const chars = isStaged
+    ? estimateStagedSeedChars(items, lang, mode)
+    : serializeContextSeed(items, lang, mode).length;
   // 只有宿主轮次真的带回了助手产出时才展示双模式分段；否则保持旧的单模式块头。
   const hasAssistantContext = hasSeedAssistantContext(items);
 
-  const isStaged = recipients.includes('builder');
   const labels = seedRecipientLabels(recipients, t);
   const tip = (
     <div className="flex w-[320px] flex-col gap-1.5 text-[11.5px]">
@@ -194,6 +202,24 @@ export default function ContextSeedEditor({
           </Tip>
         )}
       </div>
+
+      {enabled && hasAssistantContext && mode === 'conversation' && defaultIsolatedCount > 0 && (
+        <div
+          data-seed-default-isolated
+          className={`flex flex-wrap items-center gap-2 text-[11px] text-ink-soft ${embedded ? 'px-5 pb-2.5' : 'px-2.5 pb-2'}`}
+        >
+          <span>{t('raceSeedDefaultIsolatedNotice', { n: String(defaultIsolatedCount) })}</span>
+          {onIncludeAllAssistant && (
+            <button
+              type="button"
+              onClick={onIncludeAllAssistant}
+              className="rounded px-1.5 py-0.5 font-medium text-accent transition hover:bg-accent-soft"
+            >
+              {t('raceSeedIncludeAllAssistant')}
+            </button>
+          )}
+        </div>
+      )}
 
       {expanded && (
         <div className={`border-t border-line/50 py-2 ${embedded ? 'px-5' : 'px-2.5'}`}>

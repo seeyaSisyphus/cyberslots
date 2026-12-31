@@ -168,15 +168,72 @@ describe('useRaceSeedController', () => {
       });
 
     await render('build_audit');
+    expect(api.seedMode).toBe('conversation');
+    expect(api.assistantPolicy).toBe('default-isolated');
+    expect(api.defaultIsolatedCount).toBe(1);
     expect(api.seedItems[0]!.includeAssistant).toBe(true);
     expect(api.seedItems[0]!.assistantIsolationSource).toBeUndefined();
     expect(api.seedItems[1]!.includeAssistant).toBe(false);
     expect(api.seedItems[1]!.assistantIsolationSource).toBe('default');
 
-    // 切回 full 恢复系统默认隔离的写盘轮
+    // 一键全部带上：仅解除 default 隔离并标记为 manual
+    await act(async () => {
+      api.onIncludeAllAssistant();
+    });
+    expect(api.defaultIsolatedCount).toBe(0);
+    expect(api.assistantPolicy).toBe('include-all');
+    expect(api.seedItems[1]!.includeAssistant).toBe(true);
+    expect(api.seedItems[1]!.assistantIsolationSource).toBe('manual');
+
+    // 手动切回 user-only → assistantPolicy 为 exclude-all
+    await act(async () => {
+      api.setSeedMode('user-only');
+    });
+    expect(api.assistantPolicy).toBe('exclude-all');
+
+    // 切回 full 时保留用户已手动确认过的轮次
     await render('full');
     expect(api.seedItems[0]!.includeAssistant).toBe(true);
     expect(api.seedItems[1]!.includeAssistant).toBe(true);
-    expect(api.seedItems[1]!.assistantIsolationSource).toBeUndefined();
+    expect(api.seedItems[1]!.assistantIsolationSource).toBe('manual');
+  });
+
+  it('switching from build_audit back to full restores untouched default-isolated write turns', async () => {
+    let api!: Api;
+    const render = (workflowMode: Parameters<typeof useRaceSeedController>[0]['workflowMode']) =>
+      act(async () => {
+        root.render(
+          <Harness
+            open
+            sourceMessages={[]}
+            prebuiltItems={[
+              {
+                id: 'impl-2',
+                text: '按方案 A 落盘',
+                kind: 'normal',
+                checked: true,
+                assistantText: '已写入 src/pref.ts',
+                hasWriteTools: true,
+                writeFileCount: 1,
+                includeAssistant: true,
+              },
+            ]}
+            lang="zh"
+            prompt=""
+            workflowMode={workflowMode}
+            onReady={(a) => (api = a)}
+          />,
+        );
+      });
+
+    await render('build_audit');
+    expect(api.seedMode).toBe('conversation');
+    expect(api.seedItems[0]!.includeAssistant).toBe(false);
+    expect(api.seedItems[0]!.assistantIsolationSource).toBe('default');
+
+    await render('full');
+    expect(api.seedMode).toBe('user-only');
+    expect(api.seedItems[0]!.includeAssistant).toBe(true);
+    expect(api.seedItems[0]!.assistantIsolationSource).toBeUndefined();
   });
 });

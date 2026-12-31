@@ -35,4 +35,35 @@ describe('shellMutationRisk', () => {
     expect(isReadOnlySubagentRole('builder')).toBe(false);
     expect(isReadOnlySubagentRole(undefined)).toBe(false);
   });
+
+  it('treats pure read-only PowerShell cmdlets and bare .exe read commands as read-only while blocking scriptblocks and writes', () => {
+    expect(commandMayWrite('Get-ChildItem -Path src -Recurse | Select-Object FullName')).toBe(false);
+    expect(commandMayWrite('Get-Content src/a.ts | Select-String "foo"')).toBe(false);
+    expect(commandMayWrite('Get-CimInstance Win32_Process | Select-Object ProcessId,Name')).toBe(false);
+    expect(commandMayWrite('Get-Command rg -ErrorAction SilentlyContinue')).toBe(false);
+    expect(commandMayWrite('Test-Path .dev/scope.json')).toBe(false);
+    expect(commandMayWrite('git.exe status --short')).toBe(false);
+    expect(commandMayWrite('rg.exe "foo" src')).toBe(false);
+    // 含脚本块/子表达式/括号/数组/静态方法/别名动态调用/写 cmdlet/重定向/Where-Object 一律保守判写
+    expect(commandMayWrite('Get-Content a.txt | Out-File b.txt')).toBe(true);
+    expect(commandMayWrite('Get-Content a.txt | Set-Content b.txt')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem src | ForEach-Object { Remove-Item $_ }')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem src | Where-Object { $_.Length -gt 0 }')).toBe(true);
+    expect(commandMayWrite('Select-Object @{n="x";e={Remove-Item a}}')).toBe(true);
+    expect(commandMayWrite('Get-Content $(Remove-Item a)')).toBe(true);
+    expect(commandMayWrite('Get-Content -Path (Set-Content -Path pwned.txt -Value x)')).toBe(true);
+    expect(commandMayWrite('Get-Content -Path ([System.IO.File]::WriteAllText("pwned.txt","x"))')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem (Remove-Item a.txt)')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem @(Set-Content a b)')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem [System.IO.File]::WriteAllText(\'x\',\'y\')')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem | where { Remove-Item a.txt }')).toBe(true);
+    expect(commandMayWrite('Get-ChildItem | sort { Remove-Item a.txt }')).toBe(true);
+    expect(commandMayWrite('diff (rm a) (rm b)')).toBe(true);
+    expect(commandMayWrite('sort.exe /O out.txt in.txt')).toBe(true);
+    expect(commandMayWrite('sort /O out.txt in.txt')).toBe(true);
+    expect(commandMayWrite('sort /opt/list.txt')).toBe(false);
+    expect(commandMayWrite('Get-ChildItem > listing.txt')).toBe(true);
+    expect(commandMayWrite('Measure-Command { Get-Date }')).toBe(true);
+    expect(commandMayWrite('Set-Content a.txt hi')).toBe(true);
+  });
 });

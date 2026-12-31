@@ -637,12 +637,15 @@ export class SpecDistillService {
       }
     }
 
+    const assistantPolicy =
+      parsedRecipe?.assistantPolicy ?? (parsedRecipe?.mode === 'user-only' ? 'exclude-all' : undefined);
     const built = buildStagedTranscript({
       messages: rawMessages,
       includedIds,
       includeAssistantIds: parsedRecipe?.includeAssistantIds ? new Set(parsedRecipe.includeAssistantIds) : undefined,
       stripAssistantIds: parsedRecipe?.stripAssistantIds ? new Set(parsedRecipe.stripAssistantIds) : undefined,
       defaultStrippedIds: parsedRecipe?.defaultStrippedIds ? new Set(parsedRecipe.defaultStrippedIds) : undefined,
+      assistantPolicy,
       editedTexts: parsedRecipe?.editedTexts,
       imageIndicesByTurn: imageIndicesByTurn.size > 0 ? imageIndicesByTurn : undefined,
       channel: 'channel-a',

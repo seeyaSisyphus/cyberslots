@@ -161,11 +161,14 @@ export default function RaceSetup(): JSX.Element | null {
     seedItems,
     seedMode,
     setSeedMode,
+    assistantPolicy,
+    defaultIsolatedCount,
     checkedTurnIds,
     onToggleSeedItem,
     onEditSeedItem,
     onToggleAllSeedItems,
     onToggleSeedAssistant,
+    onIncludeAllAssistant,
   } = useRaceSeedController({
     open,
     sourceMessages: parentMessages ?? EMPTY_SEED_MESSAGES,
@@ -207,7 +210,7 @@ export default function RaceSetup(): JSX.Element | null {
     onPromptChange: setPrompt,
     onProgrammaticPromptWrite: setPrompt,
     getContextRecipe: () => {
-      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode);
+      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode, { assistantPolicy });
       return recipe ? JSON.stringify(recipe) : undefined;
     },
     getWithContext: () => withContext,
@@ -499,7 +502,7 @@ export default function RaceSetup(): JSX.Element | null {
       const seed = withContext ? serializeContextSeed(seedItems, lang, seedMode) : '';
       // 与手机同口径：user-only 空窗口省略配方，保留主进程旧兜底；其余选择权威。
       const baseRecipe = (parentMessages?.length ?? 0) > 0 || !withContext || seedMode === 'conversation'
-        ? buildRaceContextRecipe(seedItems, withContext, seedMode)
+        ? buildRaceContextRecipe(seedItems, withContext, seedMode, { assistantPolicy })
         : undefined;
       // PlanDoc「多模型审辩」进入且保留 sourcePlan 时，从上下文配方剥离该原方案对应回合的助手文本防双注。
       let contextRecipe = baseRecipe;
@@ -904,6 +907,8 @@ export default function RaceSetup(): JSX.Element | null {
               onEdit={onEditSeedItem}
               onToggleAll={onToggleAllSeedItems}
               onToggleAssistant={onToggleSeedAssistant}
+              defaultIsolatedCount={defaultIsolatedCount}
+              onIncludeAllAssistant={onIncludeAllAssistant}
             />
           )}
 
