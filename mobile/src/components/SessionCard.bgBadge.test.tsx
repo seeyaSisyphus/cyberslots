@@ -178,7 +178,8 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
       { id: SID, xagentActive: false, xagentAt: 5000 },
     ] as never);
     await act(async () => {
-      await useRemoteStore.getState().refreshDigests();
+      // 断线重连属「强制全量对账」：跳过 2s 冷却闸（连续两次 refreshDigests 会被冷却静默吞掉）。
+      await useRemoteStore.getState().refreshDigests(true);
     });
     expect(orbit(host)).toBeNull();
 
@@ -187,7 +188,7 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
       { id: SID, bgActive: true, xagentActive: false, xagentAt: 5000 },
     ] as never);
     await act(async () => {
-      await useRemoteStore.getState().refreshDigests();
+      await useRemoteStore.getState().refreshDigests(true);
     });
     expect(orbit(host)).not.toBeNull();
     expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 5000, active: false });

@@ -337,9 +337,10 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     injectSession(sm, metaOf('s1', 'codex'));
     seedMessages(sm, 's1', history(3));
     state.window = 10_000_000;
-    const seedChars = (await sm.planEngineSwitch('s1', 'kimi')).seedChars;
-    // 原始占比 0.6 → 可用窗口占比 0.8 → tight（判 tier 用可用窗口，见 planEngineSwitch）。
-    state.window = Math.ceil(seedChars / 0.6);
+    const estTokens = (await sm.planEngineSwitch('s1', 'kimi')).estTokens;
+    // 原始占比 0.6 → 可用窗口占比 0.6/0.75 = 0.8 → tight（判 tier 用可用窗口，见 planEngineSwitch）。
+    // 注意窗口单位是 **token**：拿 seedChars 折算会把单位混掉（CJK 一字符≠一 token）。
+    state.window = Math.ceil(estTokens / 0.6);
     expect((await sm.planEngineSwitch('s1', 'kimi')).tier).toBe('tight');
 
     const created = await sm.forkToEngine('s1', 'kimi');

@@ -23,7 +23,8 @@ vi.mock('node:os', () => ({
     );
   },
 }));
-vi.mock('node:fs', () => ({
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
   existsSync: () => true,
   mkdirSync: vi.fn(),
   readFileSync: (file: string) => file.endsWith('meta.json') ? JSON.stringify({ ips: h.ips }) : 'CERT-PEM',

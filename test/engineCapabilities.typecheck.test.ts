@@ -24,11 +24,19 @@ import { CAPABILITY_FACE_IDS, SUBAGENT_STATS_FIELD_IDS } from '../src/shared/eng
 const ROOT = process.cwd();
 const FAKE = 'fakeengine';
 
+/** 从真源 `src/shared/domain/engine.ts` 抽取 `EngineId` 联合正文（新增引擎自动跟随，无需手改本文件）。 */
+function realEngineIdUnion(): string {
+  const src = readFileSync(join(ROOT, 'src/shared/domain/engine.ts'), 'utf8');
+  const m = /export type EngineId = ([^;]+);/.exec(src);
+  if (!m) throw new Error('无法从 src/shared/domain/engine.ts 提取 EngineId 联合');
+  return m[1]!.trim();
+}
+
 /** 把真实 8 引擎声明模块搬进临时目录并按指定变异函数改写（不注入 fakeengine，不加 extra 包装）。 */
 function stageStatsMutation(dir: string, mutateSection: (statsBlock: string) => string): string {
   const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8').replace(
     "import type { EngineId } from './types';",
-    "type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';",
+    `type EngineId = ${realEngineIdUnion()};`,
   );
   const startMarker = 'export const SUBAGENT_STATS_CAPABILITIES = {';
   const endMarker =
@@ -48,11 +56,11 @@ function stageStatsMutation(dir: string, mutateSection: (statsBlock: string) => 
 }
 function stageDecl(dir: string, extra: string): string {
   const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8');
-  // staged `EngineId` 是**真实 `EngineId` 的手写镜像** + 假引擎（新增引擎加入联合时
-  // 必须同步这里，否则声明表按新引擎填的格会变成多余的 TS2353 而非缺格断言）。
+  // staged `EngineId` 是**真实 `EngineId` 的真源派生** + 假引擎（引擎联合单点维护在
+  // `src/shared/domain/engine.ts`，新增引擎自动跟随，不会退化成多余的 TS2353）。
   const patched = src.replace(
     "import type { EngineId } from './types';",
-    `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | '${FAKE}';`,
+    `type EngineId = ${realEngineIdUnion()} | '${FAKE}';`,
   );
   const file = join(dir, 'engineCapabilities.ts');
   writeFileSync(file, extra ? `${patched}\n${extra}\n` : patched);
@@ -63,7 +71,8 @@ function runTsc(file: string, extraArgs: string[] = []): string {
   try {
     execFileSync(
       'node',
-      ['node_modules/typescript/bin/tsc', '--noEmit', '--strict', '--skipLibCheck', ...extraArgs, file],
+      // `--target es2022` 与仓库 tsconfig 的 lib 口径对齐（源模块用 `Object.hasOwn` 等 ES2022 成员）。
+      ['node_modules/typescript/bin/tsc', '--noEmit', '--strict', '--skipLibCheck', '--target', 'es2022', ...extraArgs, file],
       {
         cwd: ROOT,
         encoding: 'utf8',
@@ -154,7 +163,7 @@ describe('假引擎演练 · 编译期穷举（真 tsc）', () => {
       try {
         const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8').replace(
           "import type { EngineId } from './types';",
-          `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | '${FAKE}';`,
+          `type EngineId = ${realEngineIdUnion()} | '${FAKE}';`,
         );
         const endMarker =
           '} satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>;';
@@ -251,8 +260,8 @@ describe('planModeSupported 签名收紧（真 tsc fixture）', () => {
     return rel.startsWith('.') ? rel : `./${rel}`;
   }
 
-  /** 编译 `src/shared/types.ts` 整条依赖链所需的最小选项（与仓库 tsconfig 口径一致）。 */
-  const FLAGS = ['--target', 'es2022', '--module', 'esnext', '--moduleResolution', 'bundler'];
+  /** 编译 `src/shared/types.ts` 整条依赖链所需的最小选项（target 由 `runTsc` 基线统一给）。 */
+  const FLAGS = ['--module', 'esnext', '--moduleResolution', 'bundler'];
 
   it('★ 负样本：planModeSupported 漏传 agentPreset → TS2554', () => {
     const dir = makeSameDriveTmpDir('cs-planmode-bad-');

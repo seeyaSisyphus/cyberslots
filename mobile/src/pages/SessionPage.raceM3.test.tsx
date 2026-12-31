@@ -15,6 +15,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { raceCwdGroupId } from '@shared/race';
+import { raceHostLockKey } from '@shared/raceFlow';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import {
   makeTestRaceViewModel,
@@ -297,7 +298,7 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       unlockBtn.click();
     });
 
-    expect(useRemoteStore.getState().raceHostUnlockedKeys['r-lock-1:building']).toBe(true);
+    expect(useRemoteStore.getState().raceHostUnlockedKeys[raceHostLockKey(buildVm)]).toBe(true);
     expect(el.querySelector('[data-testid="mobile-host-race-lock-banner"]')).toBeNull();
     expect(textarea.disabled).toBe(false);
     expect(sendBtn().disabled).toBe(false);
@@ -423,8 +424,8 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     expect(promptInput).not.toBeNull();
     expect(promptInput.value).toBe('');
 
-    const racerCCheckbox = el.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    expect(racerCCheckbox.checked).toBe(true);
+    const racerCToggle = el.querySelector('button[aria-label="启用第三选手"]');
+    expect(racerCToggle?.getAttribute('aria-pressed')).toBe('true');
 
     const repairRounds = el.querySelector('[role="spinbutton"][aria-label="最大修复轮次"]');
     expect(repairRounds?.getAttribute('aria-valuenow')).toBe('5');

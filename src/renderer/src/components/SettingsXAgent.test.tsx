@@ -3,12 +3,14 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS, type AppSettings, type EngineId } from '@shared/types';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import { isCallerEngineSupportedForXAgent } from '@shared/xagentResolve';
 import { XAgentSection } from './SettingsXAgent';
 
-const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
+// 面板只列内置引擎（`acp` 是自定义 ACP 引擎族，不在矩阵里），故与组件同源取内置 8 引擎。
+const ALL_ENGINES = BUILT_IN_ENGINE_IDS as readonly EngineId[];
 
 let roots: Array<{ root: Root; el: HTMLElement }> = [];
 
