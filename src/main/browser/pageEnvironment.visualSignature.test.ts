@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { PAGE_ENV_PROBE_SCRIPT } from "./pageEnvironment";
-import { assessStaleScreenshot } from "./screenshotProvenance";
+import { assessStaleScreenshot, isDegradedDocument } from "./screenshotProvenance";
 
 type FakeElement = {
   textContent?: string;
@@ -154,5 +154,50 @@ describe("视口视觉 DOM 签名", () => {
       },
     );
     expect(check).toMatchObject({ status: "skipped", reason: "dom-signature-truncated" });
+  });
+
+  it("F5/N-03: 仅含可见输入控件（无文本）的 about:blank 页判定有可见内容而非降级空白，隐藏 input 仍判空白", () => {
+    const runWithElements = (els: Array<{ tagName: string; type?: string; rect: Record<string, number>; display?: string }>) => {
+      const fakeEls = els.map((e) => ({
+        tagName: e.tagName,
+        getAttribute: (name: string) => (name === "type" ? e.type ?? "" : ""),
+        style: { display: e.display ?? "inline-block", visibility: "visible", opacity: "1" },
+        getBoundingClientRect: () => e.rect,
+      }));
+      const doc = {
+        title: "Inputs",
+        visibilityState: "visible",
+        readyState: "complete",
+        body: { innerText: "", querySelectorAll: () => fakeEls },
+        getElementsByTagName: () => new Array(els.length),
+        createTreeWalker: () => ({ nextNode: () => null }),
+        createRange: () => ({ selectNodeContents: () => undefined, getClientRects: () => [], detach: () => undefined }),
+      };
+      const win = {
+        innerWidth: 1920,
+        innerHeight: 1080,
+        devicePixelRatio: 1,
+        getComputedStyle: (el: { style: Record<string, string> }) => el.style,
+      };
+      return new Function("document", "window", "location", `return (${PAGE_ENV_PROBE_SCRIPT})()`)(
+        doc,
+        win,
+        { href: "about:blank" },
+      ) as { domNodeCount: number; bodyTextLength: number; hasVisibleContent: boolean };
+    };
+
+    const visibleInputs = runWithElements([
+      { tagName: "INPUT", type: "text", rect: { top: 20, left: 20, right: 220, bottom: 52, width: 200, height: 32 } },
+      { tagName: "INPUT", type: "password", rect: { top: 68, left: 20, right: 220, bottom: 100, width: 200, height: 32 } },
+    ]);
+    expect(visibleInputs.bodyTextLength).toBe(0);
+    expect(visibleInputs.hasVisibleContent).toBe(true);
+    expect(isDegradedDocument("about:blank", visibleInputs)).toBe(false);
+
+    const hiddenOnly = runWithElements([
+      { tagName: "INPUT", type: "hidden", rect: { top: 20, left: 20, right: 220, bottom: 52, width: 200, height: 32 } },
+    ]);
+    expect(hiddenOnly.hasVisibleContent).toBe(false);
+    expect(isDegradedDocument("about:blank", hiddenOnly)).toBe(true);
   });
 });

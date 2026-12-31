@@ -94,9 +94,12 @@ export const PAGE_ENV_PROBE_SCRIPT = `() => {
           }
           let hasVisibleContent = visualNodeCount > 0;
           if (!hasVisibleContent && root && typeof root.querySelectorAll === "function") {
-            const media = root.querySelectorAll("canvas,svg,img,video,iframe");
+            const media = root.querySelectorAll(
+              "canvas,svg,img,video,iframe,input,textarea,select,button,[role='button'],[role='textbox'],[role='combobox']",
+            );
             for (let m = 0; m < media.length && m < 64; m++) {
               const el = media[m];
+              if (el.tagName === "INPUT" && String(el.getAttribute?.("type") || "").toLowerCase() === "hidden") continue;
               const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
               if (st && (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0)) continue;
               const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
