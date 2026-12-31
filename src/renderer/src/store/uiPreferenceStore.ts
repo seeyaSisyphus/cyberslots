@@ -16,16 +16,45 @@ import {
   decodeInteger,
   decodeNetBuckets,
   decodePositiveNumber,
+  decodeRaceBattleReportPrefs,
   encodeBooleanMap,
   encodeFlag,
   encodeNetBuckets,
   encodeNumber,
+  encodeRaceBattleReportPrefs,
   type UiPreferenceId,
   type UiPreferenceValues,
 } from '@shared/uiPreferences';
 
 /** 写失败的内存回读值；键为偏好 ID，不是 localStorage key。 */
 const overrides = new Map<UiPreferenceId, unknown>();
+const listeners = new Map<UiPreferenceId, Set<() => void>>();
+const versions = new Map<UiPreferenceId, number>();
+
+function notifyUiPreference(id: UiPreferenceId): void {
+  versions.set(id, (versions.get(id) ?? 0) + 1);
+  const subs = listeners.get(id);
+  if (!subs) return;
+  for (const fn of subs) fn();
+}
+
+export function subscribeUiPreference(id: UiPreferenceId, listener: () => void): () => void {
+  let set = listeners.get(id);
+  if (!set) {
+    set = new Set();
+    listeners.set(id, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) listeners.delete(id);
+  };
+}
+
+/** 每次偏好写入/重置/删除单调递增，供 useSyncExternalStore 以原始数值做无撕裂订阅。 */
+export function getUiPreferenceVersion(id: UiPreferenceId): number {
+  return versions.get(id) ?? 0;
+}
 
 function readRaw(key: string): string | null {
   try {
@@ -68,6 +97,8 @@ const decoders: { readonly [K in UiPreferenceId]: () => UiPreferenceValues[K] } 
   projCollapsed: () => decodeEnabledFlag(readRaw(UI_PREFERENCE_KEYS.projCollapsed)),
   sidebarHideEmptyGroups: () =>
     decodeDisabledFlag(readRaw(UI_PREFERENCE_KEYS.sidebarHideEmptyGroups)),
+  raceBattleReportPrefs: () =>
+    decodeRaceBattleReportPrefs(readRaw(UI_PREFERENCE_KEYS.raceBattleReportPrefs)),
 };
 
 const encoders: { readonly [K in UiPreferenceId]: (value: UiPreferenceValues[K]) => string | null } = {
@@ -87,6 +118,7 @@ const encoders: { readonly [K in UiPreferenceId]: (value: UiPreferenceValues[K])
   wsCollapsed: (value) => encodeFlag(value),
   projCollapsed: (value) => encodeFlag(value),
   sidebarHideEmptyGroups: (value) => encodeFlag(value),
+  raceBattleReportPrefs: (value) => encodeRaceBattleReportPrefs(value),
 };
 
 export function readUiPreference<K extends UiPreferenceId>(id: K): UiPreferenceValues[K] {
@@ -102,7 +134,10 @@ export function writeUiPreference<K extends UiPreferenceId>(
   const preserve = options?.preserveOnFailure ?? true;
   const key = UI_PREFERENCE_KEYS[id];
   if (readRawForWrite(key) === undefined) {
-    if (preserve) overrides.set(id, value);
+    if (preserve) {
+      overrides.set(id, value);
+      notifyUiPreference(id);
+    }
     return;
   }
   const encoded = encoders[id](value);
@@ -110,10 +145,14 @@ export function writeUiPreference<K extends UiPreferenceId>(
     if (encoded === null) localStorage.removeItem(key);
     else localStorage.setItem(key, encoded);
   } catch {
-    if (preserve) overrides.set(id, value);
+    if (preserve) {
+      overrides.set(id, value);
+      notifyUiPreference(id);
+    }
     return;
   }
   overrides.delete(id);
+  notifyUiPreference(id);
 }
 
 export function removeUiPreference(id: UiPreferenceId): void {
@@ -123,11 +162,13 @@ export function removeUiPreference(id: UiPreferenceId): void {
   } catch {
     /* 存储不可用时只影响本次运行，内存值已随 override 清除。 */
   }
+  notifyUiPreference(id);
 }
 
 /** 单测隔离口：清 override 与本端全部受管 key，避免 localStorage.clear 后内存残留。 */
 export function resetUiPreferenceStoreForTest(): void {
   overrides.clear();
+  const toNotify = new Set<UiPreferenceId>([...versions.keys(), ...listeners.keys()]);
   for (const key of Object.values(UI_PREFERENCE_KEYS)) {
     try {
       localStorage.removeItem(key);
@@ -135,4 +176,5 @@ export function resetUiPreferenceStoreForTest(): void {
       /* 存储不可用时仅清内存 */
     }
   }
+  for (const id of toNotify) notifyUiPreference(id);
 }

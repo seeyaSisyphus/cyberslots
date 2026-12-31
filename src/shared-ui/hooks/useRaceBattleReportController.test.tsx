@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceViewModel } from '@shared/raceViewModel';
+import type { RaceBattleReportPrefs } from '@shared/uiPreferences';
 import {
   useRaceBattleReportController,
   type RaceBattleReportController,
@@ -158,5 +159,78 @@ describe('useRaceBattleReportController', () => {
     expect(latest.includeFinalPlan).toBe(false);
     expect(latest.model?.title).toBe('另一场赛马任务');
     expect(latest.model?.note).toBeUndefined();
+  });
+
+  it('hydrates initialPrefs, emits onPrefsChange only on user edits without clobbering synchronous updates', () => {
+    const onPrefsChange = vi.fn<(prefs: RaceBattleReportPrefs) => void>();
+    let latest!: RaceBattleReportController;
+    function Harness({ race, defaultLang = 'zh' }: { race: RaceViewModel; defaultLang?: 'zh' | 'en' }): null {
+      latest = useRaceBattleReportController({
+        race,
+        defaultLang,
+        defaultCurrency: 'usd',
+        cnyRate: 7.2,
+        enabled: true,
+        initialPrefs: {
+          format: 'markdown',
+          style: 'editorial',
+          theme: 'editorial-light',
+          lang: null,
+          currency: 'cny',
+          redactPaths: false,
+          hideAuditDetails: true,
+          hideCost: false,
+          showQr: true,
+        },
+        onPrefsChange,
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => root!.render(<Harness race={stubRace('r1', '任务一')} defaultLang="zh" />));
+    expect(latest.format).toBe('markdown');
+    expect(latest.style).toBe('editorial');
+    expect(latest.theme).toBe('editorial-light');
+    expect(latest.reportLang).toBe('zh');
+    expect(latest.currency).toBe('cny');
+    expect(latest.privacy).toEqual({ redactPaths: false, hideAuditDetails: true, hideCost: false });
+    expect(latest.showQr).toBe(true);
+    // 挂载与默认语言变化绝不回写偏好中心
+    act(() => root!.render(<Harness race={stubRace('r1', '任务一')} defaultLang="en" />));
+    expect(latest.reportLang).toBe('en');
+    act(() => root!.render(<Harness race={stubRace('r2', '任务二')} defaultLang="en" />));
+    expect(onPrefsChange).not.toHaveBeenCalled();
+
+    // 同一 tick 连续两次修改必须保留两项更新（无 stale closure 覆盖）
+    act(() => {
+      latest.setTheme('pure-studio');
+      latest.setPrivacyFlag('hideCost', true);
+    });
+    expect(onPrefsChange).toHaveBeenCalledTimes(2);
+    expect(onPrefsChange).toHaveBeenLastCalledWith({
+      format: 'markdown',
+      style: 'editorial',
+      theme: 'pure-studio',
+      lang: null,
+      currency: 'cny',
+      redactPaths: false,
+      hideAuditDetails: true,
+      hideCost: true,
+      showQr: true,
+    });
+
+    // 单场备注/标题/附带正文不触发全局偏好写入
+    onPrefsChange.mockClear();
+    act(() => {
+      latest.setTitleInput('Once only');
+      latest.setShowNote(true);
+      latest.setNoteInput('One-off note');
+      latest.setIncludeFinalPlan(true);
+    });
+    expect(onPrefsChange).not.toHaveBeenCalled();
   });
 });

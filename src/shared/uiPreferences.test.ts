@@ -8,6 +8,9 @@ import {
   MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY,
   MOBILE_HOME_GROUP_STEPS_KEY,
   MOBILE_HOME_GROUP_STEPS_V1_KEY,
+  RACE_BATTLE_REPORT_PREFS_DEFAULT,
+  RACE_BATTLE_REPORT_PREFS_KEY,
+  RACE_BATTLE_REPORT_THEMES,
   SIDEBAR_WIDTH_DEFAULT,
   UI_PREFERENCE_DEFAULTS,
   UI_PREFERENCE_KEYS,
@@ -20,26 +23,33 @@ import {
   decodeInteger,
   decodeNetBuckets,
   decodePositiveNumber,
+  decodeRaceBattleReportPrefs,
   emptyHostMapEnvelope,
   encodeBooleanMap,
   encodeFlag,
   encodeNetBuckets,
+  encodeRaceBattleReportPrefs,
   hostKeyOf,
   normalizeBooleanMap,
   normalizeGroupSteps,
+  normalizeRaceBattleReportPrefs,
   parseHostMapEnvelope,
   readHostMap,
   serializeHostMapEnvelope,
   writeHostMap,
 } from './uiPreferences';
+import { BATTLE_REPORT_THEME_IDS } from './raceBattleReportTheme';
 
 describe('uiPreferences key 注册表', () => {
   it('全部受管 key 都是唯一的 cs.* 字面量', () => {
     const keys = Object.values(UI_PREFERENCE_KEYS);
-    expect(keys).toHaveLength(15);
-    expect(new Set(keys).size).toBe(15);
+    expect(keys).toHaveLength(16);
+    expect(new Set(keys).size).toBe(16);
     for (const key of keys) expect(key.startsWith('cs.')).toBe(true);
     expect(UI_PREFERENCE_KEYS.sidebarHideEmptyGroups).toBe('cs.sidebar.hideEmptyGroups');
+    expect(UI_PREFERENCE_KEYS.raceBattleReportPrefs).toBe(RACE_BATTLE_REPORT_PREFS_KEY);
+    expect(RACE_BATTLE_REPORT_PREFS_KEY).toBe('cs.ui.raceBattleReport.v1');
+    expect(RACE_BATTLE_REPORT_THEMES).toEqual(BATTLE_REPORT_THEME_IDS);
     expect(MOBILE_HOME_GROUP_STEPS_V1_KEY).toBe('cs.ui.mobile.home.groupSteps.v1');
     expect(MOBILE_ARCHIVE_COLLAPSED_V1_KEY).toBe('cs.ui.mobile.archive.collapsed.v1');
     expect(MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY).toBe('cs.ui.mobile.home.collapsedProjects.v1');
@@ -72,6 +82,44 @@ describe('uiPreferences key 注册表', () => {
       wsCollapsed: false,
       projCollapsed: false,
       sidebarHideEmptyGroups: true,
+      raceBattleReportPrefs: RACE_BATTLE_REPORT_PREFS_DEFAULT,
+    });
+  });
+});
+
+describe('uiPreferences 赛马战报偏好', () => {
+  it('往返序列化合法配置，并逐字段回退非法/缺失/未知枚举', () => {
+    expect(decodeRaceBattleReportPrefs(null)).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+    expect(decodeRaceBattleReportPrefs('{bad')).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+    expect(decodeRaceBattleReportPrefs('[]')).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+
+    const custom = {
+      format: 'markdown' as const,
+      style: 'editorial' as const,
+      theme: 'pure-studio' as const,
+      lang: 'en' as const,
+      currency: 'cny' as const,
+      redactPaths: false,
+      hideAuditDetails: true,
+      hideCost: true,
+      showQr: true,
+    };
+    const encoded = encodeRaceBattleReportPrefs(custom);
+    expect(decodeRaceBattleReportPrefs(encoded)).toEqual(custom);
+
+    const partial: unknown = JSON.parse(
+      '{"format":"pdf","style":"editorial","theme":"neon","lang":"fr","currency":"cny","redactPaths":"yes","hideAuditDetails":true,"hideCost":false,"showQr":1,"__proto__":{"polluted":true}}',
+    );
+    expect(normalizeRaceBattleReportPrefs(partial)).toEqual({
+      format: 'image',
+      style: 'editorial',
+      theme: 'onyx-gold',
+      lang: null,
+      currency: 'cny',
+      redactPaths: true,
+      hideAuditDetails: true,
+      hideCost: false,
+      showQr: false,
     });
   });
 });

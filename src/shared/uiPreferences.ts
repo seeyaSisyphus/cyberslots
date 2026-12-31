@@ -27,6 +27,7 @@ export const COLLAPSED_PROJECTS_KEY = 'cs.collapsedProjects';
 export const WS_COLLAPSED_KEY = 'cs.wsCollapsed';
 export const PROJ_COLLAPSED_KEY = 'cs.projCollapsed';
 export const SIDEBAR_HIDE_EMPTY_GROUPS_KEY = 'cs.sidebar.hideEmptyGroups';
+export const RACE_BATTLE_REPORT_PREFS_KEY = 'cs.ui.raceBattleReport.v1';
 /** 对话正文宽度的 sessionStorage 首帧恢复键；不进入 localStorage 偏好表。 */
 export const CHAT_CONTENT_WIDTH_KEY = 'cs.chatContentWidth';
 
@@ -75,6 +76,48 @@ export const HOME_SORT_DEFAULT: HomeSort = 'status';
 /** 与 webDebugNetFilter 同口径的网络类型白名单（shared 不反向依赖渲染层）。 */
 export const NET_BUCKETS = ['xhr', 'doc', 'css', 'js', 'font', 'img', 'media', 'ws', 'sse', 'other'] as const;
 export type NetBucket = (typeof NET_BUCKETS)[number];
+
+/** 赛马战报持久化偏好白名单（与 raceBattleReport 同口径，避免启动偏好中心反向引入赛马重模块）。 */
+export const RACE_BATTLE_REPORT_FORMATS = ['image', 'markdown'] as const;
+export type RaceBattleReportFormatPref = (typeof RACE_BATTLE_REPORT_FORMATS)[number];
+
+export const RACE_BATTLE_REPORT_STYLES = ['broadcast', 'editorial'] as const;
+export type RaceBattleReportStylePref = (typeof RACE_BATTLE_REPORT_STYLES)[number];
+
+export const RACE_BATTLE_REPORT_THEMES = ['editorial-light', 'pure-studio', 'onyx-gold'] as const;
+export type RaceBattleReportThemePref = (typeof RACE_BATTLE_REPORT_THEMES)[number];
+
+export const RACE_BATTLE_REPORT_LANGS = ['zh', 'en'] as const;
+export type RaceBattleReportLangPref = (typeof RACE_BATTLE_REPORT_LANGS)[number];
+
+export const RACE_BATTLE_REPORT_CURRENCIES = ['usd', 'cny'] as const;
+export type RaceBattleReportCurrencyPref = (typeof RACE_BATTLE_REPORT_CURRENCIES)[number];
+
+export interface RaceBattleReportPrefs {
+  format: RaceBattleReportFormatPref;
+  style: RaceBattleReportStylePref;
+  theme: RaceBattleReportThemePref;
+  /** null = 跟随应用语言设置；非 null = 用户在战报内显式覆写过。 */
+  lang: RaceBattleReportLangPref | null;
+  /** null = 跟随应用币种设置；非 null = 用户在战报内显式覆写过。 */
+  currency: RaceBattleReportCurrencyPref | null;
+  redactPaths: boolean;
+  hideAuditDetails: boolean;
+  hideCost: boolean;
+  showQr: boolean;
+}
+
+export const RACE_BATTLE_REPORT_PREFS_DEFAULT: RaceBattleReportPrefs = {
+  format: 'image',
+  style: 'broadcast',
+  theme: 'onyx-gold',
+  lang: null,
+  currency: null,
+  redactPaths: true,
+  hideAuditDetails: false,
+  hideCost: false,
+  showQr: false,
+};
 
 export type BooleanMap = Record<string, boolean>;
 export type GroupStepMap = Record<string, number>;
@@ -167,6 +210,49 @@ export function decodeNetBuckets(raw: string | null): NetBucket[] {
 
 export function encodeNetBuckets(buckets: readonly NetBucket[]): string {
   return JSON.stringify([...new Set(buckets.filter(isNetBucket))]);
+}
+
+/* ────────────────────────────── 赛马战报偏好编解码 ────────────────────────────── */
+
+function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof raw === 'string' && (allowed as readonly string[]).includes(raw) ? (raw as T) : fallback;
+}
+
+function pickNullableEnum<T extends string>(raw: unknown, allowed: readonly T[]): T | null {
+  return typeof raw === 'string' && (allowed as readonly string[]).includes(raw) ? (raw as T) : null;
+}
+
+function pickBool(raw: unknown, fallback: boolean): boolean {
+  return typeof raw === 'boolean' ? raw : fallback;
+}
+
+/** 逐字段白名单校验，损坏或未知枚举仅回退单字段默认值，保留其它合法偏好。 */
+export function normalizeRaceBattleReportPrefs(value: unknown): RaceBattleReportPrefs {
+  if (!isPlainRecord(value)) return { ...RACE_BATTLE_REPORT_PREFS_DEFAULT };
+  return {
+    format: pickEnum(value.format, RACE_BATTLE_REPORT_FORMATS, RACE_BATTLE_REPORT_PREFS_DEFAULT.format),
+    style: pickEnum(value.style, RACE_BATTLE_REPORT_STYLES, RACE_BATTLE_REPORT_PREFS_DEFAULT.style),
+    theme: pickEnum(value.theme, RACE_BATTLE_REPORT_THEMES, RACE_BATTLE_REPORT_PREFS_DEFAULT.theme),
+    lang: pickNullableEnum(value.lang, RACE_BATTLE_REPORT_LANGS),
+    currency: pickNullableEnum(value.currency, RACE_BATTLE_REPORT_CURRENCIES),
+    redactPaths: pickBool(value.redactPaths, RACE_BATTLE_REPORT_PREFS_DEFAULT.redactPaths),
+    hideAuditDetails: pickBool(value.hideAuditDetails, RACE_BATTLE_REPORT_PREFS_DEFAULT.hideAuditDetails),
+    hideCost: pickBool(value.hideCost, RACE_BATTLE_REPORT_PREFS_DEFAULT.hideCost),
+    showQr: pickBool(value.showQr, RACE_BATTLE_REPORT_PREFS_DEFAULT.showQr),
+  };
+}
+
+export function decodeRaceBattleReportPrefs(raw: string | null): RaceBattleReportPrefs {
+  if (raw === null) return { ...RACE_BATTLE_REPORT_PREFS_DEFAULT };
+  try {
+    return normalizeRaceBattleReportPrefs(JSON.parse(raw));
+  } catch {
+    return { ...RACE_BATTLE_REPORT_PREFS_DEFAULT };
+  }
+}
+
+export function encodeRaceBattleReportPrefs(prefs: RaceBattleReportPrefs): string {
+  return JSON.stringify(normalizeRaceBattleReportPrefs(prefs));
 }
 
 /* ────────────────────────────── Boolean map 编解码 ────────────────────────────── */
@@ -287,6 +373,7 @@ export interface UiPreferenceValues {
   wsCollapsed: boolean;
   projCollapsed: boolean;
   sidebarHideEmptyGroups: boolean;
+  raceBattleReportPrefs: RaceBattleReportPrefs;
 }
 
 export type UiPreferenceId = keyof UiPreferenceValues;
@@ -307,6 +394,7 @@ export const UI_PREFERENCE_KEYS: { readonly [K in UiPreferenceId]: string } = {
   wsCollapsed: WS_COLLAPSED_KEY,
   projCollapsed: PROJ_COLLAPSED_KEY,
   sidebarHideEmptyGroups: SIDEBAR_HIDE_EMPTY_GROUPS_KEY,
+  raceBattleReportPrefs: RACE_BATTLE_REPORT_PREFS_KEY,
 };
 
 export const UI_PREFERENCE_DEFAULTS: UiPreferenceValues = {
@@ -325,4 +413,5 @@ export const UI_PREFERENCE_DEFAULTS: UiPreferenceValues = {
   wsCollapsed: false,
   projCollapsed: false,
   sidebarHideEmptyGroups: true,
+  raceBattleReportPrefs: { ...RACE_BATTLE_REPORT_PREFS_DEFAULT },
 };

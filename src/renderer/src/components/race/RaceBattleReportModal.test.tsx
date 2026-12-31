@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceViewModel } from '@shared/raceViewModel';
 import * as clipboard from '../../lib/clipboard';
 import * as svgExport from '../../lib/svgExport';
 import * as toastStore from '../../store/toastStore';
 import { useRaceStore } from '../../store/raceStore';
+import {
+  readUiPreference,
+  resetUiPreferenceStoreForTest,
+  writeUiPreference,
+} from '../../store/uiPreferenceStore';
 import BattleReportThumbnail from './BattleReportThumbnail';
 import RaceBattleReportModal, { RaceBattleReportModalHost } from './RaceBattleReportModal';
 import RaceStatsCard from './RaceStatsCard';
@@ -85,6 +90,11 @@ function makeDoneRace(): RaceViewModel {
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
+beforeEach(() => {
+  localStorage.clear();
+  resetUiPreferenceStoreForTest();
+});
+
 afterEach(() => {
   if (root) {
     act(() => root!.unmount());
@@ -92,6 +102,8 @@ afterEach(() => {
   }
   container?.remove();
   container = null;
+  resetUiPreferenceStoreForTest();
+  localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -353,5 +365,92 @@ describe('RaceBattleReportModal & entry points', () => {
         useRaceStore.setState({ races: prevRaces, battleReportRaceId: prevId });
       });
     }
+  });
+
+  it('persists battle report preferences via uiPreferenceStore across races and syncs BattleReportThumbnail', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const race1 = makeDoneRace();
+    const race2 = { ...makeDoneRace(), id: 'modal-race-2', prompt: '下一场赛马任务' };
+
+    act(() => {
+      root!.render(<RaceBattleReportModal open onClose={() => undefined} race={race1} />);
+    });
+
+    // 修改版式、配色、隐藏费用、二维码、Tab 与单场标题/备注
+    const editorialBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('典藏奖杯'),
+    )!;
+    act(() => editorialBtn.click());
+    act(() => {
+      document.querySelector<HTMLButtonElement>('[data-testid="battle-theme-editorial-light"]')?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="battle-toggle-hide-cost"]')?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="battle-toggle-show-qr"]')?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="battle-toggle-show-note"]')?.click();
+    });
+    const enBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('English'),
+    );
+    expect(enBtn).toBeDefined();
+    act(() => enBtn!.click());
+    const cnyOrMd = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('详细报告'),
+    )!;
+    act(() => cnyOrMd.click());
+
+    expect(readUiPreference('raceBattleReportPrefs')).toEqual({
+      format: 'markdown',
+      style: 'editorial',
+      theme: 'editorial-light',
+      lang: 'en',
+      currency: null,
+      redactPaths: true,
+      hideAuditDetails: false,
+      hideCost: true,
+      showQr: true,
+    });
+
+    // 卸载并打开另一场赛马战报：全局偏好自动沿用，单场备注归零
+    act(() => root!.unmount());
+    root = createRoot(container);
+    act(() => {
+      root!.render(<RaceBattleReportModal open onClose={() => undefined} race={race2} />);
+    });
+    expect(document.querySelector('[data-testid="battle-report-markdown-pre"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="battle-report-note-input"]')).toBeNull();
+
+    const imgTab = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('分享图片'),
+    )!;
+    act(() => imgTab.click());
+    expect(document.querySelector('[data-testid="battle-theme-editorial-light"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector('[data-testid="battle-toggle-hide-cost"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(document.querySelector('[data-testid="battle-toggle-show-qr"]')?.getAttribute('aria-checked')).toBe('true');
+    const reopenedSvg = decodeURIComponent(
+      document.querySelector<HTMLImageElement>('[data-testid="battle-report-svg-preview"]')!.src,
+    );
+    expect(reopenedSvg).toContain('viewBox="0 0 160 152"');
+
+    // 验证迷你海报预览同步反映偏好中心更新
+    act(() => {
+      root!.render(<BattleReportThumbnail race={race2} onOpen={() => undefined} />);
+    });
+    const thumbSvgBefore = decodeURIComponent(
+      document.querySelector<HTMLImageElement>('[data-testid="battle-report-thumbnail"] img')!.src,
+    );
+    expect(thumbSvgBefore).toContain('viewBox="0 0 160 152"');
+
+    act(() => {
+      writeUiPreference('raceBattleReportPrefs', {
+        ...readUiPreference('raceBattleReportPrefs'),
+        style: 'broadcast',
+      });
+    });
+    const thumbSvgAfter = decodeURIComponent(
+      document.querySelector<HTMLImageElement>('[data-testid="battle-report-thumbnail"] img')!.src,
+    );
+    expect(thumbSvgAfter).not.toContain('viewBox="0 0 160 152"');
   });
 });

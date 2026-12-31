@@ -8,7 +8,7 @@
  *  - 切换 `race.id` 时自动重置单场自定义标题与备注，保留用户的外观与隐私偏好。
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   buildRaceBattleReportModel,
@@ -21,6 +21,10 @@ import {
 } from '@shared/raceBattleReport';
 import { buildRaceBattleReportMarkdown } from '@shared/raceBattleReportMarkdown';
 import type { RaceViewBodies, RaceViewModel } from '@shared/raceViewModel';
+import {
+  RACE_BATTLE_REPORT_PREFS_DEFAULT,
+  type RaceBattleReportPrefs,
+} from '@shared/uiPreferences';
 
 export type BattleReportExportFormat = 'image' | 'markdown';
 
@@ -37,6 +41,10 @@ export interface UseRaceBattleReportControllerOptions {
   initialStyle?: BattleReportStyleId;
   /** 可选初始主题（默认 `'onyx-gold'`，匹配暗黑竞速转播卡）。 */
   initialTheme?: BattleReportThemeId;
+  /** 可选持久化初始偏好（由端内偏好中心 uiPreferenceStore 读取后注入）。 */
+  initialPrefs?: Partial<RaceBattleReportPrefs>;
+  /** 仅在用户显式修改外观/语言/币种/隐私/二维码偏好时回调（挂载、水合、切赛马绝不触发）。 */
+  onPrefsChange?: (prefs: RaceBattleReportPrefs) => void;
 }
 
 export interface RaceBattleReportController {
@@ -93,20 +101,50 @@ export function useRaceBattleReportController({
   cnyRate,
   enabled = true,
   bodies,
-  initialStyle = 'broadcast',
-  initialTheme = 'onyx-gold',
+  initialStyle = RACE_BATTLE_REPORT_PREFS_DEFAULT.style,
+  initialTheme = RACE_BATTLE_REPORT_PREFS_DEFAULT.theme,
+  initialPrefs,
+  onPrefsChange,
 }: UseRaceBattleReportControllerOptions): RaceBattleReportController {
-  const [format, setFormat] = useState<BattleReportExportFormat>('image');
-  const [style, setStyle] = useState<BattleReportStyleId>(initialStyle);
-  const [theme, setTheme] = useState<BattleReportThemeId>(initialTheme);
-  const [langOverride, setLangOverride] = useState<BattleReportLang | null>(null);
-  const [currencyOverride, setCurrencyOverride] = useState<BattleReportCurrency | null>(null);
-  const [privacy, setPrivacy] = useState<BattleReportPrivacy>({
-    redactPaths: true,
-    hideAuditDetails: false,
-    hideCost: false,
-  });
-  const [showQr, setShowQr] = useState(false);
+  const [prefs, setPrefs] = useState<RaceBattleReportPrefs>(() => ({
+    format: initialPrefs?.format ?? RACE_BATTLE_REPORT_PREFS_DEFAULT.format,
+    style: initialPrefs?.style ?? initialStyle,
+    theme: initialPrefs?.theme ?? initialTheme,
+    lang: initialPrefs?.lang ?? null,
+    currency: initialPrefs?.currency ?? null,
+    redactPaths: initialPrefs?.redactPaths ?? RACE_BATTLE_REPORT_PREFS_DEFAULT.redactPaths,
+    hideAuditDetails:
+      initialPrefs?.hideAuditDetails ?? RACE_BATTLE_REPORT_PREFS_DEFAULT.hideAuditDetails,
+    hideCost: initialPrefs?.hideCost ?? RACE_BATTLE_REPORT_PREFS_DEFAULT.hideCost,
+    showQr: initialPrefs?.showQr ?? RACE_BATTLE_REPORT_PREFS_DEFAULT.showQr,
+  }));
+  const prefsRef = useRef<RaceBattleReportPrefs>(prefs);
+  const onPrefsChangeRef = useRef(onPrefsChange);
+  useEffect(() => {
+    onPrefsChangeRef.current = onPrefsChange;
+  }, [onPrefsChange]);
+
+  const commitPrefs = useCallback((patch: Partial<RaceBattleReportPrefs>) => {
+    const prev = prefsRef.current;
+    const next: RaceBattleReportPrefs = { ...prev, ...patch };
+    if (
+      next.format === prev.format &&
+      next.style === prev.style &&
+      next.theme === prev.theme &&
+      next.lang === prev.lang &&
+      next.currency === prev.currency &&
+      next.redactPaths === prev.redactPaths &&
+      next.hideAuditDetails === prev.hideAuditDetails &&
+      next.hideCost === prev.hideCost &&
+      next.showQr === prev.showQr
+    ) {
+      return;
+    }
+    prefsRef.current = next;
+    setPrefs(next);
+    onPrefsChangeRef.current?.(next);
+  }, []);
+
   const [rawDraft, setRawDraft] = useState<PerRaceDraft>(() => emptyDraft(race.id));
 
   // 同步派生当场草稿：切换 race.id 时零延迟归零，无 useEffect 瞬态残留帧
@@ -123,16 +161,33 @@ export function useRaceBattleReportController({
     [race.id],
   );
 
-  const reportLang = langOverride ?? defaultLang;
-  const currency = currencyOverride ?? defaultCurrency;
+  const reportLang = prefs.lang ?? defaultLang;
+  const currency = prefs.currency ?? defaultCurrency;
 
-  const setReportLang = useCallback((lang: BattleReportLang) => {
-    setLangOverride(lang);
-  }, []);
-
-  const setCurrency = useCallback((next: BattleReportCurrency) => {
-    setCurrencyOverride(next);
-  }, []);
+  const setFormat = useCallback(
+    (format: BattleReportExportFormat) => commitPrefs({ format }),
+    [commitPrefs],
+  );
+  const setStyle = useCallback(
+    (style: BattleReportStyleId) => commitPrefs({ style }),
+    [commitPrefs],
+  );
+  const setTheme = useCallback(
+    (theme: BattleReportThemeId) => commitPrefs({ theme }),
+    [commitPrefs],
+  );
+  const setReportLang = useCallback(
+    (lang: BattleReportLang) => commitPrefs({ lang }),
+    [commitPrefs],
+  );
+  const setCurrency = useCallback(
+    (next: BattleReportCurrency) => commitPrefs({ currency: next }),
+    [commitPrefs],
+  );
+  const setShowQr = useCallback(
+    (showQr: boolean) => commitPrefs({ showQr }),
+    [commitPrefs],
+  );
 
   const setShowNote = useCallback((show: boolean) => updateDraft({ showNote: show }), [updateDraft]);
   const setNoteInput = useCallback((value: string) => updateDraft({ noteInput: value }), [updateDraft]);
@@ -143,9 +198,18 @@ export function useRaceBattleReportController({
 
   const setPrivacyFlag = useCallback(
     <K extends keyof BattleReportPrivacy>(key: K, value: BattleReportPrivacy[K]) => {
-      setPrivacy((prev) => (prev[key] === value ? prev : { ...prev, [key]: value }));
+      commitPrefs({ [key]: value } as Partial<RaceBattleReportPrefs>);
     },
-    [],
+    [commitPrefs],
+  );
+
+  const privacy = useMemo<BattleReportPrivacy>(
+    () => ({
+      redactPaths: prefs.redactPaths,
+      hideAuditDetails: prefs.hideAuditDetails,
+      hideCost: prefs.hideCost,
+    }),
+    [prefs.redactPaths, prefs.hideAuditDetails, prefs.hideCost],
   );
 
   const model = useMemo(() => {
@@ -189,11 +253,11 @@ export function useRaceBattleReportController({
   const isTitleCustomized = customTitle !== null && customTitle.trim() !== defaultTitle;
 
   return {
-    format,
+    format: prefs.format,
     setFormat,
-    style,
+    style: prefs.style,
     setStyle,
-    theme,
+    theme: prefs.theme,
     setTheme,
     reportLang,
     setReportLang,
@@ -201,7 +265,7 @@ export function useRaceBattleReportController({
     setCurrency,
     privacy,
     setPrivacyFlag,
-    showQr,
+    showQr: prefs.showQr,
     setShowQr,
     showNote,
     setShowNote,

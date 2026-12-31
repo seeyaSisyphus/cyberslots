@@ -39,6 +39,7 @@ import {
 } from '@shared/raceBattleReportTheme';
 import type { SvgTextMeasureFn } from '@shared/svgTextLayout';
 import type { RaceViewModel } from '@shared/raceViewModel';
+import type { RaceBattleReportPrefs } from '@shared/uiPreferences';
 import {
   useRaceBattleReportController,
   type BattleReportExportFormat,
@@ -56,6 +57,7 @@ import {
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
+import { readUiPreference, writeUiPreference } from '../../store/uiPreferenceStore';
 import { BrandSpinner } from '../brand';
 import DialogFrame, { DialogFooter, DialogHeader } from '../DialogFrame';
 import { SlideTabs } from '../SlideTabs';
@@ -135,12 +137,19 @@ export default function RaceBattleReportModal({
     return typeof r === 'number' && Number.isFinite(r) && r > 0 ? r : 7.2;
   });
 
+  const initialPrefs = useMemo(() => readUiPreference('raceBattleReportPrefs'), []);
+  const handlePrefsChange = useCallback((next: RaceBattleReportPrefs) => {
+    writeUiPreference('raceBattleReportPrefs', next);
+  }, []);
+
   const ctrl = useRaceBattleReportController({
     race,
     defaultLang: appLang === 'en' ? 'en' : 'zh',
     defaultCurrency: currencySetting === 'cny' ? 'cny' : 'usd',
     cnyRate,
     enabled: open,
+    initialPrefs,
+    onPrefsChange: handlePrefsChange,
   });
 
   const { isCopied, copy: copyMarkdownText, markCopied } = useCopyFeedback(1800);

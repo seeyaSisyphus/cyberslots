@@ -7,7 +7,7 @@
  *  - 采用柔和阴影微缩卡（无额外实线边框，守 UI 公理 D2），点击直接唤起完整战报弹窗。
  */
 
-import { useMemo } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 
 import {
@@ -16,10 +16,30 @@ import {
 } from '@shared/raceBattleReport';
 import { renderRaceBattleReportSvg } from '@shared/raceBattleReportSvg';
 import type { RaceViewModel } from '@shared/raceViewModel';
+import type { RaceBattleReportPrefs } from '@shared/uiPreferences';
 import { useT } from '../../i18n';
 import { useI18nLang } from '../../i18nLang';
 import { useChatStore } from '../../store/chatStore';
+import {
+  getUiPreferenceVersion,
+  readUiPreference,
+  subscribeUiPreference,
+} from '../../store/uiPreferenceStore';
 import { Tip } from '../Tip';
+
+const subscribeBattleReportPrefs = (listener: () => void): (() => void) =>
+  subscribeUiPreference('raceBattleReportPrefs', listener);
+
+let cachedPrefVer = -1;
+let cachedPrefs: RaceBattleReportPrefs | null = null;
+function getBattleReportPrefsSnapshot(): RaceBattleReportPrefs {
+  const ver = getUiPreferenceVersion('raceBattleReportPrefs');
+  if (cachedPrefs === null || ver !== cachedPrefVer) {
+    cachedPrefVer = ver;
+    cachedPrefs = readUiPreference('raceBattleReportPrefs');
+  }
+  return cachedPrefs;
+}
 
 export default function BattleReportThumbnail({
   race,
@@ -38,20 +58,29 @@ export default function BattleReportThumbnail({
     return typeof r === 'number' && Number.isFinite(r) && r > 0 ? r : 7.2;
   });
 
+  const savedPrefs = useSyncExternalStore(
+    subscribeBattleReportPrefs,
+    getBattleReportPrefsSnapshot,
+    getBattleReportPrefsSnapshot,
+  );
   const exportable = canExportRaceBattleReport(race);
 
   const thumb = useMemo(() => {
     if (!exportable) return null;
     try {
       const model = buildRaceBattleReportModel(race, {
-        lang: appLang === 'en' ? 'en' : 'zh',
-        currency: currencySetting === 'cny' ? 'cny' : 'usd',
+        lang: savedPrefs.lang ?? (appLang === 'en' ? 'en' : 'zh'),
+        currency: savedPrefs.currency ?? (currencySetting === 'cny' ? 'cny' : 'usd'),
         cnyRate,
-        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+        privacy: {
+          redactPaths: savedPrefs.redactPaths,
+          hideAuditDetails: savedPrefs.hideAuditDetails,
+          hideCost: savedPrefs.hideCost,
+        },
       });
       const rendered = renderRaceBattleReportSvg(model, {
-        style: 'broadcast',
-        theme: 'onyx-gold',
+        style: savedPrefs.style,
+        theme: savedPrefs.theme,
         idPrefix: `thumb-${race.id}`,
       });
       return {
@@ -61,7 +90,7 @@ export default function BattleReportThumbnail({
     } catch {
       return null;
     }
-  }, [exportable, race, appLang, currencySetting, cnyRate]);
+  }, [exportable, race, appLang, currencySetting, cnyRate, savedPrefs]);
 
   if (!exportable || !thumb) return null;
 

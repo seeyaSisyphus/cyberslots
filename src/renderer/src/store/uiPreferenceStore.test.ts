@@ -2,13 +2,20 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CHANGES_WIDTH_DEFAULT, NET_BUCKETS, UI_PREFERENCE_KEYS } from '@shared/uiPreferences';
+import {
+  CHANGES_WIDTH_DEFAULT,
+  NET_BUCKETS,
+  RACE_BATTLE_REPORT_PREFS_DEFAULT,
+  UI_PREFERENCE_KEYS,
+} from '@shared/uiPreferences';
 import { NET_BUCKETS as WEB_DEBUG_NET_BUCKETS } from '../components/webDebugNetFilter';
 import { CHANGES_MINI_DEF } from '../components/workspace/panelPaneWidths';
 import {
+  getUiPreferenceVersion,
   readUiPreference,
   removeUiPreference,
   resetUiPreferenceStoreForTest,
+  subscribeUiPreference,
   writeUiPreference,
 } from './uiPreferenceStore';
 
@@ -45,6 +52,7 @@ describe('桌面 uiPreferenceStore 默认值', () => {
     expect(readUiPreference('wsCollapsed')).toBe(false);
     expect(readUiPreference('projCollapsed')).toBe(false);
     expect(readUiPreference('sidebarHideEmptyGroups')).toBe(true);
+    expect(readUiPreference('raceBattleReportPrefs')).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
   });
 });
 
@@ -220,5 +228,42 @@ describe('桌面 uiPreferenceStore 写入编码', () => {
     removeUiPreference('diffLayout');
     expect(localStorage.getItem(K.diffLayout)).toBeNull();
     expect(readUiPreference('diffLayout')).toBe('inline');
+  });
+
+  it('赛马战报偏好持久化与订阅通知（含写失败内存回读与重置递增）', () => {
+    const events: number[] = [];
+    const unsub = subscribeUiPreference('raceBattleReportPrefs', () => {
+      events.push(getUiPreferenceVersion('raceBattleReportPrefs'));
+    });
+    const next = {
+      ...RACE_BATTLE_REPORT_PREFS_DEFAULT,
+      style: 'editorial' as const,
+      theme: 'editorial-light' as const,
+      currency: 'cny' as const,
+      hideCost: true,
+      showQr: true,
+    };
+    writeUiPreference('raceBattleReportPrefs', next);
+    expect(JSON.parse(localStorage.getItem(K.raceBattleReportPrefs) ?? '{}')).toEqual(next);
+    expect(readUiPreference('raceBattleReportPrefs')).toEqual(next);
+    expect(events).toHaveLength(1);
+
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota');
+    });
+    const fallback = { ...next, format: 'markdown' as const };
+    writeUiPreference('raceBattleReportPrefs', fallback);
+    expect(readUiPreference('raceBattleReportPrefs')).toEqual(fallback);
+    expect(events).toHaveLength(2);
+    setItem.mockRestore();
+
+    removeUiPreference('raceBattleReportPrefs');
+    expect(readUiPreference('raceBattleReportPrefs')).toEqual(RACE_BATTLE_REPORT_PREFS_DEFAULT);
+    expect(events).toHaveLength(3);
+
+    const verBeforeReset = getUiPreferenceVersion('raceBattleReportPrefs');
+    resetUiPreferenceStoreForTest();
+    expect(getUiPreferenceVersion('raceBattleReportPrefs')).toBeGreaterThan(verBeforeReset);
+    unsub();
   });
 });
