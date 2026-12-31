@@ -225,7 +225,8 @@ export default function PlanOnlyDoneSection({
         </div>
       )}
 
-      <RaceStatsCard race={race} onOpenBattleReport={onOpenBattleReport} />
+      {/* 完赛卡已内嵌迷你海报预览入口，统计卡不再重复渲染导出战报按钮 */}
+      <RaceStatsCard race={race} />
       {zoomed && finalPlanText && (
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}

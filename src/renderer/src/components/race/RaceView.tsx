@@ -1757,7 +1757,8 @@ export function BuilderSection({
           </div>
           {onOpenBattleReport && <BattleReportThumbnail race={race} onOpen={onOpenBattleReport} />}
         </div>
-        <RaceStatsCard race={race} onOpenBattleReport={onOpenBattleReport} />
+        {/* 完赛横幅已内嵌迷你海报预览入口，统计卡不再重复渲染导出战报按钮 */}
+        <RaceStatsCard race={race} />
         {laneZoom}
       </div>
     );

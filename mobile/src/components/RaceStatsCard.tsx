@@ -27,7 +27,14 @@ const STAGE_KEY: Record<RaceWorkStage, MobileMsgKey> = {
   repairing: 'raceStageRepairing',
 };
 
-export default function RaceStatsCard({ race }: { race: RaceViewModel<string> }): JSX.Element | null {
+export default function RaceStatsCard({
+  race,
+  hideBattleReport = false,
+}: {
+  race: RaceViewModel<string>;
+  /** 完赛横幅/定稿卡已展示迷你海报入口时置为 true，避免同屏双入口重复。 */
+  hideBattleReport?: boolean;
+}): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const openBattleReport = useRaceBattleReportStore((s) => s.open);
@@ -47,7 +54,7 @@ export default function RaceStatsCard({ race }: { race: RaceViewModel<string> })
   const { rows, total, liveStage } = resolved;
   const anySettled = rows.some((r) => r.settled);
   const hasRacerC = Boolean(race.roles.racerC);
-  const canExportReport = canExportRaceBattleReport(race);
+  const canExportReport = !hideBattleReport && canExportRaceBattleReport(race);
 
   return (
     <div className="mb-3 rounded-2xl px-3.5 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>

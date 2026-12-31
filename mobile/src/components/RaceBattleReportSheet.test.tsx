@@ -195,7 +195,7 @@ describe('mobile RaceBattleReportSheet & entry points', () => {
     } as never);
 
     try {
-      // 1) RaceStatsCard：不可导出态不显示；可导出态（含审计已出的进行/暂停态）显示并拉起全局宿主
+      // 1) RaceStatsCard：不可导出态或已由完赛卡承载缩略预览（hideBattleReport）时不显示；未完赛但已出审计时显示并拉起全局宿主
       const auditPaused = { ...race, stage: 'auditing' as const, delivered: false, hasFinalPlan: true };
       await act(async () => {
         root.render(<RaceStatsCard race={auditPaused} />);
@@ -204,6 +204,11 @@ describe('mobile RaceBattleReportSheet & entry points', () => {
       expect(statsBtn).not.toBeNull();
       act(() => statsBtn!.click());
       expect(useRaceBattleReportStore.getState().raceId).toBe(race.id);
+
+      await act(async () => {
+        root.render(<RaceStatsCard race={race} hideBattleReport />);
+      });
+      expect(container.querySelector('[data-testid="mobile-race-stats-battle-report-btn"]')).toBeNull();
 
       const planningOnly = { ...race, stage: 'planning' as const, hasFinalPlan: false, audit: undefined };
       await act(async () => {

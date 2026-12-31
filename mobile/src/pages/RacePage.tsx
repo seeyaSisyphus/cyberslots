@@ -1483,8 +1483,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             {/* 执行期产物芯片下沉到角色区之后（角色区已上提）。 */}
             {rolesFirst && artifactsSection}
 
-            {/* 赛马统计卡（有数据才渲染） */}
-            <RaceStatsCard race={race} />
+            {/* 赛马统计卡（有数据才渲染）；完赛卡/横幅已露出迷你海报入口时隐藏统计卡重复按钮 */}
+            <RaceStatsCard
+              race={race}
+              hideBattleReport={
+                isTerminalStage(race.stage) &&
+                (flowSpec.finalizeAs !== 'done_plan' || Boolean(race.hasFinalPlan && race.delivered))
+              }
+            />
             {isTerminalStage(race.stage) && race.parentSessionId && (() => {
               const hostActive = hasActiveHostRace(
                 Object.values(raceViewModels ?? {}).length > 0

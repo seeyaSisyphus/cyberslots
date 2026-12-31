@@ -68,7 +68,10 @@ describe('PlanOnlyDoneSection · 桌面 plan_only 完赛三出口', () => {
     vi.restoreAllMocks();
   });
 
-  function mount(vm: RaceViewModel, opts: { activeHostRace?: RaceViewModel } = {}) {
+  function mount(
+    vm: RaceViewModel,
+    opts: { activeHostRace?: RaceViewModel; onOpenBattleReport?: () => void } = {},
+  ) {
     const handoffToHost = vi.fn();
     const openSetup = vi.fn();
     const selectSession = vi.fn();
@@ -108,7 +111,7 @@ describe('PlanOnlyDoneSection · 桌面 plan_only 完赛三出口', () => {
     const root = createRoot(container);
     roots.push(root);
     act(() => {
-      root.render(<PlanOnlyDoneSection race={vm} />);
+      root.render(<PlanOnlyDoneSection race={vm} onOpenBattleReport={opts.onOpenBattleReport} />);
     });
     return { handoffToHost, openSetup, selectSession, addSelection };
   }
@@ -193,5 +196,22 @@ describe('PlanOnlyDoneSection · 桌面 plan_only 完赛三出口', () => {
       useRaceStore.setState({ races: { [vm.id]: vm, [activeOther.id]: activeOther } } as never);
     });
     expect((container.querySelector('[data-testid="race-exit-continue-build"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('完赛页仅在定稿卡内嵌迷你海报入口，赛后统计卡不再重复渲染导出战报按钮', () => {
+    const onOpenBattleReport = vi.fn();
+    const vm = makePlanOnlyVm({
+      stats: {
+        planning: { durationMs: 60_000, inputTokens: 1000, outputTokens: 200, costUsd: 0.1 },
+      },
+    });
+    mount(vm, { onOpenBattleReport });
+
+    const thumb = container.querySelector<HTMLButtonElement>('[data-testid="battle-report-thumbnail"]');
+    expect(thumb).not.toBeNull();
+    expect(container.querySelector('[data-testid="race-stats-battle-report-btn"]')).toBeNull();
+
+    act(() => thumb!.click());
+    expect(onOpenBattleReport).toHaveBeenCalledTimes(1);
   });
 });
