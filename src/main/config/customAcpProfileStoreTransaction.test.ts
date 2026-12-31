@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +25,9 @@ describe('CustomAcpProfileStore 未提交事务可见性', () => {
   let exeB: string;
 
   beforeEach(() => {
-    rootDir = mkdtempSync(join(tmpdir(), 'acp-store-transaction-'));
+    // Windows runner 的 tmpdir 常带 8.3 短名（如 RUNNER~1），而 store 的 realPath 是长名；
+    // 建目录时就地归一化，避免断言按短名比较。
+    rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'acp-store-transaction-')));
     exeA = join(rootDir, 'a.sh');
     exeB = join(rootDir, 'b.sh');
     writeFileSync(exeA, '#!/bin/sh\nexit 0\n');

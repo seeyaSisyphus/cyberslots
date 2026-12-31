@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { showSaveDialog, fromWebContents, getFocusedWindow, writeFileMock, getPathMock } = vi.hoisted(() => ({
@@ -63,7 +64,7 @@ describe('IPC.raceBattleReportSave', () => {
     const res = await handler!({ sender: {} }, { filename: '../evil:report', ext: 'png', data: new Uint8Array([1, 2, 3]) });
     expect(res).toEqual({ canceled: true });
     expect(showSaveDialog).toHaveBeenCalledWith(
-      expect.objectContaining({ defaultPath: '/mock-docs/evil_report.png' }),
+      expect.objectContaining({ defaultPath: join('/mock-docs', 'evil_report.png') }),
     );
     expect(writeFileMock).not.toHaveBeenCalled();
   });
@@ -80,7 +81,7 @@ describe('IPC.raceBattleReportSave', () => {
     writeFileMock.mockRejectedValueOnce(new Error('ENOSPC'));
     const fail = await handler!({ sender: {} }, { filename: 'race.md', ext: 'md', data: new Uint8Array([35, 32]) });
     expect(showSaveDialog).toHaveBeenLastCalledWith(
-      expect.objectContaining({ defaultPath: '/saved/dir/race.md' }),
+      expect.objectContaining({ defaultPath: join('/saved', 'dir', 'race.md') }),
     );
     expect(fail).toEqual({ canceled: false, error: 'ENOSPC' });
   });

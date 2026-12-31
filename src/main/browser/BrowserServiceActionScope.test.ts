@@ -563,12 +563,12 @@ describe('BrowserService 动作作用域接线', () => {
     const certificate = {
       origin,
       host: 'localhost',
-      fingerprint: 'fp-current',
+      fingerprint: 'sha256/fp-current',
       error: 'ERR_CERT_AUTHORITY_INVALID',
       retryUrl,
     };
     const trust = vi.fn((_sid: string, actualOrigin: string, fingerprint: string, identity: { tabId: string }) =>
-      actualOrigin === origin && fingerprint === 'fp-current' && identity.tabId === 'tab-cert'
+      actualOrigin === origin && fingerprint === 'sha256/fp-current' && identity.tabId === 'tab-cert'
         ? { ok: true as const, certificate }
         : { ok: false as const, reason: 'fingerprint-mismatch' as const },
     );
@@ -595,21 +595,21 @@ describe('BrowserService 动作作用域接线', () => {
     expect(approval).not.toHaveBeenCalled();
     expect(JSON.parse(resultText(first))).toMatchObject({
       errorCode: 'DEGRADED_PAGE',
-      certificate: { origin, fingerprint: 'fp-current', retryUrl },
+      certificate: { origin, fingerprint: 'sha256/fp-current', retryUrl },
     });
 
     const trusted = await svc.execute('s1', 'navigate_page', {
       url: retryUrl,
-      certificateFingerprint: 'fp-current',
+      certificateFingerprint: 'sha256/fp-current',
     });
     expect(trusted.isError).toBeUndefined();
     expect(approval).toHaveBeenCalledTimes(1);
-    expect(trust).toHaveBeenCalledWith('s1', origin, 'fp-current', { epoch: 1, tabId: 'tab-cert' }, { sessionScope: false });
+    expect(trust).toHaveBeenCalledWith('s1', origin, 'sha256/fp-current', { epoch: 1, tabId: 'tab-cert' }, { sessionScope: false });
     expect(attempts).toBe(2);
 
     const rejected = await svc.execute('s1', 'navigate_page', {
       url: retryUrl,
-      certificateFingerprint: 'fp-stale',
+      certificateFingerprint: 'sha256/fp-stale',
     });
     expect(rejected.isError).toBe(true);
     expect(JSON.parse(resultText(rejected))).toMatchObject({

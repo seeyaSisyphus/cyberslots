@@ -210,6 +210,6 @@ describe('SessionCard 追加指令空间利用率与悬浮胶囊交互契约', (
       stopBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
 
-    expect(cancelSessionMock).toHaveBeenCalledWith('s-steer-1');
+    expect(cancelSessionMock).toHaveBeenCalledWith('s-steer-1', 'mission-card');
   });
 });
