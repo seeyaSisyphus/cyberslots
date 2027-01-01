@@ -418,6 +418,44 @@ describe('inline / menu 归属', () => {
   });
 });
 
+describe('xagent 草稿行圆角与真实排列', () => {
+  it('只有真正的首行继承上两角；上方有附件时保持直角，下方 sessionLinks 不算上方附件', () => {
+    const chips = [{ key: 'antigravity', engine: 'antigravity' as const, label: 'Antigravity' }];
+    const rowOf = (host: HTMLElement): HTMLElement => {
+      const chip = Array.from(host.querySelectorAll('span')).find((span) => span.textContent === 'Antigravity');
+      const row = chip?.closest('.overflow-x-auto');
+      expect(row).toBeTruthy();
+      expect(row?.parentElement?.hasAttribute('data-composer-card')).toBe(true);
+      expect(row?.parentElement?.className).toContain('rounded-modal');
+      return row as HTMLElement;
+    };
+
+    const first = renderFooter({ xagentChips: chips });
+    expect(rowOf(first).className).toContain('rounded-t-[inherit]');
+    expect(rowOf(first).className).not.toContain('rounded-[inherit]');
+
+    const withFileAbove = renderFooter({
+      xagentChips: chips,
+      fileChips: [{ path: '/tmp/a.ts', name: 'a.ts' }],
+      hasAttachmentRows: true,
+    });
+    expect(withFileAbove.textContent).toContain('a.ts');
+    expect(rowOf(withFileAbove).className).not.toContain('rounded-t-[inherit]');
+    expect(rowOf(withFileAbove).className).toContain('pt-1');
+
+    const withLinkBelow = renderFooter({
+      xagentChips: chips,
+      hasAttachmentRows: true,
+      sessionLinks: [{ id: 'sl-xagent-radius', targetSessionId: 's-target', targetTitle: 'Target', mode: 'read', readScope: 'recent_3' }],
+      onEditSessionLink: vi.fn(),
+      onRemoveSessionLink: vi.fn(),
+    });
+    expect(withLinkBelow.textContent).toContain('Target');
+    expect(rowOf(withLinkBelow).className).toContain('rounded-t-[inherit]');
+    expect(rowOf(withLinkBelow).className).toContain('pt-2');
+  });
+});
+
 describe('语音按钮非可配置且严格受 sttEnabled 开关控制', () => {
   it('sttEnabled=true 时语音按钮紧邻发送显示且不进入加号菜单；sttEnabled=false 时隐藏', () => {
     const enabled = renderFooter({ sttEnabled: true });

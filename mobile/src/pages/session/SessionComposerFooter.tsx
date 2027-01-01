@@ -581,6 +581,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
   };
 
   const hasAnyDraftRows = hasAttachmentRows || xagentChips.length > 0;
+  // 只统计实际位于 xagent 之前的草稿行；sessionLinks 在其下方，不能把首行误判成附件后。
+  const hasAttachmentsAboveXAgent = images.length > 0 || docs.length > 0 || fileChips.length > 0 || Boolean(selectionChips?.length);
   const dispatchTarget = deriveSessionLinkExecutionPlan(sessionLinks).dispatchTarget;
   const dispatchTitle = dispatchTarget ? dispatchTarget.targetTitle || dispatchTarget.targetSessionId : undefined;
   const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
@@ -675,7 +677,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               onAdd={onOpenXAgent}
               addLabel={t('xagentAddTarget')}
               removeLabel={t('xagentRemoveTarget')}
-              hasAttachmentsAbove={hasAttachmentRows}
+              hasAttachmentsAbove={hasAttachmentsAboveXAgent}
             />
           )}
           {sessionLinks.length > 0 && onEditSessionLink && onRemoveSessionLink && (

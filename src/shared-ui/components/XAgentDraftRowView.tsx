@@ -32,8 +32,11 @@ export function XAgentDraftRowView({
 }: XAgentDraftRowViewProps): JSX.Element | null {
   if (chips.length === 0) return null;
   const padding = hasAttachmentsAbove ? 'pt-1' : platform === 'mobile' ? 'pt-2' : 'pt-2.5';
+  // 双端都保持单行横向滚动（手机原生手指拖动）。只有真正的首行继承上两角：
+  // 下两角会在卡片内部制造弧形切口，且矮行会触发上下半径重叠缩放，无法贴合宿主圆角。
+  const clipRadius = hasAttachmentsAbove ? '' : ' rounded-t-[inherit]';
   return (
-    <div className={`view-enter flex items-center gap-1.5 overflow-x-auto no-scrollbar px-3.5 pb-0.5 ${padding}`}>
+    <div className={`view-enter flex items-center gap-1.5 overflow-x-auto no-scrollbar${clipRadius} px-3.5 pb-0.5 ${padding}`}>
       {chips.map((chip) => (
         <span
           key={chip.key}

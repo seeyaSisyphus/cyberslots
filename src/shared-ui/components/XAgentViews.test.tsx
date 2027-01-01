@@ -118,6 +118,57 @@ describe('XAgentDraftRowView', () => {
     expect(onRemove).toHaveBeenCalledWith(chip);
     expect(onAdd).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps both platforms on one scroll line and clips only a first row\'s top corners', async () => {
+    const chips = [
+      { key: 'antigravity', engine: 'antigravity' as const, label: 'Antigravity' },
+      { key: 'kimi', engine: 'kimi' as const, label: 'Kimi Code' },
+      { key: 'dsh', engine: 'dsh' as const, label: 'DSH', override: 'deepseek-official' },
+    ];
+    const render = (platform: 'desktop' | 'mobile', hasAttachmentsAbove = false): Promise<HTMLDivElement> => mount(
+      <XAgentDraftRowView
+        chips={chips}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onAdd={vi.fn()}
+        addLabel="Add target"
+        removeLabel="Remove target"
+        platform={platform}
+        hasAttachmentsAbove={hasAttachmentsAbove}
+      />,
+    );
+
+    for (const platform of ['mobile', 'desktop'] as const) {
+      const el = await render(platform);
+      const row = el.firstElementChild!;
+      expect(row.className).toContain('overflow-x-auto');
+      expect(row.className).toContain('no-scrollbar');
+      expect(row.className).toContain('rounded-t-[inherit]');
+      expect(row.className).not.toContain('rounded-[inherit]');
+      expect(row.className).toContain(platform === 'mobile' ? 'pt-2' : 'pt-2.5');
+      expect(row.className).not.toContain('flex-wrap');
+      const rowChips = [...row.children].filter((child): child is HTMLElement => child.tagName === 'SPAN');
+      expect(rowChips).toHaveLength(3);
+      for (const chip of rowChips) {
+        expect(chip.className).toContain('shrink-0');
+        expect(chip.className).not.toContain('max-w-full');
+      }
+      const labels = [...row.querySelectorAll<HTMLElement>('span.font-medium')];
+      expect(labels.map((label) => label.textContent)).toEqual(['Antigravity', 'Kimi Code', 'DSH']);
+      for (const label of labels) {
+        expect(label.className).toContain('whitespace-nowrap');
+        expect(label.className).not.toContain('truncate');
+      }
+
+      const withAttachments = await render(platform, true);
+      const attachedRow = withAttachments.firstElementChild!;
+      expect(attachedRow.className).toContain('overflow-x-auto');
+      expect(attachedRow.className).not.toContain('rounded-t-[inherit]');
+      expect(attachedRow.className).not.toContain('rounded-[inherit]');
+      expect(attachedRow.className).toContain('pt-1');
+      expect(attachedRow.className).not.toContain('flex-wrap');
+    }
+  });
 });
 
 describe('UserMessageFlagBadgeView & QueueFlagBadgeView', () => {
