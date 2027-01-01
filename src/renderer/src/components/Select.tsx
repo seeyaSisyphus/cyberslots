@@ -86,6 +86,8 @@ interface SelectBase {
   triggerContent?: ReactNode;
   /** 触发文本右对齐（如思考深度列）。 */
   alignRight?: boolean;
+  /** 按 option value 渲染定宽居中前导图标（缺省不渲染图标槽）。 */
+  optionIcon?: (value: string) => ReactNode;
 }
 
 /** 两种互斥模式：`children`（<option> 子节点，既有全部调用）或 `items`
@@ -151,6 +153,7 @@ export function Select(props: SelectProps): JSX.Element {
     quiet = false,
     triggerContent,
     alignRight = false,
+    optionIcon,
   } = props;
   const items = props.items;
   const children = props.children;
@@ -574,6 +577,16 @@ export function Select(props: SelectProps): JSX.Element {
                           : `cursor-pointer ${i === active ? 'bg-bg-hover' : ''}`
                       }`}
                     >
+                      {optionIcon && (
+                        <span
+                          data-select-option-icon=""
+                          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint ${
+                            o.disabled ? 'opacity-45' : ''
+                          }`}
+                        >
+                          {optionIcon(o.value)}
+                        </span>
+                      )}
                       <span className="min-w-0 flex-1 truncate">{o.label}</span>
                       {o.value === value && <Check size={13} className="shrink-0 self-center text-accent" />}
                     </div>

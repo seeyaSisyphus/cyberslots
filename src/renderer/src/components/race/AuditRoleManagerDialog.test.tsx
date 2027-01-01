@@ -25,7 +25,7 @@ vi.mock('../DialogFrame', () => ({
 }));
 vi.mock('../EngineIcon', () => ({
   ENGINE_LABELS: { codex: 'Codex' },
-  EngineIcon: () => <span />,
+  EngineIcon: ({ engine }: { engine: string }) => <span data-engine-icon={engine} />,
   useEngineOrder: () => ['codex'],
 }));
 vi.mock('../IconButton', () => ({
@@ -38,19 +38,27 @@ vi.mock('../Select', () => ({
   Select: ({
     id,
     quiet,
+    optionIcon,
+    triggerContent,
     value,
     onChange,
     children,
   }: {
     id?: string;
     quiet?: boolean;
+    optionIcon?: (value: string) => ReactNode;
+    triggerContent?: ReactNode;
     value: string;
     onChange: (value: string) => void;
     children?: ReactNode;
   }) => (
-    <select id={id} data-quiet={quiet ? 'true' : 'false'} value={value} onChange={(event) => onChange(event.target.value)}>
-      {children}
-    </select>
+    <div data-select-wrap="" data-has-option-icon={optionIcon ? 'true' : 'false'}>
+      {triggerContent ? <span data-select-trigger="">{triggerContent}</span> : null}
+      {optionIcon ? <span data-select-opt-icon-preview="">{optionIcon('codex')}</span> : null}
+      <select id={id} data-quiet={quiet ? 'true' : 'false'} value={value} onChange={(event) => onChange(event.target.value)}>
+        {children}
+      </select>
+    </div>
   ),
 }));
 vi.mock('../composer/PromptTextInsertButton', () => ({ PromptTextInsertButton: () => null }));
@@ -178,6 +186,8 @@ describe('AuditRoleManagerDialog 实时保存交互', () => {
     expect(label.htmlFor).toBeTruthy();
     expect(label.htmlFor).toBe(select.id);
     expect(select.getAttribute('data-quiet')).toBe('false');
+    expect(row.querySelector('[data-select-wrap]')?.getAttribute('data-has-option-icon')).toBe('true');
+    expect(row.querySelector('[data-select-opt-icon-preview] [data-engine-icon="codex"]')).not.toBeNull();
 
     const onSelectClick = vi.fn();
     select.addEventListener('click', onSelectClick);
@@ -190,5 +200,7 @@ describe('AuditRoleManagerDialog 实时保存交互', () => {
     });
     expect(container.querySelector('[data-audit-preset-binding-row]')).toBeNull();
     expect(container.querySelectorAll('select').length).toBe(3);
+    expect(container.querySelector('[data-select-trigger] [data-engine-icon="codex"]')).not.toBeNull();
+    expect(container.querySelector('[data-select-wrap]')?.getAttribute('data-has-option-icon')).toBe('true');
   });
 });

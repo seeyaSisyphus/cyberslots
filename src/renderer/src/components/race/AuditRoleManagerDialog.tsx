@@ -139,6 +139,9 @@ export default function AuditRoleManagerDialog({
     setBindingExpanded(true);
   };
 
+  const renderEngineOptionIcon = (value: string): JSX.Element | null =>
+    value ? <EngineIcon engine={value as EngineId} size={13} /> : null;
+
   const renderItem = (p: (typeof ctrl.presets)[number]): JSX.Element => {
     const active = ctrl.selectedId === p.id;
     const incomplete = !isAuditRolePresetComplete(p);
@@ -340,6 +343,7 @@ export default function AuditRoleManagerDialog({
                 <Select
                   id={bindingEngineId}
                   value=""
+                  optionIcon={renderEngineOptionIcon}
                   onChange={handleEngineChange}
                   className="my-1 h-7 shrink-0 rounded-lg bg-bg-hover/65 px-2.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink group-hover:bg-bg-hover group-hover:text-ink"
                 >
@@ -370,6 +374,15 @@ export default function AuditRoleManagerDialog({
                 <div className="mt-2 grid grid-cols-[minmax(160px,1.1fr)_minmax(0,1.4fr)_88px] gap-2">
                   <Select
                     value={boundEngine ?? ''}
+                    optionIcon={renderEngineOptionIcon}
+                    triggerContent={
+                      boundEngine ? (
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <EngineIcon engine={boundEngine} size={13} className="shrink-0" />
+                          <span className="truncate">{ENGINE_LABELS[boundEngine]}</span>
+                        </span>
+                      ) : undefined
+                    }
                     onChange={handleEngineChange}
                     className="min-w-0 rounded-lg bg-bg-panel/70 px-2 py-1.5 text-[12px] text-ink-soft outline-none transition hover:bg-bg-hover"
                   >

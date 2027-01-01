@@ -440,4 +440,26 @@ describe('Select items 模式（共享 ModelList 模型目录）', () => {
     );
     expect(snapshot(singleHost).label).toBe('Claude');
   });
+
+  it('options 模式传 optionIcon 时每项渲染定宽图标槽（空值占位不塌缩）', async () => {
+    const host = await mount(
+      <Select
+        value=""
+        onChange={() => {}}
+        optionIcon={(v) => (v ? <span data-fake-icon={v} /> : null)}
+      >
+        <option value="">未绑定</option>
+        <option value="codex">Codex</option>
+        <option value="claude" disabled>Claude Code</option>
+      </Select>,
+    );
+    await fire(combobox(host), 'click');
+    const menu = snapshot(host).menu!;
+    const slots = menu.querySelectorAll('[data-select-option-icon]');
+    expect(slots).toHaveLength(3);
+    expect(slots[0]?.querySelector('[data-fake-icon]')).toBeNull();
+    expect(slots[1]?.querySelector('[data-fake-icon="codex"]')).not.toBeNull();
+    expect(slots[2]?.querySelector('[data-fake-icon="claude"]')).not.toBeNull();
+    expect(slots[2]?.className).toContain('opacity-45');
+  });
 });
