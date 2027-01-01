@@ -89,6 +89,7 @@ import { IPC } from '@shared/ipc';
 import type { AppSettings } from '@shared/types';
 import type { SettingsStore } from './config/settings';
 import type { ApplicationServices } from './composition/application';
+import type { RaceManager } from './race/RaceManager';
 import { registerIpc } from './ipc';
 
 function stubApplication(overrides: Partial<ApplicationServices> = {}): ApplicationServices {
@@ -109,6 +110,7 @@ function stubApplication(overrides: Partial<ApplicationServices> = {}): Applicat
 function register(opts: {
   application?: ApplicationServices;
   settings?: SettingsStore;
+  race?: RaceManager;
 } = {}): void {
   captured.handlers.clear();
   const settings = opts.settings ?? ({ get: () => ({ userPricing: [], pricingExcluded: [] }) } as unknown as SettingsStore);
@@ -120,7 +122,7 @@ function register(opts: {
     {} as never, // opencodeHost
     {} as never, // dshCatalog
     {} as never, // terminal
-    {} as never, // race
+    (opts.race ?? {}) as never, // race
     {} as never, // browser
     {} as never, // computer
     {} as never, // skillService
@@ -214,8 +216,16 @@ describe('registerIpc × 应用服务运行时委托', () => {
     vi.mocked(application.workspaceCatalog.workspaceCreate).mockResolvedValue({ workspace: { id: 'w1', name: 'W', folders: ['/a', '/b'] } as never, reused: false, settings: {} as never });
     vi.mocked(application.cron.save).mockReturnValue([{ id: 'c1' }] as never);
     vi.mocked(application.subagentRole.setSessionModel).mockResolvedValue({ sessionPending: true });
-    vi.mocked(application.raceControl.create).mockResolvedValue({ group: { id: 'r1' } } as never);
-    register({ application });
+    // apps.raceControl.create 的契约是直接返回 RaceGroup（非 { group } 包装）。
+    vi.mocked(application.raceControl.create).mockResolvedValue({ id: 'r1' } as never);
+    // raceCreate 只回渲染层的视图模型：绝不兜底返回含主进程私有字段的裸 RaceGroup，
+    // 查不到 viewModel 时必须 fail-closed 抛 race_view_model_unavailable。
+    const raceView = { id: 'r1', status: 'planning' } as never;
+    const race = {
+      viewModel: vi.fn((id: string) => (id === 'r1' ? raceView : null)),
+      viewModels: vi.fn(() => [raceView]),
+    } as unknown as RaceManager;
+    register({ application, race });
 
     await expect(invoke(IPC.sessionPrompt, { sessionId: 's1', text: 'hi' })).resolves.toMatchObject({ delivered: true, messageId: 'm1' });
     await expect(invoke(IPC.skillProposalSave, { sessionId: 's1', messageId: 'm1', index: 0, targets: [] })).resolves.toMatchObject({ ok: false, code: 'manager-off' });
@@ -224,7 +234,9 @@ describe('registerIpc × 应用服务运行时委托', () => {
     await expect(invoke(IPC.cronSave, { id: 'c1' })).resolves.toEqual([{ id: 'c1' }]);
     await expect(invoke(IPC.sessionSetSubagentModel, 's1', 'codex', 'explorer', 'gpt-5')).resolves.toEqual({ sessionPending: true });
     expect(application.subagentRole.setSessionModel).toHaveBeenCalledWith({ sessionId: 's1', engine: 'codex', slug: 'explorer', model: 'gpt-5' });
-    await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).resolves.toMatchObject({ group: { id: 'r1' } });
+    // 返回的是视图模型（不是裸 RaceGroup），且 create 收到原始入参。
+    await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).resolves.toBe(raceView);
+    expect(application.raceControl.create).toHaveBeenCalledWith({ parentSessionId: 's1', prompt: 'go' });
     await invoke(IPC.sessionAnswerPermission, { sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
     expect(application.sessionDispatch.answerPermission).toHaveBeenCalledWith({
       sessionId: 's1',
@@ -232,6 +244,18 @@ describe('registerIpc × 应用服务运行时委托', () => {
       optionId: 'allow',
       note: 'ok',
     });
+  });
+
+  it('raceCreate 查不到视图模型时 fail-closed，绝不兜底返回裸 RaceGroup', async () => {
+    const application = stubApplication();
+    vi.mocked(application.raceControl.create).mockResolvedValue({ id: 'r1' } as never);
+    const race = {
+      viewModel: vi.fn(() => null),
+      viewModels: vi.fn(() => []),
+    } as unknown as RaceManager;
+    register({ application, race });
+
+    await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).rejects.toThrow('race_view_model_unavailable');
   });
 
   it('appInfoGet 返回主进程版本与运行时环境信息', async () => {
