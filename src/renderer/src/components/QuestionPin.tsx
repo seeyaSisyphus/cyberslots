@@ -17,7 +17,7 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { resolveChatColumnLayout, type ChatColumnMode } from './chatColumnLayout';
+import { resolveChatColumnLayout, resolveScrollerGutters, type ChatColumnMode } from './chatColumnLayout';
 import { useConversationSurfaceState } from './stream/ConversationColumnShell';
 import { SURFACE_PROFILES } from './stream/conversationSurface';
 import { uploadedDocumentNames } from './UserDocumentChips';
@@ -175,6 +175,8 @@ function QuestionPin({
   }
   const columnLayout: ChatColumnMode =
     columnLayoutProp ?? (surface ? SURFACE_PROFILES[surface].columnMode : 'chat');
+  // 与 StreamViewport 滚动容器同源派生（缺 surface 的独立单测 / 显式 columnLayout 场景回落 false = 现状）。
+  const hoverExpand = surface ? SURFACE_PROFILES[surface].scrollerHoverExpand : false;
   const storeMessages = useChatStore((s) => (messagesProp ? undefined : s.ui[sessionId]?.messages));
   const messages = messagesProp ?? storeMessages;
   const [pinned, setPinned] = useState<{ sessionId: string; id: string; text: string } | null>(null);
@@ -526,12 +528,13 @@ function QuestionPin({
   };
 
   const layout = resolveChatColumnLayout(columnLayout);
+  const scrollOverlayGutter = resolveScrollerGutters(columnLayout, hoverExpand).scrollOverlayGutter;
 
   return (
     // 与消息列同轴：外层 scrollOverlayGutter + right: sbw 与 scrollRef 客户区包络完全同构，
     // 内层 contentColumn 与 contentRef 完全同构，宽/窄列及 Quick Zoom 下胶囊右缘均严格对齐用户气泡右缘。
     // overflow-hidden 裁掉上推时露出顶缘的部分（推出 = 滑出视口）。
-    <div data-question-pin="" style={{ right: sbw }} className={`pointer-events-none absolute left-0 top-0 z-10 flex justify-center overflow-hidden ${layout.scrollOverlayGutter}`}>
+    <div data-question-pin="" style={{ right: sbw }} className={`pointer-events-none absolute left-0 top-0 z-10 flex justify-center overflow-hidden ${scrollOverlayGutter}`}>
       {/* push===0（常态钉住）不输出 transform——常驻 transform 会让胶囊进合成层、
           文字丢 LCD 亚像素抗锯齿发虚（dpr=1）；上推接棒是瞬态，push 已预先取整与钳位。 */}
       <div

@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-import { resolveChatColumnLayout } from '../../src/renderer/src/components/chatColumnLayout';
+import { resolveChatColumnLayout, resolveScrollerGutters, type ChatColumnLayoutTokens, type ChatColumnMode } from '../../src/renderer/src/components/chatColumnLayout';
 import { resolveComposerHostPolicy } from '../../src/renderer/src/components/composer/composerHostPolicy';
 import {
   EXEMPT_CONVERSATION_SURFACES,
@@ -28,7 +28,7 @@ import {
   type ConcentricGeometry,
   type ConversationSurfaceProfile,
 } from '../../src/renderer/src/components/stream/conversationSurface';
-import { SCROLLBAR_W, parseBoxTokens } from '../../src/renderer/src/test-utils/columnGeometry';
+import { MC_SCROLLBAR_W, SCROLLBAR_W, parseBoxTokens } from '../../src/renderer/src/test-utils/columnGeometry';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -180,6 +180,38 @@ export function findProfileCapabilityViolations(
       if (!cap.enabled && !cap.reason.trim()) {
         issues.push(`${key}.${capName}: disabled capability missing non-empty reason`);
       }
+    }
+  }
+  return issues;
+}
+
+/**
+ * 滚动槽补偿不变量：chat 档恒有 `24 = pr + sbw`（窄 20+4 / 宽 12+12 两态同守恒），
+ * mission-zoom / mission-card 的宽/窄两态保持同串（它们上一轮已是宽槽补偿值，没有窄版）。
+ * 返回违规列表（空数组 = 通过），供反例自检修身。
+ */
+export function validateScrollerGutterCompensation(
+  layouts: Record<ChatColumnMode, ChatColumnLayoutTokens>,
+): string[] {
+  const issues: string[] = [];
+  const chatWidePr = parseBoxTokens(layouts.chat.scrollerGutterWide.split(/\s+/)).pr;
+  const chatNarrowPr = parseBoxTokens(layouts.chat.scrollerGutter.split(/\s+/)).pr;
+  if (chatWidePr + MC_SCROLLBAR_W !== 24) {
+    issues.push(`chat: wide pr ${chatWidePr} + ${MC_SCROLLBAR_W} !== 24`);
+  }
+  if (chatNarrowPr + SCROLLBAR_W !== 24) {
+    issues.push(`chat: narrow pr ${chatNarrowPr} + ${SCROLLBAR_W} !== 24`);
+  }
+  if (chatWidePr + MC_SCROLLBAR_W !== chatNarrowPr + SCROLLBAR_W) {
+    issues.push('chat: wide (pr + sbw) !== narrow (pr + sbw)');
+  }
+  for (const mode of ['mission-zoom', 'mission-card'] as const) {
+    const layout = layouts[mode];
+    if (layout.scrollerGutter !== layout.scrollerGutterWide) {
+      issues.push(`${mode}: scrollerGutter !== scrollerGutterWide`);
+    }
+    if (layout.scrollOverlayGutter !== layout.scrollOverlayGutterWide) {
+      issues.push(`${mode}: scrollOverlayGutter !== scrollOverlayGutterWide`);
     }
   }
   return issues;
@@ -934,6 +966,45 @@ describe('桌面对话流宿主 ARCHITECTURE CONFORMANCE', () => {
         'bad-tangent',
       ),
     ).toEqual([expect.stringContaining('arc drop')]);
+  });
+
+  it('滚动槽补偿不变量：chat 档 24 = pr + sbw、mission-* 两态同串（含反例自检）', () => {
+    const layouts: Record<ChatColumnMode, ChatColumnLayoutTokens> = {
+      chat: resolveChatColumnLayout('chat'),
+      'mission-zoom': resolveChatColumnLayout('mission-zoom'),
+      'mission-card': resolveChatColumnLayout('mission-card'),
+    };
+    expect(validateScrollerGutterCompensation(layouts)).toEqual([]);
+
+    // 生产接线：main 的 flag 经 resolveScrollerGutters 派生宽槽，sidechat 保持窄槽
+    expect(resolveScrollerGutters('chat', SURFACE_PROFILES.main.scrollerHoverExpand).scrollerGutter).toBe(
+      layouts.chat.scrollerGutterWide,
+    );
+    expect(resolveScrollerGutters('chat', SURFACE_PROFILES.sidechat.scrollerHoverExpand).scrollerGutter).toBe(
+      layouts.chat.scrollerGutter,
+    );
+    expect(
+      resolveScrollerGutters('chat', SURFACE_PROFILES.main.scrollerHoverExpand).scrollOverlayGutter,
+    ).toBe(layouts.chat.scrollOverlayGutterWide);
+
+    // 反例自检：宽版右内边距换成 pr-2（8 + 12 = 20 ≠ 24）必被抓住
+    const badChatLayouts: Record<ChatColumnMode, ChatColumnLayoutTokens> = {
+      ...layouts,
+      chat: { ...layouts.chat, scrollerGutterWide: 'pl-6 pr-2 [scrollbar-gutter:stable]' },
+    };
+    expect(validateScrollerGutterCompensation(badChatLayouts)).toEqual([
+      expect.stringContaining('chat: wide pr 8 + 12 !== 24'),
+      expect.stringContaining('chat: wide (pr + sbw) !== narrow (pr + sbw)'),
+    ]);
+
+    // 反例自检：mission 两态不同串也必被抓住
+    const badMissionLayouts: Record<ChatColumnMode, ChatColumnLayoutTokens> = {
+      ...layouts,
+      'mission-zoom': { ...layouts['mission-zoom'], scrollerGutterWide: 'pl-3 pr-0' },
+    };
+    expect(validateScrollerGutterCompensation(badMissionLayouts)).toEqual([
+      expect.stringContaining('mission-zoom: scrollerGutter !== scrollerGutterWide'),
+    ]);
   });
 
   it('反向扫描全仓生产代码中的 useStickToBottom 调用点（覆盖别名/命名空间/require），杜绝第 6 套私生视口（含反例自检）', () => {

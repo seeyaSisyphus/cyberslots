@@ -10,6 +10,8 @@ import { tokenPx } from './spacing';
 
 /** index.css `*::-webkit-scrollbar { width: 4px }` */
 export const SCROLLBAR_W = 4;
+/** index.css `.mc-scroll::-webkit-scrollbar { width: 12px }` */
+export const MC_SCROLLBAR_W = 12;
 
 export interface HBox {
   left: number;
@@ -258,7 +260,8 @@ export function resolveElementBoxes(
     const borderBox: HBox = { left, right: left + boxW };
 
     const isScroller = scrollerEl ? el === scrollerEl : el.hasAttribute('data-chat-scroll');
-    const sbw = isScroller && (hasOverflow || stableGutter) ? SCROLLBAR_W : 0;
+    const scrollbarW = tokens.includes('mc-scroll') ? MC_SCROLLBAR_W : SCROLLBAR_W;
+    const sbw = isScroller && (hasOverflow || stableGutter) ? scrollbarW : 0;
 
     if (tokens.includes('relative') || isAbsolute || tokens.includes('sticky')) {
       posPadBox = {

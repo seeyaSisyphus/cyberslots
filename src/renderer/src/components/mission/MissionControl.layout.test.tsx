@@ -255,14 +255,19 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(leftHeader.className).toContain('pl-[22px]');
     expect(leftHeader.className).toContain('pr-3.5');
 
-    // 滚动容器 pl-2.5 pr-3.5：卡片与右侧滚动条保持 10px 呼吸间距，滚动条贴齐面板右边缘
+    // 滚动容器 pl-2.5 pr-1.5 + mc-scroll（12px 宽命中槽，静息 4px 居中 / 悬停 8px）+ stable gutter：
+    // 卡片与右侧静息滑块保持 10px 呼吸间距，总右距 6+12=18px 与既有溢出态一致
     const leftScroll = zones[0]!.children[1]!;
     expect(leftScroll.className).toContain('pl-2.5');
-    expect(leftScroll.className).toContain('pr-3.5');
+    expect(leftScroll.className).toContain('pr-1.5');
+    expect(leftScroll.className).toContain('mc-scroll');
+    expect(leftScroll.className).toContain('[scrollbar-gutter:stable]');
 
     const rightScroll = zones[1]!.children[1]!;
     expect(rightScroll.className).toContain('pl-2.5');
-    expect(rightScroll.className).toContain('pr-3.5');
+    expect(rightScroll.className).toContain('pr-1.5');
+    expect(rightScroll.className).toContain('mc-scroll');
+    expect(rightScroll.className).toContain('[scrollbar-gutter:stable]');
 
     // 左区标题为「活跃工作台」，右区标题为「最近完成」
     expect(zones[0]!.textContent).toContain('活跃工作台');

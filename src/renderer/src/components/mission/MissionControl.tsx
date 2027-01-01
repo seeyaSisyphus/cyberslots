@@ -1046,7 +1046,7 @@ export default function MissionControl(): JSX.Element {
               </Tip>
             )}
           </div>
-          <div ref={leftScrollRef} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+          <div ref={leftScrollRef} className="mc-scroll flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-1.5 pb-1 pt-0.5 [scrollbar-gutter:stable]">
             {transitions.inbox.length + transitions.interrupted.length + orderedRunning.length === 0 ? (
               <div key={viewMode} className={`px-2 py-12 text-center text-[12px] text-ink-faint ${viewSwapClass}`.trim()}>
                 {t('mcColActiveEmpty')}
@@ -1122,7 +1122,7 @@ export default function MissionControl(): JSX.Element {
               )}
             </div>
           </div>
-          <div ref={rightScrollRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+          <div ref={rightScrollRef} className="mc-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-1.5 pb-1 pt-0.5 [scrollbar-gutter:stable]">
             {displayedDone.length === 0 ? (
               <div key={viewMode} className={`px-2 py-12 text-center text-[12px] text-ink-faint ${viewSwapClass}`.trim()}>
                 {t(unreadOnly ? 'mcEmptyDoneUnread' : 'mcEmptyDone')}

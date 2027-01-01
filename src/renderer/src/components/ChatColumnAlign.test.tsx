@@ -6,7 +6,7 @@
  * TopRails 严格遵循该基准（契约 514 回归锚点：废除 18px 独立内收，与正文内容列 16px 切点 736px 绝对 0 偏差对齐）。
  *
  * 无论宽列（≥816px）、过渡列（768~816px）还是展开右侧面板后的窄列（<768px），
- * 也无论短对话（未溢出）还是长对话（出现 4px 纵向滚动条）：
+ * 也无论短对话（未溢出）还是长对话（出现 12px 命中槽）：
  *  ① 对话区内容列（`contentRef` 内边界）左右端点 === 输入框上部直线左右端点；
  *  ② 输入框 `ChipInput`（placeholder / 输入正文）左右边界 === 输入框上部直线左右端点；
  *  ③ 输入框底栏首位引擎图标左缘 === 输入框上部直线左端点；
@@ -21,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
-import { SCROLLBAR_W, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
+import { SCROLLBAR_W, MC_SCROLLBAR_W, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
 import ChatView from './ChatView';
 import { CHAT_CARD_FRAME, COMPOSER_TOP_RAILS_EXTRA_INSET_PX, COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
 import { ComposerExpandShell } from './ComposerExpandShell';
@@ -63,10 +63,10 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝�
   });
 
   it.each([
-    { label: '宽屏长对话（默认 768px，出 4px 滚动条）', colWidth: 1100, chatWidth: 768, hasOverflow: true },
+    { label: '宽屏长对话（默认 768px，12px 命中槽）', colWidth: 1100, chatWidth: 768, hasOverflow: true },
     { label: '宽屏短对话（默认 768px，未溢出）', colWidth: 1100, chatWidth: 768, hasOverflow: false },
-    { label: '宽屏加宽档（896px，出 4px 滚动条）', colWidth: 1280, chatWidth: 896, hasOverflow: true },
-    { label: '宽屏最宽档（1152px，出 4px 滚动条）', colWidth: 1400, chatWidth: 1152, hasOverflow: true },
+    { label: '宽屏加宽档（896px，12px 命中槽）', colWidth: 1280, chatWidth: 896, hasOverflow: true },
+    { label: '宽屏最宽档（1152px，12px 命中槽）', colWidth: 1400, chatWidth: 1152, hasOverflow: true },
     { label: '加宽档窗口收窄触底 24px（1152px 设定 / 1000px 主区）', colWidth: 1000, chatWidth: 1152, hasOverflow: true },
     { label: '过渡宽度列（790px，处于 768~816px 之间）', colWidth: 790, chatWidth: 768, hasOverflow: true },
     { label: '展开右侧面板窄列（680px）', colWidth: 680, chatWidth: 768, hasOverflow: true },
@@ -142,12 +142,17 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝�
     const scrollWrap = scroller.parentElement!;
     const columnHost = scrollWrap.parentElement!;
 
-    // 模拟首条提问已滚出顶缘 + 真实滚动条占宽（溢出或 stable gutter 在 Chromium 下均为 4px）
+    // 模拟首条提问已滚出顶缘 + 真实滚动条占宽（槽宽由 class token 派生：mc-scroll=12px 命中槽，否则 4px）
     const msgNode = scroller.querySelector<HTMLElement>('[data-msg-id="u-1"]')!;
     Object.defineProperty(msgNode, 'offsetTop', { value: 10, configurable: true });
     Object.defineProperty(msgNode, 'offsetHeight', { value: 36, configurable: true });
     const hasStableGutter = scroller.className.split(/\s+/).includes('[scrollbar-gutter:stable]');
-    const effectiveSbw = hasOverflow || hasStableGutter ? SCROLLBAR_W : 0;
+    const effectiveSbw =
+      hasOverflow || hasStableGutter
+        ? scroller.classList.contains('mc-scroll')
+          ? MC_SCROLLBAR_W
+          : SCROLLBAR_W
+        : 0;
     Object.defineProperty(scroller, 'offsetWidth', { value: colWidth, configurable: true });
     Object.defineProperty(scroller, 'clientWidth', { value: colWidth - effectiveSbw, configurable: true });
     scroller.scrollTop = 120;

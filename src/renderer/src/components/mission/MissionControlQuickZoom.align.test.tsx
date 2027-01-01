@@ -22,7 +22,7 @@ import LayerRoot from '../../layers/LayerRoot';
 import { reset as resetLayerStore } from '../../layers/layerStore';
 import { useChatStore, type SessionUiState } from '../../store/chatStore';
 import { useLiveTailStore } from '../../store/chatStoreLiveTail';
-import { SCROLLBAR_W, resolveElementBoxes, type HBox } from '../../test-utils/columnGeometry';
+import { MC_SCROLLBAR_W, resolveElementBoxes, type HBox } from '../../test-utils/columnGeometry';
 import { COMPOSER_VISUAL_TANGENT_PX } from '../chatColumnLayout';
 import MissionControlQuickZoom from './MissionControlQuickZoom';
 
@@ -179,13 +179,14 @@ describe('MissionControlQuickZoom 横向对齐与普通对话正文区能力复�
     expect(scroller.getAttribute('tabindex')).toBe('0');
     const scrollWrap = scroller.parentElement!;
 
-    // 模拟首条提问已滚出顶缘 + 真实滚动条占宽（stable gutter 恒占 4px）
+    // 模拟首条提问已滚出顶缘 + 真实滚动条占宽（.mc-scroll + stable gutter 恒占 12px 宽命中槽）
     const msgNode = scroller.querySelector<HTMLElement>('[data-msg-id="u-1"]')!;
     Object.defineProperty(msgNode, 'offsetTop', { value: 24, configurable: true });
     Object.defineProperty(msgNode, 'offsetHeight', { value: 36, configurable: true });
     const hasStableGutter = scroller.className.split(/\s+/).includes('[scrollbar-gutter:stable]');
     expect(hasStableGutter).toBe(true);
-    const effectiveSbw = hasOverflow || hasStableGutter ? SCROLLBAR_W : 0;
+    expect(scroller.classList.contains('mc-scroll')).toBe(true);
+    const effectiveSbw = hasOverflow || hasStableGutter ? MC_SCROLLBAR_W : 0;
     Object.defineProperty(scroller, 'offsetWidth', { value: colWidth, configurable: true });
     Object.defineProperty(scroller, 'clientWidth', { value: colWidth - effectiveSbw, configurable: true });
     scroller.scrollTop = 120;

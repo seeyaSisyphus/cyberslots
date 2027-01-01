@@ -493,6 +493,77 @@ input[type='number']::-webkit-inner-spin-button {
   display: none;
 }
 
+/* 对话列纵向滚动条（main / mission-zoom / mission-card）：固定 12px 宽命中区 + 悬停滑块 4px→8px 加粗胶囊，零布局抖动。
+   透明边框 + background-clip: content-box 避免 hover 时 clientWidth 跳变引发卡片重排；
+   配合容器右内边距补偿（main pr-3 / 双区 pr-1.5 / 放大窗 pr-0 / 实况卡 pr-[6px] + stable gutter），
+   内容列视觉切点保持不变。仅走 ::-webkit-scrollbar* 伪元素（契约 9）。
+   在 .scroll-quiet.mc-scroll 基态显式保留 background-clip/border/radius 防止 .scroll-quiet
+   的 background 简写重置裁切盒；并在 :hover 上挂无副作用自定义属性以触发 Chromium 152
+   对 ::-webkit-scrollbar-thumb 的重绘（实测无该属性时悬停/移出卡片 4px 滑块不显隐）。 */
+.mc-scroll::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.mc-scroll::-webkit-scrollbar-track,
+.mc-scroll::-webkit-scrollbar-track-piece,
+.mc-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.mc-scroll::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.mc-scroll::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+  border: solid transparent;
+  border-width: 2px 4px;
+  border-radius: 9999px;
+  transition: background-color 0.2s ease, border-width 0.15s ease;
+}
+
+.scroll-quiet.mc-scroll::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  background-clip: content-box;
+  border: solid transparent;
+  border-width: 2px 4px;
+  border-radius: 9999px;
+}
+
+.scroll-quiet.mc-scroll:hover {
+  --_mc-scroll-hover: 1;
+}
+
+.scroll-quiet.mc-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+}
+
+.mc-scroll::-webkit-scrollbar-thumb:hover,
+.scroll-quiet.mc-scroll:hover::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+  border-width: 2px 2px;
+}
+
+.mc-scroll::-webkit-scrollbar-thumb:active,
+.scroll-quiet.mc-scroll::-webkit-scrollbar-thumb:active,
+.scroll-quiet.mc-scroll:hover::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+  border-width: 2px 2px;
+}
+
+.mc-scroll::-webkit-resizer {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* ============ 代码区横向滚动条：明显可见 + 宽命中区 ============
    全局 4px 滚动条对**横向**条太窄：纵向条可以沿整条长边随手抓，横向条只有
    贴底那 4px 一条带，指针稍偏就抓不住（用户两次实测反馈「太细了、难点击」）。

@@ -7,7 +7,8 @@
  *    底边距（pb-5）与主对话 Composer 同构；
  * 2. 消息流内容列（CHAT_SCROLLER_GUTTER + CHAT_CONTENT_COLUMN）、PermissionSheet 与输入框
  *    上部直线视觉切点（cardLeft+16 ~ cardRight-16）在有/无纵向滚动条下均 0px 对齐；
- * 3. textarea 左右内边距（COMPOSER_INPUT_PX）与卡片内腔 16px 切点对齐。
+ * 3. textarea 左右内边距（COMPOSER_INPUT_PX）与卡片内腔 16px 切点对齐；
+ * 4. 负向守卫：sidechat 滚动容器不含 mc-scroll 且仍为窄槽 pr-5（不随 main 的 12px 命中槽误开）。
  */
 
 import { act } from 'react';
@@ -23,7 +24,7 @@ import {
   buildStorePatchForRemovedSessions,
   disposeRemovedSessionsEffects,
 } from '../store/sessionMemoryLifecycle';
-import { SCROLLBAR_W, parseBoxTokens, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
+import { SCROLLBAR_W, MC_SCROLLBAR_W, parseBoxTokens, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
 import Composer from './Composer';
 import SideChatPanel from './SideChatPanel';
 import { COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
@@ -200,6 +201,9 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     };
 
     const scroller = aside.querySelector<HTMLElement>('.overflow-y-auto')!;
+    // 负向守卫：sidechat 仍走 4px 窄槽（不得误开 main 的 mc-scroll 12px 命中槽）
+    expect(scroller.classList.contains('mc-scroll')).toBe(false);
+    expect(scroller.className.split(/\s+/)).toContain('pr-5');
     const contentRoot = scroller.firstElementChild as HTMLElement;
     const msgBox = resolveElementBoxes(aside, contentRoot, width, hasOverflow, scroller);
     expect(msgBox.contentBox).toEqual(outerStraight);
@@ -219,7 +223,12 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     const userNode = scroller.querySelector<HTMLElement>('[data-msg-id="su-1"]')!;
     Object.defineProperty(userNode, 'offsetTop', { value: 10, configurable: true });
     Object.defineProperty(userNode, 'offsetHeight', { value: 32, configurable: true });
-    const effectiveSbw = hasOverflow || scroller.className.split(/\s+/).includes('[scrollbar-gutter:stable]') ? SCROLLBAR_W : 0;
+    const effectiveSbw =
+      hasOverflow || scroller.className.split(/\s+/).includes('[scrollbar-gutter:stable]')
+        ? scroller.classList.contains('mc-scroll')
+          ? MC_SCROLLBAR_W
+          : SCROLLBAR_W
+        : 0;
     Object.defineProperty(scroller, 'offsetWidth', { value: width, configurable: true });
     Object.defineProperty(scroller, 'clientWidth', { value: width - effectiveSbw, configurable: true });
     scroller.scrollTop = 100;

@@ -109,6 +109,7 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
     scrollerTabIndex: boolean;
     scrollerFocusRing: boolean;
     scrollerQuiet: boolean;
+    scrollerHoverExpand: boolean;
     overscrollContain: boolean;
     turnRailEnabled: boolean;
     turnRailCompactHit: boolean;
@@ -122,6 +123,7 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
       scrollerTabIndex: true,
       scrollerFocusRing: false,
       scrollerQuiet: false,
+      scrollerHoverExpand: true,
       overscrollContain: false,
       turnRailEnabled: true,
       turnRailCompactHit: false,
@@ -135,6 +137,7 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
       scrollerTabIndex: false,
       scrollerFocusRing: false,
       scrollerQuiet: false,
+      scrollerHoverExpand: false,
       overscrollContain: false,
       turnRailEnabled: true,
       turnRailCompactHit: false,
@@ -148,6 +151,7 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
       scrollerTabIndex: true,
       scrollerFocusRing: true,
       scrollerQuiet: true,
+      scrollerHoverExpand: true,
       overscrollContain: true,
       turnRailEnabled: true,
       turnRailCompactHit: true,
@@ -161,6 +165,7 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
       scrollerTabIndex: false,
       scrollerFocusRing: false,
       scrollerQuiet: true,
+      scrollerHoverExpand: true,
       overscrollContain: false,
       turnRailEnabled: false,
       turnRailCompactHit: false,
@@ -247,7 +252,22 @@ describe('StreamViewport · ConversationColumnShell · Portal 归零契约', () 
       expect(scroller.getAttribute('role')).toBe(expected.scrollerTabIndex ? 'region' : null);
       expect(Boolean(scroller.getAttribute('aria-label'))).toBe(expected.scrollerTabIndex);
       expect(scroller.classList.contains('scroll-quiet')).toBe(expected.scrollerQuiet);
+      expect(scroller.classList.contains('mc-scroll')).toBe(expected.scrollerHoverExpand);
       expect(scroller.classList.contains('overscroll-contain')).toBe(expected.overscrollContain);
+
+      // 滚动条槽位类名矩阵：main 走 12px 宽命中槽（pr-3 + stable gutter + mc-scroll），sidechat 保持 4px 窄槽
+      const scrollerTokens = scroller.className.split(/\s+/);
+      if (surface === 'main') {
+        expect(scrollerTokens).toEqual(expect.arrayContaining(['mc-scroll', 'pr-3', '[scrollbar-gutter:stable]']));
+        expect(scrollerTokens).not.toContain('pr-5');
+      } else if (surface === 'sidechat') {
+        expect(scrollerTokens).not.toContain('mc-scroll');
+        expect(scrollerTokens).toContain('pr-5');
+      } else if (surface === 'mission-zoom') {
+        expect(scrollerTokens).toEqual(expect.arrayContaining(['mc-scroll', 'pl-3', 'pr-0', '[scrollbar-gutter:stable]']));
+      } else {
+        expect(scrollerTokens).toEqual(expect.arrayContaining(['mc-scroll', 'pl-[18px]', 'pr-[6px]', '[scrollbar-gutter:stable]']));
+      }
 
       const turnRailEl = host.querySelector<HTMLElement>('[data-turn-rail]');
       expect(Boolean(turnRailEl)).toBe(expected.turnRailEnabled);

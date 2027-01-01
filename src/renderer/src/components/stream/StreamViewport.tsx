@@ -16,7 +16,7 @@ import type { UnifiedMessage } from '@shared/types';
 import type { StickToBottomApi } from '../../hooks/useStickToBottom';
 import { useT } from '../../i18n';
 import { BackToBottom } from '../BackToBottom';
-import { resolveChatColumnLayout } from '../chatColumnLayout';
+import { resolveChatColumnLayout, resolveScrollerGutters } from '../chatColumnLayout';
 import MessageList from '../MessageList';
 import PermissionSheet from '../PermissionSheet';
 import QuestionPin from '../QuestionPin';
@@ -195,13 +195,14 @@ export function StreamViewport({
 
   const scrollerClass = [
     profile.scrollerQuiet ? 'scroll-quiet' : '',
+    profile.scrollerHoverExpand ? 'mc-scroll' : '',
     'relative h-full overflow-x-hidden overflow-y-auto',
     profile.scrollerTabIndex
       ? profile.scrollerFocusVisibleRing
         ? 'outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/50'
         : 'outline-none'
       : '',
-    layout.scrollerGutter,
+    resolveScrollerGutters(profile.columnMode, profile.scrollerHoverExpand).scrollerGutter,
     profile.overscrollContain ? 'overscroll-contain' : '',
   ]
     .filter(Boolean)

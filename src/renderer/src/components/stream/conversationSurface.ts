@@ -54,6 +54,9 @@ export interface ConversationSurfaceProfile {
   readonly scrollerTabIndex: boolean;
   readonly scrollerFocusVisibleRing: boolean;
   readonly scrollerQuiet: boolean;
+  /** 是否启用对话列宽命中区（12px）悬停加粗纵向滚动条（`.mc-scroll`），当前启用：main / mission-zoom / mission-card。
+   *  sidechat 仍为 4px：窄列命中区占比是独立体验取舍（独立开关，不随 main 联动）。 */
+  readonly scrollerHoverExpand: boolean;
   readonly overscrollContain: boolean;
   readonly contentContainerClass: string;
   readonly turnRail: CapabilityToggle<{ readonly compactHit: boolean }>;
@@ -78,6 +81,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     scrollerTabIndex: true,
     scrollerFocusVisibleRing: false,
     scrollerQuiet: false,
+    scrollerHoverExpand: true,
     overscrollContain: false,
     contentContainerClass: 'flex min-h-full min-w-0 flex-col gap-4 py-6',
     turnRail: { enabled: true, compactHit: false },
@@ -103,6 +107,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     scrollerTabIndex: false,
     scrollerFocusVisibleRing: false,
     scrollerQuiet: false,
+    scrollerHoverExpand: false,
     overscrollContain: false,
     contentContainerClass: 'flex min-w-0 flex-col gap-3 py-3 text-[13px]',
     turnRail: { enabled: true, compactHit: false },
@@ -128,6 +133,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     scrollerTabIndex: true,
     scrollerFocusVisibleRing: true,
     scrollerQuiet: true,
+    scrollerHoverExpand: true,
     overscrollContain: true,
     contentContainerClass: 'flex min-h-full min-w-0 flex-col gap-4 py-6',
     turnRail: { enabled: true, compactHit: true },
@@ -154,6 +160,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     scrollerTabIndex: false,
     scrollerFocusVisibleRing: false,
     scrollerQuiet: true,
+    scrollerHoverExpand: true,
     overscrollContain: false,
     contentContainerClass: 'flex min-h-full min-w-0 flex-col gap-3',
     turnRail: {
