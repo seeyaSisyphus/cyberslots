@@ -402,7 +402,7 @@ describe('赛马全链旅程（场景）', () => {
   it('J11 无桌面渲染层：剔除公告、预算耗尽单卡落盘与 overrideAudit 原位翻案', async () => {
     const failAuditScript: EngineScript = (ctx) => {
       if (ctx.prompt.includes('你是独立审计员')) {
-        return '## 审计结论\n1. 边界用例未覆盖。\nVERDICT: FAIL';
+        return '## 审计结论\n1. 位置: src/a.ts:1 边界用例未覆盖；触发：空输入时缺少分支处理\nVERDICT: FAIL';
       }
       if (ctx.prompt.includes('审计未通过')) {
         return { text: '已按审计意见尝试修复。\nREPAIR_DECISION: ACCEPT_ALL', writes: [{ path: 'a.ts', content: "export const X = 'Y';\n" }] };
@@ -506,7 +506,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('你是独立审计员')) {
           return auditShouldPass
             ? '## 审计结论\n问题已全部修复。\nVERDICT: PASS'
-            : '## 审计结论\n1. 边界条件缺失。\nVERDICT: FAIL';
+            : '## 审计结论\n1. 位置: src/a.ts:1 边界条件缺失；触发：空输入时缺少分支处理\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('审计未通过')) {
           return {
@@ -580,7 +580,7 @@ describe('赛马全链旅程（场景）', () => {
         }
         if (ctx.prompt.includes('你是独立审计员')) {
           return builderTurns < 2
-            ? '## 审计结论\n1. a.ts 不完整。\nVERDICT: FAIL'
+            ? '## 审计结论\n1. 位置: a.ts:1 实现不完整；触发：调用方执行时缺少返回分支\nVERDICT: FAIL'
             : '## 审计结论\n实现完整且干净。\nVERDICT: PASS';
         }
         if (ctx.prompt.includes('审计未通过')) {
@@ -635,7 +635,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('你是独立审计员')) {
           return auditShouldPass
             ? '## 审计结论\n问题已全部修复。\nVERDICT: PASS'
-            : '## 审计结论\n1. 边界条件缺失。\nVERDICT: FAIL';
+            : '## 审计结论\n1. 位置: src/a.ts:1 边界条件缺失；触发：空输入时缺少分支处理\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('审计未通过')) {
           return {
@@ -740,18 +740,16 @@ describe('赛马全链旅程（场景）', () => {
     expect(r2.designateStrategy).toBe('adoptA');
     for (const release of releaseRace2Plans) release();
 
-    // r2 过 judging 自动采纳 A 并出完 finalPlan，但因 r1 在同 cwd building → 自动刹车停在 judging
-    await until(world, 'r2 自动刹车停在 judging', () => r2.stage === 'judging' && !!r2.finalPlan && Boolean(r2.error));
-    expect(() => world.races.finalize(r2.id)).toThrow('race_cwd_write_conflict');
+    // r2 过 judging 自动采纳 A 并出完 finalPlan，不再受同工作区并发写盘检测阻断，直接进入 building
+    await until(world, 'r2 自动进入 building（无并发阻断）', () => r2.stage === 'building' || r2.stage === 'done');
 
-    // 放行 r1 收官 → 同宿主 host1 再次允许建新场，且 r2 可正常 finalize
+    // 放行 r1 收官 → 同宿主 host1 再次允许建新场
     releaseRace1Builder!();
     await until(world, 'r1 done', () => r1.stage === 'done');
     const r3 = world.races.create({ prompt: 'R3 续开', cwd: workDir, roles: ROLES, parentSessionId: host1.id });
     expect(r3.stage).toBe('planning');
     world.races.cancel(r3.id);
 
-    world.races.finalize(r2.id);
     await until(world, 'r2 done', () => r2.stage === 'done');
     expect(raceOutcome(r2)).toBe('delivered');
   }, 90_000);
@@ -766,7 +764,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('你是独立审计员')) {
           auditCount += 1;
           // 第 1 次审计判 FAIL；第 2 次挂起（模拟修复收笔后进审计前/中重启恢复窗口）
-          return auditCount === 1 ? '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' : HANG;
+          return auditCount === 1 ? '## 审计结论\n1. 位置: fix.ts:1 文件缺失；触发：导入 fix.ts 时模块不存在\nVERDICT: FAIL' : HANG;
         }
         if (ctx.prompt.includes('审计未通过')) {
           repairCount += 1;
@@ -797,7 +795,7 @@ describe('赛马全链旅程（场景）', () => {
     const rec = saved.races.find((r) => r.id === g.id)!;
     rec.stage = 'repairing';
     rec.interrupted = true;
-    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' };
+    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 位置: fix.ts:1 文件缺失；触发：导入 fix.ts 时模块不存在\nVERDICT: FAIL' };
     writeFileSync(racesFile, JSON.stringify(saved));
 
     // 重建 world（audit PASS）并调用 resume()：必须直接送 auditor 复审交付，不得再烧第 2 轮 repair
@@ -843,7 +841,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('你是独立审计员')) {
           return auditShouldPass
             ? '## 审计结论\n验证通过。\nVERDICT: PASS'
-            : '## 审计结论\n1. 需按基线重做。\nVERDICT: FAIL';
+            : '## 审计结论\n1. 位置: d.ts:1 需按基线重做；触发：B1 数据与基线不一致\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
           b2CleanRedoPrompt = ctx.prompt;
@@ -938,11 +936,11 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
         if (ctx.prompt.includes('你是独立审计员')) {
           auditCalls += 1;
-          if (auditCalls === 1) return '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL';
+          if (auditCalls === 1) return '## 审计结论\n1. 位置: fix.ts:1 文件缺失；触发：导入 fix.ts 时模块不存在\nVERDICT: FAIL';
           if (auditCalls === 2) return HANG; // 挂住第 2 次审计，制造修完已写 decision 的重启点
           return b2Ran
             ? '## 审计结论\nB2 干净重做已通过。\nVERDICT: PASS'
-            : '## 审计结论\n1. B2 尚未执行。\nVERDICT: FAIL';
+            : '## 审计结论\n1. 位置: e.ts:1 B2 尚未执行；触发：重试路径未调用 B2\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
           b2Ran = true;
@@ -988,7 +986,7 @@ describe('赛马全链旅程（场景）', () => {
     rec.stage = 'repairing';
     rec.interrupted = true;
     rec.revertingBuilder = true; // NEW-P2-4：验证载入清理掉残留瞬态锁
-    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' };
+    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 位置: fix.ts:1 文件缺失；触发：导入 fix.ts 时模块不存在\nVERDICT: FAIL' };
     writeFileSync(racesFile, JSON.stringify(saved));
 
     world = createWorld(
@@ -998,7 +996,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('你是独立审计员')) {
           return b2Ran
             ? '## 审计结论\nB2 干净重做已通过。\nVERDICT: PASS'
-            : '## 审计结论\n1. B2 尚未执行。\nVERDICT: FAIL';
+            : '## 审计结论\n1. 位置: e.ts:1 B2 尚未执行；触发：重试路径未调用 B2\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
           b2Ran = true;
@@ -1048,7 +1046,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
         if (ctx.prompt.includes('你是独立审计员')) {
           legacyAuditCount += 1;
-          return '## 审计结论\n1. 仍未通过。\nVERDICT: FAIL';
+          return '## 审计结论\n1. 位置: src/a.ts:1 仍未通过；触发：验收用例失败\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('REPAIR_DECISION')) {
           legacyRepairCount += 1;
@@ -1087,7 +1085,7 @@ describe('赛马全链旅程（场景）', () => {
         if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
         if (ctx.prompt.includes('你是独立审计员')) {
           legacyAuditCount += 1;
-          return '## 审计结论\n1. 仍未通过。\nVERDICT: FAIL';
+          return '## 审计结论\n1. 位置: src/a.ts:1 仍未通过；触发：验收用例失败\nVERDICT: FAIL';
         }
         if (ctx.prompt.includes('REPAIR_DECISION')) {
           legacyRepairCount += 1;
