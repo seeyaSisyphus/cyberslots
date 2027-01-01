@@ -6,26 +6,24 @@
  */
 
 import { Check, Maximize2, PenLine, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { BrandHero } from '../brand';
 
 import { resolveRaceWorkflowMode, type RaceAdoptStrategy } from '@shared/race';
 import { RACE_FLOW_SPECS } from '@shared/raceFlow';
-import { availableDesignateStrategies, isRaceCwdConflictError } from '@shared/raceM3Ui';
+import { availableDesignateStrategies } from '@shared/raceM3Ui';
 import {
   RACE_CONFIRM_ARMED_TIMEOUT_MS,
   preJudgeModeAutoFinalizes,
   preJudgeModeSpec,
 } from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, type RaceViewModel, type RaceViewRoleConfig } from '@shared/raceViewModel';
-import { sliceInheritedHistory } from '@shared/raceContext';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
-import { CwdWriteConflictStrip } from './RaceM3Controls';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import ArtifactZoom, { formatRaceRoleSubtitle, type ArtifactZoomTab } from './ArtifactZoom';
@@ -122,70 +120,88 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
     if (preJudge && !strategy) setStrategy(preJudge.strategy);
   }, [preJudge, strategy]);
 
-  // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
+  // AI 初审评审中：有会话时复用 RaceLane 展示完整实时过程（思考/工具/正文/审批直通），
+  // 并支持 ⤢ 放大到 LaneZoom；会话尚未建好（spawn 窗口）时退回静态等待态，
+  // 避免 RaceLane 谎报「已停止」（契约 271）。
   const preJudgeActive = race.preJudgeReviewing;
   const preJudgeSessionId = race.sessions?.preJudge;
+  const [zoomPreJudge, setZoomPreJudge] = useState(false);
+  useEffect(() => {
+    if (zoomPreJudge && (!preJudgeActive || !preJudgeSessionId)) setZoomPreJudge(false);
+  }, [zoomPreJudge, preJudgeActive, preJudgeSessionId]);
   const preJudgeTurnStart = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,
   );
   const preJudgeSince = !race.interrupted
     ? (race.roleViews.preJudge?.turnStartedAt ?? preJudgeTurnStart ?? race.stageAt)
     : undefined;
-  const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
-  const preJudgeMessages = useChatStore((s) =>
-    preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
-  );
-  // 提取最新的文本内容（text/thinking kind），拼成单个字符串供 3 行滚动区渲染。
-  const preJudgePreview = useMemo(() => {
-    if (!preJudgeMessages || !preJudgeMeta) return '';
-    const visible = sliceInheritedHistory(preJudgeMessages, preJudgeMeta.forkSeedCount);
-    let tail = '';
-    for (let i = visible.length - 1; i >= 0; i--) {
-      const m = visible[i];
-      if (!m) continue;
-      if (m.kind === 'text' && m.text) { tail = m.text; break; }
-      if (m.kind === 'thinking' && m.text) { tail = m.text; break; }
-    }
-    return tail;
-  }, [preJudgeMessages, preJudgeMeta]);
-  const preJudgeScrollRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = preJudgeScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [preJudgePreview]);
+  const preJudgeCfg = race.roles.preJudge ?? race.roles.judge;
+  const preJudgeProjectedLabel = (race.roles.preJudge ? race.roleViews.preJudge : race.roleViews.judge)?.displayModelLabel;
+  const preJudgeSubtitle =
+    formatRaceRoleSubtitle(preJudgeCfg, modelLabel, t('raceDefaultModel'), preJudgeProjectedLabel) ?? '';
+  const preJudgeLaneRunning = !race.interrupted || Boolean(race.roleViews.preJudge?.canStop);
   if (preJudgeActive && isPreJudging) {
+    if (!preJudgeSessionId) {
+      return (
+        <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
+          <BrandHero size={48} />
+          <span className="flex items-center gap-1.5 text-[12.5px] text-ink-soft">
+            <span>{t('racePreJudgeReviewing')}</span>
+            <SpanElapsed startedAt={preJudgeSince} className="font-mono text-[11.5px] tabular-nums text-ink-faint" />
+          </span>
+          {/* 初审评审中同样可调整角色（本环节可调集合 = 选手 + 裁判 + 初审）：入口不能
+              只活在决策/评审关口，否则这段分钟级等待期看起来「没有入口」。 */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {!race.interrupted && <TuneEntryButton onClick={() => openTune()} compact />}
+            {surface.laneHeader.preJudge?.showStop && (
+              <RaceStopButton
+                title={t('raceStopPreJudgeTitle')}
+                idleLabel={t('raceCancel')}
+                busy={stoppingPreJudge}
+                resetKey={race.id}
+                onConfirm={() => void stopRole('preJudge')}
+              />
+            )}
+          </div>
+        </div>
+      );
+    }
     return (
-      <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
-        <BrandHero size={48} />
-        <span className="flex items-center gap-1.5 text-[12.5px] text-ink-soft">
-          <span>{t('racePreJudgeReviewing')}</span>
-          <SpanElapsed startedAt={preJudgeSince} className="font-mono text-[11.5px] tabular-nums text-ink-faint" />
-        </span>
-        {/* 固定 3 行（48px）预览槽位：初审流式正文每拍长度不同，卡片高度严禁
-            跟着伸缩（2026-10-27 用户报障「内容变多变少引起高度跳变」）。空正文
-            时槽位照常占位、只清空内容，卡片高度恒定。 */}
-        <div
-          ref={preJudgeScrollRef}
-          data-testid="race-prejudge-preview"
-          aria-live="polite"
-          className="h-12 w-full max-w-lg overflow-y-auto px-4 font-mono text-[11px] leading-4 text-ink-faint"
-        >
-          {preJudgePreview && <p className="whitespace-pre-wrap break-all">{preJudgePreview}</p>}
-        </div>
-        {/* 初审评审中同样可调整角色（本环节可调集合 = 选手 + 裁判）：入口不能
-            只活在决策/评审关口，否则这段分钟级等待期看起来「没有入口」。 */}
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          {!race.interrupted && <TuneEntryButton onClick={() => openTune()} compact />}
-          {surface.laneHeader.preJudge?.showStop && (
-            <RaceStopButton
-              title={t('raceStopPreJudgeTitle')}
-              idleLabel={t('raceCancel')}
-              busy={stoppingPreJudge}
-              resetKey={preJudgeSessionId ?? race.id}
-              onConfirm={() => void stopRole('preJudge')}
-            />
-          )}
-        </div>
+      /* 固定高度泳道面板：流式正文与工具行每拍变化，外框高度恒定不跳变；
+         max-h-full 受 RaceView 未采纳态 max-h-[56vh] 约束，完整流可点 ⤢ 放大。 */
+      <div
+        data-testid="race-prejudge-lane"
+        className="mx-auto flex h-[clamp(240px,34vh,340px)] max-h-full w-full max-w-3xl shrink-0 flex-col"
+      >
+        <RaceLane
+          title={t('raceRolePreJudge')}
+          badge="⚡"
+          subtitle={preJudgeSubtitle}
+          sessionId={preJudgeSessionId}
+          tone="neutral"
+          running={preJudgeLaneRunning}
+          finished={false}
+          runningLabel={t('racePreJudgeReviewing')}
+          fill
+          panelShell
+          stopBusy={stoppingPreJudge}
+          onStop={surface.laneHeader.preJudge?.showStop ? () => void stopRole('preJudge') : undefined}
+          stopTitle={t('raceStopPreJudgeTitle')}
+          onTune={race.interrupted ? undefined : () => openTune()}
+          onZoom={() => setZoomPreJudge(true)}
+        />
+        <LaneZoom
+          open={zoomPreJudge}
+          title={t('raceRolePreJudge')}
+          badge="⚡"
+          subtitle={preJudgeSubtitle}
+          sessionId={preJudgeSessionId}
+          tone="neutral"
+          running={preJudgeLaneRunning}
+          finished={false}
+          runningLabel={t('racePreJudgeReviewing')}
+          onClose={() => setZoomPreJudge(false)}
+        />
       </div>
     );
   }
@@ -544,21 +560,15 @@ function ReviewStep({
   const openTune = useRaceStore((s) => s.openTune);
   const rerunJudge = useRaceStore((s) => s.rerunJudge);
   const [note, setNote] = useState('');
-  const [finalizeConflict, setFinalizeConflict] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
 
-  const submitFinalize = async (forceConcurrentWrite = false): Promise<void> => {
+  const submitFinalize = async (): Promise<void> => {
     if (finalizing) return;
     setFinalizing(true);
     try {
-      await finalize(forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined);
-      setFinalizeConflict(false);
+      await finalize();
     } catch (err) {
-      if (isRaceCwdConflictError(err)) {
-        setFinalizeConflict(true);
-      } else {
-        showToast({ message: err instanceof Error ? err.message : String(err) });
-      }
+      showToast({ message: err instanceof Error ? err.message : String(err) });
     } finally {
       setFinalizing(false);
     }
@@ -710,7 +720,7 @@ function ReviewStep({
             </button>
             <button
               disabled={finalizing}
-              onClick={() => void submitFinalize(false)}
+              onClick={() => void submitFinalize()}
               className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
             >
               <Check size={14} />{' '}
@@ -719,13 +729,6 @@ function ReviewStep({
                 : t('raceFinalize')}
             </button>
           </div>
-          {finalizeConflict && (
-            <CwdWriteConflictStrip
-              busy={finalizing}
-              onWait={() => setFinalizeConflict(false)}
-              onProceed={() => void submitFinalize(true)}
-            />
-          )}
         </div>
       )}
     </div>

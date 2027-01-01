@@ -18,8 +18,14 @@ vi.mock('electron', () => ({
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+vi.mock('../config/customAcpProfileStore', () => ({
+  customAcpProfileStore: {
+    getModelCatalog: () => ({ labels: { 'acp-raw': 'Custom ACP Pretty' }, models: [{ id: 'acp-raw', name: 'Custom ACP Pretty' }] }),
+  },
+}));
 
-import type { RaceCreateRequest } from '@shared/race';
+import type { RaceCreateRequest, RaceGroup } from '@shared/race';
+import type { RaceDistillStartRequest } from '@shared/raceDistill';
 import { RpcHandler } from './rpcHandler';
 
 const DEFAULT_ROLES = {
@@ -30,11 +36,37 @@ const DEFAULT_ROLES = {
   auditor: { engine: 'codex', modelId: 'old-legacy', effort: 'max' },
 };
 
-function makeHandler(): {
+function makeHandler(group?: RaceGroup): {
   raceCreate: (p: Record<string, unknown>) => Promise<unknown>;
+  raceList: () => Promise<unknown>;
+  distillStart: (p: Record<string, unknown>) => Promise<unknown>;
   created: RaceCreateRequest[];
+  distillCalls: RaceDistillStartRequest[];
+  systemNotes: Array<{ sessionId: string; text: string }>;
 } {
   const created: RaceCreateRequest[] = [];
+  const distillCalls: RaceDistillStartRequest[] = [];
+  const systemNotes: Array<{ sessionId: string; text: string }> = [];
+  const raceControl = {
+    create: (req: RaceCreateRequest) => {
+      created.push(req);
+      return {
+        id: 'race-1',
+        prompt: req.prompt,
+        cwd: '',
+        roles: req.roles,
+        stage: 'planning',
+        sessions: {},
+        finalPlanVersion: 1,
+        annotations: [],
+        repairRound: 0,
+        maxRepairRounds: 3,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+    },
+    list: () => group ? [group] : [],
+  };
   const deps = {
     sessions: {
       list: () => [{ id: 'sess-1', title: '测试会话', cwd: '', engine: 'codex', createdAt: 1, updatedAt: 1 }],
@@ -44,37 +76,47 @@ function makeHandler(): {
       hasSession: (id: string) => id === 'sess-1',
       isArchived: () => false,
       linkChanges: () => undefined,
+      appendSystemText: async (sessionId: string, text: string) => {
+        systemNotes.push({ sessionId, text });
+      },
     },
     settings: {
       get: () => ({
         race: { enableRacerC: false, defaultPreJudgeMode: 'off', roles: DEFAULT_ROLES },
       }),
     },
-    race: {
-      create: (req: RaceCreateRequest) => {
-        created.push(req);
-        return {
-          id: 'race-1',
-          prompt: req.prompt,
-          cwd: '',
-          roles: req.roles,
-          stage: 'planning',
-          sessions: {},
-          finalPlanVersion: 1,
-          annotations: [],
-          repairRound: 0,
-          maxRepairRounds: 3,
-          createdAt: 1,
-          updatedAt: 1,
-        };
+    race: raceControl,
+    ...(group ? {
+        dshCatalog: {
+          peekCatalog: () => ({
+            models: [{ slug: 'common-agent', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'deepseek-v4.1-flash', efforts: [] }],
+            presets: [],
+          }),
+        },
+      } : {}),
+    application: {
+      raceControl: {
+        ...raceControl,
+        distillStart: async (req: RaceDistillStartRequest) => {
+          distillCalls.push(req);
+          return { taskId: 'distill-1' };
+        },
       },
-      list: () => [],
+      sessionDispatch: { autoTitleIfDefault: () => undefined },
     },
   } as unknown as ConstructorParameters<typeof RpcHandler>[0];
   const handler = new RpcHandler(deps) as unknown as {
     raceCreate(p: Record<string, unknown>): Promise<unknown>;
+    handle(method: string, params: Record<string, unknown>, ctx: unknown): Promise<unknown>;
   };
-  return { raceCreate: (p) => handler.raceCreate(p), created };
+  return {
+    raceCreate: (p) => handler.raceCreate(p),
+    raceList: () => handler.handle('race.list', {}, { connId: 'test', deviceId: 'test' }),
+    distillStart: (p) => handler.handle('race.distillStart', p, { connId: 'test', deviceId: 'test' }),
+    created,
+    distillCalls,
+    systemNotes,
+  };
 }
 
 const baseParams = { parentSessionId: 'sess-1', prompt: '测试角色解析', contextSeed: '' };
@@ -137,5 +179,116 @@ describe('race.create · 角色 effort / agentPreset 兜底隔离与显式清空
     const roles = created[0]!.roles;
     expect(roles.auditor2).toEqual({ engine: 'codex', modelId: 'old-legacy' });
     expect(roles.auditor3).toEqual({ engine: 'codex', modelId: '' });
+  });
+
+  it('race.list 兜底投影使用活目录别名，不被冷启动技术 ID 固化', async () => {
+    const group: RaceGroup = {
+      id: 'race-live-dsh',
+      prompt: 'dsh label',
+      cwd: '',
+      roles: {
+        racerA: { engine: 'dsh', modelId: 'common-agent' },
+        racerB: { engine: 'codex', modelId: 'gpt-5' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      stage: 'planning',
+      sessions: {},
+      finalPlanVersion: 0,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const { raceList } = makeHandler(group);
+    const projected = await raceList() as Array<{ viewModel?: { roleViews: Record<string, { displayModelLabel?: string }> } }>;
+    expect(projected[0]?.viewModel?.roleViews.racerA?.displayModelLabel).toBe('deepseek-v4.1-flash');
+  });
+
+  it('race.list 兼容投影使用 custom ACP 生产目录别名', async () => {
+    const group: RaceGroup = {
+      id: 'race-live-acp',
+      prompt: 'acp label',
+      cwd: '',
+      roles: {
+        racerA: { engine: 'acp', modelId: 'acp-raw' },
+        racerB: { engine: 'codex', modelId: 'gpt-5' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      stage: 'planning',
+      sessions: {},
+      finalPlanVersion: 0,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const { raceList } = makeHandler(group);
+    const projected = await raceList() as Array<{ viewModel?: { roleViews: Record<string, { displayModelLabel?: string }> } }>;
+    expect(projected[0]?.viewModel?.roleViews.racerA?.displayModelLabel).toBe('Custom ACP Pretty');
+  });
+
+  it('race.distillStart 将 inheritedImageLimit 透传到提炼服务', async () => {
+    const { distillStart, distillCalls } = makeHandler();
+    await distillStart({
+      hostSessionId: 'sess-1',
+      mode: 'build_audit',
+      launchRunId: 'lr-1',
+      inheritedImageLimit: 1,
+    });
+    expect(distillCalls).toHaveLength(1);
+    expect(distillCalls[0]?.inheritedImageLimit).toBe(1);
+  });
+
+  it('★ 移动端 race.create 会向宿主写入单行「已发起赛马」锚点，并清洗多行 Markdown 标题', async () => {
+    const { raceCreate, systemNotes } = makeHandler();
+    await raceCreate({
+      parentSessionId: 'sess-1',
+      prompt: '## 目标\n执行并审计：一、最终方案',
+      contextSeed: '',
+    });
+    expect(systemNotes).toEqual([
+      { sessionId: 'sess-1', text: '已发起赛马 · 执行并审计：一、最终方案' },
+    ]);
+  });
+
+  it('幂等 continuationRequestId 命中既有赛马时不重复写入发起锚点', async () => {
+    const existing: RaceGroup = {
+      id: 'race-1',
+      mode: 'build_audit',
+      prompt: '执行并审计：一、最终方案',
+      cwd: '',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+        racerB: { engine: 'codex', modelId: 'gpt-5', effort: 'medium' },
+        judge: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+        builder: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'minimal' },
+        auditor: { engine: 'codex', modelId: 'old-legacy', effort: 'max' },
+      },
+      stage: 'building',
+      sessions: {},
+      finalPlanVersion: 0,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      continuationRequestId: 'cont-req-1',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const { raceCreate, systemNotes } = makeHandler(existing);
+    await raceCreate({
+      parentSessionId: 'sess-1',
+      mode: 'build_audit',
+      continuationRequestId: 'cont-req-1',
+      sourcePlan: '一、最终方案\n\n详细施工步骤',
+      prompt: '执行并审计：一、最终方案',
+      contextSeed: '',
+    });
+    expect(systemNotes).toEqual([]);
   });
 });

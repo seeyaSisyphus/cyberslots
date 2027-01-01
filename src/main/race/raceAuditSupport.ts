@@ -34,15 +34,17 @@ import {
   sameAuditRoleBinding,
 } from '@shared/raceAuditRoles';
 import { raceCommandAllowed } from '@shared/raceMachine';
-import { hasExternalTargetVerification, parseAuditVerdict } from '@shared/raceAuditParser';
+import { auditIssueHasConcreteEvidence, hasExternalTargetVerification, parseAuditVerdict } from '@shared/raceAuditParser';
 import { sameRaceRoleConfig } from '@shared/raceReducerSupport';
 import { log } from '../log/logger';
 import { L, mainLang } from '../i18n';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { auditPrompt, continuePrompt, withGuard } from './racePrompts';
 import { builderChangesDigest, toPersistedAuditResult } from './raceReopenSupport';
+import { isJudgeProducedPlan } from '@shared/racePlanSections';
 import { countPendingConfirmItems } from '@shared/raceRequirementContext';
-import { computeAuditSpecHash, resolveRaceRequirementSpec } from './raceStagedInputSupport';
+import { captureExternalTargetBaseline, verifyExternalTargetBaseline } from './raceExternalTarget';
+import { computeAuditSpecHash, computeRequirementSpecHash, resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import { computeWorkspaceContentDigest, RACE_AUDIT_BOOT_NONCE } from './raceWorkspaceDigest';
 import { RaceControlError, isSupersededError } from './raceChainError';
 import { roleSessionLostError } from './raceRoleSupport';
@@ -81,11 +83,24 @@ export interface RaceAuditSupportHost {
     myGen: number;
   }): Promise<string>;
   runRepair(g: RaceGroup, trigger: RaceAuditResult): Promise<void>;
-  finish(g: RaceGroup, outcome: RaceOutcome): void;
+  finish(
+    g: RaceGroup,
+    outcome: RaceOutcome,
+    meta?: { decisionReason?: import('@shared/race').RaceDecisionReason; unaudited?: boolean },
+  ): void;
   safe(raceId: string, fn: () => Promise<void>): Promise<void>;
   sleepMs(ms: number): Promise<void>;
   nowMs(): number;
   clearInterruptTakeover(raceId: string, role: AuditorRole): void;
+  getSessionCompactEpoch?(sessionId: string): number;
+  isLiveAuditorSpecValid?(raceId: string, role: AuditorRole, sessionId: string, requirementHash: string): boolean;
+  markLiveAuditorSpecDelivered?(
+    raceId: string,
+    role: AuditorRole,
+    sessionId: string,
+    requirementHash: string,
+    compactEpoch: number,
+  ): void;
   settleStageTimer?(g: RaceGroup): void;
   setChainActive?(g: RaceGroup, active: boolean): void;
 }
@@ -188,20 +203,6 @@ export async function computeAuditRoundDigest(
   };
 }
 
-function resolveEmptyDiffExternalClaimHint(
-  ctx: RaceAuditSupportHost,
-  g: RaceGroup,
-  computed: ComputedAuditRoundDigest,
-): string | undefined {
-  if (!computed.enforceNonEmptyDiff || computed.digest.trim()) return undefined;
-  const lastReply = g.repairHistory?.[g.repairHistory.length - 1]?.builderReplySummary?.trim();
-  const raw =
-    lastReply ||
-    (g.repairRound === 0 && g.sessions.builder ? ctx.host.transcript(g.sessions.builder).trim() : '');
-  if (!raw) return undefined;
-  return raw.length > 1200 ? `${raw.slice(0, 1200)}…` : raw;
-}
-
 function emptyDeliveryVerdict(parsedBody: string | undefined): {
   passed: false;
   issues: string[];
@@ -254,16 +255,28 @@ function buildRoundReauditOptions(
   g: RaceGroup,
   role: AuditorRole,
   multiRole: boolean,
-): { reauditMode?: 'prior_fail' | 'prior_pass' } {
+): { reauditMode?: 'prior_fail' | 'prior_pass'; priorIssues?: string[]; priorIssuesTruncated?: boolean } {
   if (g.repairRound <= 0 || !g.repairHistory?.length) return {};
   const lastRepair = g.repairHistory[g.repairHistory.length - 1];
   if (!lastRepair?.trigger) return {};
   const priorSub = lastRepair.trigger.subAudits?.find((s) => s.role === role);
   if (priorSub) {
     if (!priorSub.passed) {
-      return { reauditMode: 'prior_fail' };
+      return {
+        reauditMode: 'prior_fail',
+        ...(priorSub.issues.length ? { priorIssues: priorSub.issues } : {}),
+        ...(priorSub.issuesTruncated ? { priorIssuesTruncated: true } : {}),
+      };
     }
     return multiRole ? { reauditMode: 'prior_pass' } : {};
+  }
+  // 单路常规审计落盘会剥离 subAudits，或换上新审计槽位时无本角色旧子报告：回落顶层 trigger 必改清单。
+  if (!lastRepair.trigger.passed && lastRepair.trigger.issues.length > 0) {
+    return {
+      reauditMode: 'prior_fail',
+      priorIssues: lastRepair.trigger.issues,
+      ...(lastRepair.trigger.issuesTruncated ? { priorIssuesTruncated: true } : {}),
+    };
   }
   return {};
 }
@@ -273,12 +286,19 @@ async function resolveAuditorManifestAttachments(
   g: RaceGroup,
   role: AuditorRole,
   sessionId: string,
-  specHash: string,
+  requirementHash: string,
+  allowSkipByAck: boolean,
 ): Promise<{ attachments?: string[]; shouldAck: boolean }> {
   const manifest = g.attachmentManifest;
   if (!manifest?.length || !host.resolveStagedAttachmentPath) return { shouldAck: false };
   const prev = g.roleDeliveredSpecs?.[role];
-  if (prev && prev.sessionId === sessionId && prev.specHash === specHash && prev.attachmentsDelivered) {
+  if (
+    allowSkipByAck &&
+    prev &&
+    prev.sessionId === sessionId &&
+    prev.specHash === requirementHash &&
+    prev.attachmentsDelivered
+  ) {
     return { shouldAck: false };
   }
   const paths: string[] = [];
@@ -317,16 +337,48 @@ async function runSingleAuditorSlot(
     const auditorNotes = g.stageNotes?.[role]?.map((n) => n.text).filter(Boolean);
     const reauditOpts = buildRoundReauditOptions(g, role, isMulti);
     const hasCustomRolePersona = Boolean(binding?.focusPrompt?.trim()) || Boolean(binding?.customName);
-    const bundle = await ctx.host.readStagedBundle?.(g.id);
+    const bundleRef = g.stagedBundleRef ?? g.id;
+    const bundle = await ctx.host.readStagedBundle?.(bundleRef);
+    if (g.stagedBundleRef && !bundle) {
+      throw new RaceControlError(
+        'staged-bundle-missing',
+        L(
+          '本场赛马的需求附件已丢失，已停摆防止盲审（请重新发起赛马）',
+          'Staged requirement bundle is missing; halted to avoid auditing blind (please relaunch the race)',
+        ),
+      );
+    }
     const reqSpec = resolveRaceRequirementSpec(g, bundle);
-    const specHash = computed.auditSpecHash ?? computeAuditSpecHash(g, computed.hostChangeClue);
-    const manifestAtt = await resolveAuditorManifestAttachments(ctx.host, g, role, auditorId, specHash);
+    // 需求账本与附件跳过判据统一用无线索核哈希，避免 audit_repair 首轮 hostChangeClue 导致 round 0/1 必然失配。
+    const requirementHash = computeRequirementSpecHash(g);
+    const assembledCompactEpoch = ctx.getSessionCompactEpoch?.(auditorId) ?? 0;
+    const liveSpecValid =
+      ctx.isLiveAuditorSpecValid?.(g.id, role, auditorId, requirementHash) ?? false;
+    // round 0（含自动重试/手动重试）一律不跳过冻结附件，仅 repairRound >= 1 且内存账本有效时复用。
+    const allowSkipAttachmentsByAck = g.repairRound >= 1 && liveSpecValid;
+    const manifestAtt = await resolveAuditorManifestAttachments(
+      ctx.host,
+      g,
+      role,
+      auditorId,
+      requirementHash,
+      allowSkipAttachmentsByAck,
+    );
     if (slotAborted(ctx, g, myGen, role, retryToken)) return;
     if (g.sessions[role] !== auditorId) throw roleSessionLostError(role);
     const hasPendingConfirm =
       countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0;
     const prevAuditorAck = g.roleDeliveredSpecs?.[role];
-    const externalClaimHint = resolveEmptyDiffExternalClaimHint(ctx, g, computed);
+    const hasManifestAttachments = Boolean(g.attachmentManifest?.length);
+    const persistedAckMatches = Boolean(
+      prevAuditorAck &&
+        prevAuditorAck.sessionId === auditorId &&
+        prevAuditorAck.specHash === requirementHash &&
+        (!hasManifestAttachments || prevAuditorAck.attachmentsDelivered),
+    );
+    const omitDeliveredSpecBlocks =
+      g.repairRound >= 1 && persistedAckMatches && liveSpecValid && reqSpec.hasAnySpec;
+    const specFingerprint = reqSpec.hasAnySpec ? requirementHash.slice(0, 8) : undefined;
     const prompt = withGuard(
       auditPrompt(reqSpec.finalPlan ?? '', computed.digest, {
         ...(auditorNotes?.length ? { userNotes: auditorNotes } : {}),
@@ -335,13 +387,15 @@ async function runSingleAuditorSlot(
         ...reauditOpts,
         auditEvidence: computed.evidence,
         repairRound: g.repairRound,
-        taskPrompt: reqSpec.finalPlan ? reqSpec.supplement : (reqSpec.supplement ?? ''),
+        taskPrompt: reqSpec.supplement ?? '',
         ...(reqSpec.finalPlan && reqSpec.supplement ? { supplement: reqSpec.supplement } : {}),
         ...(reqSpec.stagedBlock ? { stagedContextBlock: reqSpec.stagedBlock } : {}),
         ...(computed.hostChangeClue ? { hostChangeClue: computed.hostChangeClue } : {}),
         ...(hasPendingConfirm ? { hasPendingConfirm: true } : {}),
+        ...(isJudgeProducedPlan(g) ? { fromJudgeOutput: true } : {}),
+        ...(omitDeliveredSpecBlocks ? { omitDeliveredSpecBlocks: true } : {}),
+        ...(specFingerprint ? { deliveredSpecFingerprint: specFingerprint } : {}),
         ...(g.cwd?.trim() ? { workspaceCwd: g.cwd } : {}),
-        ...(externalClaimHint ? { externalClaimHint } : {}),
       }),
       ctx.needsGuard(role, cfg),
     );
@@ -355,10 +409,13 @@ async function runSingleAuditorSlot(
       retryPrompt: continuePrompt(),
       initialAttachments: manifestAtt.attachments,
       onFirstDispatched: () => {
+        const currentEpoch = ctx.getSessionCompactEpoch?.(auditorId) ?? 0;
+        if (currentEpoch !== assembledCompactEpoch) return;
+        ctx.markLiveAuditorSpecDelivered?.(g.id, role, auditorId, requirementHash, currentEpoch);
         const alreadyDelivered = Boolean(
           prevAuditorAck &&
             prevAuditorAck.sessionId === auditorId &&
-            prevAuditorAck.specHash === specHash &&
+            prevAuditorAck.specHash === requirementHash &&
             prevAuditorAck.attachmentsDelivered,
         );
         ctx.commitTransition(
@@ -367,7 +424,7 @@ async function runSingleAuditorSlot(
             type: 'role.ackSpecDelivered',
             role,
             sessionId: auditorId,
-            specHash,
+            specHash: requirementHash,
             attachmentsDelivered: Boolean(manifestAtt.shouldAck || alreadyDelivered),
           },
           { generation: myGen },
@@ -419,21 +476,73 @@ async function runSingleAuditorSlot(
   }
 
   const parsedVerdict = parseAuditVerdict(out);
-  const externallyVerified = parsedVerdict.passed && hasExternalTargetVerification(parsedVerdict.body);
+  const auditorClaimedExternal = parsedVerdict.passed && hasExternalTargetVerification(parsedVerdict.body);
+  let externallyVerified = false;
+  let externalNeedsHuman = false;
+  if (computed.enforceNonEmptyDiff && !isMulti && parsedVerdict.passed && !computed.digest.trim()) {
+    const extCheck = await verifyExternalTargetBaseline(g.externalTargetBaseline, {
+      auditorClaimedExternal,
+      verifiedExternalPaths: parsedVerdict.verifiedExternalPaths,
+    });
+    if (slotAborted(ctx, g, myGen, role, retryToken)) return;
+    if (extCheck.outcome === 'verified') {
+      externallyVerified = true;
+      log.info('race', 'empty workspace diff pass accepted via external target baseline snapshot', { raceId: g.id, role });
+    } else if (extCheck.outcome === 'needs_human') {
+      externalNeedsHuman = true;
+      log.warn('race', 'external target verification requires human decision', {
+        raceId: g.id,
+        role,
+        reason: extCheck.reason,
+      });
+    }
+  }
+  if (externalNeedsHuman) {
+    const humanAudit: RaceAuditResult = {
+      passed: false,
+      issues: [
+        L(
+          '工作区无改动，且外部目标无法由机器完成核验（或存在混合/模糊目标），已停下转人工裁决。',
+          'No workspace diff and the external target could not be machine-verified (or appears mixed/ambiguous); halted for human decision.',
+        ),
+      ],
+      ...(parsedVerdict.body ? { body: parsedVerdict.body } : {}),
+    };
+    ctx.commitTransition(g, { type: 'audit.record', audit: humanAudit }, { generation: myGen });
+    ctx.finish(g, 'undelivered', { decisionReason: 'external_target_unverified' });
+    return;
+  }
   const emptyDeliveryPass =
     computed.enforceNonEmptyDiff && !isMulti && parsedVerdict.passed && !computed.digest.trim() && !externallyVerified;
-  if (computed.enforceNonEmptyDiff && !isMulti && !computed.digest.trim() && externallyVerified) {
-    log.info('race', 'empty workspace diff pass accepted via external target verification', { raceId: g.id, role });
-  }
   if (emptyDeliveryPass) {
     log.warn('race', 'empty delivery audit pass rejected', { raceId: g.id, role, attempt: auditAttempt });
   }
-  const verdict = emptyDeliveryPass ? emptyDeliveryVerdict(parsedVerdict.body) : parsedVerdict;
-  const actionable = verdict.passed || verdict.issues.length > 0;
+  let verdict = emptyDeliveryPass ? emptyDeliveryVerdict(parsedVerdict.body) : parsedVerdict;
+  if (!emptyDeliveryPass && !verdict.passed && verdict.issues.length > 0) {
+    const concreteIssues = verdict.issues.filter((issue) => auditIssueHasConcreteEvidence(issue));
+    const unverifiedCount = verdict.issues.length - concreteIssues.length;
+    if (concreteIssues.length > 0 && unverifiedCount > 0) {
+      const note = L(
+        `（注：另有 ${unverifiedCount} 条缺少路径:行号或触发路径的意见已降级为参考项，仅修上述实锤条目。）`,
+        `(Note: ${unverifiedCount} item(s) lacking path:line or trigger evidence were downgraded to informational notes; fix only the evidenced items above.)`,
+      );
+      verdict = {
+        ...verdict,
+        issues: concreteIssues,
+        body: verdict.body ? `${verdict.body}\n\n${note}` : note,
+      };
+    } else if (concreteIssues.length === 0) {
+      verdict = { ...verdict, issues: [] };
+    }
+  }
+  const lacksConcreteEvidence = !emptyDeliveryPass && !verdict.passed && parsedVerdict.issues.length > 0 && verdict.issues.length === 0;
+  const actionable = verdict.passed || (verdict.hasVerdict && verdict.issues.length > 0);
   if (!actionable) {
-    const reason = verdict.hasVerdict
-      ? L('审计员给出了 FAIL 但未列出任何必须修复的问题', 'Auditor returned FAIL without listing any must-fix issue')
-      : L('审计员未输出裁决行（疑似中途收笔）', 'Auditor produced no VERDICT line (likely stopped mid-check)');
+    const reason = lacksConcreteEvidence
+      ? L('审计员的 Must-Fix 缺少路径:行号或真实触发路径/反例', 'Must-Fix items lack path:line evidence or a real trigger/counterexample')
+      : verdict.hasVerdict
+        ? L('审计员给出了 FAIL 但未列出任何必须修复的问题', 'Auditor returned FAIL without listing any must-fix issue')
+        : L('审计员未输出裁决行（疑似中途收笔）', 'Auditor produced no VERDICT line (likely stopped mid-check)');
     log.warn('race', 'audit verdict not actionable', {
       raceId: g.id,
       role,
@@ -483,6 +592,7 @@ async function runSingleAuditorSlot(
     issues: persisted.issues,
     ...(persisted.issuesTruncated ? { issuesTruncated: true } : {}),
     ...(persisted.body !== undefined ? { body: persisted.body } : {}),
+    ...(parsedVerdict.verifiedExternalPaths?.length ? { verifiedExternalPaths: parsedVerdict.verifiedExternalPaths } : {}),
     digestHash: computed.digestHash,
   };
   ctx.commitTransition(
@@ -536,7 +646,21 @@ async function runFinalizeAuditOnce(
   if (ctx.stageAborted(g, myGen, 'auditing')) return false;
   const active = activeAuditorRoles(g);
   if (active.length === 0) {
-    ctx.finish(g, 'delivered');
+    if (!AUDITOR_ROLES.some((r) => Boolean(g.roles[r]))) {
+      ctx.finish(g, 'delivered', { unaudited: true });
+      return true;
+    }
+    const exhaustedAudit: RaceAuditResult = {
+      passed: false,
+      issues: [
+        L(
+          '全部已配置的审计角色均已失效或被移除，无法完成独立审计，已停下转人工裁决。',
+          'All configured auditor roles failed or were removed; halted for human decision.',
+        ),
+      ],
+    };
+    ctx.commitTransition(g, { type: 'audit.record', audit: exhaustedAudit }, { generation: myGen });
+    ctx.finish(g, 'undelivered', { decisionReason: 'auditors_exhausted' });
     return true;
   }
   const pendingMap = g.pendingSubAudits ?? {};
@@ -556,21 +680,41 @@ async function runFinalizeAuditOnce(
   if (ctx.stageAborted(g, myGen, 'auditing')) return false;
 
   const allPass = active.every((r) => Boolean(pendingMap[r]?.passed));
-  const allExternallyVerified = active.every((r) =>
-    Boolean(pendingMap[r]?.passed && hasExternalTargetVerification(pendingMap[r]?.body ?? '')),
-  );
-  if (latest.enforceNonEmptyDiff && !latest.digest.trim() && allPass && !allExternallyVerified) {
-    // 契约 483：空交付绝不允许 PASS（仅当全部通过槽位均附有效外部只读核验凭据行时豁免）；synthesized 结论置 subAudits: undefined 避免 UI 渲染 0/3。
-    log.warn('race', 'empty delivery audit pass rejected at barrier', { raceId: g.id });
-    const rejected = toPersistedAuditResult(emptyDeliveryVerdict(undefined));
-    const res = ctx.commitTransition(g, { type: 'audit.record', audit: rejected }, { generation: myGen });
-    if (!res.changed) return false;
-    if (g.repairRound >= g.maxRepairRounds) {
-      ctx.finish(g, 'undelivered');
+  if (latest.enforceNonEmptyDiff && !latest.digest.trim() && allPass) {
+    const anyClaimedExternal = active.some((r) => hasExternalTargetVerification(pendingMap[r]?.body ?? ''));
+    const allVerifiedPaths = active.flatMap((r) => pendingMap[r]?.verifiedExternalPaths ?? []);
+    const extCheck = await verifyExternalTargetBaseline(g.externalTargetBaseline, {
+      auditorClaimedExternal: anyClaimedExternal,
+      ...(allVerifiedPaths.length > 0 ? { verifiedExternalPaths: [...new Set(allVerifiedPaths)] } : {}),
+    });
+    if (ctx.stageAborted(g, myGen, 'auditing')) return false;
+    if (extCheck.outcome === 'needs_human') {
+      const humanAudit: RaceAuditResult = {
+        passed: false,
+        issues: [
+          L(
+            '工作区无改动，且外部目标无法由机器完成核验（或存在混合/模糊目标），已停下转人工裁决。',
+            'No workspace diff and the external target could not be machine-verified (or appears mixed/ambiguous); halted for human decision.',
+          ),
+        ],
+      };
+      ctx.commitTransition(g, { type: 'audit.record', audit: humanAudit }, { generation: myGen });
+      ctx.finish(g, 'undelivered', { decisionReason: 'external_target_unverified' });
       return true;
     }
-    await ctx.runRepair(g, rejected);
-    return true;
+    if (extCheck.outcome !== 'verified') {
+      // 契约 483：空交付绝不允许 PASS；仅经主进程外部目标快照确认实质变更时豁免。
+      log.warn('race', 'empty delivery audit pass rejected at barrier', { raceId: g.id });
+      const rejected = toPersistedAuditResult(emptyDeliveryVerdict(undefined));
+      const res = ctx.commitTransition(g, { type: 'audit.record', audit: rejected }, { generation: myGen });
+      if (!res.changed) return false;
+      if (g.repairRound >= g.maxRepairRounds) {
+        ctx.finish(g, 'undelivered');
+        return true;
+      }
+      await ctx.runRepair(g, rejected);
+      return true;
+    }
   }
 
   let auditWorkspaceMoved = false;
@@ -678,8 +822,32 @@ export async function runRaceAuditing(
 
   const active = activeAuditorRoles(g);
   if (active.length === 0) {
-    ctx.finish(g, 'delivered');
+    if (!AUDITOR_ROLES.some((r) => Boolean(g.roles[r]))) {
+      ctx.finish(g, 'delivered', { unaudited: true });
+      return;
+    }
+    const exhaustedAudit: RaceAuditResult = {
+      passed: false,
+      issues: [
+        L(
+          '全部已配置的审计角色均已失效或被移除，无法完成独立审计，已停下转人工裁决。',
+          'All configured auditor roles failed or were removed; halted for human decision.',
+        ),
+      ],
+    };
+    ctx.commitTransition(g, { type: 'audit.record', audit: exhaustedAudit }, { generation: myGen });
+    ctx.finish(g, 'undelivered', { decisionReason: 'auditors_exhausted' });
     return;
+  }
+  if (raceFlowSpec(g.mode).auditEvidence === 'workspace_review' && g.repairRound === 0 && !g.externalTargetBaseline) {
+    const bundleRef = g.stagedBundleRef ?? g.id;
+    const bundle = await ctx.host.readStagedBundle?.(bundleRef);
+    const reqSpec = resolveRaceRequirementSpec(g, bundle);
+    const extText = [reqSpec.finalPlan, reqSpec.supplement].filter(Boolean).join('\n');
+    const baseline = await captureExternalTargetBaseline(g.cwd, extText, ctx.nowMs());
+    if (baseline && !ctx.stageAborted(g, myGen, 'auditing')) {
+      ctx.commitTransition(g, { type: 'externalTargets.recordBaseline', baseline }, { generation: myGen });
+    }
   }
 
   const isMulti = active.length > 1;

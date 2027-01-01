@@ -1968,7 +1968,6 @@ export type RaceHandoffToHostResult =
     };
 
 export interface RaceResumeOptions {
-  forceConcurrentWrite?: boolean;
   forceTakeover?: boolean;
 }
 
@@ -3103,8 +3102,8 @@ export interface CyberSlotsApi {
   raceDistillStart(req: import('./raceDistill').RaceDistillStartRequest): Promise<{ taskId: string }>;
   /** 通道 A：取消在途需求提炼。 */
   raceDistillCancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
-  /** 通道 A：查询宿主会话当前/最近一次需求提炼快照。 */
-  raceDistillGet(hostSessionId: string): Promise<import('./raceDistill').RaceDistillJobSnapshot | null>;
+  /** 通道 A：查询宿主会话当前/最近一次需求提炼快照（传 `taskId` 可防串台）。 */
+  raceDistillGet(hostSessionId: string, taskId?: string): Promise<import('./raceDistill').RaceDistillJobSnapshot | null>;
   /** 弹出系统另存对话框并落盘赛马战报文件（取消返回 canceled:true，写盘完成后才返回）。 */
   raceBattleReportSave(req: { filename: string; ext: 'png' | 'md'; data: Uint8Array }): Promise<{ canceled: boolean; path?: string; error?: string }>;
   /** 订阅通道 A 需求提炼状态事件（main → renderer）。 */

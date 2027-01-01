@@ -236,8 +236,11 @@ export function RaceRoleConfigList({
       ? 'overflow-hidden rounded-2xl bg-bg-panel/75 py-1'
       : 'divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75';
   const rowPadCls = noDividers ? 'px-3 py-1.5 min-h-[38px]' : 'px-3 py-2';
-  // 单行四列：引擎列留足常见短名（opencode / Kimi Code）宽度，思考深度贴右按内容占宽（auto）。
-  const gridColsCls = 'grid-cols-[minmax(60px,76px)_minmax(0,1fr)_auto]';
+  // 单行四列对齐（A6）：同列表内只要存在内联审计职责行，全部角色统一使用 88px 首列以保证引擎/模型列垂线贯通；
+  // 无内联审计行时保持 56px 窄列，引擎列限制在 68–76px，思考深度右贴边，模型列独占剩余弹性宽度。
+  const hasInlinePreset = Boolean(inlineAuditRole && roles.some((role) => Boolean(auditRolePicker?.[role])));
+  const roleColCls = hasInlinePreset ? 'w-[88px]' : 'w-[56px]';
+  const gridColsCls = 'grid-cols-[minmax(68px,76px)_minmax(0,1fr)_auto]';
 
   return (
     <>
@@ -304,47 +307,56 @@ export function RaceRoleConfigList({
               <div className={`flex items-center gap-1.5 ${showTwoRowPresetHeader ? 'px-3 pb-2 pt-0.5' : rowPadCls}`}>
                 <EngineIcon engine={val.engine} size={14} className="shrink-0" />
                 {!hideRoleName && !showTwoRowPresetHeader && (
-                  <div className={`flex shrink-0 flex-col justify-center ${showInlinePreset ? 'w-[76px]' : 'w-[58px]'}`}>
+                  <div className={`flex ${roleColCls} shrink-0 flex-col justify-center`}>
                     {showInlinePreset && presetPicker ? (
-                      state.showRolePresetHint ? (
-                        <div
-                          data-dsh-preset-hint={role}
-                          title={t('raceDshPresetLockedWhy')}
-                          className="min-w-0 max-w-full"
-                        >
+                      <div className="relative flex min-w-0 flex-col items-start">
+                        <div data-mobile-audit-picker-main="" className="flex min-w-0 max-w-full items-center gap-0.5">
                           <button
                             type="button"
                             disabled={disabled}
                             data-audit-role-trigger={role}
                             aria-label={`${roleName} · ${presetPicker.label}`}
                             onClick={() => openFieldPicker(role, 'preset')}
-                            className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
+                            className="inline-flex min-h-[28px] min-w-0 items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
                           >
                             <span className="min-w-0 truncate">{presetPicker.label}</span>
                             <ChevronDown size={11} className="shrink-0 text-ink-faint" />
                           </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={disabled}
-                          data-audit-role-trigger={role}
-                          aria-label={`${roleName} · ${presetPicker.label}`}
-                          onClick={() => openFieldPicker(role, 'preset')}
-                          className="inline-flex min-h-[28px] max-w-full items-center gap-0.5 rounded-md text-left text-[12px] font-semibold leading-snug text-ink transition active:bg-bg-hover disabled:opacity-45"
-                        >
-                          <span className="min-w-0 truncate">{presetPicker.label}</span>
-                          {presetPicker.incomplete && (
-                            <span
-                              data-mobile-audit-picker-incomplete=""
-                              className="shrink-0 whitespace-nowrap rounded-full bg-warn/10 px-1.5 text-[9.5px] font-medium text-warn"
+                          {state.showRolePresetHint && (
+                            <button
+                              type="button"
+                              data-dsh-preset-hint={role}
+                              aria-label={t('raceDshPresetLockedWhy')}
+                              aria-expanded={presetWhyRole === role}
+                              onClick={() => setPresetWhyRole((cur) => (cur === role ? null : role))}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center text-ink-faint"
                             >
-                              {t('raceAuditRoleIncompleteBadge')}
-                            </span>
+                              <CircleHelp size={12} />
+                            </button>
                           )}
-                          <ChevronDown size={11} className="shrink-0 text-ink-faint" />
-                        </button>
-                      )
+                        </div>
+                        {presetPicker.incomplete && (
+                          <span
+                            data-mobile-audit-picker-incomplete=""
+                            className="mt-0.5 whitespace-nowrap text-[9.5px] font-medium text-warn"
+                          >
+                            {t('raceAuditRoleIncompleteBadge')}
+                          </span>
+                        )}
+                        {presetWhyRole === role && (
+                          <div
+                            role="tooltip"
+                            className={`absolute left-0 top-full ${MOBILE_Z_CLASS.sheet} mt-1 rounded-xl p-2.5 text-[11px] font-normal leading-snug text-ink-soft shadow-lg`}
+                            style={{
+                              width: 'min(260px, calc(100vw - 48px))',
+                              background: 'var(--bg-panel)',
+                              border: '1px solid var(--line)',
+                            }}
+                          >
+                            {t('raceDshPresetLockedWhy')}
+                          </div>
+                        )}
+                      </div>
                     ) : state.showRolePresetHint ? (
                       <div className="relative flex items-center gap-1">
                         <button
@@ -471,7 +483,7 @@ export function RaceRoleConfigList({
                 >
                   <div className="w-3.5 shrink-0" aria-hidden="true" />
                   {!hideRoleName && (
-                    <span className={`${showInlinePreset ? 'w-[76px]' : 'w-[58px]'} shrink-0 text-[11.5px] font-normal text-ink-soft`}>
+                    <span className={`${roleColCls} shrink-0 text-[11.5px] font-normal text-ink-soft`}>
                       {t('agentPreset')}
                     </span>
                   )}
@@ -499,7 +511,7 @@ export function RaceRoleConfigList({
                 >
                   <div className="w-3.5 shrink-0" aria-hidden="true" />
                   {!hideRoleName && (
-                    <span className={`${showInlinePreset ? 'w-[76px]' : 'w-[58px]'} shrink-0 text-[11.5px] font-normal text-ink-soft`}>
+                    <span className={`${roleColCls} shrink-0 text-[11.5px] font-normal text-ink-soft`}>
                       {t('agentPreset')}
                     </span>
                   )}

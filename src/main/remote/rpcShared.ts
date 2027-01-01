@@ -28,6 +28,7 @@ import type { DomainEventBus } from '../app/domainEventBus';
 import { RACE_ARTIFACT_KINDS, readRaceArtifactBody } from '../app/raceControl';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
+import type { KapServerHost } from '../engine/kimi/KapServerHost';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
 import type { CronService } from '../cron/CronService';
@@ -273,6 +274,7 @@ export interface RpcDeps {
     /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
     opencodeHost?: OpencodeServerHost;
     dshCatalog?: DshCatalogService;
+    kapHost?: KapServerHost;
     /** 画面观测/接管枢纽（缺省 = screencast.* 回 screencast_unavailable）。 */
     hub?: ScreencastHub;
     /** 可选：公开设置变更后的通知（主进程 → 桌面渲染层跟手）。 */

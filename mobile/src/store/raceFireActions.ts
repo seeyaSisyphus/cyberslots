@@ -65,11 +65,12 @@ export async function fireRaceAction(
       ...(input.sourcePlan ? { sourcePlan: input.sourcePlan } : {}),
       ...(input.continuation ? { continuation: input.continuation } : {}),
       ...(input.continuationRequestId ? { continuationRequestId: input.continuationRequestId } : {}),
-      ...(input.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+      ...(input.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
       ...(input.inputRoute ? { inputRoute: input.inputRoute } : {}),
       ...(input.critiqueSourceMessageId ? { critiqueSourceMessageId: input.critiqueSourceMessageId } : {}),
       ...(input.cloneFromBundleRef ? { cloneFromBundleRef: input.cloneFromBundleRef } : {}),
       ...(input.inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: input.inheritedAttachmentTurnIds } : {}),
+      ...(input.inheritedImageLimit !== undefined ? { inheritedImageLimit: input.inheritedImageLimit } : {}),
     },
     timeout,
   );
@@ -170,13 +171,9 @@ export async function reviseRaceAction(
 export async function resumeRaceAction(
   client: RpcClient,
   raceId: string,
-  opts?: RaceResumeOptions,
+  _opts?: RaceResumeOptions,
 ): Promise<void> {
-  await client.call(
-    'race.resume',
-    opts?.forceConcurrentWrite ? { raceId, forceConcurrentWrite: true } : { raceId },
-    15_000,
-  );
+  await client.call('race.resume', { raceId }, 15_000);
 }
 
 export async function handoffRaceToHostAction(

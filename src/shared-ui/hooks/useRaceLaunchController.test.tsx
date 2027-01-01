@@ -123,12 +123,12 @@ describe('useRaceLaunchController', () => {
       }),
     );
 
-    expect(ctrl.get().buildCreateExtras({ forceConcurrentWrite: true })).toEqual({
+    expect(ctrl.get().buildCreateExtras({ auditGenericDefectOnly: true })).toEqual({
       mode: 'build_audit',
       sourcePlan: '## 最终方案 v2',
       continuation: { fromRaceId: 'race-plan-1', fromPlanVersion: 2 },
       continuationRequestId: 'cont-race-plan-1-v2-abc',
-      forceConcurrentWrite: true,
+      auditGenericDefectOnly: true,
     });
 
     // 切到 audit_repair 后不应携带 continuation / sourcePlan

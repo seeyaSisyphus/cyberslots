@@ -282,5 +282,21 @@ describe('raceResultReport · deliveryKind × auditStatus 正交徽标与汇报�
       auditBadgeKind: 'none',
       deliveryBadgeKind: 'plan_not_finalized',
     });
+
+    const abortedAfterDraft = buildRaceResultDeliveryFromGroup(
+      {
+        mode: 'plan_only',
+        finalPlan: '## 已有方案草稿',
+        finalPlanVersion: 1,
+        repairRound: 0,
+        delivered: false,
+      },
+      { delivered: false, overridden: false },
+    );
+    expect(resolveRaceResultCardBadges(abortedAfterDraft)).toMatchObject({
+      isPlanOnly: true,
+      showVersion: false,
+      deliveryBadgeKind: 'plan_not_finalized',
+    });
   });
 });

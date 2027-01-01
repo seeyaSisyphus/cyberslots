@@ -825,7 +825,7 @@ const api: CyberSlotsApi = {
   },
   raceDistillStart: (req) => ipcRenderer.invoke(IPC.raceDistillStart, req),
   raceDistillCancel: (hostSessionId, taskId) => ipcRenderer.invoke(IPC.raceDistillCancel, hostSessionId, taskId),
-  raceDistillGet: (hostSessionId) => ipcRenderer.invoke(IPC.raceDistillGet, hostSessionId),
+  raceDistillGet: (hostSessionId, taskId) => ipcRenderer.invoke(IPC.raceDistillGet, hostSessionId, taskId),
   raceBattleReportSave: (req) => ipcRenderer.invoke(IPC.raceBattleReportSave, req),
   onRaceDistillEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, ev: RaceDistillEvent): void => listener(ev);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BUILTIN_AUDIT_ROLE_PRESET_MAP,
   AUDITOR_ROLES,
   BUILTIN_AUDIT_ROLE_PRESETS,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
@@ -101,9 +102,13 @@ describe('raceAuditRoles', () => {
     expect(reset.defaultEffort).toBe('high');
   });
 
-  it('keeps uncustomized builtin:general focusPrompt empty, computes report round, and emits race.auditSlotFault', () => {
+  it('injects builtin:general focusPrompt by default, computes report round, and emits race.auditSlotFault', () => {
     const defBinding = buildAuditRoleBinding(DEFAULT_BUILTIN_AUDIT_PRESET_ID, undefined, 'zh');
-    expect(defBinding.focusPrompt).toBe('');
+    expect(defBinding.focusPrompt).toBe(BUILTIN_AUDIT_ROLE_PRESET_MAP.get(DEFAULT_BUILTIN_AUDIT_PRESET_ID)!.focusPrompt.zh);
+    expect(defBinding.focusPrompt).not.toBe('');
+    expect(buildAuditRoleBinding(DEFAULT_BUILTIN_AUDIT_PRESET_ID, undefined, 'en').focusPrompt).toBe(
+      BUILTIN_AUDIT_ROLE_PRESET_MAP.get(DEFAULT_BUILTIN_AUDIT_PRESET_ID)!.focusPrompt.en,
+    );
     expect(defBinding.isBuiltinText).toBe(true);
 
     const customGeneral = buildAuditRoleBinding(

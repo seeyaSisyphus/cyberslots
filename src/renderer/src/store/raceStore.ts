@@ -33,6 +33,7 @@ import type {
   RaceUpdateRoleResult,
   RaceWorkflowMode,
 } from '@shared/race';
+import { formatRaceAnnouncePrompt } from '@shared/raceAnnounce';
 import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
 import { isRoleParticipatingInMode } from '@shared/raceFlow';
 import type { AuditorRole, RaceAuditRoleBinding } from '@shared/raceAuditRoles';
@@ -67,6 +68,8 @@ interface RaceState {
   raceViews: Record<string, string | undefined>;
   /** 发起面板（Composer 🏇 入口打开的配置对话框）。 */
   setupOpen: boolean;
+  /** 发令请求在途（含 trustCheck 审批后 resume() 绕过发令窗本地 starting 态的路径）。 */
+  creating: boolean;
   /** §4.4 从已有赛马复用配置克隆开新场。 */
   setupCloneSource: RaceCloneSource | null;
   /** 4 模式发令预填（PlanDoc「多模型审辩」/ Exit ③「转执行并审修」等）。 */
@@ -119,10 +122,11 @@ interface RaceState {
       critiqueSourceMessageId?: string;
       cloneFromBundleRef?: string;
       inheritedAttachmentTurnIds?: string[];
+      inheritedImageLimit?: number;
       promptDerived?: boolean;
       continuation?: RaceContinuationRef;
       continuationRequestId?: string;
-      forceConcurrentWrite?: boolean;
+      auditGenericDefectOnly?: boolean;
     },
   ): Promise<void>;
   openRace(raceId: string, hostSessionId?: string): void;
@@ -320,6 +324,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   battleReportRaceId: null,
   raceViews: {},
   setupOpen: false,
+  creating: false,
   setupCloneSource: null,
   setupPrefill: null,
   setupHostSessionId: null,
@@ -402,38 +407,51 @@ export const useRaceStore = create<RaceState>((set, get) => ({
       }
     }
     rlog.info('race', 'race start requested', { cwd, mode, promptChars: prompt.length, attachments: attachments?.length ?? 0, parentSessionId, preJudgeMode, maxRepairRounds });
-    const vm = await window.cyberslots.raceCreate({
-      prompt,
-      attachments,
-      cwd,
-      roles,
-      parentSessionId,
-      contextSeed,
-      contextRecipe,
-      maxRepairRounds,
-      preJudgeMode,
-      designateStrategy,
-      designateComment,
-      ...(auditRoleBindings && Object.keys(auditRoleBindings).length > 0 ? { auditRoleBindings } : {}),
-      ...(launchExtras?.mode ? { mode: launchExtras.mode } : {}),
-      ...(launchExtras?.sourcePlan ? { sourcePlan: launchExtras.sourcePlan } : {}),
-      ...(launchExtras?.inputRoute ? { inputRoute: launchExtras.inputRoute } : {}),
-      ...(launchExtras?.critiqueSourceMessageId ? { critiqueSourceMessageId: launchExtras.critiqueSourceMessageId } : {}),
-      ...(launchExtras?.cloneFromBundleRef ? { cloneFromBundleRef: launchExtras.cloneFromBundleRef } : {}),
-      ...(launchExtras?.inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: launchExtras.inheritedAttachmentTurnIds } : {}),
-      ...(launchExtras?.promptDerived ? { promptDerived: true } : {}),
-      ...(launchExtras?.continuation ? { continuation: launchExtras.continuation } : {}),
-      ...(launchExtras?.continuationRequestId ? { continuationRequestId: launchExtras.continuationRequestId } : {}),
-      ...(launchExtras?.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-    }).catch((err) => {
-      rlog.error('race', 'raceCreate ipc failed', { cwd }, err);
+    set({ creating: true });
+    let vm: RaceViewModel;
+    try {
+      vm = await window.cyberslots.raceCreate({
+        prompt,
+        attachments,
+        cwd,
+        roles,
+        parentSessionId,
+        contextSeed,
+        contextRecipe,
+        maxRepairRounds,
+        preJudgeMode,
+        designateStrategy,
+        designateComment,
+        ...(auditRoleBindings && Object.keys(auditRoleBindings).length > 0 ? { auditRoleBindings } : {}),
+        ...(launchExtras?.mode ? { mode: launchExtras.mode } : {}),
+        ...(launchExtras?.sourcePlan ? { sourcePlan: launchExtras.sourcePlan } : {}),
+        ...(launchExtras?.inputRoute ? { inputRoute: launchExtras.inputRoute } : {}),
+        ...(launchExtras?.critiqueSourceMessageId ? { critiqueSourceMessageId: launchExtras.critiqueSourceMessageId } : {}),
+        ...(launchExtras?.cloneFromBundleRef ? { cloneFromBundleRef: launchExtras.cloneFromBundleRef } : {}),
+        ...(launchExtras?.inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: launchExtras.inheritedAttachmentTurnIds } : {}),
+        ...(launchExtras?.inheritedImageLimit !== undefined ? { inheritedImageLimit: launchExtras.inheritedImageLimit } : {}),
+        ...(launchExtras?.promptDerived ? { promptDerived: true } : {}),
+        ...(launchExtras?.continuation ? { continuation: launchExtras.continuation } : {}),
+        ...(launchExtras?.continuationRequestId ? { continuationRequestId: launchExtras.continuationRequestId } : {}),
+        ...(launchExtras?.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
+      }).catch((err) => {
+        rlog.error('race', 'raceCreate ipc failed', { cwd }, err);
+        throw err;
+      });
+    } catch (err) {
+      set({ creating: false });
       throw err;
-    });
+    }
     if (parentSessionId) {
-      const announceKey = roles?.racerC ? 'raceAnnounceStartedThree' : 'raceAnnounceStarted';
       const displayPrompt = vm.prompt || prompt;
-      if (displayPrompt) {
-        getChatRaceBridge().announceSystem(parentSessionId, translate(announceKey, { prompt: displayPrompt.slice(0, 40) }));
+      const announceTitle = displayPrompt ? formatRaceAnnouncePrompt(displayPrompt) : '';
+      if (announceTitle) {
+        getChatRaceBridge().announceSystem(
+          parentSessionId,
+          translate('raceAnnounceStarted', { prompt: announceTitle }),
+        );
+      } else if (displayPrompt.trim()) {
+        getChatRaceBridge().announceSystem(parentSessionId, translate('raceAnnounceStartedBare'));
       }
       if (!vm.promptDerived && prompt) {
         getChatRaceBridge().autoTitleIfDefault(parentSessionId, prompt);
@@ -442,6 +460,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     applyPulledViewModel(set, vm);
     set((s) => ({
       activeRaceId: vm.id,
+      creating: false,
       setupOpen: false,
       setupCloneSource: null,
       setupPrefill: null,

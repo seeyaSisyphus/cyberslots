@@ -39,6 +39,9 @@ import {
 } from '@shared/raceAuditRoles';
 import { raceRoleConfigOf } from '@shared/raceRoleState';
 import type { ApplicationServices } from '../composition/application';
+import { customAcpProfileStore } from '../config/customAcpProfileStore';
+import { log } from '../log/logger';
+import { formatRaceStartedAnnounceText } from '@shared/raceAnnounce';
 import { RemoteError } from './deviceRegistry';
 import { mergeAttachmentParams, raceAttachmentLimits, sessionAttachmentLimits } from './attachmentStore';
 import { toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
@@ -76,6 +79,8 @@ function projectRace(
       peekCachedModelDisplayLabel(engine, modelId, {
         opencodeHost: host.deps.opencodeHost,
         dshCatalog: host.deps.dshCatalog,
+        kapHost: host.deps.kapHost,
+        customAcpModelLabels: customAcpProfileStore.getModelCatalog().labels,
       }),
   );
 }
@@ -201,7 +206,8 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     typeof params.continuationRequestId === 'string' && params.continuationRequestId.trim()
       ? params.continuationRequestId.trim().slice(0, 128)
       : undefined;
-  const forceConcurrentWrite = params.forceConcurrentWrite === true;
+  // 旧版 PWA 可能仍传 forceConcurrentWrite，按 B 路线静默忽略（严禁报 invalid_params）。
+  const auditGenericDefectOnly = params.auditGenericDefectOnly === true;
 
   const rawMode = params.preJudgeMode === undefined ? defaults.defaultPreJudgeMode : params.preJudgeMode;
   const preJudgeMode = flowSpec.participatesInPlanning
@@ -276,6 +282,10 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
           .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 160)
           .slice(0, 5_000)
       : undefined;
+  const inheritedImageLimit =
+    typeof params.inheritedImageLimit === 'number' && Number.isFinite(params.inheritedImageLimit) && params.inheritedImageLimit >= 0
+      ? Math.floor(params.inheritedImageLimit)
+      : undefined;
   const cloneFromBundleRef =
     typeof params.cloneFromBundleRef === 'string' && params.cloneFromBundleRef.trim()
       ? params.cloneFromBundleRef.trim().slice(0, 160)
@@ -296,6 +306,11 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
       ? rawInputRoute
       : undefined;
 
+  const existedBefore = Boolean(
+    workflowMode === 'build_audit' &&
+      continuationRequestId &&
+      host.apps.raceControl.list?.().some((g) => g.continuationRequestId === continuationRequestId),
+  );
   const group = await wrapAppRpc(() =>
     host.apps.raceControl.create(
       {
@@ -303,10 +318,11 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
         ...(sourcePlan ? { sourcePlan } : {}),
         ...(continuation ? { continuation } : {}),
         ...(continuationRequestId ? { continuationRequestId } : {}),
-        ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+        ...(auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
         ...(inputRoute ? { inputRoute } : {}),
         ...(critiqueSourceMessageId ? { critiqueSourceMessageId } : {}),
         ...(inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds } : {}),
+        ...(inheritedImageLimit !== undefined ? { inheritedImageLimit } : {}),
         ...(cloneFromBundleRef ? { cloneFromBundleRef } : {}),
         prompt,
         cwd: meta.cwd,
@@ -326,6 +342,14 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   );
   // 首条消息即赛马：宿主会话仍是默认标题且非系统派生标题时，用赛马任务命名（桌面 raceStore
   // startRace 的 autoTitleIfDefault 同口径）。
+  if (!existedBefore && typeof host.deps.sessions.appendSystemText === 'function') {
+    const announceText = formatRaceStartedAnnounceText(group.prompt || prompt, msgLang(host.deps));
+    if (announceText) {
+      void host.deps.sessions.appendSystemText(meta.id, announceText).catch((err) => {
+        log.warn('remote', 'race start announce failed', { raceId: group.id, sessionId: meta.id }, err);
+      });
+    }
+  }
   if (!group.promptDerived && prompt) {
     host.apps.sessionDispatch.autoTitleIfDefault(meta.id, prompt);
   }
@@ -561,12 +585,8 @@ export function raceStop(host: RpcRaceHost, params: Record<string, unknown>): Re
 
 export function raceResume(host: RpcRaceHost, params: Record<string, unknown>): Record<string, never> {
   const { group } = requireRace(host, params.raceId);
-  const forceConcurrentWrite = params.forceConcurrentWrite === true;
-  wrapAppRpcSync(() =>
-    host.apps.raceControl.resume(group.id, {
-      ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-    }),
-  );
+  // 旧版 PWA 传 forceConcurrentWrite 静默忽略。
+  wrapAppRpcSync(() => host.apps.raceControl.resume(group.id));
   return {};
 }
 
@@ -608,13 +628,8 @@ export function raceRevise(host: RpcRaceHost, params: Record<string, unknown>): 
 
 export function raceFinalize(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
-  const forceConcurrentWrite = params.forceConcurrentWrite === true;
-  wrapAppRpcSync(() =>
-    host.apps.raceControl.finalize(group.id, {
-      checkAllowed: true,
-      ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-    }),
-  );
+  // 旧版 PWA 传 forceConcurrentWrite 静默忽略。
+  wrapAppRpcSync(() => host.apps.raceControl.finalize(group.id, { checkAllowed: true }));
   return projectRace(host, group);
 }
 
@@ -629,14 +644,13 @@ export function raceReopen(host: RpcRaceHost, params: Record<string, unknown> = 
       ? parseRpcRoleConfig(group, 'builder', params.builderConfig as Record<string, unknown>, 'builderConfig')
       : undefined;
   const revertBuilderChanges = params.revertBuilderChanges === true;
-  const forceConcurrentWrite = params.forceConcurrentWrite === true;
+  // 旧版 PWA 传 forceConcurrentWrite 静默忽略。
   wrapAppRpcSync(() =>
     host.apps.raceControl.reopen(group.id, {
       checkAllowed: true,
       ...(addRounds !== undefined ? { addRounds } : {}),
       ...(builderConfig ? { builderConfig } : {}),
       ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
-      ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
     }),
   );
   return projectRace(host, group);

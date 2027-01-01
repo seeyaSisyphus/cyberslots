@@ -1,6 +1,5 @@
 /**
  * RaceM3Controls — 手机端 M3 赛马交互控件集：
- *  - MobileCwdConflictNotice（§4.3B 同工作区并发写盘确认条）
  *  - MobileReopenRoundStepper（§4.1b 追加续修轮数步进器 1..10）
  *  - MobileBuilderHandoverBar（§4.2 换执行者交接 vs 清空回退 + CollapsibleGroup 文件清单 ≤ 6）
  *  - MobileMidRacePreJudgeBar（§4.3C 总控档 AI 初审策略切换条）
@@ -9,7 +8,7 @@
  */
 
 import { useState } from 'react';
-import { AlertTriangle, ArrowUpRight, CopyPlus, Lock, Minus, Plus } from 'lucide-react';
+import { ArrowUpRight, CopyPlus, Lock, Minus, Plus } from 'lucide-react';
 
 import {
   REOPEN_MAX_ROUNDS,
@@ -63,58 +62,6 @@ const MOBILE_ADOPT_KEY: Record<
   preferC: 'raceAdoptPreferC',
   preferSource: 'raceAdoptPreferSource',
 };
-
-export function MobileCwdConflictNotice({
-  busy = false,
-  onWait,
-  onProceed,
-}: {
-  busy?: boolean;
-  onWait: () => void;
-  onProceed: () => void;
-}): JSX.Element {
-  const t = useT();
-  return (
-    <div
-      data-testid="mobile-race-cwd-conflict"
-      className="mt-2 rounded-xl px-3 py-2.5 text-[11.5px]"
-      style={{
-        border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
-        background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
-      }}
-    >
-      <div className="flex items-start gap-1.5">
-        <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--warn)' }} />
-        <div className="min-w-0 flex-1">
-          <div className="font-semibold text-ink">{t('raceCwdConflictTitle')}</div>
-          <p className="mt-0.5 leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-            {t('raceCwdConflictDesc')}
-          </p>
-        </div>
-      </div>
-      <div className="mt-2 flex flex-col gap-1.5">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onWait}
-          className="flex h-8 w-full items-center justify-center rounded-lg px-2.5 text-[11.5px] font-medium transition active:scale-[0.98] disabled:opacity-40"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-        >
-          {t('raceCwdConflictWait')}
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onProceed}
-          className="flex h-8 w-full items-center justify-center rounded-lg px-2.5 text-[11.5px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-40"
-          style={{ background: 'var(--warn)' }}
-        >
-          {t('raceCwdConflictProceed')}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 export function MobileReopenRoundStepper({
   rounds,

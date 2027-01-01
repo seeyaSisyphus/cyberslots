@@ -3,11 +3,15 @@ import {
   buildStagedTranscript,
   countPendingConfirmItems,
   deriveRaceDisplayPrompt,
+  estimateStagedSeedBudget,
   estimateStagedSeedChars,
   evaluateRaceLaunchReadiness,
   findPendingConfirmRange,
   normalizeDistilledSpec,
   projectSeedTurnRowView,
+  STAGED_CHANNEL_A_MAX,
+  STAGED_CHANNEL_B_MAX,
+  STAGED_HEAD_ANCHOR_MAX,
   stepDownEffort,
 } from './raceRequirementContext';
 import { buildSeedItems, classifySeedToolCallWrite, type SeedSourceMessage } from './raceSeed';
@@ -83,7 +87,8 @@ describe('raceRequirementContext', () => {
       nonce: 'deadbeef',
       lang: 'zh',
     });
-    expect(chA.block).toContain('<\\/transcript-deadbeef>');
+    expect(chA.block).toContain('[REDACTED-CLOSE-TAG]');
+    expect(chA.block.match(/<\/transcript-deadbeef>/g)).toHaveLength(1);
     expect(chA.block).toContain('前任助手实施汇报');
     expect(chA.block).toContain('已完成第一轮改动');
     expect(chA.block).not.toContain('末轮助手自述不应回填');
@@ -106,7 +111,13 @@ describe('raceRequirementContext', () => {
     expect(evaluateRaceLaunchReadiness('full', { prompt: '', hasCwd: true }).canSubmit).toBe(false);
     expect(evaluateRaceLaunchReadiness('full', { prompt: '', checkedContextCount: 1, hasCwd: true }).canSubmit).toBe(true);
     expect(evaluateRaceLaunchReadiness('build_audit', { prompt: '', sourcePlan: 'plan', hasCwd: true }).canSubmit).toBe(true);
-    expect(evaluateRaceLaunchReadiness('audit_repair', { prompt: '', hostChanges: { ready: true, hasChanges: true }, hasCwd: true }).canSubmit).toBe(true);
+    expect(evaluateRaceLaunchReadiness('audit_repair', { prompt: '', hostChanges: { ready: true, hasChanges: true }, hasCwd: true })).toMatchObject({
+      canSubmit: false,
+      reason: 'confirm_generic_audit_only',
+    });
+    expect(evaluateRaceLaunchReadiness('audit_repair', { prompt: '', hostChanges: { ready: true, hasChanges: true }, auditGenericDefectOnly: true, hasCwd: true }).canSubmit).toBe(true);
+    expect(evaluateRaceLaunchReadiness('build_audit', { prompt: '', checkedContextCount: 1, checkedUserCount: 0, hasCwd: true }).canSubmit).toBe(false);
+    expect(evaluateRaceLaunchReadiness('build_audit', { prompt: '', checkedContextCount: 1, checkedUserCount: 1, hasCwd: true }).canSubmit).toBe(true);
     expect(evaluateRaceLaunchReadiness('audit_repair', { prompt: '', hostChanges: { ready: false, hasChanges: true }, hasCwd: true }).canSubmit).toBe(false);
     expect(evaluateRaceLaunchReadiness('full', { prompt: 'hi', designateInvalid: true, hasCwd: true })).toMatchObject({
       canSubmit: false,
@@ -302,7 +313,7 @@ describe('raceRequirementContext', () => {
       nonce: '12345678',
     });
     expect(built.block).not.toContain('</transcript-12345678 attr="1">');
-    expect(built.block).toContain('<\\/transcript-12345678>');
+    expect(built.block).toContain('[REDACTED-CLOSE-TAG]');
   });
 
   it('normalizeDistilledSpec 剥离回显的内部 nonce 封装标签块与引导标签，且仅含待确认项非列表噪声时判 invalid', () => {
@@ -543,5 +554,101 @@ describe('raceRequirementContext', () => {
     });
     expect(included.block).toContain('[第 1 轮 · 前任助手分析]\n根因分析正文');
     expect(included.block).toContain('[第 2 轮 · 前任助手分析]\n整理后的摘要');
+  });
+
+  it('uses raised decoupled budgets and preserves tail pairs + capped head + explicit assistant + middle prompts in chronological order', () => {
+    expect(STAGED_CHANNEL_B_MAX).toBe(100_000);
+    expect(STAGED_CHANNEL_A_MAX).toBe(160_000);
+
+    const msgs: SeedSourceMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: `开场目标-${'H'.repeat(800)}-开场尾部` },
+      { kind: 'text', id: 'a1', turnId: 1, text: `旧助手一-${'x'.repeat(800)}` },
+      { kind: 'user', id: 'u2', turnId: 2, text: `中段老提问二-${'m'.repeat(700)}` },
+      { kind: 'text', id: 'a2', turnId: 2, text: `中段老助手二-${'y'.repeat(600)}` },
+      { kind: 'user', id: 'u3', turnId: 3, text: '中段关键提问三' },
+      { kind: 'text', id: 'a3', turnId: 3, text: '显式保留的关键方案三' },
+      { kind: 'user', id: 'u4', turnId: 4, text: '中段提问四' },
+      { kind: 'text', id: 'a4', turnId: 4, text: `中段助手四-${'z'.repeat(600)}` },
+      { kind: 'user', id: 'u5', turnId: 5, text: '倒数第二轮提问五' },
+      { kind: 'text', id: 'a5', turnId: 5, text: '倒数第二轮助手方案五' },
+      { kind: 'user', id: 'u6', turnId: 6, text: '最后一轮提问六' },
+      { kind: 'text', id: 'a6', turnId: 6, text: '最后一轮助手方案六' },
+    ];
+    const res = buildStagedTranscript({
+      messages: msgs,
+      includedIds: ['u1', 'u2', 'u3', 'u4', 'u5', 'u6'],
+      includeAssistantIds: new Set(['u3']),
+      maxChars: 800,
+      lang: 'zh',
+      channel: 'channel-b',
+      nonce: 'abcd1234',
+    });
+
+    expect(res.truncated).toBe(true);
+    expect(res.block.length).toBeLessThanOrEqual(800);
+    expect(res.totalChars).toBeGreaterThan(800);
+    expect(res.turnCount).toBeLessThan(6);
+    expect(res.turnCount + res.droppedTurnCount).toBe(6);
+
+    // 末轮与倒数第二轮成对保尾
+    expect(res.block).toContain('最后一轮提问六');
+    expect(res.block).toContain('最后一轮助手方案六');
+    expect(res.block).toContain('倒数第二轮提问五');
+    expect(res.block).toContain('倒数第二轮助手方案五');
+    // 首轮限额保头（不再吃掉大半预算）
+    expect(res.block).toContain('开场目标-');
+    expect(res.block).not.toContain('旧助手一-');
+    // 显式点开的助手方案三优先于普通中段助手
+    expect(res.block).toContain('显式保留的关键方案三');
+    expect(res.block).not.toContain('中段老助手二-');
+    // 仍按时间正序拼回
+    const p1 = res.block.indexOf('开场目标-');
+    const p3 = res.block.indexOf('中段关键提问三');
+    const p5 = res.block.indexOf('倒数第二轮提问五');
+    const p6 = res.block.indexOf('最后一轮提问六');
+    expect(p1).toBeGreaterThan(-1);
+    expect(p1).toBeLessThan(p3);
+    expect(p3).toBeLessThan(p5);
+    expect(p5).toBeLessThan(p6);
+    // 省略标记存在
+    expect(res.block).toContain('历史参考');
+  });
+
+  it('caps turn 1 anchor at STAGED_HEAD_ANCHOR_MAX and reports unclamped estimateStagedSeedBudget accurately', () => {
+    const items = [
+      { id: 'u1', text: `首轮目标-${'A'.repeat(40_000)}-首轮尾`, kind: 'normal' as const, checked: true },
+      { id: 'u2', text: `中段二-${'B'.repeat(55_000)}`, kind: 'normal' as const, checked: true },
+      { id: 'u3', text: `中段三-${'C'.repeat(55_000)}`, kind: 'normal' as const, checked: true },
+      { id: 'u4', text: '最终轮四', kind: 'normal' as const, checked: true, assistantText: '最终轮方案四', includeAssistant: true },
+    ];
+    const est = estimateStagedSeedBudget(items, 'zh', 'conversation');
+    expect(est.rawChars).toBeGreaterThan(STAGED_CHANNEL_B_MAX);
+    expect(est.exceedsChannelB).toBe(true);
+    expect(est.exceedsChannelA).toBe(false);
+    expect(est.statusById.u4).toBe('kept');
+    expect(est.statusById.u1).toBe('clipped');
+    expect(est.statusById.u2).toBe('omitted');
+    expect(est.omittedCount).toBeGreaterThanOrEqual(1);
+
+    const built = buildStagedTranscript({
+      messages: [
+        { kind: 'user', id: 'u1', turnId: 1, text: items[0]!.text },
+        { kind: 'user', id: 'u2', turnId: 2, text: items[1]!.text },
+        { kind: 'user', id: 'u3', turnId: 3, text: items[2]!.text },
+        { kind: 'user', id: 'u4', turnId: 4, text: items[3]!.text },
+        { kind: 'text', id: 'a4', turnId: 4, text: items[3]!.assistantText! },
+      ],
+      includedIds: ['u1', 'u2', 'u3', 'u4'],
+      lang: 'zh',
+      channel: 'channel-b',
+      nonce: '12345678',
+    });
+    expect(built.block.length).toBeLessThanOrEqual(STAGED_CHANNEL_B_MAX);
+    expect(built.block).toContain('最终轮四');
+    expect(built.block).toContain('最终轮方案四');
+    expect(built.block).toContain(`…（此处省略 `);
+    const headEnd = built.block.indexOf('\n\n…（此处省略 ');
+    expect(headEnd).toBeGreaterThan(0);
+    expect(headEnd).toBeLessThanOrEqual(STAGED_HEAD_ANCHOR_MAX + 120);
   });
 });

@@ -52,6 +52,8 @@ vi.mock('../rpc/client', async (importOriginal) =>
 );
 
 import RaceFireSheet from './RaceFireSheet';
+import { resetRaceFireDrafts } from '../store/raceFireDraftStore';
+import { emitRaceDistillEvent } from '../store/distillEventBus';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
@@ -104,6 +106,7 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
     vi.clearAllMocks();
+    resetRaceFireDrafts();
     useRemoteStore.setState({ sessions: [], settings: { stt: { enabled: false } } as never });
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -111,6 +114,7 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
 
   afterEach(() => {
     for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    resetRaceFireDrafts();
     host.remove();
   });
 
@@ -681,5 +685,210 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
     });
     expect(excRecipe.mode).toBe('user-only');
     expect(excRecipe.assistantPolicy).toBe('exclude-all');
+  });
+
+  it('输入框支持点击放大占满主体并保留同一 textarea 与内容，可通过顶栏「收起」还原', async () => {
+    await render(HOST_MESSAGES, false);
+    const ta = host.querySelector('textarea') as HTMLTextAreaElement;
+    type(ta, '移动端长需求规格');
+
+    const expandBtn = host.querySelector('button[aria-label="放大输入框"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    click(expandBtn);
+    expect(ta.className).toContain('flex-1');
+    expect(host.querySelector('textarea')).toBe(ta);
+    expect(ta.value).toBe('移动端长需求规格');
+
+    const headerCollapse = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '收起');
+    expect(headerCollapse).toBeDefined();
+    click(headerCollapse!);
+    expect(ta.className).toContain('min-h-[78px]');
+    expect(ta.value).toBe('移动端长需求规格');
+  });
+});
+
+
+describe('RaceFireSheet · 提炼 running 态状态条', () => {
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    vi.clearAllMocks();
+    resetRaceFireDrafts();
+    useRemoteStore.setState({ sessions: [], settings: { stt: { enabled: false } } as never });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    resetRaceFireDrafts();
+    host.remove();
+  });
+
+  it('running 行提升到含语音按钮的外层工具容器正下方，并注入目录短模型名 / 实际档位 / 滚尾预览', async () => {
+    const prevCall = client.call.bind(client);
+    let startedRunId = '1';
+    (client as unknown as { call: (method: string, params?: unknown, timeoutMs?: number) => Promise<unknown> }).call = async (
+      method,
+      params,
+      timeoutMs,
+    ) => {
+      if (method === 'race.distillStart') {
+        startedRunId = (params as { launchRunId: string }).launchRunId;
+        return { taskId: 'd-run' };
+      }
+      if (method === 'race.distillGet') return null;
+      return prevCall(method, params, timeoutMs);
+    };
+
+    try {
+      const root = createRoot(host);
+      roots.push(root);
+      await act(async () => {
+        root.render(
+          <RaceFireSheet
+            open
+            onClose={() => undefined}
+            sessionId="sess-1"
+            historyWindow={{ sessionId: 'sess-1', total: HOST_MESSAGES.length, start: 0, items: HOST_MESSAGES }}
+          />,
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 60));
+      });
+
+      const trigger = host.querySelector('[data-testid="race-distill-trigger"]') as HTMLButtonElement;
+      expect(trigger).toBeTruthy();
+      await act(async () => {
+        trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      const emitRunning = (extra: Record<string, unknown>): void => {
+        act(() => {
+          emitRaceDistillEvent({
+            hostSessionId: 'sess-1',
+            taskId: 'd-run',
+            launchRunId: startedRunId,
+            mode: 'full',
+            status: 'running',
+            snapshot: {
+              taskId: 'd-run',
+              hostSessionId: 'sess-1',
+              mode: 'full',
+              launchRunId: startedRunId,
+              status: 'running',
+              startedAt: 1,
+              ...extra,
+            },
+            ts: 1,
+          } as never);
+        });
+      };
+
+      // 首字前：等待文案 + 身份锚点（目录短名走 wire catalog 真源）
+      emitRunning({ engine: 'codex', modelId: 'gpt-5', effort: 'low' });
+      const slot = host.querySelector('[data-testid="mobile-race-distill-running-slot"]') as HTMLElement;
+      expect(slot).toBeTruthy();
+      const row = slot.querySelector('[data-testid="race-distill-running"]') as HTMLElement;
+      expect(row).toBeTruthy();
+      // 提升到外层 justify-between 工具容器正下方（不被右侧语音按钮挤窄）
+      expect(slot.previousElementSibling?.className).toContain('justify-between');
+      expect(host.querySelector('.flex.min-w-0.flex-wrap [data-testid="race-distill-running"]')).toBeNull();
+      expect(row.querySelector('[data-testid="race-distill-running-header"]')?.className).toContain('h-8');
+      expect(row.querySelector('[data-testid="race-distill-running-model"]')?.textContent).toContain('GPT-5');
+      expect(row.querySelector('[data-testid="race-distill-running-effort"]')?.textContent).toBe('Low');
+      expect(row.querySelector('svg')).not.toBeNull();
+      expect(row.querySelector('.activity-text')).not.toBeNull();
+      expect(row.querySelector('[data-testid="race-distill-running-cursor"]')).toBeNull();
+      expect(row.textContent).toContain('✦');
+
+      // 流式到达：撤掉流光切实色滚尾 + 细光标；无有效档位省略胶囊
+      emitRunning({ engine: 'codex', modelId: 'gpt-5', streamPreview: '正在整理目标范围与待确认项' });
+      const row2 = slot.querySelector('[data-testid="race-distill-running"]') as HTMLElement;
+      expect(row2.querySelector('.activity-text')).toBeNull();
+      expect(row2.querySelector('[data-testid="race-distill-running-preview"]')?.textContent).toContain(
+        '正在整理目标范围与待确认项',
+      );
+      expect(row2.querySelector('[data-testid="race-distill-running-cursor"]')).not.toBeNull();
+      expect(row2.querySelector('[data-testid="race-distill-running-effort"]')).toBeNull();
+    } finally {
+      (client as unknown as { call: unknown }).call = prevCall;
+    }
+  });
+
+  it('静默草稿：关闭自动存稿、重开自动恢复（无有草稿/已恢复提示）、发令成功后清空、删空回默认后关闭清空', async () => {
+    const mountSheet = async (open: boolean, sid = 'sess-draft'): Promise<Root> => {
+      const root = createRoot(host);
+      roots.push(root);
+      await act(async () => {
+        root.render(<RaceFireSheet open={open} onClose={() => undefined} sessionId={sid} />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      return root;
+    };
+
+    const rerenderSheet = async (root: Root, open: boolean, sid = 'sess-draft'): Promise<void> => {
+      await act(async () => {
+        root.render(<RaceFireSheet open={open} onClose={() => undefined} sessionId={sid} />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    // 1) 打开编辑任务与开启选手 C，不发令直接关闭
+    const root = await mountSheet(true);
+    const ta = host.querySelector('textarea') as HTMLTextAreaElement;
+    expect(ta).toBeTruthy();
+    type(ta, '未发送的赛马任务草稿');
+    const cToggle = host.querySelector('button[aria-label*="选手 C"], [aria-label*="选手 C"]') as HTMLElement | null;
+    if (cToggle) click(cToggle);
+    await rerenderSheet(root, false);
+
+    // 2) 重开同一会话：静默恢复，且无「有草稿 / 已恢复草稿 / 丢弃」等提示
+    await rerenderSheet(root, true);
+    const taRestored = host.querySelector('textarea') as HTMLTextAreaElement;
+    expect(taRestored.value).toBe('未发送的赛马任务草稿');
+    expect(host.textContent).not.toContain('已恢复草稿');
+    expect(host.textContent).not.toContain('有草稿');
+    expect(host.textContent).not.toContain('丢弃');
+
+    // 3) 另一会话打开不应串草稿
+    await rerenderSheet(root, true, 'sess-other');
+    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('');
+
+    // 4) 切回原会话并直接发令成功，随后再打开应为空表单
+    await rerenderSheet(root, true, 'sess-draft');
+    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('未发送的赛马任务草稿');
+    const fireBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '发令') as HTMLButtonElement;
+    expect(fireBtn).toBeTruthy();
+    expect(fireBtn.disabled).toBe(false);
+    await act(async () => {
+      fireBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await rerenderSheet(root, false, 'sess-draft');
+    await rerenderSheet(root, true, 'sess-draft');
+    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('');
+
+    // 5) 写入草稿后删空并关闭，再次打开保持空
+    type(host.querySelector('textarea') as HTMLTextAreaElement, '临时文字');
+    await rerenderSheet(root, false, 'sess-draft');
+    await rerenderSheet(root, true, 'sess-draft');
+    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('临时文字');
+    type(host.querySelector('textarea') as HTMLTextAreaElement, '');
+    await rerenderSheet(root, false, 'sess-draft');
+    await rerenderSheet(root, true, 'sess-draft');
+    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('');
   });
 });

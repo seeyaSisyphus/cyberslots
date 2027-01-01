@@ -188,7 +188,9 @@ export type RaceTransition =
   | { type: 'resume.begin'; forceTakeover?: boolean }
   | { type: 'resume.end'; generation?: number }
   | { type: 'building.markStarted'; sessionId: string }
+  | { type: 'building.markAccepted'; sessionId: string }
   | { type: 'building.rollbackStarted'; sessionId: string }
+  | { type: 'externalTargets.recordBaseline'; baseline: import('./race').RaceExternalTargetBaseline }
   | { type: 'builder.setReverting'; active: boolean; generation?: number; cleanRedo?: boolean }
   | { type: 'repair.openRound'; trigger: RaceAuditResult; startedAt?: number }
   | { type: 'repair.ensureRoundFromAudit'; startedAt?: number }
@@ -217,7 +219,7 @@ export type RaceTransition =
       revertBuilderChanges?: boolean;
       revertingBuilder?: boolean;
     }
-  | { type: 'finish'; outcome: RaceOutcome }
+  | { type: 'finish'; outcome: RaceOutcome; decisionReason?: import('./race').RaceDecisionReason; unaudited?: boolean }
   | { type: 'receipt.recorded'; receiptKey: string }
   | { type: 'runtime.setChainActive'; active: boolean }
   | { type: 'runtime.setRetrying'; role: RaceRole; active: boolean }
@@ -274,9 +276,12 @@ const GENERATION_GUARDED_TYPES: ReadonlySet<RaceTransition['type']> = new Set([
   'error.set',
   'halt.markInterrupted',
   'building.markStarted',
+  'building.markAccepted',
+  'externalTargets.recordBaseline',
   'builder.setReverting',
   'repair.openRound',
   'repair.startTurn',
+  'repair.ackReconciledPrompt',
   'repair.finishTurn',
   'audit.subRecorded',
   'audit.slotFault',
@@ -540,7 +545,9 @@ export function applyRaceTransition(
         preparingRoles: undefined,
         revertingBuilder: undefined,
         ...(transition.stage !== 'judging' ? { revisionPending: undefined } : {}),
-        ...(transition.stage !== 'building' ? { buildingStartedFor: undefined } : {}),
+        ...(transition.stage !== 'building'
+          ? { buildingStartedFor: undefined, buildingAcceptedFor: undefined }
+          : {}),
         ...(transition.stage !== 'building' && transition.stage !== 'repairing'
           ? { builderHandoff: undefined, cleanRedo: undefined }
           : {}),
@@ -1074,10 +1081,30 @@ export function applyRaceTransition(
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
+    case 'building.markAccepted': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      if (record.buildingStartedFor !== transition.sessionId) return reject('noop');
+      if (record.buildingAcceptedFor === transition.sessionId) return reject('noop');
+      const nextRec = nextRevision(record, ctx.now, {
+        buildingAcceptedFor: transition.sessionId,
+      });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+    }
+
+    case 'externalTargets.recordBaseline': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const nextRec = nextRevision(record, ctx.now, {
+        externalTargetBaseline: transition.baseline,
+      });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+    }
+
     case 'building.rollbackStarted': {
       if (record.buildingStartedFor !== transition.sessionId) return reject('noop');
       const nextRec = nextRevision(record, ctx.now, {
         buildingStartedFor: undefined,
+        buildingAcceptedFor:
+          record.buildingAcceptedFor === transition.sessionId ? undefined : record.buildingAcceptedFor,
         builderPlanSessions: removeId(record.builderPlanSessions, transition.sessionId),
       });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
@@ -1393,11 +1420,14 @@ export function applyRaceTransition(
       const nextRec = nextRevision(record, ctx.now, {
         auditOverridden: true,
         outcome: terminal.outcome,
+        decisionReason: undefined,
+        unaudited: undefined,
         delivered: terminal.delivered,
         stage: terminal.stage,
         interrupted: false,
         error: undefined,
         buildingStartedFor: undefined,
+        buildingAcceptedFor: undefined,
         builderHandoff: undefined,
         cleanRedo: undefined,
         preparingRoles: undefined,
@@ -1445,6 +1475,8 @@ export function applyRaceTransition(
       const terminal = raceTerminalPatch(transition.outcome);
       const nextRec = nextRevision(record, ctx.now, {
         outcome: terminal.outcome,
+        decisionReason: transition.decisionReason,
+        unaudited: transition.unaudited,
         delivered: terminal.delivered,
         stage: terminal.stage,
         interrupted: false,
@@ -1452,6 +1484,7 @@ export function applyRaceTransition(
         preparingRoles: undefined,
         revisionPending: undefined,
         buildingStartedFor: undefined,
+        buildingAcceptedFor: undefined,
         builderHandoff: undefined,
         cleanRedo: undefined,
         revertingBuilder: undefined,

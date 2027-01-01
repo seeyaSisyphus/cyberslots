@@ -13,7 +13,10 @@ import { ArrowLeft, CircleAlert, CopyPlus, Play, RotateCcw, SlidersHorizontal, S
 
 import { useI18nStore, useT } from '../i18n';
 import { raceModelDisplayLabelForPair } from '@shared/claudeModelLabels';
+import { applyRaceModelLabelResolver } from '@shared/raceSnapshotSync';
+import { labelFromRemoteCatalog } from '@shared/engineModelCatalog';
 import { useForeground } from '../hooks/useForeground';
+import { useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -23,7 +26,6 @@ import { EngineIcon } from '../components/EngineIcon';
 import { PlanetOrbit } from '../components/PlanetOrbit';
 import MobileBattleReportThumbnail from '../components/MobileBattleReportThumbnail';
 import MobilePlanOnlyDoneCard from '../components/MobilePlanOnlyDoneCard';
-import { MobileCwdConflictNotice } from '../components/RaceM3Controls';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
@@ -42,7 +44,7 @@ import {
   resolveAuditRoleLabels,
   type AuditorRole,
 } from '@shared/raceAuditRoles';
-import { buildRaceCloneSource, hasActiveHostRace, isRaceCwdConflictError } from '@shared/raceM3Ui';
+import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
 import { resolveRaceCircuitProgress } from '@shared/raceRoleState';
 import { preJudgeModeHasRole, RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import {
@@ -95,7 +97,14 @@ const MOBILE_AWAITING_TIP_KEYS: Record<RaceCircuitAwaitingKind, MobileMsgKey> = 
 export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const race = useRemoteStore((s) => s.raceViewModels?.[raceId]);
+  const catalogState = useEngineSettingsCatalogState(true);
+  const storedRace = useRemoteStore((s) => s.raceViewModels?.[raceId]);
+  const race = useMemo(() => {
+    if (!storedRace || catalogState.loading) return storedRace;
+    return applyRaceModelLabelResolver(storedRace, (engine, modelId) =>
+      labelFromRemoteCatalog(catalogState.catalog, engine as import('@shared/types').EngineId, modelId),
+    );
+  }, [storedRace, catalogState.catalog, catalogState.loading]);
   const racesLoaded = useRemoteStore((s) => s.racesLoaded);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const loadRace = useRemoteStore((s) => s.loadRace);
@@ -110,6 +119,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const revokeRaceAdopt = useRemoteStore((s) => s.revokeRaceAdopt);
   const showToast = useRemoteStore((s) => s.showToast);
   const sessions = useRemoteStore((s) => s.sessions);
+  const approvals = useRemoteStore((s) => s.approvals);
+  const approvalSessionIds = useMemo(() => new Set(approvals.map((a) => a.sessionId)), [approvals]);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   // 角色卡费用展示币种：与用量页 / 赛马统计卡同口径（主进程按费率表算 USD，
@@ -117,10 +128,18 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const raceSettings = useRemoteStore((s) => s.settings);
   const currency = (raceSettings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = raceSettings?.cnyRate ?? 7.2;
+  const roleAwaitingApproval = (role: RaceRole): boolean => {
+    const sessionId = race?.sessions[role];
+    return !!sessionId && approvalSessionIds.has(sessionId);
+  };
 
   useEffect(() => {
     if (!sessionsLoaded) void refreshSessions();
   }, [sessionsLoaded, refreshSessions]);
+  useEffect(() => {
+    if (catalogState.loading) return;
+    void refreshRaces();
+  }, [catalogState.catalog, catalogState.loading, refreshRaces]);
   const [laneRole, setLaneRole] = useState<RaceRole | null>(null);
   const [laneAnchorId, setLaneAnchorId] = useState<string | undefined>(undefined);
   const [view, setView] = useState<StepperViewTarget | null>(null);
@@ -155,22 +174,16 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const allRaces = useRemoteStore((s) => s.races);
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const raceViewModels = useRemoteStore((s) => s.raceViewModels);
-  const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
-  const handleResumeRace = async (forceConcurrentWrite = false): Promise<void> => {
+  const handleResumeRace = async (): Promise<void> => {
     if (resuming) return;
     setResuming(true);
     try {
-      await (forceConcurrentWrite ? resumeRace(raceId, { forceConcurrentWrite: true }) : resumeRace(raceId));
-      setResumeConflictOpen(false);
+      await resumeRace(raceId);
       const latest = useRemoteStore.getState().raceViewModels?.[raceId];
       if (!latest || !latest.interrupted) showToast(t('racePageResume'));
-    } catch (err) {
-      if (isRaceCwdConflictError(err)) {
-        setResumeConflictOpen(true);
-      } else {
-        showToast(t('raceDecisionError'));
-      }
+    } catch {
+      showToast(t('raceDecisionError'));
     } finally {
       setResuming(false);
     }
@@ -807,7 +820,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         }`}
                         style={{
                           background: isLooping || isErrored
-                            ? 'color-mix(in srgb, var(--err) 12%, transparent)'
+                            ? 'color-mix(in srgb, var(--err) 12%, var(--bg-panel))'
                             : isAwaiting || isInterrupted
                               ? 'color-mix(in srgb, var(--warn) 14%, var(--bg-panel))'
                               : isRunning
@@ -1224,7 +1237,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     disabled={resuming}
                     onClick={() => {
                       setErrorDismissed(false);
-                      void handleResumeRace(false);
+                      void handleResumeRace();
                     }}
                     className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-40"
                     style={{ background: 'var(--accent)' }}
@@ -1232,16 +1245,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     <Play size={12} /> {t('racePageResume')}
                   </button>
                 )}
-              </div>
-            )}
-
-            {resumeConflictOpen && (
-              <div className="mb-3">
-                <MobileCwdConflictNotice
-                  busy={resuming}
-                  onWait={() => setResumeConflictOpen(false)}
-                  onProceed={() => void handleResumeRace(true)}
-                />
               </div>
             )}
 
@@ -1331,14 +1334,26 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 font-medium text-ink">
-                      <span>{race.outcomeKind === 'delivered' || race.outcomeKind === 'overridden' || race.delivered ? '✓' : '—'}</span>
+                      <span>
+                        {race.unaudited
+                          ? '—'
+                          : race.outcomeKind === 'delivered' || race.outcomeKind === 'overridden' || race.delivered
+                            ? '✓'
+                            : '—'}
+                      </span>
                       <span>
                         {race.outcomeKind === 'overridden' || race.auditOverridden
                           ? t('raceSummaryDoneOverridden')
                           : race.outcomeKind === 'delivered' || race.delivered
-                            ? t('raceSummaryDoneTitle')
+                            ? race.unaudited
+                              ? t('raceSummaryDoneUnaudited')
+                              : t('raceSummaryDoneTitle')
                             : race.outcomeKind === 'undelivered'
-                              ? t('raceSummaryUndelivered')
+                              ? race.decisionReason === 'auditors_exhausted'
+                                ? t('raceSummaryUndeliveredAuditorsExhausted')
+                                : race.decisionReason === 'external_target_unverified'
+                                  ? t('raceSummaryUndeliveredExternalTarget')
+                                  : t('raceSummaryUndelivered')
                               : t('racePageDoneEnded')}
                       </span>
                     </div>
@@ -1378,6 +1393,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         key={role}
                         race={race}
                         role={role}
+                        awaitingApproval={roleAwaitingApproval(role)}
                         isWinner={adoptedRacer === role}
                         isDesignatedTarget={roleView?.isDesignatedTarget}
                         eliminateConfirmMode={surface?.stageBody.eliminateConfirmMode}
@@ -1444,6 +1460,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         key={role}
                         race={race}
                         role={role}
+                        awaitingApproval={roleAwaitingApproval(role)}
                         roleLabelOverride={auditLabel}
                         faultBannerText={
                           slotFault && !roleView?.auditSubResult

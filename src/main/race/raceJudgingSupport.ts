@@ -5,7 +5,6 @@
  */
 
 import {
-  raceFlowSpec,
   resolveRoleMode,
   type RaceAdoptDecision,
   type RaceAdoptStrategy,
@@ -46,7 +45,6 @@ export interface RaceJudgingSupportHost {
   spawnSingleFlight(spawnKey: string, spec: Parameters<RaceSessionHost['spawn']>[0]): Promise<string>;
   adoptStrategy(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void;
   finalize(raceId: string): void;
-  hasSameCwdWriteConflict(g: RaceGroup): boolean;
   racersOf(g: RaceGroup): RacerRole[];
   racerLetter(r: RacerRole): string;
   planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC';
@@ -470,27 +468,8 @@ export async function runRaceFuse(ctx: RaceJudgingSupportHost, g: RaceGroup): Pr
   if (judgingAborted(ctx, g, myGen, adopt)) return;
   const res = ctx.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
   if (!res.changed) return;
-  // 全自动 / 指定选手模式：跳过批注定稿。
-  // `plan_only`（finalizeAs === 'done_plan'）纯只读直接收官，不检查同工作区写冲突；
-  // 其余模式进 builder 前须校验写冲突。
+  // 全自动 / 指定选手模式：跳过批注定稿，直接收官或进入执行。
   if (g.preJudgeMode === 'auto' || g.preJudgeMode === 'designate') {
-    const isPlanOnly = raceFlowSpec(g.mode).finalizeAs === 'done_plan';
-    if (!isPlanOnly && ctx.hasSameCwdWriteConflict(g)) {
-      log.warn('race', 'auto finalize braked due to same-cwd write conflict', { raceId: g.id, cwd: g.cwd });
-      ctx.commitTransition(
-        g,
-        {
-          type: 'error.set',
-          role: 'judge',
-          message: L(
-            '同工作区有另一场赛马正在实施或审计，已自动暂停于定稿环节以避免写盘冲突；请待其结束后点击确认实施。',
-            'Another race in the same workspace is currently implementing or auditing; auto-start paused at judging to avoid write conflicts.',
-          ),
-        },
-        { generation: myGen },
-      );
-      return;
-    }
     ctx.host.emit(g.id, { type: 'race.autoFinalized', version: g.finalPlanVersion });
     ctx.finalize(g.id);
   }

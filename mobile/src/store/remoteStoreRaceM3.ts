@@ -9,15 +9,8 @@ import type {
   RaceUpdateRoleResult,
 } from '@shared/race';
 import { RACE_OVERRIDE_BLOCKED_BY_REPAIR } from '@shared/raceMachine';
-import { isRaceCwdConflictError } from '@shared/raceM3Ui';
 import type { RpcClient } from '../rpc/client';
 import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceRoleConfig } from '../rpc/protocol';
-
-export interface RaceCwdConflictState {
-  raceId: string;
-  action: 'finalize' | 'reopen';
-  seq: number;
-}
 
 /** 手机端传出的 builderConfig 允许 `RemoteRaceRoleConfig` 宽 `engine: string`（与 `updateRaceRole` 一致，主进程再 coerce）。 */
 export type MobileRaceReopenOptions = Omit<RaceReopenOptions, 'builderConfig'> & {
@@ -32,14 +25,12 @@ export type MobileRaceSetPreJudgeModeOptions = Omit<RaceSetPreJudgeModeOptions, 
 export async function callRaceFinalizeAction(
   client: RpcClient,
   raceId: string,
-  opts?: RaceFinalizeOptions,
-): Promise<{ race?: RemoteRaceGroup; cwdConflict: boolean }> {
+  _opts?: RaceFinalizeOptions,
+): Promise<RemoteRaceGroup | null> {
   try {
-    const payload = opts?.forceConcurrentWrite ? { raceId, forceConcurrentWrite: true } : { raceId };
-    const race = await client.call<RemoteRaceGroup>('race.finalize', payload, 15_000);
-    return { race, cwdConflict: false };
-  } catch (err) {
-    return { cwdConflict: isRaceCwdConflictError(err) };
+    return await client.call<RemoteRaceGroup>('race.finalize', { raceId }, 15_000);
+  } catch {
+    return null;
   }
 }
 
@@ -47,17 +38,15 @@ export async function callRaceReopenAction(
   client: RpcClient,
   raceId: string,
   opts?: MobileRaceReopenOptions,
-): Promise<{ race?: RemoteRaceGroup; cwdConflict: boolean }> {
+): Promise<RemoteRaceGroup | null> {
   try {
     const payload: Record<string, unknown> = { raceId };
     if (opts?.addRounds !== undefined) payload.addRounds = opts.addRounds;
     if (opts?.builderConfig) payload.builderConfig = opts.builderConfig;
     if (opts?.revertBuilderChanges) payload.revertBuilderChanges = true;
-    if (opts?.forceConcurrentWrite) payload.forceConcurrentWrite = true;
-    const race = await client.call<RemoteRaceGroup>('race.reopen', payload, 15_000);
-    return { race, cwdConflict: false };
-  } catch (err) {
-    return { cwdConflict: isRaceCwdConflictError(err) };
+    return await client.call<RemoteRaceGroup>('race.reopen', payload, 15_000);
+  } catch {
+    return null;
   }
 }
 

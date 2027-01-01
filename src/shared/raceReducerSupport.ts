@@ -384,6 +384,7 @@ export function reduceRoleUpdateConfig(
             builderPlanSessions: undefined,
             builderHandoff: undefined,
             builderSessions: undefined,
+            externalTargetBaseline: undefined,
             cleanRedo: true,
             revertingBuilder: undefined,
           }
@@ -479,6 +480,7 @@ export function reduceBuilderSetReverting(
       ? transition.cleanRedo
         ? {
             cleanRedo: true,
+            externalTargetBaseline: undefined,
             builderHandoff: undefined,
             builderSessions: undefined,
             builderPlanSessions: undefined,
@@ -507,7 +509,7 @@ export function reduceRepairReopen(
 ): RaceTransitionResult {
   if (!raceCommandAllowed(record, { type: 'reopen' }).ok) return rejectResult(record, runtime, 'invalid_state');
   const addRounds = clampReopenRounds(transition.addRounds);
-  const nextMaxRepairRounds = record.repairRound + addRounds;
+  const nextMaxRepairRounds = Math.max(record.maxRepairRounds, record.repairRound) + addRounds;
   const nextRoles = transition.builderConfig
     ? { ...record.roles, builder: transition.builderConfig }
     : record.roles;
@@ -545,6 +547,8 @@ export function reduceRepairReopen(
     stage: 'repairing',
     maxRepairRounds: nextMaxRepairRounds,
     outcome: undefined,
+    decisionReason: undefined,
+    unaudited: undefined,
     delivered: false,
     auditOverridden: undefined,
     deliveredReceiptKey: undefined,
@@ -553,6 +557,7 @@ export function reduceRepairReopen(
     error: undefined,
     interrupted: false,
     buildingStartedFor: undefined,
+    buildingAcceptedFor: undefined,
     stageNotes: undefined,
     roles: nextRoles,
     sessions: nextSessions,
@@ -569,6 +574,7 @@ export function reduceRepairReopen(
             preparingRoles: undefined,
             revertingBuilder: undefined,
             cleanRedo: true,
+            externalTargetBaseline: undefined,
             builderHandoff: undefined,
             builderSessions: undefined,
             builderPlanSessions: undefined,

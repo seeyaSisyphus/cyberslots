@@ -145,11 +145,8 @@ afterEach(async () => {
 });
 
 describe('Desktop M3 controls (§4.1b - §4.4)', () => {
-  it('ReopenActionBar 步进 1..10、处理 cwd 冲突重试并支持换执行者', async () => {
-    const reopenSpy = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('race_cwd_write_conflict'))
-      .mockResolvedValueOnce(undefined);
+  it('ReopenActionBar 步进 1..10、直接发起续修并支持换执行者', async () => {
+    const reopenSpy = vi.fn().mockResolvedValue(undefined);
     const onSwapBuilder = vi.fn();
     useRaceStore.setState({ reopen: reopenSpy });
 
@@ -167,7 +164,6 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
     }
     expect(el.querySelector('[data-testid="race-reopen-rounds-value"]')?.textContent).toBe('10');
 
-    // 回拨到 3 轮触发续修 -> 首调碰 cwd 写盘锁 -> 轻量确认条 -> 强制继续
     for (let i = 0; i < 7; i++) {
       act(() => minusBtn.click());
     }
@@ -178,14 +174,6 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
       resumeBtn.click();
     });
     expect(reopenSpy).toHaveBeenCalledWith('r-undeliv', { addRounds: 3 });
-
-    const strip = el.querySelector('[data-testid="race-cwd-conflict-strip"]');
-    expect(strip).not.toBeNull();
-    const proceedBtn = Array.from(strip!.querySelectorAll('button')).find((b) => b.textContent?.includes('仍然同时执行'))!;
-    await act(async () => {
-      proceedBtn.click();
-    });
-    expect(reopenSpy).toHaveBeenLastCalledWith('r-undeliv', { addRounds: 3, forceConcurrentWrite: true });
     expect(el.querySelector('[data-testid="race-cwd-conflict-strip"]')).toBeNull();
 
     const swapBtn = Array.from(el.querySelectorAll('button')).find((b) => b.textContent?.includes('换执行者续修'))!;
@@ -310,11 +298,8 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
     );
   });
 
-  it('RoleTuneDialog：未交付续修保存透传 addRounds 与 cwd 冲突重试', async () => {
-    const reopenIpc = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('race_cwd_write_conflict'))
-      .mockResolvedValueOnce(makeVm({ id: 'r-undeliv', stage: 'repairing' }));
+  it('RoleTuneDialog：未交付续修保存透传 addRounds 且不出并发确认条', async () => {
+    const reopenIpc = vi.fn().mockResolvedValueOnce(makeVm({ id: 'r-undeliv', stage: 'repairing' }));
     (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
       ...((window as unknown as { cyberslots: Record<string, unknown> }).cyberslots ?? {}),
       engineConfigsGet: async () => ENGINE_SNAPSHOT,
@@ -354,14 +339,7 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
       saveBtn.click();
     });
     expect(reopenIpc).toHaveBeenCalledWith('r-undeliv', { addRounds: 4 });
-
-    const strip = document.querySelector('[data-testid="race-cwd-conflict-strip"]');
-    expect(strip).not.toBeNull();
-    const proceedBtn = Array.from(strip!.querySelectorAll('button')).find((b) => b.textContent?.includes('仍然同时执行'))!;
-    await act(async () => {
-      proceedBtn.click();
-    });
-    expect(reopenIpc).toHaveBeenLastCalledWith('r-undeliv', { addRounds: 4, forceConcurrentWrite: true });
+    expect(document.querySelector('[data-testid="race-cwd-conflict-strip"]')).toBeNull();
   });
 
   it('RoleTuneDialog：换执行者显露 HandoverBar 与总控赛中切初审模式', async () => {
@@ -445,7 +423,7 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
     });
   });
 
-  it('RaceSetup：克隆复用保持文案留空并支持一键填入，且同 cwd 未完成赛马出提示', async () => {
+  it('RaceSetup：克隆复用保持文案留空并支持一键填入，且不出同 cwd 并发提示', async () => {
     const clone: RaceCloneSource = {
       raceId: 'r-old',
       prompt: 'Previous complex prompt',
@@ -468,7 +446,7 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
 
     const ta = document.querySelector('textarea') as HTMLTextAreaElement;
     expect(ta.value).toBe('');
-    expect(document.body.textContent).toContain('同工作区另有 1 场未完成赛马');
+    expect(document.body.textContent).not.toContain('同工作区另有');
     expect(document.body.textContent).toContain('已沿用上次角色与策略设置');
 
     const fillBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('填入上次任务文案'))!;

@@ -59,9 +59,12 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   // 大模型赛马：编排层公开的动作与只读视图模型（事件走 IPC.raceEvent 主动推送）。
   handle(IPC.raceCreate, async (_e, req: RaceCreateRequest) => {
     const group = await apps.raceControl.create(req);
-    return typeof race.viewModel === 'function'
-      ? (race.viewModel(group.id) ?? race.viewModels().find((v) => v.id === group.id) ?? group)
-      : group;
+    if (typeof race.viewModel === 'function') {
+      const vm = race.viewModel(group.id) ?? race.viewModels().find((v) => v.id === group.id);
+      if (vm) return vm;
+    }
+    // 绝不向渲染层兜底返回含 `externalTargetBaseline` 等主进程私有字段的裸 `RaceGroup`。
+    throw new Error('race_view_model_unavailable');
   });
   handle(IPC.raceList, () => race.viewModels());
   handle(IPC.raceGet, (_e, raceId: string) => race.viewModel(raceId));
@@ -210,7 +213,9 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   handle(IPC.raceDistillCancel, (_e, hostSessionId: string, taskId?: string) =>
     apps.raceControl.distillCancel(hostSessionId, taskId),
   );
-  handle(IPC.raceDistillGet, (_e, hostSessionId: string) => apps.raceControl.distillGet(hostSessionId));
+  handle(IPC.raceDistillGet, (_e, hostSessionId: string, taskId?: string) =>
+    apps.raceControl.distillGet(hostSessionId, taskId),
+  );
   handle(
     IPC.raceBattleReportSave,
     async (

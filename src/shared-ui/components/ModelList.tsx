@@ -15,6 +15,7 @@
  */
 
 import { Check, ImageIcon } from 'lucide-react';
+import type { ReactNode } from 'react';
 
 import {
   flattenModelGroups,
@@ -48,6 +49,8 @@ export interface ModelListProps {
   onHover?: (value: string | null) => void;
   /** 键盘宿主：存在即进入 listbox 语义（输出 role="option" / data-idx / role="group" / id）。 */
   keyboard?: { activeValue?: string; rowIdPrefix: string };
+  /** 单选行前导图标（如采纳策略对应的引擎徽标）。 */
+  renderLeading?: (item: ModelOption) => ReactNode;
   /** 容器附加类（可承载 `pl-6` 缩进；组头与分割线随之缩进）。 */
   className?: string;
 }
@@ -66,6 +69,7 @@ export function ModelList({
   emptyText,
   onHover,
   keyboard,
+  renderLeading,
   className = '',
 }: ModelListProps): JSX.Element {
   const effectiveShowGroups = showGroups ?? summarizeModelProviders(items).isMultiProvider;
@@ -168,7 +172,14 @@ export function ModelList({
         }}
         className={rowClass}
       >
-        <span className="min-w-0 flex-1 truncate">{item.label}</span>
+        <span className="flex min-w-0 flex-1 items-center gap-2">
+          {renderLeading ? (
+            <span data-select-option-icon="" className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
+              {renderLeading(item)}
+            </span>
+          ) : null}
+          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+        </span>
         {trailing}
       </button>
     );

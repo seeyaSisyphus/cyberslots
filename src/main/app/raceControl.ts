@@ -69,7 +69,7 @@ export interface RaceStagedContextStorePort {
 export interface RaceDistillPort {
   start(req: RaceDistillStartRequest): Promise<{ taskId: string }>;
   cancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
-  get(hostSessionId: string): RaceDistillJobSnapshot | null;
+  get(hostSessionId: string, taskId?: string): RaceDistillJobSnapshot | null;
 }
 
 export type RaceControlPort = Pick<
@@ -352,14 +352,11 @@ export class RaceControlAppService {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'resume' });
     }
-    const forward = opts?.forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined;
+    const forward = opts?.forceTakeover ? { forceTakeover: true } : undefined;
     try {
       race.resume(raceId, forward);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'race_cwd_write_conflict') {
-        throw new AppCodedError('conflict', msg);
-      }
       if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
       throw err;
     }
@@ -411,14 +408,10 @@ export class RaceControlAppService {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'finalize' });
     }
-    const forward: RaceFinalizeOptions | undefined = opts?.forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined;
     try {
-      race.finalize(raceId, forward);
+      race.finalize(raceId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'race_cwd_write_conflict') {
-        throw new AppCodedError('conflict', msg);
-      }
       if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
       throw err;
     }
@@ -435,16 +428,12 @@ export class RaceControlAppService {
           ...(opts.addRounds !== undefined ? { addRounds: opts.addRounds } : {}),
           ...(opts.builderConfig ? { builderConfig: opts.builderConfig } : {}),
           ...(opts.revertBuilderChanges ? { revertBuilderChanges: true } : {}),
-          ...(opts.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
         }
       : undefined;
     try {
       race.reopen(raceId, forward);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'race_cwd_write_conflict') {
-        throw new AppCodedError('conflict', msg);
-      }
       if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
       throw err;
     }
@@ -880,10 +869,16 @@ export class RaceControlAppService {
       throw new AppCodedError('invalid-params', 'spec_distill_unsupported_engine');
     }
 
+    const inheritedImageLimit =
+      req.inheritedImageLimit !== undefined && Number.isFinite(req.inheritedImageLimit)
+        ? Math.max(0, Math.floor(req.inheritedImageLimit))
+        : undefined;
+
     return distill.start({
       hostSessionId: hostId,
       mode: req.mode,
       launchRunId,
+      ...(inheritedImageLimit !== undefined ? { inheritedImageLimit } : {}),
       ...(contextRecipe !== undefined ? { contextRecipe } : {}),
       ...(userPrefix !== undefined ? { userPrefix } : {}),
       ...(previousDraft !== undefined ? { previousDraft } : {}),
@@ -911,11 +906,13 @@ export class RaceControlAppService {
     return distill.cancel(hostId, cleanTaskId);
   }
 
-  distillGet(hostSessionId: string): RaceDistillJobSnapshot | null {
+  distillGet(hostSessionId: string, taskId?: string): RaceDistillJobSnapshot | null {
     const distill = this.deps.distill;
     if (!distill) return null;
     const hostId = typeof hostSessionId === 'string' ? hostSessionId.trim() : '';
     if (!hostId || hostId.length > 200) return null;
-    return distill.get(hostId);
+    const cleanTaskId =
+      typeof taskId === 'string' && taskId.trim() && taskId.trim().length <= 200 ? taskId.trim() : undefined;
+    return distill.get(hostId, cleanTaskId);
   }
 }

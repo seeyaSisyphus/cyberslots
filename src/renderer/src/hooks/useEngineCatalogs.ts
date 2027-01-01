@@ -12,6 +12,8 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 
 import type { CodexProviderCatalog } from '@shared/codexProvider';
+import type { RaceRole } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import type { DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import {
   canonicalizeEngineModelId,
@@ -21,7 +23,7 @@ import {
   engineModelDefault,
   engineModelDefaultEffort,
   engineModelEfforts,
-  engineModelCatalogHasDisplayName,
+  engineModelCatalogEntryState,
   engineModelKnown,
   enumerateEngineModelOptions,
   enumerateEngineVisibilityRows,
@@ -39,6 +41,7 @@ import {
   type WireVisibilityRow,
 } from '@shared/modelCatalog';
 import { CLAUDE_MODELS, usesClaudeModelLabels } from '@shared/claudeModelLabels';
+import { engineManifest } from '@shared/engines';
 import { useChatStore } from '../store/chatStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
 import { rlog } from '../log/logger';
@@ -363,7 +366,7 @@ export function useEngineModelLabel(): (
         }
         return fromCatalog;
       }
-      const hasLocalDisplayName = engineModelCatalogHasDisplayName(engine, modelId, {
+      const localEntryState = engineModelCatalogEntryState(engine, modelId, {
         codexCatalog,
         ompCatalog,
         opencodeCatalog: ocCatalog,
@@ -374,7 +377,16 @@ export function useEngineModelLabel(): (
         claudeLabels,
         customAcpModelLabels,
       });
-      if (hasLocalDisplayName) return fromCatalog;
+      if (localEntryState !== 'missing') return fromCatalog;
+      if (engineManifest(engine)?.modelCatalogSource === 'kimi-catalog' && trimmedProjected) {
+        const guarded = modelDisplayLabel(engine, modelId, {
+          kimiCatalog: [{ model: modelId, displayName: trimmedProjected }],
+          kimiModels: snap?.kimi.providers?.flatMap((provider) => provider.models),
+          lang,
+          short: true,
+        });
+        if (guarded !== trimmedProjected) return guarded;
+      }
       if (trimmedProjected && trimmedProjected !== modelId) {
         const prefixFree = stripSlugPrefix(modelId);
         if (!fromCatalog || fromCatalog === modelId || fromCatalog === prefixFree) {
@@ -385,6 +397,32 @@ export function useEngineModelLabel(): (
     },
     [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, codexProviderCatalogs, kimiCatalog, claudeLabels, lang],
   );
+}
+
+/** 战报等历史快照视图：目录懒加载后用活目录重算角色展示名，避免冷启动永久停留在裸 ID。 */
+export function useRaceWithLiveModelLabels(race: RaceViewModel<string>): RaceViewModel<string> {
+  const engines = useMemo(
+    () => [...new Set(Object.values(race.roles).flatMap((cfg) => cfg?.engine ? [cfg.engine as EngineId] : []))],
+    [race.roles],
+  );
+  useEngineCatalogs(engines.length > 0, engines);
+  const modelLabel = useEngineModelLabel();
+  return useMemo(() => {
+    let changed = false;
+    const roleViews = { ...race.roleViews };
+    for (const role of Object.keys(race.roles) as RaceRole[]) {
+      const cfg = race.roles[role];
+      if (!cfg?.modelId) continue;
+      const current = race.roleViews[role];
+      if (!current) continue;
+      const next = modelLabel(cfg.engine as EngineId, cfg.modelId, current?.displayModelLabel);
+      if (next && next !== current?.displayModelLabel) {
+        changed = true;
+        roleViews[role] = { ...current, role, displayModelLabel: next };
+      }
+    }
+    return changed ? { ...race, roleViews } : race;
+  }, [race, modelLabel]);
 }
 
 /** XAgent 草稿芯片等选择结果回显位：复用已预加载目录与 `engineConfigsSnapshot`（不发额外 IPC），

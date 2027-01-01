@@ -5,7 +5,13 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { hasExternalTargetVerification } from '@shared/raceAuditParser';
+import {
+  auditIssueHasConcreteEvidence,
+  buildAuditBodyForRepair,
+  buildAuditBodyForRepairDetailed,
+  hasExternalTargetVerification,
+  sliceAuditMustFixForRepair,
+} from '@shared/raceAuditParser';
 import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
 import { setMainLang } from '../i18n';
 
@@ -144,10 +150,63 @@ describe('parseAuditVerdict', () => {
     expect(emptyFail.passed).toBe(false);
     expect(emptyFail.issues).toEqual([]);
 
-    // 关键词兜底 PASS 仍算有效交卷（兼容旧审计员，不缩紧既有语义）。
+    // 关键词兜底 PASS 已移除：无显式 VERDICT 行一律按未交卷处理，防止「尚未审计通过」误判 PASS。
     const keyword = parseAuditVerdict('本次审计通过，无问题。');
-    expect(keyword.passed).toBe(true);
-    expect(keyword.hasVerdict).toBe(true);
+    expect(keyword.passed).toBe(false);
+    expect(keyword.hasVerdict).toBe(false);
+    const negated = parseAuditVerdict('尚未审计通过，仍需修改。');
+    expect(negated.passed).toBe(false);
+    expect(negated.hasVerdict).toBe(false);
+    // 结构化 race-verdict JSON 块优先解析并提取 verifiedExternalPaths。
+    const structured = parseAuditVerdict([
+      '检查完毕。',
+      '```race-verdict',
+      JSON.stringify({
+        verdict: 'FAIL',
+        issues: [{ location: 'src/a.ts:10', summary: '空指针', trigger: '输入 null 抛出异常' }],
+        verifiedExternalPaths: ['/tmp/out.txt'],
+      }),
+      '```',
+    ].join('\n'));
+    expect(structured.structured).toBe(true);
+    expect(structured.hasVerdict).toBe(true);
+    expect(structured.passed).toBe(false);
+    expect(structured.issues).toEqual(['src/a.ts:10；空指针；触发：输入 null 抛出异常']);
+    expect(structured.verifiedExternalPaths).toEqual(['/tmp/out.txt']);
+    // 裸 ```json 代码引用绝不能劫持 VERDICT: FAIL
+    const hijacked = parseAuditVerdict([
+      '引用夹具：',
+      '```json',
+      '{"verdict":"PASS"}',
+      '```',
+      '### 必须修复的问题',
+      '1. src/b.ts:1；真缺陷；触发：空输入崩溃',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(hijacked.passed).toBe(false);
+    expect(hijacked.hasVerdict).toBe(true);
+    expect(hijacked.issues).toHaveLength(1);
+    // race-verdict 与 VERDICT 行矛盾 → hasVerdict: false 走重审
+    const conflict = parseAuditVerdict([
+      '```race-verdict',
+      '{"verdict":"PASS"}',
+      '```',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(conflict.hasVerdict).toBe(false);
+    expect(conflict.passed).toBe(false);
+    expect(conflict.body).not.toContain('race-verdict');
+    // 结构化 FAIL 空 issues 回落 markdown 必改小节
+    const fallbackIssues = parseAuditVerdict([
+      '### 必须修复的问题',
+      '1. src/c.ts:5；漏校验；触发：非法参数报错',
+      '```race-verdict',
+      '{"verdict":"FAIL","issues":[]}',
+      '```',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(fallbackIssues.passed).toBe(false);
+    expect(fallbackIssues.issues).toHaveLength(1);
   });
 
   it('审计 prompt 含「未交卷会被整体重审」的合同告知', () => {
@@ -166,6 +225,39 @@ describe('parseAuditVerdict', () => {
     expect(initial).toContain(hostChangeClue);
     expect(repair).not.toContain('【宿主未提交改动线索（仅供参考定位，不限审计范围）】');
     expect(repair).not.toContain(hostChangeClue);
+  });
+
+  it('build_audit 无方案时主框需求仍完整送达审计员', () => {
+    const prompt = auditPrompt('', 'M src/a.ts (+1/-0)', {
+      auditEvidence: 'builder_diff',
+      taskPrompt: '主框中的真实用户需求',
+    });
+    expect(prompt).toContain('【审修任务与关注点】');
+    expect(prompt).toContain('主框中的真实用户需求');
+    expect(prompt).not.toContain('【最终方案】');
+  });
+
+  it('Must-Fix 机械证据门槛同时要求路径行号与触发反例', () => {
+    expect(auditIssueHasConcreteEvidence('缺少空值校验')).toBe(false);
+    expect(auditIssueHasConcreteEvidence('位置: src/a.ts:42 缺少空值校验')).toBe(false);
+    expect(auditIssueHasConcreteEvidence('位置: src/a.ts:42；触发：输入 null 时抛 TypeError')).toBe(true);
+    expect(auditIssueHasConcreteEvidence('Location: C:\\repo\\a.ts:42; Trigger: null input throws')).toBe(true);
+    expect(auditIssueHasConcreteEvidence('src/a.ts:12：空框点击发令会绕过禁用态直接发题')).toBe(true);
+  });
+
+  it('标准多行 Must-Fix 保留父子证据，标题 + 缩进位置/触发行均可进入实锤判断', () => {
+    const parsed = parseAuditVerdict([
+      '### 必须修复的问题',
+      '1. **空值导致崩溃**',
+      '   - 位置: src/a.ts:42',
+      '   - 触发: 输入 null 时抛 TypeError',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(parsed.issues).toHaveLength(1);
+    expect(parsed.issues[0]).toContain('空值导致崩溃');
+    expect(parsed.issues[0]).toContain('src/a.ts:42');
+    expect(parsed.issues[0]).toContain('输入 null 时抛 TypeError');
+    expect(auditIssueHasConcreteEvidence(parsed.issues[0]!)).toBe(true);
   });
 
   it('裁决行接受全角冒号（中文标点习惯的审计员不被误判未交卷）', () => {
@@ -413,7 +505,7 @@ describe('parseAuditVerdict', () => {
     ].join('\n');
     const r2 = parseAuditVerdict(fallbackNested);
     expect(r2.issues).toEqual([
-      '**缺少超时兜底**：请求阻塞时不会恢复。',
+      '**缺少超时兜底**：请求阻塞时不会恢复。\n影响 `SessionManager.ts:120`。\n影响 `RaceOrchestrator.ts:400`。',
       '**日志字段未脱敏**：可能泄露凭证。',
     ]);
 
@@ -711,6 +803,79 @@ describe('parseAuditVerdict', () => {
       'P0：严重阻塞：`a.ts` 未做只读拦截',
       'P0：严重阻塞：`b.ts` 未做只读拦截',
     ]);
+  });
+
+  it('开头摘要行内提及 `VERDICT: FAIL` 不得提前截断问题提取或吞掉摘要段（2027-01-01 事故）', () => {
+    const transcript = [
+      '### 独立审计结论概述',
+      '',
+      '本轮新增代码引入了 **1 处实锤缺陷**，因此裁决 `VERDICT: FAIL`。**未修改任何仓库文件。**',
+      '',
+      '### 必须修复的问题',
+      '',
+      '1. **`XAgentService.handleRetask` 并发单飞未校验参数，静默丢弃不同指令**',
+      '   - 位置: `src/main/xagent/XAgentService.ts:1213-1223`',
+      '   - 触发: 并发传入不同 `prompt` 时直接返回首个 Promise 且报 `ok: true`。',
+      '2. **P0-4 现场冷载源头仍未闭环**',
+      '   - 位置: `src/main/engine/messageStore.ts:1641`',
+      '   - 触发: 缺少 `sync: true` 调用栈证明，导致主线程阻塞仍可复现。',
+      '',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const verdict = parseAuditVerdict(transcript);
+    expect(verdict.passed).toBe(false);
+    expect(verdict.hasVerdict).toBe(true);
+    expect(verdict.issues).toHaveLength(2);
+    expect(verdict.issues.every(auditIssueHasConcreteEvidence)).toBe(true);
+    expect(verdict.body).toContain('因此裁决 `VERDICT: FAIL`');
+    expect(verdict.body).not.toMatch(/^\s*VERDICT:\s*FAIL\s*$/im);
+
+    // 仅在散文行内提及、无独立裁决行 → 视为未交卷，避免把引用句误当正式裁决
+    const inlineOnly = parseAuditVerdict('请不要误写 `VERDICT: FAIL`，本次尚未收尾。');
+    expect(inlineOnly.hasVerdict).toBe(false);
+    expect(inlineOnly.passed).toBe(false);
+
+    // 代码围栏内的独立 VERDICT 行不得劫持文末真实裁决或误触发与 race-verdict 矛盾
+    const fencedExample = parseAuditVerdict([
+      '示例输出：',
+      '```',
+      'VERDICT: PASS',
+      '```',
+      '### 必须修复的问题',
+      '1. src/a.ts:10；缺校验；触发：传入 null 时报错',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(fencedExample.hasVerdict).toBe(true);
+    expect(fencedExample.passed).toBe(false);
+    expect(fencedExample.issues).toHaveLength(1);
+    expect(fencedExample.body).toContain('VERDICT: PASS');
+
+    // 行级 Markdown 修饰的独立裁决行仍可识别并剥离
+    for (const line of ['**VERDICT: PASS**', '**VERDICT**: PASS', '`VERDICT: PASS`', 'VERDICT：PASS。']) {
+      const decorated = parseAuditVerdict(`核验通过。\n${line}`);
+      expect(decorated.hasVerdict).toBe(true);
+      expect(decorated.passed).toBe(true);
+      expect(decorated.body).toBe('核验通过。');
+    }
+
+    // 兜底裁剪不得在开头摘要行内提及处提前 break
+    const sliced = sliceAuditMustFixForRepair([
+      '摘要：故继续维持 `VERDICT: FAIL`。',
+      '',
+      '待补结论：仍需修完 `src/a.ts:10` 的空值分支。',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(sliced).toContain('待补结论');
+    expect(sliced).not.toMatch(/^\s*VERDICT:\s*FAIL\s*$/im);
+
+    // 存量纠偏仍按历史无锚点口径精确重放（含行内 VERDICT 提前截断的旧记录）
+    const legacyBody = [
+      '### 必须修复的问题',
+      '1. 开头摘要提及 `VERDICT: FAIL` 的旧记录',
+      '2. 后续第二条真实问题',
+    ].join('\n');
+    const healed = reconcileAuditResult({ passed: false, issues: [], body: legacyBody });
+    expect(healed.issues).toHaveLength(2);
   });
 
   it('截断阈值与存量纠偏边界：100 条不误报、101 条标 issuesTruncated、VERDICT 后尾注与畸形数据安全', () => {
@@ -1022,20 +1187,17 @@ describe('实施阶段只读串话防线', () => {
     expect(prompt).toContain('不得判 PASS');
     expect(prompt).toContain('EXTERNAL_TARGET_VERIFIED:');
 
-    // 工作区空 diff 且提供 cwd 与执行者回执线索时：明确作用域且标明未核实线索
+    // 工作区空 diff 只标明作用域，不注入执行者/修复者自辩。
     const ext = auditPrompt(executablePlan, '', {
       workspaceCwd: '/repo/app',
-      externalClaimHint: '已创建 /home/user/桌面/helko.txt (6 bytes)',
     });
     expect(ext).toContain('/repo/app');
     expect(ext).toContain('无文件改动');
-    expect(ext).toContain('严禁直接作为 PASS 依据');
-    expect(ext).toContain('/home/user/桌面/helko.txt');
+    expect(ext).not.toContain('/home/user/桌面/helko.txt');
+    expect(ext).not.toContain('执行者声称的交付摘要');
 
-    // 非空 diff 时不注入 externalClaimHint（正常仓库审计保持隔离）
     const normal = auditPrompt(executablePlan, 'M src/a.ts (+1/-0)', {
       workspaceCwd: '/repo/app',
-      externalClaimHint: '不应出现',
     });
     expect(normal).not.toContain('不应出现');
     expect(normal).not.toContain('执行者声称的交付摘要');
@@ -1046,6 +1208,13 @@ describe('taskWithSeed', () => {
   it('无摘录时原样返回任务书', () => {
     expect(taskWithSeed('把 X 改成 Y')).toBe('把 X 改成 Y');
     expect(taskWithSeed('把 X 改成 Y', '')).toBe('把 X 改成 Y');
+  });
+
+  it('派生展示标题不得回灌为规划任务正文', () => {
+    const group = { prompt: '审辩方案：既有方案', promptDerived: true, contextSeed: '真实历史参考', contextSnapshotId: undefined };
+    const out = taskWithRaceContext(group);
+    expect(out).not.toContain('审辩方案：既有方案');
+    expect(out).toContain('真实历史参考');
   });
 
   it('历史已注入独立会话时只补防锚定导语，不重复附历史正文', () => {
@@ -1309,11 +1478,10 @@ describe('racePrompts 英文模式（mainLang=en）全链路纯英文输出与�
 
     const auditExt = auditPrompt('1. Do X', '', {
       workspaceCwd: '/repo/app',
-      externalClaimHint: 'Created /home/user/Desktop/helko.txt',
     });
     expect(auditExt).toContain('(no file changes)');
     expect(auditExt).toContain('/repo/app');
-    expect(auditExt).toContain('NEVER Sufficient for PASS');
+    expect(auditExt).not.toContain('Builder Delivery Claim');
     expect(auditExt).not.toMatch(cjk);
 
     expect(hasExternalTargetVerification('EXTERNAL_TARGET_VERIFIED: /home/u/桌面/helko.txt (6 bytes)')).toBe(true);
@@ -1343,5 +1511,235 @@ describe('racePrompts 英文模式（mainLang=en）全链路纯英文输出与�
       summary: 'Plan A cleanly isolates retries',
       detail: enRec,
     });
+  });
+
+  it('sliceAuditMustFixForRepair 与 buildAuditBodyForRepair 按槽位保留必改原文与子项、跳过通过路', () => {
+    const singleReport = [
+      '### 已通过项',
+      '- 边界已覆盖',
+      '### 必须修复的问题',
+      '1. **空值崩溃**',
+      '   - 位置: src/a.ts:10',
+      '   - 触发: 输入 null 抛 TypeError',
+      '   - **建议**：判空后返回默认值',
+      '```ts',
+      '### 已通过项',
+      'const fake = 1;',
+      '```',
+      '### 非阻塞建议',
+      '- 变量名可更清晰',
+    ].join('\n');
+
+    const sliced = sliceAuditMustFixForRepair(singleReport);
+    expect(sliced).toContain('### 必须修复的问题');
+    expect(sliced).toContain('   - **建议**：判空后返回默认值');
+    expect(sliced).toContain('const fake = 1;');
+    expect(sliced).not.toContain('边界已覆盖');
+    expect(sliced).not.toContain('变量名可更清晰');
+
+    const mergedBody = buildAuditBodyForRepair(
+      {
+        body: 'ignored',
+        subAudits: [
+          { role: 'auditor', label: '审计 1', passed: true, issues: [], body: '### 已通过项\n全部通过' },
+          {
+            role: 'auditor2',
+            label: '审计 2',
+            passed: false,
+            issues: ['src/b.ts:5 缺少锁；触发：并发写丢失'],
+            body: '### 已通过项\n无误\n### 必须修复的问题\n1. src/b.ts:5 缺少锁；触发：并发写丢失\n### 非阻塞建议\n- 优化注释',
+          },
+          {
+            role: 'auditor3',
+            label: '审计 3',
+            passed: false,
+            issues: ['src/c.ts:9 超时未处理'],
+            issuesTruncated: true,
+            body: '### 必须修复的问题\n1. src/c.ts:9 超时未处理\n### 额外上下文\n保留第 101 条原文',
+          },
+        ],
+      },
+      'zh',
+    )!;
+    expect(mergedBody).not.toContain('## 审计 1');
+    expect(mergedBody).toContain('## 审计 2（未通过）');
+    expect(mergedBody).not.toContain('优化注释');
+    expect(mergedBody).toContain('## 审计 3（未通过）');
+    expect(mergedBody).toContain('保留第 101 条原文');
+
+    const repairDirect = repairPrompt(['src/a.ts:10 空值崩溃；触发：null'], { auditBody: singleReport });
+    expect(repairDirect).toContain('【完整审计报告');
+    expect(repairDirect).toContain('   - **建议**：判空后返回默认值');
+    expect(repairDirect).not.toContain('边界已覆盖');
+    expect(repairDirect).not.toContain('变量名可更清晰');
+
+    const repairReconcile = continueRepairAfterReconcilePrompt(['src/a.ts:10 空值崩溃；触发：null'], {
+      auditBody: singleReport,
+    });
+    expect(repairReconcile).not.toContain('变量名可更清晰');
+    expect(repairReconcile).toContain('   - **建议**：判空后返回默认值');
+  });
+
+  it('Item 1/3/4：裁判二三精简约束、来源门槛剥离、复审省略需求块与双语精简输出纪律', () => {
+    const judgeZh = judgeFusePrompt(
+      '任务',
+      [
+        { label: 'A', plan: '方案 A', rebuttal: '反驳 A' },
+        { label: 'B', plan: '方案 B', rebuttal: '反驳 B' },
+      ],
+      'preferA',
+    );
+    expect(judgeZh).toContain('最多 12 行');
+    expect(judgeZh).toContain('最多 3 条');
+    expect(judgeRevisePrompt('旧方案', '批注')).toContain('最多 12 行');
+    expect(judgePlanFixPrompt('空', ['不可审计'])).toContain('最多 3 条');
+
+    const threePartPlan = [
+      '## 一、最终方案',
+      '【约束与不做的事】',
+      '- 不修改公开 API',
+      '1. 修改 src/a.ts',
+      '## 二、设计溯源（表格）',
+      '| 设计点 | 来源 | 说明 |',
+      '| a.ts | 选手 A | 简洁 |',
+      '## 三、取舍说明',
+      '- 舍弃方案 B 的额外抽象',
+    ].join('\n');
+
+    const strippedBuild = builderPrompt(threePartPlan, { fromJudgeOutput: true });
+    expect(strippedBuild).toContain('修改 src/a.ts');
+    expect(strippedBuild).not.toContain('舍弃方案 B');
+    const keptUserBuild = builderPrompt(threePartPlan, { fromJudgeOutput: false });
+    expect(keptUserBuild).toContain('舍弃方案 B');
+
+    const slimAudit = auditPrompt(threePartPlan, 'M src/a.ts (+2/-1)', {
+      omitDeliveredSpecBlocks: true,
+      deliveredSpecFingerprint: 'deadbeef',
+      supplement: '手写补充内容',
+      stagedContextBlock: '<ref>参考数据</ref>',
+      userNotes: ['重点核查并发锁'],
+      reauditMode: 'prior_fail',
+      priorIssues: ['src/a.ts:12 漏判空；触发：null'],
+    });
+    expect(slimAudit).toContain('精简输出纪律');
+    expect(slimAudit).toContain('不受本条限制');
+    expect(slimAudit).toContain('deadbeef');
+    expect(slimAudit).not.toContain('修改 src/a.ts');
+    expect(slimAudit).not.toContain('手写补充内容');
+    expect(slimAudit).not.toContain('<ref>参考数据</ref>');
+    expect(slimAudit).toContain('重点核查并发锁');
+    expect(slimAudit).toContain('src/a.ts:12 漏判空');
+    expect(slimAudit).toContain('VERDICT: PASS');
+
+    setMainLang('en');
+    try {
+      const cjk = /[\u4e00-\u9fff]/;
+      const enJudge = judgeFusePrompt('Task', [{ label: 'A', plan: 'PA', rebuttal: 'RA' }], 'preferA');
+      expect(enJudge).toContain('at most 12 rows');
+      expect(enJudge).toContain('at most 3 concise items');
+      expect(enJudge).not.toMatch(cjk);
+
+      const enSlimAudit = auditPrompt('1. Do X', 'M src/a.ts (+1/-0)', {
+        omitDeliveredSpecBlocks: true,
+        deliveredSpecFingerprint: 'cafebabe',
+        supplement: 'Extra note',
+        stagedContextBlock: '<ref>History</ref>',
+        reauditMode: 'prior_fail',
+        priorIssues: ['src/a.ts:1 missing check; trigger: null'],
+      });
+      expect(enSlimAudit).toContain('Output brevity discipline');
+      expect(enSlimAudit).toContain('EXEMPT from this cap');
+      expect(enSlimAudit).toContain('cafebabe');
+      expect(enSlimAudit).not.toContain('1. Do X');
+      expect(enSlimAudit).not.toContain('Extra note');
+      expect(enSlimAudit).not.toContain('History');
+      expect(enSlimAudit).toContain('src/a.ts:1 missing check');
+      expect(enSlimAudit).not.toMatch(cjk);
+    } finally {
+      setMainLang('zh');
+    }
+  });
+
+  it('审核回归锚点：裸标题回退兜底、双必改小节重开、单路 fault/issues 对齐、多路防误二次裁剪、anyLaneRaw 表头与 round0 防省略', () => {
+    // 1) 只有标题行的必须修复小节不得返回裸标题，应落入兜底保留有效内容
+    const bareHeaderBody = [
+      '### 必须修复的问题',
+      '### 分类',
+      '1. 位置: src/a.ts:10 缺少判空；触发：传 null 崩溃',
+      '### 已通过项',
+      '- 样式无误',
+    ].join('\n');
+    const bareSliced = sliceAuditMustFixForRepair(bareHeaderBody);
+    expect(bareSliced).toContain('src/a.ts:10');
+    expect(bareSliced).not.toContain('样式无误');
+
+    // 2) 多个必须修复小节：提取器与裁剪器一致保留全部小节
+    const multiMustFix = [
+      '### 必须修复的问题',
+      '1. 位置: src/a.ts:1 问题一；触发：调用报错',
+      '### 必须修复的问题',
+      '1. 位置: src/b.ts:2 问题二；触发：并发丢失',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const parsedMulti = parseAuditVerdict(multiMustFix);
+    expect(parsedMulti.issues).toHaveLength(2);
+    expect(parsedMulti.issues[1]).toContain('问题二');
+    const multiSliced = sliceAuditMustFixForRepair(multiMustFix);
+    expect(multiSliced).toContain('问题一');
+    expect(multiSliced).toContain('问题二');
+
+    // 3) 单路 subAudits 的 fault.message 与空 body issues 兜底与多路口径一致
+    const singleFault = buildAuditBodyForRepairDetailed({
+      subAudits: [{ role: 'auditor', label: '审计 1', passed: false, issues: [], fault: { kind: 'failed', message: '超时失败', at: 1 } }],
+    });
+    expect(singleFault.body).toBe('超时失败');
+    expect(singleFault.anyLaneRaw).toBe(true);
+
+    const singleIssuesOnly = buildAuditBodyForRepairDetailed({
+      subAudits: [{ role: 'auditor', label: '审计 1', passed: false, issues: ['src/c.ts:3 漏锁；触发：竞态'] }],
+    });
+    expect(singleIssuesOnly.body).toBe('- src/c.ts:3 漏锁；触发：竞态');
+
+    // 4) 多路中某路 raw（issuesTruncated）时表头不得谎称已全部裁出必改项
+    const mixedRaw = buildAuditBodyForRepairDetailed({
+      subAudits: [
+        { role: 'auditor', label: '审计 1', passed: false, issues: ['a'], body: '### 必须修复的问题\n1. a' },
+        { role: 'auditor2', label: '审计 2', passed: false, issues: ['b'], issuesTruncated: true, body: '### 已通过项\nok\n### 必须修复的问题\n1. b' },
+      ],
+    });
+    expect(mixedRaw.anyLaneRaw).toBe(true);
+    const mixedPrompt = repairPrompt(['a', 'b'], {
+      auditBody: mixedRaw.body,
+      auditBodySliced: true,
+      auditBodyHasRawLane: mixedRaw.anyLaneRaw,
+    });
+    expect(mixedPrompt).not.toContain('已裁出必改项原文');
+
+    // 5) 未传 auditBodySliced 的多路合并体不得被二次裁剪丢 ## label（未通过）头
+    const unflaggedMerged = '## 审计 2（未通过）\n\n### 必须修复的问题\n1. x\n\n---\n\n## 审计 3（异常）\n\n超时';
+    const guardedPrompt = repairPrompt(['x'], { auditBody: unflaggedMerged });
+    expect(guardedPrompt).toContain('## 审计 2（未通过）');
+    expect(guardedPrompt).toContain('## 审计 3（异常）');
+    expect(guardedPrompt).toContain('超时');
+
+    // 6) workspace_review round 0 即使误传 omitDeliveredSpecBlocks 也不得省略需求
+    const round0Ws = auditPrompt('任务正文', '', {
+      auditEvidence: 'workspace_review',
+      repairRound: 0,
+      omitDeliveredSpecBlocks: true,
+      deliveredSpecFingerprint: '12345678',
+    });
+    expect(round0Ws).toContain('任务正文');
+    expect(round0Ws).toContain('12345678');
+
+    // 7) priorIssues 单条超长截断防净增体积
+    const hugeIssue = `src/big.ts:1 触发：${'X'.repeat(600)}`;
+    const cappedAudit = auditPrompt('1. Do X', 'M src/big.ts', {
+      omitDeliveredSpecBlocks: true,
+      reauditMode: 'prior_fail',
+      priorIssues: [hugeIssue],
+    });
+    expect(cappedAudit).toContain('…');
+    expect(cappedAudit).not.toContain('X'.repeat(500));
   });
 });

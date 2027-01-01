@@ -30,7 +30,6 @@ import {
   resolveRoleMode,
   roleStageAccumulatedMs,
   sameCwdActiveRaces,
-  sameCwdWriteConflicts,
   stageAccumulatedMs,
   strategyTargetRacer,
   tuneableRolesForStage,
@@ -511,7 +510,7 @@ describe('roleStageAccumulatedMs & resolveRaceStats', () => {
     expect(clampRaceInterventionMode(undefined, false)).toBe('after_turn');
   });
 
-  it('P0-3：raceCwdGroupId 无路径哈希与 sameCwdActiveRaces / sameCwdWriteConflicts 跨端匹配', () => {
+  it('P0-3：raceCwdGroupId 无路径哈希与 sameCwdActiveRaces 跨端匹配', () => {
     const idPosix = raceCwdGroupId('/repo/my-project/');
     const idPosixPlain = raceCwdGroupId('/repo/my-project');
     expect(idPosix).toBeDefined();
@@ -535,7 +534,6 @@ describe('roleStageAccumulatedMs & resolveRaceStats', () => {
     ];
     expect(sameCwdActiveRaces(races, '/repo/my-project').map((r) => r.id)).toEqual(['r-remote', 'r-local']);
     expect(sameCwdActiveRaces(races, { cwdGroupId: idPosix }, 'r-remote').map((r) => r.id)).toEqual(['r-local']);
-    expect(sameCwdWriteConflicts(races, { cwdGroupId: idPosix }).map((r) => r.id)).toEqual(['r-local']);
   });
 
   it('P0-4：raceResumeDirectly 在 revertingBuilder 期间返回 false', () => {

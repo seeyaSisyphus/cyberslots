@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type {
   RaceDistillEvent,
+  RaceDistillImageReference,
   RaceDistillJobSnapshot,
   RaceDistillStartRequest,
   RaceDistillStatus,
@@ -30,6 +31,9 @@ import {
 } from '@shared/raceRequirementContext';
 
 export type RaceDistillSeedMode = 'conversation' | 'user-only';
+export type RaceInheritedImageMode = 'all' | 'latest' | 'none';
+
+const EMPTY_TURN_IDS: readonly string[] = [];
 
 export interface RaceDistillAnchor {
   readonly start: number;
@@ -46,7 +50,7 @@ export interface RaceDistillAnchor {
 export interface RaceDistillTransport {
   start(req: RaceDistillStartRequest): Promise<{ taskId: string }>;
   cancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
-  get(hostSessionId: string): Promise<RaceDistillJobSnapshot | null>;
+  get(hostSessionId: string, taskId?: string): Promise<RaceDistillJobSnapshot | null>;
   subscribe(listener: (event: RaceDistillEvent) => void): () => void;
 }
 
@@ -70,6 +74,8 @@ export interface UseRaceDistillControllerParams {
   getSeedMode: () => RaceDistillSeedMode;
   /** 返回当前勾选轮次 id，供提炼后自动收起文本上下文时保留随行参考图片 `[图 N]`。 */
   getCheckedTurnIds?: () => readonly string[];
+  /** `latest` 模式重提炼时读取当前剩余图片额度；`none` 固定传 0。 */
+  getInheritedImageLimit?: () => number | undefined;
   setContextState?: (next: { withContext: boolean; seedMode: RaceDistillSeedMode }) => void;
   transport: RaceDistillTransport;
 }
@@ -83,6 +89,10 @@ export interface RaceDistillControllerResult {
   readonly confirmRedistillPending: boolean;
   readonly canUndo: boolean;
   readonly inheritedAttachmentTurnIds: readonly string[] | undefined;
+  /** 提炼关联的原始历史图片张数（仅在有随行轮次 id 时非零；不受 `inheritedImageMode === 'none'` 归零以便恢复）。 */
+  readonly rawInheritedImageCount: number;
+  readonly inheritedImageMode: RaceInheritedImageMode;
+  readonly setInheritedImageMode: (mode: RaceInheritedImageMode) => void;
   readonly pendingConfirmCount: number;
   readonly pendingConfirmRange: { start: number; end: number } | null;
   readonly userAuthoredPrefix: string;
@@ -162,6 +172,27 @@ export function advanceDistillAnchor(
   }
   // 6. 跨边界粘贴/删除或删除块首尾字符 → 安全失效
   return null;
+}
+
+/** 不重提炼时同步删除或重排 `[图 N]`，保持主框引用与最终附件序号一致。 */
+export function remapInheritedImageRefs(
+  text: string,
+  refs: readonly RaceDistillImageReference[],
+  mode: RaceInheritedImageMode,
+  limit?: number,
+): string {
+  if (mode === 'all' || refs.length === 0) return text;
+  const keepCount = mode === 'latest' ? Math.max(0, Math.floor(limit ?? refs.length)) : 0;
+  const kept = mode === 'latest' ? refs.slice(-keepCount) : [];
+  const nextIndex = new Map(kept.map((ref, idx) => [ref.index, idx + 1]));
+  return text
+    .replace(/\[(图|Image)(\s+)(\d+)\]/gi, (_full, prefix: string, whitespace: string, rawIndex: string) => {
+      const next = nextIndex.get(Number(rawIndex));
+      return next ? `[${prefix}${whitespace}${next}]` : '';
+    })
+    .replace(/[ \t]*\n[ \t]*(?=\n)/g, '\n')
+    .replace(/[ \t]+([,.;:!?，。；：！？])/g, '$1')
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 /** 将提炼规格写入 prompt（有效锚点原位替换，否则末尾追加），返回新文本与新锚点。 */
@@ -247,6 +278,7 @@ export function useRaceDistillController(
     getWithContext,
     getSeedMode,
     getCheckedTurnIds,
+    getInheritedImageLimit,
     setContextState,
     transport,
   } = params;
@@ -256,6 +288,7 @@ export function useRaceDistillController(
   const [pendingOffer, setPendingOffer] = useState<RaceDistillJobSnapshot | null>(null);
   const [anchor, setAnchor] = useState<RaceDistillAnchor | null>(null);
   const [inheritedAttachmentTurnIds, setInheritedAttachmentTurnIds] = useState<readonly string[] | undefined>(undefined);
+  const [inheritedImageMode, setInheritedImageMode] = useState<RaceInheritedImageMode>('all');
   const [confirmRedistillPending, setConfirmRedistillPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<readonly string[]>([]);
@@ -267,6 +300,9 @@ export function useRaceDistillController(
   anchorRef.current = anchor;
   const snapshotRef = useRef<RaceDistillJobSnapshot | null>(null);
   snapshotRef.current = snapshot;
+  const inheritedImageRefsRef = useRef<readonly RaceDistillImageReference[]>([]);
+  // 保存图片裁剪前原文及最后一次程序化结果，恢复时不覆盖用户在其后的手工编辑。
+  const inheritedImagePromptRestoreRef = useRef<{ original: string; transformed: string } | null>(null);
   const hostSessionIdRef = useRef(hostSessionId);
   hostSessionIdRef.current = hostSessionId;
   const modeRef = useRef(mode);
@@ -290,12 +326,18 @@ export function useRaceDistillController(
   getSeedModeRef.current = getSeedMode;
   const getCheckedTurnIdsRef = useRef(getCheckedTurnIds);
   getCheckedTurnIdsRef.current = getCheckedTurnIds;
+  const getInheritedImageLimitRef = useRef(getInheritedImageLimit);
+  getInheritedImageLimitRef.current = getInheritedImageLimit;
+  const inheritedImageModeRef = useRef(inheritedImageMode);
+  inheritedImageModeRef.current = inheritedImageMode;
   const setContextStateRef = useRef(setContextState);
   setContextStateRef.current = setContextState;
 
   const activeTaskIdRef = useRef<string | null>(null);
   const startInFlightRef = useRef(false);
   const startSeqRef = useRef(0);
+  // 每次发起 distill 把单调 reqSeq 编入 launchRunId，避免连点重提炼时旧任务的 cancelled 帧抢认覆盖新任务。
+  const startRunIdRef = useRef<string | null>(null);
   const appliedTaskIdsRef = useRef(new Set<string>());
   const dismissedTaskIdsRef = useRef(new Set<string>());
   const composingRef = useRef(false);
@@ -329,9 +371,12 @@ export function useRaceDistillController(
       // 提炼填入后自动收起原对话文本上下文（防双注），同时独立保留勾选轮次参考图片
       setContextStateRef.current?.({ withContext: false, seedMode: prevSeedMode });
       setInheritedAttachmentTurnIds(turnIds.length > 0 ? [...turnIds] : []);
+      if (!curAnchor) setInheritedImageMode('all');
       setPendingOffer(null);
       setConfirmRedistillPending(false);
       snapshotRef.current = snap;
+      inheritedImageRefsRef.current = snap.inheritedImageRefs ?? [];
+      inheritedImagePromptRestoreRef.current = null;
       setSnapshot(snap);
       setStatus('done');
       setWarnings(snap.warnings ?? []);
@@ -344,13 +389,17 @@ export function useRaceDistillController(
   useEffect(() => {
     if (open && hostSessionId) return;
     startSeqRef.current += 1;
+    startRunIdRef.current = null;
     startInFlightRef.current = false;
     activeTaskIdRef.current = null;
     composingRef.current = false;
     anchorRef.current = null;
     snapshotRef.current = null;
+    inheritedImageRefsRef.current = [];
+    inheritedImagePromptRestoreRef.current = null;
     setAnchor(null);
     setInheritedAttachmentTurnIds(undefined);
+    setInheritedImageMode('all');
     setConfirmRedistillPending(false);
     setPendingOffer(null);
     setSnapshot(null);
@@ -364,13 +413,17 @@ export function useRaceDistillController(
     if (prevHostRef.current === hostSessionId) return;
     prevHostRef.current = hostSessionId;
     startSeqRef.current += 1;
+    startRunIdRef.current = null;
     startInFlightRef.current = false;
     activeTaskIdRef.current = null;
     composingRef.current = false;
     anchorRef.current = null;
     snapshotRef.current = null;
+    inheritedImageRefsRef.current = [];
+    inheritedImagePromptRestoreRef.current = null;
     setAnchor(null);
     setInheritedAttachmentTurnIds(undefined);
+    setInheritedImageMode('all');
     setConfirmRedistillPending(false);
     setPendingOffer(null);
     setSnapshot(null);
@@ -387,7 +440,7 @@ export function useRaceDistillController(
     let alive = true;
     const probedHost = hostSessionId;
     void transport
-      .get(probedHost)
+      .get(probedHost, activeTaskIdRef.current ?? undefined)
       .then((job) => {
         if (!alive || hostSessionIdRef.current !== probedHost || !job) return;
         if (job.status === 'running') {
@@ -397,6 +450,17 @@ export function useRaceDistillController(
           setStatus('running');
           setError(null);
           setWarnings(job.warnings ?? []);
+          return;
+        }
+        if (job.status === 'done' && !job.spec?.trim()) {
+          snapshotRef.current = job;
+          setSnapshot(job);
+          setStatus('error');
+          setError('distill_empty_output');
+          return;
+        }
+        if (job.status === 'done' && job.spec?.trim() && job.mode !== modeRef.current) {
+          setPendingOffer(job);
           return;
         }
         if (
@@ -432,16 +496,36 @@ export function useRaceDistillController(
     };
   }, [applySpecSnapshot, hostSessionId, open, probeReady, resyncToken, transport]);
 
-  // 订阅实时事件：严格按 hostSessionId + activeTaskId 归属校验；自动写入再叠加 launchRunId + !hasSourcePlan + !hasCloneSource
+  const previousModeRef = useRef(mode);
+  useEffect(() => {
+    if (previousModeRef.current === mode) return;
+    previousModeRef.current = mode;
+    const snap = snapshotRef.current;
+    if (
+      snap?.status === 'done' &&
+      snap.spec?.trim() &&
+      snap.mode !== mode &&
+      !dismissedTaskIdsRef.current.has(snap.taskId)
+    ) {
+      setPendingOffer(snap);
+    }
+  }, [mode]);
+
+  // 订阅实时事件：严格按 hostSessionId + activeTaskId 归属校验；自动写入再叠加 startRunId + !hasSourcePlan + !hasCloneSource
   useEffect(() => {
     if (!hostSessionId) return;
     const unsub = transport.subscribe((ev) => {
       if (ev.hostSessionId !== hostSessionId) return;
       const activeTid = activeTaskIdRef.current;
+      const expectedRunId = startRunIdRef.current;
       if (activeTid !== null) {
         if (ev.taskId !== activeTid) return;
-      } else if (startInFlightRef.current && ev.launchRunId === runIdStrRef.current) {
+      } else if (startInFlightRef.current && expectedRunId && ev.launchRunId === expectedRunId) {
+        // expectedRunId 已含唯一 reqSeq：同代 cancelled 安全受理并终止 in-flight（防跨端取消永久卡 running）。
         activeTaskIdRef.current = ev.taskId;
+        if (ev.snapshot.status === 'cancelled') {
+          startInFlightRef.current = false;
+        }
       } else {
         return;
       }
@@ -479,9 +563,15 @@ export function useRaceDistillController(
           setError('distill_empty_output');
           return;
         }
+        if (snap.mode !== modeRef.current) {
+          setStatus('idle');
+          setPendingOffer(snap);
+          return;
+        }
         if (appliedTaskIdsRef.current.has(snap.taskId)) return;
+        const currentReqRunId = `${runIdStrRef.current}:${startSeqRef.current}`;
         if (
-          ev.launchRunId === runIdStrRef.current &&
+          (ev.launchRunId === runIdStrRef.current || ev.launchRunId === currentReqRunId) &&
           !hasSourcePlanRef.current &&
           !hasCloneSourceRef.current
         ) {
@@ -537,6 +627,9 @@ export function useRaceDistillController(
     setAnchor(null);
     setConfirmRedistillPending(false);
     setInheritedAttachmentTurnIds(undefined);
+    inheritedImageRefsRef.current = [];
+    inheritedImagePromptRestoreRef.current = null;
+    setInheritedImageMode('all');
     setStatus((prev) => (prev === 'done' ? 'idle' : prev));
   }, []);
 
@@ -567,19 +660,46 @@ export function useRaceDistillController(
       const previousDraft = hasValidAnchor ? snapshotRef.current?.spec : undefined;
 
       const reqSeq = ++startSeqRef.current;
-      const reqRunId = runIdStrRef.current;
+      const reqRunId = `${runIdStrRef.current}:${reqSeq}`;
+      startRunIdRef.current = reqRunId;
       startInFlightRef.current = true;
       activeTaskIdRef.current = null;
       setError(null);
       setWarnings([]);
       setPendingOffer(null);
       setStatus('running');
+      let contextRecipe = getContextRecipeRef.current();
+      if (curAnchor) {
+        try {
+          const parsed = contextRecipe ? JSON.parse(contextRecipe) as Record<string, unknown> : {};
+          const ids = curAnchor.inheritedTurnIds;
+          const selected = (value: unknown): string[] | undefined =>
+            Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && ids.includes(id)) : undefined;
+          contextRecipe = JSON.stringify({
+            ...parsed,
+            version: 1,
+            mode: curAnchor.prevSeedMode,
+            includedIds: [...ids],
+            stripAssistantIds: selected(parsed.stripAssistantIds),
+            includeAssistantIds: selected(parsed.includeAssistantIds),
+            defaultStrippedIds: selected(parsed.defaultStrippedIds),
+          });
+        } catch {
+          contextRecipe = getContextRecipeRef.current();
+        }
+      }
+      const inheritedImageLimit = inheritedImageModeRef.current === 'none'
+        ? 0
+        : inheritedImageModeRef.current === 'latest'
+          ? getInheritedImageLimitRef.current?.()
+          : undefined;
       try {
         const res = await transport.start({
           hostSessionId: hostId,
           mode: modeRef.current,
           launchRunId: reqRunId,
-          contextRecipe: getContextRecipeRef.current(),
+          contextRecipe,
+          ...(inheritedImageLimit !== undefined ? { inheritedImageLimit } : {}),
           ...(userPrefix ? { userPrefix } : {}),
           ...(previousDraft ? { previousDraft } : {}),
           ...(userEdits ? { userEdits } : {}),
@@ -635,6 +755,9 @@ export function useRaceDistillController(
     setAnchor(null);
     setConfirmRedistillPending(false);
     setInheritedAttachmentTurnIds(undefined);
+    inheritedImageRefsRef.current = [];
+    inheritedImagePromptRestoreRef.current = null;
+    setInheritedImageMode('all');
     writeProgrammatic(nextPrompt);
     setContextStateRef.current?.({ withContext: curAnchor.prevWithContext, seedMode: curAnchor.prevSeedMode });
     setStatus('idle');
@@ -646,6 +769,43 @@ export function useRaceDistillController(
   const userAuthoredPrefix = useMemo(() => extractUserPrefixForDistill(prompt, anchor), [anchor, prompt]);
   const editedInBlock = useMemo(() => isAnchorEdited(prompt, anchor), [anchor, prompt]);
 
+  const selectInheritedImageMode = useCallback((next: RaceInheritedImageMode) => {
+    inheritedImageModeRef.current = next;
+    setInheritedImageMode(next);
+    const refs = inheritedImageRefsRef.current;
+    if (refs.length === 0) {
+      inheritedImagePromptRestoreRef.current = null;
+      return;
+    }
+    const prev = promptRef.current;
+    const restore = inheritedImagePromptRestoreRef.current;
+    let nextPrompt: string | undefined;
+    if (next === 'all') {
+      if (restore && prev === restore.transformed) nextPrompt = restore.original;
+      inheritedImagePromptRestoreRef.current = null;
+    } else {
+      const original = restore && prev === restore.transformed ? restore.original : prev;
+      nextPrompt = remapInheritedImageRefs(original, refs, next, getInheritedImageLimitRef.current?.());
+      inheritedImagePromptRestoreRef.current = { original, transformed: nextPrompt };
+    }
+    if (nextPrompt !== undefined && nextPrompt !== prev) {
+      const advanced = advanceDistillAnchor(prev, nextPrompt, anchorRef.current);
+      anchorRef.current = advanced;
+      setAnchor(advanced);
+      writeProgrammatic(nextPrompt);
+    }
+  }, [writeProgrammatic]);
+
+  const effectiveInheritedAttachmentTurnIds = useMemo(() => {
+    if (inheritedAttachmentTurnIds === undefined) return undefined;
+    if (inheritedImageMode === 'none') return EMPTY_TURN_IDS;
+    return inheritedAttachmentTurnIds;
+  }, [inheritedAttachmentTurnIds, inheritedImageMode]);
+  const rawInheritedImageCount =
+    inheritedAttachmentTurnIds && inheritedAttachmentTurnIds.length > 0
+      ? Math.max(0, snapshot?.inheritedImageCount ?? 0)
+      : 0;
+
   return {
     status,
     snapshot,
@@ -654,7 +814,10 @@ export function useRaceDistillController(
     editedInBlock,
     confirmRedistillPending,
     canUndo: Boolean(anchor && anchor.start >= 0 && anchor.end <= prompt.length && anchor.start < anchor.end),
-    inheritedAttachmentTurnIds,
+    inheritedAttachmentTurnIds: effectiveInheritedAttachmentTurnIds,
+    rawInheritedImageCount,
+    inheritedImageMode,
+    setInheritedImageMode: selectInheritedImageMode,
     pendingConfirmCount,
     pendingConfirmRange,
     userAuthoredPrefix,

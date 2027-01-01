@@ -40,11 +40,16 @@ export async function raceDistillStart(
   const userEdits = optionalStr(params, 'userEdits', 128_000);
   const modelId = optionalStr(params, 'modelId', 200);
   const effort = optionalStr(params, 'effort', 64);
+  const inheritedImageLimit =
+    typeof params.inheritedImageLimit === 'number' && Number.isFinite(params.inheritedImageLimit) && params.inheritedImageLimit >= 0
+      ? Math.floor(params.inheritedImageLimit)
+      : undefined;
 
   const req: RaceDistillStartRequest = {
     hostSessionId: meta.id,
     mode: params.mode,
     launchRunId,
+    ...(inheritedImageLimit !== undefined ? { inheritedImageLimit } : {}),
     ...(contextRecipe !== undefined ? { contextRecipe } : {}),
     ...(userPrefix !== undefined ? { userPrefix } : {}),
     ...(previousDraft !== undefined ? { previousDraft } : {}),
@@ -75,5 +80,11 @@ export function raceDistillGet(
   params: Record<string, unknown>,
 ): RaceDistillJobSnapshot | null {
   const meta = requireRemoteSession(host.deps.sessions, params.hostSessionId);
-  return wrapAppRpcSync(() => host.apps.raceControl.distillGet(meta.id));
+  let taskId: string | undefined;
+  if (params.taskId !== undefined) {
+    const raw = str(params.taskId, 'taskId', 200).trim();
+    if (!raw) throw new RemoteError(-32602, 'invalid_params: taskId');
+    taskId = raw;
+  }
+  return wrapAppRpcSync(() => host.apps.raceControl.distillGet(meta.id, taskId));
 }

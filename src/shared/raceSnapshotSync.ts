@@ -25,12 +25,14 @@ import {
   type RacerRole,
 } from './race';
 import { usesClaudeModelLabels } from './claudeModelLabels';
+import { modelDisplayLabel } from './engineModelCatalog';
 import { raceAvailableCommands, raceCommandAllowed } from './raceMachine';
 import { isRaceRoleLiveBusy, raceMemberStatus } from './raceMemberStatus';
 import { raceNoticeSignature } from './raceNotice';
 import { racePitRolesForStage, raceStageRank, resolveTerminalRoleState } from './raceRoleState';
 import { deriveRacePill } from './raceView';
 import type { RaceRoleViewModel, RaceViewModel, RaceViewRoleConfig } from './raceViewModel';
+import type { EngineId } from './types';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from './remote';
 
 export interface RaceSnapshotCursor {
@@ -108,7 +110,10 @@ export function classifyRaceSnapshotPull(
 }
 
 /** 跨版本中继兼容兜底：当老版本桌面尚未下发 `viewModel` 时，按 `RemoteRaceGroup` 字段等价投影为 `RaceViewModel`。 */
-export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewModel<string> {
+export function fallbackRemoteGroupToViewModel(
+  r: RemoteRaceGroup,
+  resolveModelLabel?: (engine: string, modelId: string) => string | undefined,
+): RaceViewModel<string> {
   if (r.viewModel) return r.viewModel as RaceViewModel<string>;
 
   const mode = resolveRaceWorkflowMode(r.mode);
@@ -262,7 +267,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
         ? {
             displayModelLabel: usesClaudeModelLabels(cfg.engine)
               ? (r.modelLabels?.[cfg.modelId] ?? cfg.modelId)
-              : cfg.modelId,
+              : (resolveModelLabel?.(cfg.engine, cfg.modelId) ?? modelDisplayLabel(cfg.engine, cfg.modelId, { lang: 'zh', short: true })),
           }
         : {}),
       ...(rv?.inputTokens !== undefined ? { inputTokens: rv.inputTokens } : {}),
@@ -452,6 +457,28 @@ function toLegacyRoleView(rv: RaceRoleViewModel): RemoteRaceRoleView {
 }
 
 /** 将权威 `RaceViewModel`（无正文远程模式）折叠为 `RemoteRaceGroup` 兼容线格式。 */
+/** 给已有 RaceViewModel 合并活目录标签，保留原角色状态与兼容字段。 */
+export function applyRaceModelLabelResolver(
+  race: RaceViewModel<string>,
+  resolveModelLabel: (engine: string, modelId: string) => string | undefined,
+): RaceViewModel<string> {
+  let changed = false;
+  const roleViews = { ...race.roleViews };
+  for (const role of Object.keys(race.roles) as RaceRole[]) {
+    const cfg = race.roles[role];
+    const current = roleViews[role];
+    if (!cfg?.modelId || !current) continue;
+    const next = usesClaudeModelLabels(cfg.engine)
+      ? current.displayModelLabel
+      : (resolveModelLabel(cfg.engine, cfg.modelId) ?? current.displayModelLabel);
+    if (next && next !== current.displayModelLabel) {
+      changed = true;
+      roleViews[role] = { ...current, displayModelLabel: next };
+    }
+  }
+  return changed ? { ...race, roleViews } : race;
+}
+
 export function viewModelToRemoteRaceGroup(vm: RaceViewModel): RemoteRaceGroup {
   const roles: RemoteRaceGroup['roles'] = {};
   const roleViews: RemoteRaceGroup['roleViews'] = {};

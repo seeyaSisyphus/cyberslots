@@ -16,7 +16,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath, rm } from 'node:fs/promises';
-import { dirname, extname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { isCustomAcpEngine } from '@shared/engines';
 import { parseRaceContextRecipe } from '@shared/raceContext';
 import type {
@@ -26,6 +26,7 @@ import type {
 } from '@shared/raceDistill';
 import {
   buildStagedTranscript,
+  formatDistillStreamPreview,
   normalizeDistilledSpec,
   STAGED_CHANNEL_A_MAX,
   stepDownEffort,
@@ -38,13 +39,17 @@ import { log } from '../log/logger';
 import type { DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { buildRaceDistillPrompt } from './raceDistillPrompts';
+import { selectInheritedImageOccurrences } from './raceStagedInputSupport';
 
 const SCOPE = 'race.distill';
 const STATE_FILENAME = 'spec-distill-state.json';
 const SAFE_SCRATCH_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.heic', '.heif', '.avif']);
 const MAX_LATEST_BY_HOST = 64;
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 180_000;
+/** 流式预览尾部滚动缓冲上限（字符）：O(1) 常数开销，严禁每拍 `textChunks.join('')`。 */
+const STREAM_PREVIEW_RAW_TAIL_MAX = 400;
+/** 流式预览推送节流窗口（ms，leading + trailing；单常量，弱网/低端机可无架构成本上调）。 */
+const STREAM_PREVIEW_THROTTLE_MS = 120;
 const UNSAFE_OBJ_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 interface InflightScratchRecord {
@@ -77,6 +82,12 @@ interface ActiveAttempt {
   cancelDispatched: boolean;
   errorMessage?: string;
   textChunks: string[];
+  /** 流式预览尾部滚动缓冲（≤400 字符，仅用于单行滚尾预览，不参与最终规格拼接）。 */
+  rawTail: string;
+  /** 流式预览节流定时器（leading + trailing；终态/重试/销毁先 clearTimeout）。 */
+  previewTimer?: ReturnType<typeof setTimeout>;
+  /** 当前节流窗口内是否已有待发射增量（trailing）。 */
+  previewPending: boolean;
   unsubscribe?: () => void;
   resolveDone?: () => void;
   cleanupPromise?: Promise<void>;
@@ -153,11 +164,6 @@ function sanitizeIdForLog(raw: unknown): string {
   return clean.length > 64 ? `${clean.slice(0, 64)}…` : clean;
 }
 
-function normalizeImagePathKey(rawPath: string): string {
-  const abs = resolve(rawPath);
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
-}
-
 function isValidInflightRecord(v: unknown): v is InflightScratchRecord {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const r = v as Record<string, unknown>;
@@ -192,6 +198,8 @@ export class SpecDistillService {
   private readonly now: () => number;
   private readonly nextId: () => string;
   private readonly activeByHost = new Map<string, ActiveJob>();
+  private readonly startingByHost = new Set<string>();
+  private readonly cancelByHost = new Map<string, string | undefined>();
   private readonly latestByHost = new Map<string, RaceDistillJobSnapshot>();
   private readonly disposers: Array<() => void> = [];
   private readonly ready: Promise<void>;
@@ -299,13 +307,10 @@ export class SpecDistillService {
 
   private emit(job: ActiveJob): void {
     const snap: RaceDistillJobSnapshot = { ...job.snapshot };
-    this.latestByHost.delete(snap.hostSessionId);
-    this.latestByHost.set(snap.hostSessionId, snap);
-    if (this.latestByHost.size > MAX_LATEST_BY_HOST) {
-      const oldest = this.latestByHost.keys().next().value;
-      if (oldest !== undefined) this.latestByHost.delete(oldest);
+    if (snap.inheritedImageRefs && snap.inheritedImageRefs.length > 200) {
+      snap.inheritedImageRefs = snap.inheritedImageRefs.slice(0, 200);
     }
-    this.onEvent?.({
+    let eventPayload = {
       hostSessionId: snap.hostSessionId,
       taskId: snap.taskId,
       launchRunId: snap.launchRunId,
@@ -313,17 +318,36 @@ export class SpecDistillService {
       status: snap.status,
       snapshot: snap,
       ts: this.now(),
-    });
+    };
+    // 整帧 128KiB 硬防线：超 112KiB 时优先剥离图片引用表，确保不触发远端回放环整环清空。
+    if (Buffer.byteLength(JSON.stringify(eventPayload), 'utf8') > 112 * 1024 && snap.inheritedImageRefs) {
+      const { inheritedImageRefs: _dropped, ...slimSnap } = snap;
+      eventPayload = { ...eventPayload, snapshot: slimSnap };
+    }
+    this.latestByHost.delete(snap.hostSessionId);
+    this.latestByHost.set(snap.hostSessionId, eventPayload.snapshot);
+    if (this.latestByHost.size > MAX_LATEST_BY_HOST) {
+      const oldest = this.latestByHost.keys().next().value;
+      if (oldest !== undefined) this.latestByHost.delete(oldest);
+    }
+    this.onEvent?.(eventPayload);
   }
 
-  get(hostSessionId: string): RaceDistillJobSnapshot | null {
+  get(hostSessionId: string, taskId?: string): RaceDistillJobSnapshot | null {
     const active = this.activeByHost.get(hostSessionId);
-    if (active) return { ...active.snapshot };
+    if (active) {
+      if (taskId && active.snapshot.taskId !== taskId) return null;
+      return { ...active.snapshot };
+    }
     const latest = this.latestByHost.get(hostSessionId);
-    return latest ? { ...latest } : null;
+    if (!latest) return null;
+    if (taskId && latest.taskId !== taskId) return null;
+    return { ...latest };
   }
 
   async start(req: RaceDistillStartRequest): Promise<{ taskId: string }> {
+    this.startingByHost.add(req.hostSessionId);
+    try {
     await this.ready;
     if (this.sweepPromise) await this.sweepPromise;
     if (this.disposed) throw new Error('race_distill_disposed');
@@ -340,6 +364,8 @@ export class SpecDistillService {
     const prev = this.activeByHost.get(req.hostSessionId);
     if (prev) {
       prev.cancelled = true;
+      // 终态一律先清定时器再剥离 streamPreview（不留迟到定时器复活 running 态）
+      this.stripStreamPreview(prev);
       prev.snapshot.status = 'cancelled';
       prev.snapshot.endedAt = this.now();
       this.activeByHost.delete(req.hostSessionId);
@@ -357,15 +383,28 @@ export class SpecDistillService {
         launchRunId: req.launchRunId,
         status: 'running',
         startedAt: this.now(),
+        // 首帧即带目标元数据（避免图标/模型闪空）；真实档位在 runJob 降档后覆盖
+        engine: target.engine,
+        ...(target.modelId ? { modelId: target.modelId } : {}),
+        ...(target.effort ? { effort: target.effort } : {}),
       },
       cancelled: false,
       hostDeleted: false,
     };
+    const pendingCancelTaskId = this.cancelByHost.get(req.hostSessionId);
+    if (this.cancelByHost.has(req.hostSessionId) && (!pendingCancelTaskId || pendingCancelTaskId === taskId)) {
+      job.cancelled = true;
+      job.snapshot.status = 'cancelled';
+      job.snapshot.endedAt = this.now();
+      this.emit(job);
+      return { taskId };
+    }
     this.activeByHost.set(req.hostSessionId, job);
     this.emit(job);
 
     job.runner = this.runJob(job, req, target).catch((err) => {
       if (job.cancelled || this.activeByHost.get(req.hostSessionId) !== job) return;
+      this.stripStreamPreview(job);
       job.snapshot.status = 'error';
       job.snapshot.error = err instanceof Error ? err.message : String(err);
       job.snapshot.endedAt = this.now();
@@ -374,19 +413,35 @@ export class SpecDistillService {
     });
 
     return { taskId };
+    } finally {
+      this.startingByHost.delete(req.hostSessionId);
+      this.cancelByHost.delete(req.hostSessionId);
+    }
   }
 
   async cancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }> {
+    const starting = this.startingByHost.has(hostSessionId);
+    if (!taskId) this.cancelByHost.set(hostSessionId, undefined);
     await this.ready;
     const job = this.activeByHost.get(hostSessionId);
-    if (!job) return { cancelled: false };
-    if (taskId && job.snapshot.taskId !== taskId) return { cancelled: false };
+    if (!job) {
+      if (starting && !taskId) return { cancelled: true };
+      if (taskId) this.cancelByHost.set(hostSessionId, taskId);
+      else this.cancelByHost.delete(hostSessionId);
+      return { cancelled: false };
+    }
+    if (taskId && job.snapshot.taskId !== taskId) {
+      this.cancelByHost.delete(hostSessionId);
+      return { cancelled: false };
+    }
     job.cancelled = true;
+    this.stripStreamPreview(job);
     job.snapshot.status = 'cancelled';
     job.snapshot.endedAt = this.now();
     this.activeByHost.delete(hostSessionId);
     job.attempt?.resolveDone?.();
     await this.cleanupAttempt(job, job.attempt);
+    this.cancelByHost.delete(hostSessionId);
     this.emit(job);
     return { cancelled: true };
   }
@@ -559,6 +614,7 @@ export class SpecDistillService {
     this.disposers.length = 0;
     for (const job of this.activeByHost.values()) {
       job.cancelled = true;
+      this.stripStreamPreview(job);
       job.attempt?.resolveDone?.();
       void this.cleanupAttempt(job, job.attempt);
     }
@@ -591,10 +647,10 @@ export class SpecDistillService {
     if (changed) this.persistState();
   }
 
-  private buildTranscriptFor(
+  private async buildTranscriptFor(
     req: RaceDistillStartRequest,
     lang: 'zh' | 'en',
-  ): { block: string; tagName: string; turnCount: number; imageCount: number } {
+  ): Promise<{ block: string; tagName: string; turnCount: number; imageCount: number; imageRefs: Array<{ index: number; sourceTurnId: string }> }> {
     const rawMessages = this.sessions.getMessages(req.hostSessionId) as unknown as readonly SeedSourceMessage[];
     let rawRecipe: unknown = req.contextRecipe;
     if (typeof rawRecipe === 'string') {
@@ -613,28 +669,35 @@ export class SpecDistillService {
     const parsedRecipe = rawRecipe ? parseRaceContextRecipe(rawRecipe) : undefined;
     const includedIds = parsedRecipe?.includedIds ?? [];
     if (includedIds.length === 0) {
-      return { block: '', tagName: 'transcript-empty', turnCount: 0, imageCount: 0 };
+      return { block: '', tagName: 'transcript-empty', turnCount: 0, imageCount: 0, imageRefs: [] };
     }
 
-    // 仅派生整数序号 [图 N]（与 raceStagedInputSupport.ts 顺序一致），绝不向提炼会话发送图片本体
-    const includedSet = new Set(includedIds);
+    const maxImages =
+      req.inheritedImageLimit !== undefined && Number.isFinite(req.inheritedImageLimit)
+        ? Math.max(0, Math.floor(req.inheritedImageLimit))
+        : undefined;
+    const { occurrences, skippedTurnIds } = await selectInheritedImageOccurrences(rawMessages, includedIds, maxImages);
     const imageIndicesByTurn = new Map<string, number[]>();
-    const pathToImageIdx = new Map<string, number>();
-    let nextImgIdx = 1;
-    for (const m of rawMessages) {
-      if (m.kind !== 'user' || !includedSet.has(m.id) || !m.attachments?.length) continue;
-      for (const att of m.attachments) {
-        if (typeof att !== 'string' || !IMAGE_EXTS.has(extname(att).toLowerCase())) continue;
-        const pk = normalizeImagePathKey(att);
-        let idx = pathToImageIdx.get(pk);
-        if (idx === undefined) {
-          idx = nextImgIdx++;
-          pathToImageIdx.set(pk, idx);
-        }
-        const list = imageIndicesByTurn.get(m.id) ?? [];
-        if (!list.includes(idx)) list.push(idx);
-        imageIndicesByTurn.set(m.id, list);
+    const shaToImageIdx = new Map<string, number>();
+    for (const occ of occurrences) {
+      let idx = shaToImageIdx.get(occ.sha256);
+      if (idx === undefined) {
+        idx = shaToImageIdx.size + 1;
+        shaToImageIdx.set(occ.sha256, idx);
       }
+      const list = imageIndicesByTurn.get(occ.sourceTurnId) ?? [];
+      if (!list.includes(idx)) list.push(idx);
+      imageIndicesByTurn.set(occ.sourceTurnId, list);
+    }
+    const imageRefs = [...shaToImageIdx.values()].sort((a, b) => a - b).map((index) => ({
+      index,
+      sourceTurnId: [...imageIndicesByTurn.entries()].find(([, indices]) => indices.includes(index))?.[0] ?? '',
+    }));
+    if (skippedTurnIds.length > 0) {
+      log.warn('race.stagedInput', 'skipped missing inherited images while distilling spec', {
+        taskId: req.launchRunId,
+        skippedCount: skippedTurnIds.length,
+      });
     }
 
     const assistantPolicy =
@@ -652,11 +715,21 @@ export class SpecDistillService {
       maxChars: STAGED_CHANNEL_A_MAX,
       lang,
     });
+    if (built.truncated) {
+      log.warn('race.distill', 'distill transcript truncated to budget', {
+        totalChars: built.totalChars,
+        emittedChars: built.block.length,
+        keptTurns: built.turnCount,
+        droppedTurns: built.droppedTurnCount,
+        clippedTurns: built.clippedTurnCount,
+      });
+    }
     return {
       block: built.block,
       tagName: built.tagName,
       turnCount: built.turnCount,
-      imageCount: pathToImageIdx.size,
+      imageCount: shaToImageIdx.size,
+      imageRefs,
     };
   }
 
@@ -709,6 +782,9 @@ export class SpecDistillService {
   }
 
   private cleanupAttempt(job: ActiveJob, attempt: ActiveAttempt | undefined): Promise<void> {
+    // 先清节流定时器再剥离预览：cleanup 后不允许迟到定时器再发 running 帧
+    this.clearStreamPreviewTimer(attempt);
+    if (job.snapshot.streamPreview !== undefined) delete job.snapshot.streamPreview;
     if (!attempt) return Promise.resolve();
     if (attempt.cleanupPromise) return attempt.cleanupPromise;
     const run = (async () => {
@@ -740,6 +816,57 @@ export class SpecDistillService {
     return run;
   }
 
+  /** 清掉当前 attempt 的流式预览节流定时器（终态 / 重试 / 清理 / dispose 统一入口）。 */
+  private clearStreamPreviewTimer(attempt: ActiveAttempt | undefined): void {
+    if (!attempt) return;
+    if (attempt.previewTimer) {
+      clearTimeout(attempt.previewTimer);
+      attempt.previewTimer = undefined;
+    }
+    attempt.previewPending = false;
+  }
+
+  /** 终态 / 重试 / 销毁：先 clearTimeout 再剥离 streamPreview。 */
+  private stripStreamPreview(job: ActiveJob, attempt: ActiveAttempt | undefined = job.attempt): void {
+    this.clearStreamPreviewTimer(attempt);
+    if (job.snapshot.streamPreview !== undefined) delete job.snapshot.streamPreview;
+  }
+
+  /**
+   * 记一拍 `text.delta`：维护 400 字尾部滚动缓冲（O(1) 常数开销）并按 120ms
+   * leading + trailing 节流发射预览帧。
+   */
+  private noteStreamDelta(job: ActiveJob, attempt: ActiveAttempt, text: string): void {
+    attempt.rawTail = `${attempt.rawTail}${text}`.slice(-STREAM_PREVIEW_RAW_TAIL_MAX);
+    if (attempt.previewTimer) {
+      // 窗口内：只标记待发射，由窗口末尾的 trailing 帧统一带走
+      attempt.previewPending = true;
+      return;
+    }
+    this.flushStreamPreview(job, attempt);
+    const timer = setTimeout(() => {
+      attempt.previewTimer = undefined;
+      if (!attempt.previewPending) return;
+      attempt.previewPending = false;
+      this.flushStreamPreview(job, attempt);
+    }, STREAM_PREVIEW_THROTTLE_MS);
+    timer.unref?.();
+    attempt.previewTimer = timer;
+  }
+
+  /**
+   * 发射一帧预览。守卫：仅在任务仍归属本宿主、未取消、未污染时发射；
+   * 清洗为空（围栏 / 分隔线 / 标题前缀）时保留上一帧有效预览，不回退闪烁到等待文案。
+   */
+  private flushStreamPreview(job: ActiveJob, attempt: ActiveAttempt): void {
+    if (job.cancelled || this.activeByHost.get(job.snapshot.hostSessionId) !== job || attempt.contaminated) return;
+    const next = formatDistillStreamPreview(attempt.rawTail);
+    if (!next) return;
+    if (job.snapshot.streamPreview === next) return;
+    job.snapshot.streamPreview = next;
+    this.emit(job);
+  }
+
   private async runJob(
     job: ActiveJob,
     req: RaceDistillStartRequest,
@@ -747,9 +874,10 @@ export class SpecDistillService {
   ): Promise<void> {
     await this.ready;
     const lang = mainLang() === 'en' ? 'en' : 'zh';
-    const transcript = this.buildTranscriptFor(req, lang);
+    const transcript = await this.buildTranscriptFor(req, lang);
     job.snapshot.sourceTurnCount = transcript.turnCount;
     job.snapshot.inheritedImageCount = transcript.imageCount;
+    job.snapshot.inheritedImageRefs = transcript.imageRefs?.slice(0, 200);
     const promptText = buildRaceDistillPrompt({
       mode: req.mode,
       transcriptBlock: transcript.block,
@@ -772,6 +900,12 @@ export class SpecDistillService {
       req.effort ??
       (supported && supported.length > 0 ? stepDownEffort(supported, target.effort) : undefined);
 
+    // 降档计算完成后、sessions.create() 之前：把**实际运行档位**写回快照并补发 1 帧 running
+    // （异步 getSupportedEfforts 会让初始档位与真实档位存在短暂窗口，这里立即收口）
+    if (effort) job.snapshot.effort = effort;
+    else delete job.snapshot.effort;
+    if (!job.cancelled && this.activeByHost.get(req.hostSessionId) === job) this.emit(job);
+
     for (const attemptIndex of [0, 1] as const) {
       if (job.cancelled || this.activeByHost.get(req.hostSessionId) !== job) return;
       const attempt: ActiveAttempt = {
@@ -780,6 +914,8 @@ export class SpecDistillService {
         contaminated: false,
         cancelDispatched: false,
         textChunks: [],
+        rawTail: '',
+        previewPending: false,
       };
       job.attempt = attempt;
       const meta = await this.sessions.create({
@@ -800,6 +936,18 @@ export class SpecDistillService {
         await this.cleanupAttempt(job, attempt);
         return;
       }
+
+      // 创建成功后、发题前：把会话**真实**元数据回填快照并补发一帧 running。
+      // 真实创建流程会再次解析模型（缺省回落引擎默认）、回落默认档位并按槽位能力钳位，
+      // 预计算值可能与真实值不一致 —— 运行条必须展示会话真实运行值，且后续 prompt 用同一真实档位。
+      const actualModelId = typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
+      const actualEffort = typeof meta.effort === 'string' ? meta.effort.trim() : '';
+      if (meta.engine) job.snapshot.engine = meta.engine;
+      if (actualModelId) job.snapshot.modelId = actualModelId;
+      else delete job.snapshot.modelId;
+      if (actualEffort) job.snapshot.effort = actualEffort;
+      else delete job.snapshot.effort;
+      this.emit(job);
 
       const donePromise = new Promise<void>((resolveDone) => {
         attempt.resolveDone = resolveDone;
@@ -833,7 +981,9 @@ export class SpecDistillService {
           return;
         }
         if (ev.type === 'text.delta' && typeof ev.text === 'string') {
+          if (attempt.contaminated) return;
           attempt.textChunks.push(ev.text);
+          this.noteStreamDelta(job, attempt, ev.text);
           return;
         }
         if (ev.type === 'error' && typeof ev.message === 'string' && ev.message.trim()) {
@@ -868,7 +1018,8 @@ export class SpecDistillService {
 
       try {
         const promptPromise = this.sessions
-          .prompt(meta.id, promptText, undefined, effort)
+          // 用创建后的真实档位发题（与运行条展示同源；无档位时交回会话自身默认）
+          .prompt(meta.id, promptText, undefined, actualEffort || undefined)
           .then(() => undefined)
           .catch((err) => {
             if (!attempt.contaminated && !job.cancelled && !attempt.errorMessage) {
@@ -890,7 +1041,12 @@ export class SpecDistillService {
 
       if (job.cancelled || this.activeByHost.get(req.hostSessionId) !== job) return;
       if (attempt.contaminated) {
-        if (attemptIndex === 0) continue;
+        if (attemptIndex === 0) {
+          // L2 重试：rawTail / 节流器随新 attempt 重建，旧预览立即清零并补发一帧 running
+          this.stripStreamPreview(job, attempt);
+          if (!job.cancelled && this.activeByHost.get(req.hostSessionId) === job) this.emit(job);
+          continue;
+        }
         job.snapshot.status = 'contaminated';
         job.snapshot.warnings = ['contaminated_retry_exhausted'];
         job.snapshot.endedAt = this.now();
@@ -912,7 +1068,19 @@ export class SpecDistillService {
       const norm = normalizeDistilledSpec(raw, lang);
       if (!norm.validHeading || !norm.spec.trim()) {
         job.snapshot.status = 'error';
+        job.snapshot.spec = null;
         job.snapshot.error = 'distill_empty_output';
+        job.snapshot.endedAt = this.now();
+        this.activeByHost.delete(req.hostSessionId);
+        this.emit(job);
+        return;
+      }
+      // 字节硬上限：避免单条 `race.distill` done 事件突破远端 128KiB 单事件上限而清空整个回放环。
+      const specJsonBytes = Buffer.byteLength(JSON.stringify(norm.spec), 'utf8');
+      if (specJsonBytes > 96 * 1024) {
+        job.snapshot.status = 'error';
+        job.snapshot.spec = null;
+        job.snapshot.error = 'distill_output_too_large';
         job.snapshot.endedAt = this.now();
         this.activeByHost.delete(req.hostSessionId);
         this.emit(job);

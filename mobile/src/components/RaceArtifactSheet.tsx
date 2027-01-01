@@ -4,13 +4,17 @@
  * 关闭离场动画期间保留最后一份正文/标题（ref 兜底），避免内容闪成加载态。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { MessageSquarePlus, X } from 'lucide-react';
 
 import { engineRoleModelLabel, raceModelDisplayLabelForPair } from '@shared/claudeModelLabels';
 import { resolveAuditRoleLabels, type AuditorRole } from '@shared/raceAuditRoles';
 import type { RaceViewModel, RaceViewRoleConfig } from '@shared/raceViewModel';
 import { useI18nStore, useT } from '../i18n';
+import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useEnterLeave } from '../hooks/useEnterLeave';
+import { MOBILE_Z_CLASS } from '../layers/zIndex';
 import { raceArtifactCacheKey } from '../store/raceArtifactActions';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
@@ -19,6 +23,42 @@ import type { OpenLocalFile } from './MobileMdLink';
 import { EngineIcon } from './EngineIcon';
 import { Sheet } from './Sheet';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
+
+function RaceArtifactDialog({
+  open,
+  label,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  label: string;
+  onClose: () => void;
+  children: ReactNode;
+}): JSX.Element | null {
+  const { mounted, leaving } = useEnterLeave(open, 160);
+  useBackIntercept(open, onClose, { modal: 'race-artifact-dialog' });
+  if (!mounted) return null;
+
+  return createPortal(
+    <div
+      data-testid="race-artifact-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label={label || undefined}
+      className={`fixed inset-0 ${MOBILE_Z_CLASS.highSheet} flex items-center justify-center bg-black/45 px-4 py-6 backdrop-blur-sm ${leaving ? 'overlay-out' : 'overlay-in'}`}
+      style={leaving ? { pointerEvents: 'none' } : undefined}
+    >
+      <div
+        className={`flex h-[78dvh] max-h-[780px] w-full max-w-md flex-col overflow-hidden rounded-[22px] border border-line/60 shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        style={{ background: 'var(--bg)' }}
+      >
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 export default function RaceArtifactSheet({
   raceId,
   kind,
@@ -32,6 +72,7 @@ export default function RaceArtifactSheet({
   onOpenFile,
   race,
   onQuote,
+  presentation = 'sheet',
 }: {
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
@@ -52,6 +93,8 @@ export default function RaceArtifactSheet({
   race?: RaceViewModel<string> | null;
   /** 「引用到对话」回调（可选；传入时底部显示引用条，携带正文、标题与产物类别）。 */
   onQuote?: (text: string, title: string, kind?: RemoteRaceArtifactKind) => void;
+  /** rail 使用居中弹窗；赛马页保持贴底抽屉。 */
+  presentation?: 'sheet' | 'dialog';
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -224,8 +267,8 @@ export default function RaceArtifactSheet({
     };
   }, [fetchArtifact]);
 
-  return (
-    <Sheet open={!!kind} onClose={onClose} dock>
+  const content = (
+    <>
       {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡；shrink-0 防止长正文挤压顶栏 */}
       <div className="flex shrink-0 items-center justify-between px-5 pt-3.5 pb-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -380,6 +423,16 @@ export default function RaceArtifactSheet({
           </button>
         </div>
       )}
+    </>
+  );
+
+  return presentation === 'dialog' ? (
+    <RaceArtifactDialog open={!!kind} label={effectiveTitle} onClose={onClose}>
+      {content}
+    </RaceArtifactDialog>
+  ) : (
+    <Sheet open={!!kind} onClose={onClose} dock>
+      {content}
     </Sheet>
   );
 }

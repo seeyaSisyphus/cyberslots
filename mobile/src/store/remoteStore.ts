@@ -39,7 +39,6 @@ import {
   callRaceUpdateRoleAction,
   type MobileRaceReopenOptions,
   type MobileRaceSetPreJudgeModeOptions,
-  type RaceCwdConflictState,
 } from './remoteStoreRaceM3';
 import {
   acceptRuntimeSnapshot,
@@ -363,8 +362,6 @@ export interface RemoteStore extends PersistedState {
   raceFireClone: RaceCloneSource | null;
   /** 4 模式发令预填（PlanDoc「多模型审辩」/ Exit ③「转执行并审修」等）。 */
   raceFirePrefill: (RaceLaunchPrefill & { parentSessionId?: string }) | null;
-  /** §4.3B 最近一次同工作区并发写盘拒绝（finalize/reopen 返回 false 后由调用方弹出轻量确认）。 */
-  raceLastCwdConflict: RaceCwdConflictState | null;
   /** 最近一次人工放行失败原因（含 workspace busy / 常规失败，供 AuditCard 区分提示文案）。 */
   raceOverrideLastReject: { raceId: string; kind: 'blocked' | 'error'; seq: number } | null;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
@@ -459,7 +456,7 @@ export interface RemoteStore extends PersistedState {
   adoptRace: (raceId: string, strategy: RemoteRaceAdoptStrategy, comment?: string) => Promise<boolean>;
   /** 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
   reviseRace: (raceId: string, annotation: string) => Promise<boolean>;
-  /** 定稿当前最终方案 → 进入 Builder 执行（支持同工作区并发确认 forceConcurrentWrite）。 */
+  /** 定稿当前最终方案 → 进入 Builder 执行。 */
   finalizeRace: (raceId: string, opts?: RaceFinalizeOptions) => Promise<boolean>;
   /** §4.1b 从未交付显式追加轮数重进 repairing。 */
   reopenRace: (raceId: string, opts?: MobileRaceReopenOptions) => Promise<boolean>;
@@ -470,7 +467,6 @@ export interface RemoteStore extends PersistedState {
   /** §4.4 设置或清空克隆配置源。 */
   setRaceFireClone: (clone: RaceCloneSource | null) => void;
   setRaceFirePrefill: (prefill: (RaceLaunchPrefill & { parentSessionId?: string }) | null) => void;
-  clearRaceCwdConflict: () => void;
   /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
   loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind, opts?: LoadRaceArtifactOptions) => Promise<boolean>;
   /** 审计前调整审计槽位人数与预设（race.setAuditorRoster）。 */
@@ -906,7 +902,6 @@ export const useRemoteStore = create<RemoteStore>()(
       raceHostUnlockedKeys: {},
       raceFireClone: null,
       raceFirePrefill: null,
-      raceLastCwdConflict: null,
       raceOverrideLastReject: null,
       messageBodies: {},
       settings: null,
@@ -1363,34 +1358,18 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ raceFirePrefill: prefill });
       },
 
-      clearRaceCwdConflict: () => {
-        set({ raceLastCwdConflict: null });
-      },
-
       finalizeRace: async (raceId, opts) => {
-        const res = await callRaceFinalizeAction(client, raceId, opts);
-        if (res.race) {
-          set((s) => ({
-            ...applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, res.race!),
-            raceLastCwdConflict: null,
-          }));
-          return true;
-        }
-        set({ raceLastCwdConflict: res.cwdConflict ? { raceId, action: 'finalize', seq: ++seq } : null });
-        return false;
+        const race = await callRaceFinalizeAction(client, raceId, opts);
+        if (!race) return false;
+        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
+        return true;
       },
 
       reopenRace: async (raceId, opts) => {
-        const res = await callRaceReopenAction(client, raceId, opts);
-        if (res.race) {
-          set((s) => ({
-            ...applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, res.race!),
-            raceLastCwdConflict: null,
-          }));
-          return true;
-        }
-        set({ raceLastCwdConflict: res.cwdConflict ? { raceId, action: 'reopen', seq: ++seq } : null });
-        return false;
+        const race = await callRaceReopenAction(client, raceId, opts);
+        if (!race) return false;
+        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
+        return true;
       },
 
       setRacePreJudgeMode: async (raceId, opts) => {

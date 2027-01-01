@@ -17,24 +17,378 @@ import { findVirtualArtifactRef, hasReadOnlyPlanDirective } from './racePlanGuar
 import { isRaceResultOverridden } from './raceResultReport';
 import {
   isRaceSeedSelectableMessage,
-  SEED_CONVERSATION_TEXT_MAX,
   type RaceSeedItem,
   type SeedLang,
   type SeedSourceMessage,
 } from './raceSeed';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import type { RaceAssistantPolicy } from './raceContext';
+import { stripThinkTagResidue } from './thinkTagResidue';
+import { cleanLine } from './thinkingPreview';
 
 export { classifySeedToolCallWrite } from './raceSeed';
 
-/** 通道 A（需求提炼器）输入预算：保留更完整的前序需求与定向实施汇报。 */
-export const STAGED_CHANNEL_A_MAX = 48_000;
-/** 通道 B（第三人称参考数据块）输入预算。 */
-export const STAGED_CHANNEL_B_MAX = SEED_CONVERSATION_TEXT_MAX;
+/** 通道 A（需求提炼器）输入预算：单次总结无多轮工具 Loop，给足完整长对话空间。 */
+export const STAGED_CHANNEL_A_MAX = 160_000;
+/** 通道 B（第三人称参考数据块）输入预算：独立于 legacy `SEED_CONVERSATION_TEXT_MAX`（24k）。 */
+export const STAGED_CHANNEL_B_MAX = 100_000;
+/** 超预算时首轮锚点限额（再与总预算 15% 取小，避免超长第 1 轮吞掉大半预算）。 */
+export const STAGED_HEAD_ANCHOR_MAX = 2_500;
 /** 通道 A 定向回填单轮实施汇报字符上限（头 25% + 尾 75%）。 */
 export const STAGED_BACKFILL_REPORT_MAX = 1_200;
 
-/** 剥离「涉及文件：... / Files: ...」定位行（第三人称数据块禁止混入工具文件清单）。 */
+export type StagedTurnBudgetStatus = 'kept' | 'clipped' | 'omitted';
+
+export interface StagedSeedBudgetEstimate {
+  /** 未钳位真实估算字符数（含外层标签开销）。 */
+  readonly rawChars: number;
+  /** 通道 B 直带上限。 */
+  readonly channelBMax: number;
+  /** 通道 A 提炼上限。 */
+  readonly channelAMax: number;
+  /** 是否超出通道 B 上限（发令时会按优先级裁剪并省略中段）。 */
+  readonly exceedsChannelB: boolean;
+  /** 是否连通道 A（自动提炼）上限也超出。 */
+  readonly exceedsChannelA: boolean;
+  /** 预计完整省略的轮数。 */
+  readonly omittedCount: number;
+  /** 预计部分截断（如首轮限额或单轮超长/只留提问未留回复）的轮数。 */
+  readonly clippedCount: number;
+  /** `item.id` → 预算分配状态（仅包含已勾选且会进入参考块的条目）。 */
+  readonly statusById: Readonly<Record<string, StagedTurnBudgetStatus>>;
+}
+
+interface StagedTurnSlot {
+  id: string;
+  userPart: string;
+  assistantPart: string;
+  explicitAssistant: boolean;
+}
+
+interface StagedTurnAlloc {
+  userText: string;
+  assistantText: string;
+  clipped: boolean;
+}
+
+const STAGED_TAG_OVERHEAD =
+  '<originating_conversation-00000000>\n\n</originating_conversation-00000000>'.length;
+
+function formatStagedGap(count: number, lang: SeedLang): string {
+  return lang === 'en'
+    ? `… (${count} historical turn(s) omitted)`
+    : `…（此处省略 ${count} 轮历史参考）`;
+}
+
+function renderStagedBody(
+  slots: readonly StagedTurnSlot[],
+  allocs: readonly StagedTurnAlloc[],
+  directSection: string | undefined,
+  lang: SeedLang,
+): string {
+  const blocks: string[] = [];
+  let gapRun = 0;
+  for (let i = 0; i < slots.length; i += 1) {
+    const alloc = allocs[i]!;
+    const text = alloc.userText && alloc.assistantText
+      ? `${alloc.userText}\n\n${alloc.assistantText}`
+      : (alloc.userText || alloc.assistantText);
+    if (text) {
+      if (gapRun > 0) {
+        blocks.push(formatStagedGap(gapRun, lang));
+        gapRun = 0;
+      }
+      blocks.push(text);
+    } else {
+      gapRun += 1;
+    }
+  }
+  if (gapRun > 0) blocks.push(formatStagedGap(gapRun, lang));
+  if (directSection) blocks.push(directSection);
+  return blocks.join('\n\n');
+}
+
+function clipHeadTail(text: string, maxChars: number, headRatio = 0.25): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return '';
+  if (maxChars <= 6) return text.slice(text.length - maxChars);
+  const marker = '\n…\n';
+  const budget = Math.max(0, maxChars - marker.length);
+  const head = Math.floor(budget * headRatio);
+  const tail = budget - head;
+  return `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
+}
+
+function allocateStagedBudget(
+  slots: readonly StagedTurnSlot[],
+  directSection: string | undefined,
+  bodyBudget: number,
+  lang: SeedLang,
+): {
+  body: string;
+  totalBodyChars: number;
+  truncated: boolean;
+  turnCount: number;
+  droppedTurnCount: number;
+  clippedTurnCount: number;
+  statusById: Record<string, StagedTurnBudgetStatus>;
+} {
+  const fullAllocs: StagedTurnAlloc[] = slots.map((s) => ({
+    userText: s.userPart,
+    assistantText: s.assistantPart,
+    clipped: false,
+  }));
+  const fullBody = renderStagedBody(slots, fullAllocs, directSection, lang);
+  const totalBodyChars = fullBody.length;
+  if (totalBodyChars <= bodyBudget) {
+    const statusById: Record<string, StagedTurnBudgetStatus> = {};
+    for (const s of slots) statusById[s.id] = 'kept';
+    return {
+      body: fullBody,
+      totalBodyChars,
+      truncated: false,
+      turnCount: slots.length,
+      droppedTurnCount: 0,
+      clippedTurnCount: 0,
+      statusById,
+    };
+  }
+
+  const n = slots.length;
+  const allocs: StagedTurnAlloc[] = slots.map(() => ({
+    userText: '',
+    assistantText: '',
+    clipped: false,
+  }));
+  const fits = (idx: number, next: StagedTurnAlloc, limit: number): boolean => {
+    const prev = allocs[idx]!;
+    allocs[idx] = next;
+    const len = renderStagedBody(slots, allocs, directSection, lang).length;
+    allocs[idx] = prev;
+    return len <= limit;
+  };
+  const tryCommit = (idx: number, next: StagedTurnAlloc, limit = bodyBudget): boolean => {
+    if (!fits(idx, next, limit)) return false;
+    allocs[idx] = next;
+    return true;
+  };
+  const clipSlotToFit = (idx: number, text: string, headRatio: number): string => {
+    let lo = 0;
+    let hi = text.length;
+    let best = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const cand = clipHeadTail(text, mid, headRatio);
+      if (fits(idx, { userText: cand, assistantText: '', clipped: true }, bodyBudget)) {
+        best = cand;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  };
+
+  // 超预算时为首轮锚点预留小额空间（≤2,500 且 ≤预算 15%），避免超长第 1 轮吞掉大半预算。
+  const headCap = bodyBudget >= 400 ? Math.min(STAGED_HEAD_ANCHOR_MAX, Math.floor(bodyBudget * 0.15)) : 0;
+  const headReserve =
+    n > 1 && headCap > 0 && slots[0]!.userPart
+      ? Math.min(slots[0]!.userPart.length, headCap) + formatStagedGap(1, lang).length + 4
+      : 0;
+
+  // P1：从末尾向前保连续的「提问 + 助手方案」成对窗口。
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const s = slots[i]!;
+    const pair: StagedTurnAlloc = { userText: s.userPart, assistantText: s.assistantPart, clipped: false };
+    const limit = i > 0 ? Math.max(0, bodyBudget - headReserve) : bodyBudget;
+    if (tryCommit(i, pair, limit)) continue;
+    // 若最后 1 轮本身超预算，先放宽 headReserve 再逐级保尾裁剪，确保末轮不至于整轮消失。
+    if (i === n - 1) {
+      if (tryCommit(i, pair, bodyBudget)) break;
+      if (s.userPart && s.assistantPart && tryCommit(i, { userText: s.userPart, assistantText: '', clipped: true })) {
+        let lo = 0;
+        let hi = s.assistantPart.length;
+        let best = '';
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const cand = clipHeadTail(s.assistantPart, mid, 0.25);
+          if (fits(i, { userText: s.userPart, assistantText: cand, clipped: true }, bodyBudget)) {
+            best = cand;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best) allocs[i] = { userText: s.userPart, assistantText: best, clipped: true };
+      } else if (s.userPart) {
+        const cand = clipSlotToFit(i, s.userPart, 0.25);
+        if (cand) allocs[i] = { userText: cand, assistantText: '', clipped: true };
+      } else if (s.assistantPart) {
+        const cand = clipSlotToFit(i, s.assistantPart, 0.25);
+        if (cand) allocs[i] = { userText: '', assistantText: cand, clipped: true };
+      }
+    }
+    break;
+  }
+
+  // P2：首轮锚点（限额保留开场目标与尾部约束，70% 头 + 30% 尾）。
+  if (n > 1 && headCap > 0 && !allocs[0]!.userText && !allocs[0]!.assistantText && slots[0]!.userPart) {
+    const rawHead = slots[0]!.userPart;
+    if (rawHead.length <= headCap) {
+      tryCommit(0, { userText: rawHead, assistantText: '', clipped: false });
+    } else {
+      const clippedHead = clipHeadTail(rawHead, headCap, 0.7);
+      tryCommit(0, { userText: clippedHead, assistantText: '', clipped: true });
+    }
+  }
+
+  // P3：用户显式点开的助手方案（从新到旧优先保住）。
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const s = slots[i]!;
+    if (!s.explicitAssistant || !s.assistantPart || allocs[i]!.assistantText) continue;
+    const nextUser = allocs[i]!.userText || s.userPart;
+    const nextClipped = allocs[i]!.userText ? allocs[i]!.clipped : false;
+    tryCommit(i, { userText: nextUser, assistantText: s.assistantPart, clipped: nextClipped });
+  }
+
+  // P4：中段轮次提问优先（从新到旧尽力装填）。
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const s = slots[i]!;
+    if (!s.userPart || allocs[i]!.userText) continue;
+    tryCommit(i, { ...allocs[i]!, userText: s.userPart });
+  }
+
+  // P5：仍有剩余预算时，从新到旧补足其余助手回复。
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const s = slots[i]!;
+    if (!s.assistantPart || allocs[i]!.assistantText) continue;
+    tryCommit(i, { ...allocs[i]!, assistantText: s.assistantPart });
+  }
+
+  let body = renderStagedBody(slots, allocs, directSection, lang);
+  if (body.length > bodyBudget) {
+    const fallbackGap = n > 0 ? formatStagedGap(n, lang) : '';
+    body = fallbackGap && fallbackGap.length <= bodyBudget ? fallbackGap : body.slice(0, bodyBudget);
+  }
+
+  const statusById: Record<string, StagedTurnBudgetStatus> = {};
+  let turnCount = 0;
+  let droppedTurnCount = 0;
+  let clippedTurnCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    const s = slots[i]!;
+    const a = allocs[i]!;
+    if (!a.userText && !a.assistantText) {
+      statusById[s.id] = 'omitted';
+      droppedTurnCount += 1;
+    } else if (
+      a.clipped ||
+      (s.userPart && !a.userText) ||
+      (s.assistantPart && !a.assistantText)
+    ) {
+      statusById[s.id] = 'clipped';
+      turnCount += 1;
+      clippedTurnCount += 1;
+    } else {
+      statusById[s.id] = 'kept';
+      turnCount += 1;
+    }
+  }
+
+  return {
+    body,
+    totalBodyChars,
+    truncated: true,
+    turnCount,
+    droppedTurnCount,
+    clippedTurnCount,
+    statusById,
+  };
+}
+
+/** 分阶段模式预览预算估算（与 `buildStagedTranscript` 共用同一分配器；返回未钳位真实字数及逐轮状态）。 */
+export function estimateStagedSeedBudget(
+  items: readonly RaceSeedItem[],
+  lang: SeedLang,
+  mode: 'user-only' | 'conversation',
+): StagedSeedBudgetEstimate {
+  const slots: StagedTurnSlot[] = [];
+  let turnNum = 0;
+  for (const it of items) {
+    if (!it.checked) continue;
+    const text = it.text.trim();
+    const userPart = !it.isRaceResult && text
+      ? `${lang === 'en' ? `[Turn ${turnNum + 1} · Historical User Request]` : `[第 ${turnNum + 1} 轮 · 历史用户提问]`}\n${text}`
+      : '';
+    let assistantPart = '';
+    if (mode === 'conversation' && it.includeAssistant !== false && it.assistantText?.trim()) {
+      const clean = stripInvolvedFilesLines(it.assistantText);
+      if (clean) {
+        if (it.isRaceResult) {
+          if (it.hasRaceFinalPlan) {
+            const label =
+              lang === 'en'
+                ? `[Turn ${turnNum + 1} · Historical Race Result]`
+                : `[第 ${turnNum + 1} 轮 · 历史赛马交付卡]`;
+            assistantPart = `${label}\n${clean}`;
+          }
+        } else {
+          const label =
+            lang === 'en' ? `[Turn ${turnNum + 1} · Prior Assistant Analysis]` : `[第 ${turnNum + 1} 轮 · 前任助手分析]`;
+          assistantPart = `${label}\n${clean}`;
+        }
+      }
+    }
+    if (userPart || assistantPart) {
+      slots.push({
+        id: it.id,
+        userPart,
+        assistantPart,
+        explicitAssistant: Boolean(
+          mode === 'conversation' &&
+          it.includeAssistant === true &&
+          assistantPart &&
+          it.assistantIsolationSource !== 'default',
+        ),
+      });
+      turnNum += 1;
+    }
+  }
+  if (slots.length === 0) {
+    return {
+      rawChars: 0,
+      channelBMax: STAGED_CHANNEL_B_MAX,
+      channelAMax: STAGED_CHANNEL_A_MAX,
+      exceedsChannelB: false,
+      exceedsChannelA: false,
+      omittedCount: 0,
+      clippedCount: 0,
+      statusById: {},
+    };
+  }
+  const bodyBudgetB = Math.max(0, STAGED_CHANNEL_B_MAX - STAGED_TAG_OVERHEAD);
+  const alloc = allocateStagedBudget(slots, undefined, bodyBudgetB, lang);
+  const rawChars = STAGED_TAG_OVERHEAD + alloc.totalBodyChars;
+  return {
+    rawChars,
+    channelBMax: STAGED_CHANNEL_B_MAX,
+    channelAMax: STAGED_CHANNEL_A_MAX,
+    exceedsChannelB: rawChars > STAGED_CHANNEL_B_MAX,
+    exceedsChannelA: rawChars > STAGED_CHANNEL_A_MAX,
+    omittedCount: alloc.droppedTurnCount,
+    clippedCount: alloc.clippedTurnCount,
+    statusById: alloc.statusById,
+  };
+}
+
+/** 分阶段模式预览字符估算（未钳位真实估算字符数）。 */
+export function estimateStagedSeedChars(
+  items: readonly RaceSeedItem[],
+  lang: SeedLang,
+  mode: 'user-only' | 'conversation',
+): number {
+  return estimateStagedSeedBudget(items, lang, mode).rawChars;
+}
 const INVOLVED_FILES_LINE_RE = /^(?:涉及文件[:：]|Files:\s).*$/i;
 
 function stripInvolvedFilesLines(text: string): string {
@@ -50,80 +404,23 @@ function approxCharCount(text: string): number {
   return text.replace(/\s+/g, '').length;
 }
 
-/** 分阶段模式预览字符估算（与 `buildStagedTranscript` 同源口径：剥离 `涉及文件：` 行与无 `finalPlan` 赛马卡审计摘要，按 `STAGED_CHANNEL_B_MAX` 钳位）。 */
-export function estimateStagedSeedChars(
-  items: readonly RaceSeedItem[],
-  lang: SeedLang,
-  mode: 'user-only' | 'conversation',
-): number {
-  const sections: string[] = [];
-  let turnNum = 0;
-  for (const it of items) {
-    if (!it.checked) continue;
-    const parts: string[] = [];
-    const text = it.text.trim();
-    if (!it.isRaceResult && text) {
-      const label =
-        lang === 'en' ? `[Turn ${turnNum + 1} · Historical User Request]` : `[第 ${turnNum + 1} 轮 · 历史用户提问]`;
-      parts.push(`${label}\n${text}`);
-    }
-    if (mode === 'conversation' && it.includeAssistant !== false && it.assistantText?.trim()) {
-      if (it.isRaceResult) {
-        if (it.hasRaceFinalPlan) {
-          const clean = stripInvolvedFilesLines(it.assistantText);
-          if (clean) {
-            const label =
-              lang === 'en'
-                ? `[Turn ${turnNum + 1} · Historical Race Result]`
-                : `[第 ${turnNum + 1} 轮 · 历史赛马交付卡]`;
-            parts.push(`${label}\n${clean}`);
-          }
-        }
-      } else {
-        const clean = stripInvolvedFilesLines(it.assistantText);
-        if (clean) {
-          const label =
-            lang === 'en' ? `[Turn ${turnNum + 1} · Prior Assistant Analysis]` : `[第 ${turnNum + 1} 轮 · 前任助手分析]`;
-          parts.push(`${label}\n${clean}`);
-        }
-      }
-    }
-    if (parts.length > 0) {
-      sections.push(parts.join('\n\n'));
-      turnNum += 1;
-    }
-  }
-  if (sections.length === 0) return 0;
-  const tagOverhead = '<originating_conversation-00000000>\n\n</originating_conversation-00000000>'.length;
-  return Math.min(STAGED_CHANNEL_B_MAX, tagOverhead + sections.join('\n\n').length);
-}
-
-function clipHeadTail(text: string, maxChars: number, headRatio = 0.25): string {
-  if (text.length <= maxChars) return text;
-  const marker = '\n…\n';
-  const budget = Math.max(0, maxChars - marker.length);
-  const head = Math.floor(budget * headRatio);
-  const tail = budget - head;
-  return `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
-}
-
-/** 生成 8 位随机 hex nonce（零 Node crypto 依赖，兼容浏览器与 Electron）。 */
+/** 生成 16 位随机 hex nonce（64-bit，纯 Web Crypto，零 Node crypto 依赖；缺失时抛错）。 */
 export function generateStagedNonce(): string {
   const c = (globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }).crypto;
-  if (c?.getRandomValues) {
-    const bytes = new Uint8Array(4);
-    c.getRandomValues(bytes);
-    return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (!c?.getRandomValues) {
+    throw new Error('crypto.getRandomValues is required to generate staged context nonce');
   }
-  return Math.floor(Math.random() * 0xffffffff)
-    .toString(16)
-    .padStart(8, '0');
+  const bytes = new Uint8Array(8);
+  c.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** 转义正文里与外层随机 nonce 闭合标签同名的片段（含带属性变体），防止提示词标签逃逸。 */
+/** 不可逆转义正文里与外层随机 nonce 同名的开/闭标签（含属性变体），防止提示词边界逃逸。 */
 export function escapeNonceClosingTag(text: string, tagName: string): string {
   const escapedTag = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`</\\s*${escapedTag}(?:\\s[^>]*)?>`, 'gi'), `<\\/${tagName}>`);
+  return text.replace(new RegExp(`<\\s*(/)?\\s*${escapedTag}(?:\\s[^>]*)?>`, 'gi'), (_m, slash?: string) =>
+    slash ? '[REDACTED-CLOSE-TAG]' : '[REDACTED-OPEN-TAG]',
+  );
 }
 
 /** 轻量稳定 FNV-1a 64-bit 转 hex 短哈希（零 Node 依赖，供 shared 与无头 hook 通用）。 */
@@ -240,7 +537,14 @@ export interface StagedTranscriptInput {
 
 export interface StagedTranscriptResult {
   readonly block: string;
+  /** 实际保留进包的轮数（含部分截断，不含被完整省略的轮次）。 */
   readonly turnCount: number;
+  /** 被完整省略的轮数。 */
+  readonly droppedTurnCount: number;
+  /** 被部分截断（首轮限额/单轮超长/只留提问未留回复）的轮数。 */
+  readonly clippedTurnCount: number;
+  /** 未截断时的估算字符总数（含外层标签）。 */
+  readonly totalChars: number;
   readonly nonce: string;
   readonly tagName: string;
   readonly truncated: boolean;
@@ -422,6 +726,9 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
     return {
       block: '',
       turnCount: 0,
+      droppedTurnCount: 0,
+      clippedTurnCount: 0,
+      totalChars: 0,
       nonce,
       tagName,
       truncated: false,
@@ -431,8 +738,6 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
 
   const openTag = `<${tagName}>`;
   const closeTag = `</${tagName}>`;
-  const truncLine =
-    lang === 'en' ? '… (remaining historical reference truncated)' : '…（其余历史参考超出预算，已截断）';
   const overhead = openTag.length + closeTag.length + 2;
   const bodyBudget = Math.max(0, maxChars - overhead);
 
@@ -441,13 +746,13 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
   const defaultStripSet = input.defaultStrippedIds;
   const excludeAll = input.assistantPolicy === 'exclude-all';
   const includeAll = input.assistantPolicy === 'include-all';
-  const resolveTurnVisibility = (id: string): { manuallyStripped: boolean; defaultStripped: boolean } => {
-    if (excludeAll) return { manuallyStripped: true, defaultStripped: false };
+  const resolveTurnVisibility = (id: string): { manuallyStripped: boolean; defaultStripped: boolean; explicitlyIncluded: boolean } => {
+    if (excludeAll) return { manuallyStripped: true, defaultStripped: false, explicitlyIncluded: false };
     const explicitlyIncluded = includeSet?.has(id) === true;
     const manuallyStripped = !explicitlyIncluded && stripSet?.has(id) === true;
     const defaultStripped =
       !includeAll && !explicitlyIncluded && !manuallyStripped && defaultStripSet?.has(id) === true;
-    return { manuallyStripped, defaultStripped };
+    return { manuallyStripped, defaultStripped, explicitlyIncluded };
   };
   // 计算最后一个确实会被输出的后续轮次下标（排除无正文/无图/被剥离的空赛马末轮）
   let lastEmittableIdx = -1;
@@ -465,11 +770,11 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
     }
   }
 
-  const sections: string[] = [];
-  let emittedTurnCount = 0;
+  const slots: StagedTurnSlot[] = [];
+  let turnSeq = 0;
   for (let i = 0; i < turns.length; i += 1) {
     const t = turns[i]!;
-    const turnNum = emittedTurnCount + 1;
+    const turnNum = turnSeq + 1;
     const imgNums = input.imageIndicesByTurn?.get(t.id) ?? [];
     const imgSuffix = imgNums.length
       ? ' ' + imgNums.map((n) => (lang === 'en' ? `[Image ${n}]` : `[图 ${n}]`)).join(' ')
@@ -478,17 +783,17 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
       lang === 'en'
         ? `[Turn ${turnNum} · Historical User Request]`
         : `[第 ${turnNum} 轮 · 历史用户提问]`;
-    const parts: string[] = [];
+    const userParts: string[] = [];
     if (t.userText || imgSuffix || !t.isRaceResult) {
       const safeUser = escapeNonceClosingTag(t.userText || (imgSuffix ? '' : '—'), tagName);
-      parts.push(`${userLabel}${imgSuffix}${safeUser ? `\n${safeUser}` : ''}`);
+      userParts.push(`${userLabel}${imgSuffix}${safeUser ? `\n${safeUser}` : ''}`);
     }
-
     if (t.askUserQa.length > 0) {
-      parts.push(...t.askUserQa.map((qa) => escapeNonceClosingTag(qa, tagName)));
+      userParts.push(...t.askUserQa.map((qa) => escapeNonceClosingTag(qa, tagName)));
     }
 
-    const { manuallyStripped, defaultStripped } = resolveTurnVisibility(t.id);
+    const { manuallyStripped, defaultStripped, explicitlyIncluded } = resolveTurnVisibility(t.id);
+    const assistantParts: string[] = [];
 
     // 历史赛马交付卡：无 finalPlan 时绝不回落 auditSummary
     if (t.isRaceResult && !manuallyStripped && !defaultStripped) {
@@ -497,7 +802,7 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
           lang === 'en'
             ? `[Turn ${turnNum} · Historical Race Result (${t.raceStatus ?? 'Delivered'})]`
             : `[第 ${turnNum} 轮 · 历史赛马交付卡（${t.raceStatus ?? '已交付'}）]`;
-        parts.push(`${cardLabel}\n${escapeNonceClosingTag(t.raceFinalPlan, tagName)}`);
+        assistantParts.push(`${cardLabel}\n${escapeNonceClosingTag(t.raceFinalPlan, tagName)}`);
       }
     }
 
@@ -506,7 +811,7 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
         lang === 'en'
           ? `[Turn ${turnNum} · Prior Assistant Analysis]`
           : `[第 ${turnNum} 轮 · 前任助手分析]`;
-      parts.push(`${aLabel}\n${escapeNonceClosingTag(t.assistantTexts.join('\n\n'), tagName)}`);
+      assistantParts.push(`${aLabel}\n${escapeNonceClosingTag(t.assistantTexts.join('\n\n'), tagName)}`);
     } else if (
       channel === 'channel-a' &&
       defaultStripped &&
@@ -520,19 +825,27 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
         lang === 'en'
           ? `[Turn ${turnNum} · Prior Assistant Implementation Report (for resolving follow-up user replies only)]`
           : `[第 ${turnNum} 轮 · 前任助手实施汇报（仅供解析后续用户回应）]`;
-      parts.push(`${rLabel}\n${escapeNonceClosingTag(clipped, tagName)}`);
+      assistantParts.push(`${rLabel}\n${escapeNonceClosingTag(clipped, tagName)}`);
     }
 
-    if (parts.length > 0) {
-      sections.push(parts.join('\n\n'));
-      emittedTurnCount += 1;
+    if (userParts.length > 0 || assistantParts.length > 0) {
+      slots.push({
+        id: t.id,
+        userPart: userParts.join('\n\n'),
+        assistantPart: assistantParts.join('\n\n'),
+        explicitAssistant: explicitlyIncluded && assistantParts.length > 0,
+      });
+      turnSeq += 1;
     }
   }
 
-  if (sections.length === 0 && !input.directImageIndices?.length) {
+  if (slots.length === 0 && !input.directImageIndices?.length) {
     return {
       block: '',
       turnCount: 0,
+      droppedTurnCount: 0,
+      clippedTurnCount: 0,
+      totalChars: 0,
       nonce,
       tagName,
       truncated: false,
@@ -540,55 +853,23 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
     };
   }
 
-  if (input.directImageIndices?.length) {
-    const directImgTags = input.directImageIndices
-      .map((n) => (lang === 'en' ? `[Image ${n}]` : `[图 ${n}]`))
-      .join(' ');
-    sections.push(
-      lang === 'en'
-        ? `[Direct Attached Images]\n${directImgTags}`
-        : `[本次直传附图]\n${directImgTags}`,
-    );
-  }
+  const directSection = input.directImageIndices?.length
+    ? `${lang === 'en' ? '[Direct Attached Images]' : '[本次直传附图]'}\n${input.directImageIndices
+        .map((n) => (lang === 'en' ? `[Image ${n}]` : `[图 ${n}]`))
+        .join(' ')}`
+    : undefined;
 
-  const out: string[] = [];
-  let used = 0;
-  let truncated = false;
-  for (let i = 0; i < sections.length; i += 1) {
-    const sec = sections[i]!;
-    const sep = out.length > 0 ? 2 : 0;
-    if (used + sep + sec.length <= bodyBudget) {
-      out.push(sec);
-      used += sep + sec.length;
-      continue;
-    }
-    truncated = true;
-    const room = bodyBudget - used - sep - truncLine.length - 1;
-    if (i === 0 && room > 0) {
-      out.push(sec.slice(0, room));
-    }
-    break;
-  }
-
-  let body = out.join('\n\n');
-  if (truncated) {
-    const suffix = body.length > 0 ? `\n\n${truncLine}` : truncLine;
-    if (body.length + suffix.length <= bodyBudget) {
-      body += suffix;
-    } else if (bodyBudget >= truncLine.length) {
-      const keep = Math.max(0, bodyBudget - truncLine.length - 1);
-      body = keep > 0 ? `${body.slice(0, keep)}\n${truncLine}` : truncLine;
-    } else {
-      body = truncLine.slice(0, bodyBudget);
-    }
-  }
-  const block = `${openTag}\n${body}\n${closeTag}`;
+  const alloc = allocateStagedBudget(slots, directSection, bodyBudget, lang);
+  const block = `${openTag}\n${alloc.body}\n${closeTag}`;
   return {
     block,
-    turnCount: emittedTurnCount,
+    turnCount: alloc.turnCount,
+    droppedTurnCount: alloc.droppedTurnCount,
+    clippedTurnCount: alloc.clippedTurnCount,
+    totalChars: overhead + alloc.totalBodyChars,
     nonce,
     tagName,
-    truncated,
+    truncated: alloc.truncated,
     contentHash: shortStableHash(block),
   };
 }
@@ -868,9 +1149,13 @@ export interface RaceLaunchReadinessInput {
   prompt: string;
   sourcePlan?: string;
   checkedContextCount?: number;
+  /** 所选上下文里包含的用户原话轮次计数（`build_audit` 空框仅靠勾选上下文时至少须含 1 条用户原话）。 */
+  checkedUserCount?: number;
   /** 是否存在可继承的克隆 sidecar 载荷（含 stagedContextBlock 或 launchSupplement）。 */
   hasCloneBundle?: boolean;
   hostChanges?: { ready: boolean; hasChanges: boolean };
+  /** `audit_repair` 空主框且无勾选上下文时，用户是否显式确认「无需求，仅查通用缺陷」。 */
+  auditGenericDefectOnly?: boolean;
   /** 仅 planning 模式且 preJudgeMode === 'designate' 时检查策略有效性。 */
   designateInvalid?: boolean;
   /** 是否存在可用的宿主或工作区目录。 */
@@ -881,6 +1166,7 @@ export type RaceLaunchReadinessReason =
   | 'ok'
   | 'missing_cwd'
   | 'designate_needs_reselect'
+  | 'confirm_generic_audit_only'
   | 'missing_input';
 
 export interface RaceLaunchReadinessResult {
@@ -905,16 +1191,27 @@ export function evaluateRaceLaunchReadiness(
   if (input.hasCloneBundle && spec.contextChannel === 'staged-block') {
     return { canSubmit: true, reason: 'ok', basis: 'cloneBundle' };
   }
+  let sawUnconfirmedHostChanges = false;
   for (const basis of spec.emptyPromptBasis) {
     if (basis === 'sourcePlan' && input.sourcePlan && input.sourcePlan.trim().length > 0) {
       return { canSubmit: true, reason: 'ok', basis: 'sourcePlan' };
     }
     if (basis === 'checkedContext' && (input.checkedContextCount ?? 0) > 0) {
+      if (mode === 'build_audit' && input.checkedUserCount !== undefined && input.checkedUserCount <= 0) {
+        continue;
+      }
       return { canSubmit: true, reason: 'ok', basis: 'checkedContext' };
     }
     if (basis === 'hostChanges' && input.hostChanges?.ready && input.hostChanges.hasChanges) {
+      if (mode === 'audit_repair' && !input.auditGenericDefectOnly) {
+        sawUnconfirmedHostChanges = true;
+        continue;
+      }
       return { canSubmit: true, reason: 'ok', basis: 'hostChanges' };
     }
+  }
+  if (sawUnconfirmedHostChanges) {
+    return { canSubmit: false, reason: 'confirm_generic_audit_only' };
   }
   return { canSubmit: false, reason: 'missing_input' };
 }
@@ -972,4 +1269,56 @@ export function deriveRaceDisplayPrompt(opts: DeriveRaceDisplayPromptOptions): s
     return lang === 'en' ? 'Build & audit from selected context' : '按所选上下文执行并审计';
   }
   return lang === 'en' ? 'Race from selected context' : '按所选上下文发起赛马';
+}
+
+// ------------------------------------------- 6. 提炼流式滚尾预览
+
+/** 单帧预览上限（完整 Unicode 码点，不切断 emoji 代理对）。 */
+export const DISTILL_STREAM_PREVIEW_MAX = 120;
+
+/** 结构性噪声行：代码围栏（含语言后缀）/ 分隔线 / 表格分隔 —— 清洗后无信息量。 */
+const DISTILL_PREVIEW_FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
+const DISTILL_PREVIEW_RULE_LINE_RE = /^(?:-{3,}|\*{3,}|_{3,}|={3,})$/;
+const DISTILL_PREVIEW_TABLE_SEP_LINE_RE = /^\|[\s:|-]*\|$/;
+/** 孤立代理项（缓冲尾部被切断的半截 emoji）：直接丢弃，绝不渲染。 */
+const LONE_SURROGATE_RE = /^[\uD800-\uDFFF]$/;
+
+/**
+ * 提炼流式滚尾预览：把主进程维护的尾部缓冲压成单行可读文本（纯函数，零平台依赖）。
+ *
+ * 清洗口径与思考行同源（不另起第二份正则）：先过 `stripThinkTagResidue`（防偶发
+ * `<think>` 残留），再逐行复用 `cleanLine`（去行首结构符 / 剥 `**` / 压平空白）并
+ * 剥行内反引号；结构性噪声行（围栏 / 分隔线 / 表格分隔）整行丢弃，最后按**完整
+ * Unicode 码点**取最新尾部 ≤120 字符（新字从右侧推进）。
+ *
+ * @param rawTail 主进程维护的尾部滚动缓冲（≤400 字符）
+ * @returns 单行预览；当前尾部暂无可显示内容（围栏 / 分隔线 / 标题前缀等）时返回空串，
+ *          调用方须保留上一帧有效预览（防闪烁）
+ */
+export function formatDistillStreamPreview(rawTail: string): string {
+  if (!rawTail) return '';
+  const body = stripThinkTagResidue(rawTail);
+  if (!body.trim()) return '';
+  const parts: string[] = [];
+  for (const rawLine of body.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (
+      DISTILL_PREVIEW_FENCE_LINE_RE.test(trimmed) ||
+      DISTILL_PREVIEW_RULE_LINE_RE.test(trimmed) ||
+      DISTILL_PREVIEW_TABLE_SEP_LINE_RE.test(trimmed)
+    ) {
+      continue;
+    }
+    const cleaned = cleanLine(rawLine).replace(/`+/g, '').trim();
+    if (cleaned) parts.push(cleaned);
+  }
+  if (parts.length === 0) return '';
+  const flat = parts.join(' ').replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  const codePoints = Array.from(flat).filter((ch) => !LONE_SURROGATE_RE.test(ch));
+  if (codePoints.length === 0) return '';
+  return codePoints.length > DISTILL_STREAM_PREVIEW_MAX
+    ? codePoints.slice(-DISTILL_STREAM_PREVIEW_MAX).join('')
+    : codePoints.join('');
 }

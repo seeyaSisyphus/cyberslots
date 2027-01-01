@@ -329,13 +329,19 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
               </div>
             )}
             {currentMode === 'designate' && (
-              <div className="flex items-center justify-between gap-2 py-0.5">
-                <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceDesignateStrategyLabel')}</span>
-                <RaceAdoptStrategySelect
-                  value={race.defaultDesignateStrategy}
-                  strategies={strategies}
-                  onChange={(defaultDesignateStrategy) => commit({ race: { ...race, defaultDesignateStrategy } })}
-                />
+              <div className="py-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceDesignateStrategyLabel')}</span>
+                  <RaceAdoptStrategySelect
+                    value={race.defaultDesignateStrategy && strategies.includes(race.defaultDesignateStrategy) ? race.defaultDesignateStrategy : undefined}
+                    strategies={strategies}
+                    racerEngines={roleValues}
+                    onChange={(defaultDesignateStrategy) => commit({ race: { ...race, defaultDesignateStrategy } })}
+                  />
+                </div>
+                {race.defaultDesignateStrategy && !strategies.includes(race.defaultDesignateStrategy) && (
+                  <div className="mt-1 text-right text-[11px] text-warn">{t('raceDesignateNeedsReselect')}</div>
+                )}
               </div>
             )}
           </div>

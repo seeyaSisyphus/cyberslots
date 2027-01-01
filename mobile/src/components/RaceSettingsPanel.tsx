@@ -223,7 +223,9 @@ export function RaceSettingsPanel({
   const strategyOptions: SelectOption<RemoteRaceAdoptStrategy>[] = strategies.map((strategy) => ({
     value: strategy,
     label: t(STRATEGY_LABEL_KEYS[strategy]),
+    group: t(strategy.startsWith('prefer') ? 'raceAdoptGroupMerge' : 'raceAdoptGroupDirect'),
   }));
+  const validDefaultDesignateStrategy = strategies.find((strategy) => strategy === race.defaultDesignateStrategy);
 
   const handleAuditorCountChange = (nextCount: 1 | 2 | 3): void => {
     if (nextCount <= activePresetIds.length) {
@@ -356,16 +358,23 @@ export function RaceSettingsPanel({
               <div className="-mx-3">{renderEmbeddedRoles(['preJudge'])}</div>
             )}
             {currentMode === 'designate' && (
-              <div className="flex items-center justify-between gap-2 py-0.5">
-                <span className="shrink-0 text-[12px] text-ink-soft">{t('raceFireDesignateStrategy')}</span>
-                <MobileSelect<RemoteRaceAdoptStrategy>
-                  title={t('raceFireDesignateStrategy')}
-                  value={race.defaultDesignateStrategy ?? 'adoptA'}
-                  options={strategyOptions}
-                  onChange={(defaultDesignateStrategy) => commit({ race: { defaultDesignateStrategy } })}
-                  textOverflow="fade"
-                  className="max-w-[200px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-normal text-ink"
-                />
+              <div className="py-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[12px] text-ink-soft">{t('raceFireDesignateStrategy')}</span>
+                  <MobileSelect<RemoteRaceAdoptStrategy | ''>
+                    title={t('raceFireDesignateStrategy')}
+                    value={validDefaultDesignateStrategy ?? ''}
+                    options={strategyOptions}
+                    onChange={(defaultDesignateStrategy) => {
+                      if (defaultDesignateStrategy) commit({ race: { defaultDesignateStrategy } });
+                    }}
+                    textOverflow="fade"
+                    className="max-w-[200px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-normal text-ink"
+                  />
+                </div>
+                {race.defaultDesignateStrategy && !validDefaultDesignateStrategy && (
+                  <div className="mt-1 text-right text-[10.5px] text-warn">{t('raceDesignateNeedsReselect')}</div>
+                )}
               </div>
             )}
           </div>
@@ -409,23 +418,28 @@ export function RaceSettingsPanel({
         }
       >
         <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
-          {renderEmbeddedRoles(['builder'])}
           <RaceRoleConfigList
             embedded
             noDividers
             inlineAuditRole
-            roles={activeAuditorSlots}
-            values={auditorValues}
+            roles={['builder', ...activeAuditorSlots]}
+            values={{ ...race.roles, ...auditorValues }}
             engines={engines}
             catalog={catalog}
             engineDefaults={engineDefaults}
             allowEmptyDefault
-            showAgentPreset={false}
+            showAgentPreset
             active={!managerOpen}
             roleLabelOverrides={auditorLabelOverrides}
             auditRolePicker={auditRolePickers}
             rowDataAttr="data-race-role"
-            onChangeRole={handleAuditorRoleChange}
+            onChangeRole={(role, patch) => {
+              if (role === 'builder') {
+                commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } });
+                return;
+              }
+              handleAuditorRoleChange(role, patch);
+            }}
           />
           {incompleteDefaultPreset && (
             <div

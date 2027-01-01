@@ -264,6 +264,8 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   revertingBuilder?: boolean;
   error?: string;
   outcomeKind?: RaceOutcome;
+  decisionReason?: import('./race').RaceDecisionReason;
+  unaudited?: boolean;
   delivered?: boolean;
   /** 是否处于真实无人阻塞运行态（用于双端首页/侧栏/总控台运行指示）。 */
   running: boolean;
@@ -856,6 +858,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   circuitActiveRank: number;
   fillRank: number;
   outcomeKind: RaceOutcome | undefined;
+  decisionReason?: import('./race').RaceDecisionReason;
+  unaudited?: boolean;
   needsAttention: boolean;
   canResumeDirectly: boolean;
   awaitingDecision: boolean;
@@ -957,6 +961,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     circuitActiveRank: progress.activeIdx,
     fillRank: raceStageRank(g.stage),
     outcomeKind: raceOutcome(g),
+    ...(g.decisionReason ? { decisionReason: g.decisionReason } : {}),
+    ...(g.unaudited ? { unaudited: true } : {}),
     needsAttention: raceTerminalNeedsAttention(g) || auditAttention,
     canResumeDirectly,
     awaitingDecision: raceAwaitingDecision(g),

@@ -70,6 +70,16 @@ export function resolveRaceRequirementSpec(
   };
 }
 
+/**
+ * 计算需求规格核哈希（绑定最终方案、补充、参考数据块、附件清单哈希，**不含**首轮宿主线索 `hostChangeClue`）。
+ * 供 `roleDeliveredSpecs` 投递账本、附件跳过判据与复审需求省略门禁使用，避免 `audit_repair` 首轮线索导致 round 0/1 必然失配。
+ */
+export function computeRequirementSpecHash(
+  g: Pick<RaceGroup, 'finalPlan' | 'launchSupplementHash' | 'stagedContextHash' | 'attachmentManifest'>,
+): string {
+  return computeAuditSpecHash(g);
+}
+
 /** 计算审计缓存指纹（绑定最终方案、补充、参考数据块、附件清单哈希与宿主线索）。 */
 export function computeAuditSpecHash(
   g: Pick<RaceGroup, 'finalPlan' | 'launchSupplementHash' | 'stagedContextHash' | 'attachmentManifest'>,
@@ -184,14 +194,14 @@ export async function collectHostChangeClue(
     return { clue: '', fileCount: 0, ready: false };
   }
   const filtered = entries.filter(
-    (entry) => entry.gitState !== 'committed' && entry.confidence !== 'suspected',
+    (entry) => entry.gitState !== 'committed' && entry.gitState !== 'ignored' && entry.confidence !== 'suspected',
   );
   if (filtered.length === 0) return { clue: '', fileCount: 0, ready: !recoveryFailed };
   const lines: string[] = [];
   let used = 0;
   for (const e of filtered) {
     const kind = e.status ? `[${e.status}] ` : '';
-    const line = `- ${kind}${e.path}`;
+    const line = `- ${kind}${e.path} (+${e.adds} / −${e.dels})`;
     if (used + line.length + 1 > HOST_CHANGE_CLUE_MAX_CHARS) {
       lines.push('…');
       break;
@@ -200,6 +210,47 @@ export async function collectHostChangeClue(
     used += line.length + 1;
   }
   return { clue: lines.join('\n'), fileCount: filtered.length, ready: !recoveryFailed };
+}
+
+export interface InheritedImageOccurrence {
+  readonly absPath: string;
+  readonly sourceTurnId: string;
+  readonly sha256: string;
+}
+
+/** 通道 A 与最终附件冻结共用的历史图片选择器：跳过缺失文件、按 SHA 去重、可仅保留最新 N 张。 */
+export async function selectInheritedImageOccurrences(
+  rawMessages: readonly SeedSourceMessage[],
+  includedIds: readonly string[],
+  maxImages?: number,
+): Promise<{ occurrences: InheritedImageOccurrence[]; skippedTurnIds: string[] }> {
+  const wanted = new Set(includedIds);
+  const occurrences: InheritedImageOccurrence[] = [];
+  const latestIndexBySha = new Map<string, number>();
+  const skippedTurnIds: string[] = [];
+  for (const m of rawMessages) {
+    if (m.kind !== 'user' || !wanted.has(m.id) || !m.attachments?.length) continue;
+    for (const att of m.attachments) {
+      if (classifyAttachmentKind(att) !== 'image') continue;
+      let sha256: string;
+      try {
+        sha256 = await assertFileReadable(att);
+      } catch (err) {
+        if (isMissingAttachmentError(err)) {
+          skippedTurnIds.push(m.id);
+          continue;
+        }
+        throw err;
+      }
+      const occIdx = occurrences.length;
+      occurrences.push({ absPath: att, sourceTurnId: m.id, sha256 });
+      latestIndexBySha.set(sha256, occIdx);
+    }
+  }
+  if (maxImages === undefined) return { occurrences, skippedTurnIds };
+  const uniqueShas = [...latestIndexBySha.entries()].sort((a, b) => a[1] - b[1]).map(([sha]) => sha);
+  const keep = new Set(maxImages > 0 ? uniqueShas.slice(-Math.max(0, Math.floor(maxImages))) : []);
+  return { occurrences: occurrences.filter((occ) => keep.has(occ.sha256)), skippedTurnIds };
 }
 
 async function collectSnapshotAttachmentKeys(
@@ -389,18 +440,23 @@ export async function buildAndFreezeStagedInputs(
     absPath: string,
     source: 'inherited' | 'direct',
     sourceTurnId?: string,
+    precomputedSha?: string,
   ): Promise<void> => {
     const pk = normalizePathKey(absPath);
     const kind = classifyAttachmentKind(absPath);
     let sha256: string;
-    try {
-      sha256 = await assertFileReadable(absPath);
-    } catch (err) {
-      if (source === 'inherited' && isMissingAttachmentError(err)) {
-        skippedInherited.push({ kind, sourceTurnId });
-        return;
+    if (precomputedSha) {
+      sha256 = precomputedSha;
+    } else {
+      try {
+        sha256 = await assertFileReadable(absPath);
+      } catch (err) {
+        if (source === 'inherited' && isMissingAttachmentError(err)) {
+          skippedInherited.push({ kind, sourceTurnId });
+          return;
+        }
+        throw err;
       }
-      throw err;
     }
     if (seenShaKeys.has(sha256)) {
       const existingImgIdx = shaToImageIndex.get(sha256);
@@ -479,11 +535,40 @@ export async function buildAndFreezeStagedInputs(
   if (inheritedTurnIds.length > 0 && rawMessages.length > 0) {
     hasManifestWork = true;
     const wanted = new Set(inheritedTurnIds);
-    for (const m of seedSourceMessages) {
-      if (m.kind !== 'user' || !wanted.has(m.id)) continue;
-      if (!m.attachments?.length) continue;
-      for (const att of m.attachments) {
-        await pushFrozenItem(att, 'inherited', m.id);
+    const maxInheritedImages =
+      req.inheritedImageLimit !== undefined && Number.isFinite(req.inheritedImageLimit)
+        ? Math.max(0, Math.floor(req.inheritedImageLimit))
+        : undefined;
+    if (maxInheritedImages === undefined) {
+      for (const m of seedSourceMessages) {
+        if (m.kind !== 'user' || !wanted.has(m.id)) continue;
+        if (!m.attachments?.length) continue;
+        for (const att of m.attachments) {
+          await pushFrozenItem(att, 'inherited', m.id);
+        }
+      }
+    } else {
+      // 文档不受图片配额影响；图片与通道 A 共用同一个存在性 / SHA / 最新 N 张选择结果。
+      for (const m of seedSourceMessages) {
+        if (m.kind !== 'user' || !wanted.has(m.id) || !m.attachments?.length) continue;
+        for (const att of m.attachments) {
+          if (classifyAttachmentKind(att) !== 'image') await pushFrozenItem(att, 'inherited', m.id);
+        }
+      }
+      const { occurrences, skippedTurnIds } = await selectInheritedImageOccurrences(
+        seedSourceMessages,
+        inheritedTurnIds,
+        maxInheritedImages,
+      );
+      for (const sourceTurnId of skippedTurnIds) skippedInherited.push({ kind: 'image', sourceTurnId });
+      const keptImageCount = new Set(occurrences.map((occ) => occ.sha256)).size;
+      log.info(SCOPE, 'selected inherited race images with shared reference plan', {
+        raceId: preparedId,
+        keptInheritedImages: keptImageCount,
+        limit: maxInheritedImages,
+      });
+      for (const occ of occurrences) {
+        await pushFrozenItem(occ.absPath, 'inherited', occ.sourceTurnId, occ.sha256);
       }
     }
     if (skippedInherited.length > 0) {
@@ -560,6 +645,17 @@ export async function buildAndFreezeStagedInputs(
       channel: 'channel-b',
     });
     stagedTurnCount = built.turnCount;
+    if (built.truncated) {
+      log.warn(SCOPE, 'staged context truncated to budget', {
+        parentSessionId: req.parentSessionId,
+        mode,
+        totalChars: built.totalChars,
+        emittedChars: built.block.length,
+        keptTurns: built.turnCount,
+        droppedTurns: built.droppedTurnCount,
+        clippedTurns: built.clippedTurnCount,
+      });
+    }
     if (built.block) {
       stagedContextBlock = built.block;
       stagedContextHash = built.contentHash;
@@ -584,18 +680,33 @@ export async function buildAndFreezeStagedInputs(
     : effectiveRecipe && effectiveRecipe.mode !== 'none'
       ? effectiveRecipe.includedIds.length
       : 0;
+  const rawMsgById = new Map(rawMessages.map((m) => [m.id, m]));
+  const checkedUserCount =
+    effectiveRecipe && effectiveRecipe.mode !== 'none' && effectiveRecipe.includedIds.length > 0
+      ? effectiveRecipe.includedIds.reduce((acc, id) => {
+          const msg = rawMsgById.get(id);
+          if (msg?.kind === 'user') return acc + 1;
+          if (msg?.kind === 'race_result' && msg.raceResult?.finalPlan?.trim()) return acc + 1;
+          return acc;
+        }, 0)
+      : undefined;
   const hasCloneBundle = Boolean(clonedBundle?.stagedContextBlock || clonedBundle?.launchSupplement);
   const readiness = evaluateRaceLaunchReadiness(mode, {
     prompt: req.prompt,
     sourcePlan: req.sourcePlan,
     checkedContextCount: checkedCount,
+    ...(checkedUserCount !== undefined ? { checkedUserCount } : {}),
     hasCloneBundle,
+    ...(req.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
     hostChanges:
       preparedHostChanges !== undefined
         ? { ready: true, hasChanges: preparedHostChanges }
         : undefined,
   });
   if (!readiness.canSubmit) {
+    if (readiness.reason === 'confirm_generic_audit_only') {
+      throw new Error('invalid_params: audit_repair requires requirement or explicit generic audit confirmation');
+    }
     if (mode === 'build_audit') {
       throw new Error('invalid_params: build_audit requires non-empty plan');
     }

@@ -175,7 +175,7 @@ export function isRaceResultOverridden(r: RaceResultOverriddenLike): boolean {
 export function resolveRaceResultCardBadges(r: RaceResultCardBadgesInput): ResolvedRaceResultCardBadges {
   const isPlanOnly = r.deliveryKind === 'plan';
   const hasFinalPlan = Boolean(r.finalPlan?.trim());
-  const showVersion = r.version > 0 && hasFinalPlan;
+  const showVersion = r.version > 0 && hasFinalPlan && (!isPlanOnly || r.delivered);
   const overridden = isRaceResultOverridden(r);
   const auditBadgeKind: RaceResultAuditBadgeKind =
     isPlanOnly || r.auditStatus === 'not_run' ? 'none' : r.auditPassed ? 'passed' : 'failed';

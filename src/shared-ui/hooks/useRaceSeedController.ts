@@ -60,6 +60,8 @@ export function applyDefaultTurnIsolation(
 
 export interface UseRaceSeedControllerOptions {
   readonly open: boolean;
+  /** 宿主会话 id：切换宿主时强制重置手动勾选痕迹与首开标志，防跨会话串台。 */
+  readonly hostSessionId?: string;
   readonly sourceMessages: readonly SeedSourceMessage[];
   readonly gapIndex?: number;
   /** 可选：由服务端权威提取的全会话预构建候选条目（如手机端经 `race.seedCandidates` 拉取）；
@@ -71,10 +73,13 @@ export interface UseRaceSeedControllerOptions {
   readonly userAuthoredPrompt?: string;
   /** 当前赛马工作流模式（用于默认隔离策略 `planning-user-only` / `staged-auto`）。 */
   readonly workflowMode?: RaceWorkflowMode;
+  /** 通道 0 已带定稿方案：默认关闭主对话历史，避免方案与历史双注。 */
+  readonly hasSourcePlan?: boolean;
 }
 
 export function useRaceSeedController({
   open,
+  hostSessionId,
   sourceMessages,
   gapIndex,
   prebuiltItems,
@@ -82,6 +87,7 @@ export function useRaceSeedController({
   prompt,
   userAuthoredPrompt,
   workflowMode = 'full',
+  hasSourcePlan = false,
 }: UseRaceSeedControllerOptions) {
   const [withContext, setWithContextState] = useState(true);
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
@@ -97,16 +103,23 @@ export function useRaceSeedController({
   const workflowModeRef = useRef<RaceWorkflowMode>(workflowMode);
   workflowModeRef.current = workflowMode;
 
-  // 每次打开面板重置开关与手动痕迹。
+  // 每次打开面板或切换宿主会话时重置开关与手动痕迹。
   useEffect(() => {
     if (!open) return;
-    setWithContextState(true);
+    setWithContextState(!hasSourcePlan);
     setSeedModeState('user-only');
     seedTouched.current = new Set();
     assistantTouched.current = new Set();
     enabledTouched.current = false;
     modeTouched.current = false;
-  }, [open]);
+    seedOpened.current = false;
+  }, [open, hostSessionId]);
+
+  // 方案有无变化只调整系统默认值；用户手动切过的上下文开关不被覆写。
+  useEffect(() => {
+    if (!open || enabledTouched.current) return;
+    setWithContextState(!hasSourcePlan);
+  }, [open, hasSourcePlan]);
 
   // 首次打开重建摘录；打开期间宿主对话推送更新时增量合并并清理过期 id。
   useEffect(() => {

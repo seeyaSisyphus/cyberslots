@@ -11,7 +11,7 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { PublicSettings } from '../rpc/protocol';
+import type { PendingApproval, PublicSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import type { RaceRole } from '@shared/race';
 import type { RaceRoleViewModel, RaceViewModel } from '@shared/raceViewModel';
 import {
@@ -20,11 +20,15 @@ import {
   type MakeTestRaceViewModelOptions,
   type TestRaceGroupOverrides,
 } from '@test/raceViewModelFixture';
+import { applyRacePullSingle } from '../store/raceSnapshotReducer';
+
+let testEngineCatalog: RemoteEngineSettingsCatalog = {};
 
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
     // raceViewModels 由用例驱动（直接 setState），按方法包装为带 viewModel 的 wire 投影回传。
     call: async (method: string, params?: unknown) => {
+      if (method === 'engine.settingsCatalog') return testEngineCatalog;
       if (method === 'race.list') {
         return Object.values(useRemoteStore.getState().raceViewModels ?? {}).map(toTestRemoteRaceGroup);
       }
@@ -102,9 +106,10 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   let root: Root;
 
   beforeEach(() => {
+    testEngineCatalog = {};
     useI18nStore.setState({ locale: 'zh' });
     // ���物正文缓存跨用例复位，避免缓存命中让「拉取失败」用例变成顺序相关的偶发
-    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {}, approvals: [] });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -142,6 +147,126 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).toContain('执行');
     expect(container.textContent).toContain('审计');
     expect(container.textContent).toContain('统计');
+  });
+
+  it('选手有待审批时角色卡显示待审批操作与去审批入口', async () => {
+    const race = makeRace({ stage: 'planning', interrupted: false });
+    const approval: PendingApproval = {
+      sessionId: 'sess-b',
+      requestId: 'computer:activate-race-b',
+      isQuestion: false,
+      title: '[桌面] 激活窗口 handle 81788932',
+      dangerous: false,
+      origin: 'computer',
+      options: [{ optionId: 'allow_once', name: '允许一次', kind: 'allow_once' }],
+      createdAt: 2100,
+    };
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      approvals: [approval],
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const racerB = container.querySelector<HTMLElement>('[data-race-role-card="racerB"]');
+    const racerA = container.querySelector<HTMLElement>('[data-race-role-card="racerA"]');
+    expect(racerB?.getAttribute('data-awaiting-approval')).toBe('true');
+    expect(racerB?.textContent).toContain('待审批操作');
+    expect(racerB?.textContent).toContain('去审批');
+    expect(racerB?.textContent).not.toContain('进行中');
+    expect(racerA?.textContent).toContain('进行中');
+    expect(racerA?.getAttribute('data-awaiting-approval')).toBeNull();
+  });
+
+  it('冷启动首次目录返回后也刷新赛马投影，不停留在兜底名', async () => {
+    const race = makeRace({ stage: 'planning', interrupted: false });
+    const refreshRaces = vi.fn(async () => undefined);
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      refreshRaces,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+      await Promise.resolve();
+    });
+
+    expect(refreshRaces).toHaveBeenCalled();
+  });
+
+  it('老快照无嵌套 viewModel 时，目录就绪后仍显示 DSH 目录别名', async () => {
+    const race = makeRace(
+      { roles: { racerA: { engine: 'dsh', modelId: 'common-agent' } } },
+      {},
+      { roleViewPatches: { racerA: { displayModelLabel: 'common-agent' } } },
+    );
+    const legacy = { ...toTestRemoteRaceGroup(race), viewModel: undefined };
+    const snapshot = applyRacePullSingle(
+      { races: [], raceViewModels: {}, raceCursors: {} },
+      legacy,
+    );
+    testEngineCatalog = {
+      dsh: { models: [{ value: 'common-agent', label: 'deepseek-v4.1-flash', efforts: [] }] },
+    };
+    useRemoteStore.setState({
+      ...snapshot,
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      refreshRaces: vi.fn(async () => undefined),
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('deepseek-v4.1-flash');
+  });
+
+  it('custom ACP 老快照在目录就绪后显示生产目录别名', async () => {
+    const race = makeRace(
+      { roles: { racerA: { engine: 'acp', modelId: 'acp-raw' } } },
+      {},
+      { roleViewPatches: { racerA: { displayModelLabel: 'acp-raw' } } },
+    );
+    const legacy = { ...toTestRemoteRaceGroup(race), viewModel: undefined };
+    const snapshot = applyRacePullSingle(
+      { races: [], raceViewModels: {}, raceCursors: {} },
+      legacy,
+    );
+    testEngineCatalog = {
+      acp: {
+        models: [{ value: 'acp-raw', label: 'Custom ACP Pretty', efforts: [] }],
+        modelLabels: { 'acp-raw': 'Custom ACP Pretty' },
+      },
+    };
+    useRemoteStore.setState({
+      ...snapshot,
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      refreshRaces: vi.fn(async () => undefined),
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('Custom ACP Pretty');
   });
 
   it('有三个选手时，赛程轨道首节点呈现「三规划」', async () => {
@@ -2819,6 +2944,10 @@ describe('RacePage · M1c 武装确认 / 终态三态 / 预设剔除警告', () 
       const stepBuildErr = container.querySelector<HTMLButtonElement>('[data-race-circuit-node="building"]')!;
       expect(stepBuildErr.getAttribute('data-race-circuit-status')).toBe('error');
       expect(stepBuildErr.querySelector('circle[r="15"]')).toBeNull();
+      // 错误态节点底色须与面板底色混色保持不透明，防止贯穿轨道线穿透节点数字（2027-01-01 截图回归）。
+      const errCircle = stepBuildErr.querySelector<HTMLElement>('.rounded-full');
+      expect(errCircle?.getAttribute('style')).toContain('var(--bg-panel)');
+      expect(errCircle?.getAttribute('style')).not.toContain('transparent');
     } finally {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }

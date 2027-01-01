@@ -36,9 +36,9 @@ import { Tip } from '../Tip';
  */
 export const RACE_ROLE_GRID = 'grid-cols-[116px_1fr_1.4fr_96px]';
 /** 静谧排版行（发令 / 设置共用）：单行等高、零外框、引擎列留足常见全称宽度、思考深度靠右紧凑贴边。 */
-export const RACE_ROLE_SPEC_GRID = 'grid-cols-[122px_130px_minmax(0,1fr)_72px]';
+export const RACE_ROLE_SPEC_GRID = 'grid-cols-[122px_150px_minmax(0,1fr)_72px]';
 /** 静谧排版行（总控调参带环节归属徽标）：首列加宽，避免「逻辑与方案 ⌄ 待执行」互相挤压。 */
-const RACE_ROLE_SPEC_PHASE_GRID = 'grid-cols-[148px_124px_minmax(0,1fr)_68px]';
+const RACE_ROLE_SPEC_PHASE_GRID = 'grid-cols-[148px_150px_minmax(0,1fr)_68px]';
 /** DSH 模式附翼栅格：左列留空，控件左缘与上方「引擎」列同轴（契约 261）。 */
 const PRESET_GRID = 'grid-cols-[116px_1fr]';
 const SPEC_PRESET_GRID = 'grid-cols-[122px_1fr]';

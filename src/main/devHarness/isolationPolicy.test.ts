@@ -707,6 +707,7 @@ describe('HarnessIsolationPolicy', () => {
 
     trackHarnessRpcResult('race.create', { raceId: 'rpc-race-1', race: { id: 'rpc-race-1' } });
     expect(() => assertHarnessRpcAllowed('race.get', { raceId: 'rpc-race-1' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.handoffToHost', { raceId: 'rpc-race-1' })).not.toThrow();
     expect(() => assertHarnessRpcAllowed('race.setAuditorRoster', { raceId: 'rpc-race-1', auditors: [] })).not.toThrow();
     expect(() => assertHarnessRpcAllowed('race.retryAuditor', { raceId: 'rpc-race-1', role: 'auditor2' })).not.toThrow();
     expect(() => assertHarnessRpcAllowed('race.eliminateAuditor', { raceId: 'rpc-race-1', role: 'auditor2' })).not.toThrow();

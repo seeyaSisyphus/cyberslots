@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RaceDistillEvent } from '@shared/raceDistill';
+import { formatDistillStreamPreview } from '@shared/raceRequirementContext';
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SpecDistillSessionPort } from '../app/sessionPort';
 import type { DerivedUsageSnapshot } from '../usage/derivedCostRollup';
@@ -50,6 +51,17 @@ function createRig(opts: {
   stateFileContents?: string;
   strandedScratchIds?: readonly string[];
   residualSessionIds?: readonly string[];
+  /** 宿主会话思考档（默认 high；用于覆盖「宿主已是最低档」等分叉）。 */
+  hostEffort?: string;
+  /** 模拟真实创建流程：req 缺省 modelId 时回落引擎默认模型。 */
+  createdDefaultModelId?: string;
+  /** 模拟真实创建流程：req 缺省 effort 时回落设置默认档位。 */
+  createdDefaultEffort?: string;
+  /** 模拟槽位能力钳位等最终覆写：返回真实写入 SessionMeta 的 modelId / effort。 */
+  resolveCreatedMeta?: (req: { engine: string; modelId?: string; effort?: string }) => {
+    modelId?: string;
+    effort?: string;
+  };
 } = {}): FakeRig {
   const userDataDir = makeTempRoot();
   const scratchRoot = join(userDataDir, 'scratch');
@@ -62,7 +74,7 @@ function createRig(opts: {
     cwd: '/repo',
     chatMode: 'work',
     modelId: 'claude-sonnet',
-    effort: 'high',
+    effort: opts.hostEffort ?? 'high',
     permissionMode: 'default',
     planMode: false,
     status: 'idle',
@@ -119,6 +131,12 @@ function createRig(opts: {
       const sid = `tempdistill_${seq}_abcdef`;
       const cwd = join(scratchRoot, sid);
       mkdirSync(cwd, { recursive: true });
+      // 模拟真实创建流程：缺省回落引擎默认模型 / 设置默认档位，并允许槽位能力钳位覆写
+      const rawReq = req as unknown as { engine: string; modelId?: string; effort?: string };
+      const resolved = opts.resolveCreatedMeta?.(rawReq) ?? {};
+      const finalModelId = resolved.modelId ?? rawReq.modelId ?? opts.createdDefaultModelId ?? '';
+      const finalEffort =
+        resolved.effort !== undefined ? resolved.effort : (rawReq.effort ?? opts.createdDefaultEffort);
       const m: SessionMeta = {
         ...hostMeta,
         id: sid,
@@ -126,7 +144,11 @@ function createRig(opts: {
         cwd,
         derivedKind: req.derivedKind,
         parentId: undefined,
+        modelId: finalModelId,
       };
+      // 缺省档位时不得继承宿主档位（真实创建按引擎/设置解析，不继承宿主）
+      if (finalEffort !== undefined) m.effort = finalEffort;
+      else delete (m as Partial<SessionMeta>).effort;
       metas.set(sid, m);
       return m;
     },
@@ -265,6 +287,27 @@ describe('SpecDistillService', () => {
     expect(rig.derivedUsageOf('host-session-1').map((u) => u.snapshotKey)).toEqual(['old-task:old-temp']);
   });
 
+  it('启动清扫未结束时点停止：晚到启动只发 cancelled，不创建临时会话也不复活 running', async () => {
+    const rig = createRig();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    Object.assign(rig.service, { sweepPromise: gate });
+    const startPromise = rig.service.start({
+      hostSessionId: 'host-session-1',
+      mode: 'build_audit',
+      launchRunId: 'cancel-before-register',
+    });
+    await expect(rig.service.cancel('host-session-1')).resolves.toEqual({ cancelled: true });
+    release();
+    const { taskId } = await startPromise;
+    expect(taskId).toBeTruthy();
+    expect(rig.service.get('host-session-1')?.status).toBe('cancelled');
+    expect(rig.createdReqs).toHaveLength(0);
+    expect(rig.events.some((ev) => ev.snapshot.status === 'running')).toBe(false);
+  });
+
   it('异步初始化失败与损坏条目容错：非法 JSON 或 [null]/{k:null} 均安全恢复不抛错', async () => {
     const rigBadJson = createRig({
       stateFileContents: '{invalid json',
@@ -298,6 +341,9 @@ describe('SpecDistillService', () => {
   });
 
   it('JSON 字符串 contextRecipe 正确解包送入提示词，且带 [图 1] 编号而不发图片本体', async () => {
+    const imageDir = makeTempRoot();
+    const imagePath = join(imageDir, 'shot-login.png');
+    writeFileSync(imagePath, 'login-image');
     const rig = createRig({
       hostMessages: [
         {
@@ -305,7 +351,7 @@ describe('SpecDistillService', () => {
           id: 'u1',
           turnId: 1,
           text: '请按截图调整登录弹窗间距',
-          attachments: ['/tmp/shot-login.png', '/tmp/spec.pdf'],
+          attachments: [imagePath, join(imageDir, 'spec.pdf')],
           createdAt: 1,
         },
       ],
@@ -336,6 +382,41 @@ describe('SpecDistillService', () => {
     const doneEvent = rig.events.find((e) => e.taskId === taskId && e.status === 'done');
     expect(doneEvent?.snapshot.sourceTurnCount).toBe(1);
     expect(doneEvent?.snapshot.inheritedImageCount).toBe(1);
+  });
+
+  it('历史图与最终冻结同选：缺失跳过、同 SHA 去重、latest 仅保留最新图片并重排编号', async () => {
+    const imageDir = makeTempRoot();
+    const first = join(imageDir, 'first.png');
+    const duplicate = join(imageDir, 'duplicate.png');
+    const latest = join(imageDir, 'latest.png');
+    writeFileSync(first, 'same-image');
+    writeFileSync(duplicate, 'same-image');
+    writeFileSync(latest, 'different-image');
+    const rig = createRig({
+      hostMessages: [
+        { kind: 'user', id: 'u1', turnId: 1, text: '第一张', attachments: [first], createdAt: 1 },
+        { kind: 'user', id: 'u2', turnId: 2, text: '同内容另一路径与缺失图', attachments: [duplicate, join(imageDir, 'missing.png')], createdAt: 2 },
+        { kind: 'user', id: 'u3', turnId: 3, text: '最新图', attachments: [latest], createdAt: 3 },
+      ],
+      onPrompt: (_sid, _text, emit) => {
+        emit({ type: 'text.delta', turnId: 1, text: '## 目标\n按 [图 1] 修改最新图对应界面' });
+        emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+    });
+    const { taskId } = await rig.service.start({
+      hostSessionId: 'host-session-1',
+      mode: 'build_audit',
+      launchRunId: 'latest-image-plan',
+      contextRecipe: JSON.stringify({ version: 1, mode: 'conversation', includedIds: ['u1', 'u2', 'u3'] }),
+      inheritedImageLimit: 1,
+    });
+    await vi.waitFor(() => {
+      expect(rig.events.some((e) => e.taskId === taskId && e.status === 'done')).toBe(true);
+    });
+    expect(rig.promptCalls[0]!.text).toContain('最新图');
+    expect(rig.promptCalls[0]!.text).toContain('[图 1]');
+    expect(rig.promptCalls[0]!.text).not.toContain('[图 2]');
+    expect(rig.events.find((e) => e.taskId === taskId && e.status === 'done')?.snapshot.inheritedImageCount).toBe(1);
   });
 
   it('阻塞型适配器下 L2 污染经 queueMicrotask 主动 cancel 解除死锁并重试，复合键独立落账且携带 engine', async () => {
@@ -679,5 +760,299 @@ describe('SpecDistillService · 通道 A assistantPolicy 透传', () => {
     );
     expect(text).toContain('第1轮实施汇报内容');
     expect(text).not.toContain('第2轮末轮助手回复');
+  });
+});
+
+
+describe('formatDistillStreamPreview（提炼流式滚尾预览纯函数）', () => {
+  it('复用思考行清洗规则：剥行首结构符 / ** / 反引号、压平空白、丢结构性噪声行', () => {
+    expect(formatDistillStreamPreview('## 目标\n正在整理')).toBe('目标 正在整理');
+    expect(formatDistillStreamPreview('**目标**   范围')).toBe('目标 范围');
+    expect(formatDistillStreamPreview('- `code` 片段')).toBe('code 片段');
+    expect(formatDistillStreamPreview('')).toBe('');
+    expect(formatDistillStreamPreview('   \n  ')).toBe('');
+  });
+
+  it('结构性噪声尾部（围栏 / 分隔线 / 表格分隔 / 空标题前缀）返回空串，交调用方保留上一帧', () => {
+    expect(formatDistillStreamPreview('```')).toBe('');
+    expect(formatDistillStreamPreview('```ts')).toBe('');
+    expect(formatDistillStreamPreview('~~~')).toBe('');
+    expect(formatDistillStreamPreview('---')).toBe('');
+    expect(formatDistillStreamPreview('***')).toBe('');
+    expect(formatDistillStreamPreview('| --- | --- |')).toBe('');
+    expect(formatDistillStreamPreview('## 1. ')).toBe('');
+  });
+
+  it('整块 <think> 残留被剥掉（与渲染层同源 stripThinkTagResidue）', () => {
+    const out = formatDistillStreamPreview('<think>\n推理过程\n</think>\n正文尾巴');
+    expect(out).toBe('正文尾巴');
+    expect(out).not.toContain('think');
+  });
+
+  it('按完整 Unicode 码点取最新尾部 ≤120 字符，emoji 不被切断、孤立代理项丢弃', () => {
+    const long = '\u7532'.repeat(200);
+    const tail = formatDistillStreamPreview(long);
+    expect(Array.from(tail)).toHaveLength(120);
+    expect(tail).toBe('\u7532'.repeat(120));
+
+    const emoji = '\u{1F680}';
+    const emojiTail = formatDistillStreamPreview(emoji.repeat(200));
+    expect(Array.from(emojiTail)).toHaveLength(120);
+    expect(new Set(Array.from(emojiTail))).toEqual(new Set([emoji]));
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emojiTail)).toBe(false);
+    expect(/^[\uDC00-\uDFFF]/.test(emojiTail)).toBe(false);
+
+    // 缓冲被切断留下的孤立代理项直接丢弃，不渲染半个 emoji
+    expect(formatDistillStreamPreview('\uD83D' + '\u5C3E\u5DF4')).toBe('\u5C3E\u5DF4');
+  });
+});
+
+describe('SpecDistillService · running 态流式预览与目标元数据', () => {
+  const HOST = 'host-session-1';
+
+  it('首帧 running 带解析初值；stepDownEffort 后补发一帧真实档位并写进 create', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      getSupportedEfforts: () => ['low', 'medium', 'high'],
+    });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '1' });
+
+    const first = rig.events.find((e) => e.taskId === taskId)!;
+    expect(first.status).toBe('running');
+    expect(first.snapshot.engine).toBe('claude');
+    expect(first.snapshot.modelId).toBe('claude-sonnet');
+    expect(first.snapshot.effort).toBe('high');
+    expect(first.snapshot.streamPreview).toBeUndefined();
+
+    await vi.waitFor(() => {
+      expect(rig.events.filter((e) => e.taskId === taskId && e.status === 'running').length).toBeGreaterThanOrEqual(2);
+    });
+    const running = rig.events.filter((e) => e.taskId === taskId && e.status === 'running');
+    expect(running.at(-1)!.snapshot.effort).toBe('medium');
+    expect(rig.createdReqs[0]).toMatchObject({ effort: 'medium' });
+  });
+
+  it('text.delta 走 400 字缓冲 + 120ms leading/trailing 节流：窗口内合并、窗口末补一帧', async () => {
+    const rig = createRig({ blockPromptUntilSettled: true });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '2' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const sid = rig.promptCalls[0]!.sid;
+    const previews = (): RaceDistillEvent[] =>
+      rig.events.filter((e) => e.taskId === taskId && e.status === 'running' && e.snapshot.streamPreview);
+
+    const before = previews().length;
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '## 目标\n正在整理' });
+    // leading 帧立即发射
+    expect(previews()).toHaveLength(before + 1);
+    expect(previews().at(-1)!.snapshot.streamPreview).toBe('目标 正在整理');
+
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '范围' });
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '与待确认项' });
+    // 窗口内不新增帧
+    expect(previews()).toHaveLength(before + 1);
+
+    await vi.waitFor(() => expect(previews().length).toBeGreaterThan(before + 1), { timeout: 3_000 });
+    const latest = previews().at(-1)!.snapshot.streamPreview!;
+    expect(latest).toContain('与待确认项');
+    expect(Array.from(latest).length).toBeLessThanOrEqual(120);
+  });
+
+  it('单帧预览恒 ≤120 码点（超长正文只保留最新尾部）', async () => {
+    const rig = createRig({ blockPromptUntilSettled: true });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '3' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const sid = rig.promptCalls[0]!.sid;
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '甲'.repeat(600) });
+    const frame = rig.events.filter((e) => e.taskId === taskId && e.snapshot.streamPreview).at(-1)!;
+    expect(Array.from(frame.snapshot.streamPreview!)).toHaveLength(120);
+  });
+
+  it('尾部整体滚成噪声时保留上一帧有效预览，不回退闪烁到等待文案', async () => {
+    const rig = createRig({ blockPromptUntilSettled: true });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '4' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const sid = rig.promptCalls[0]!.sid;
+    const previews = (): RaceDistillEvent[] =>
+      rig.events.filter((e) => e.taskId === taskId && e.status === 'running' && e.snapshot.streamPreview);
+
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '有效预览尾巴' });
+    const kept = previews().at(-1)!.snapshot.streamPreview;
+    expect(kept).toBe('有效预览尾巴');
+    const countAfterValid = previews().length;
+
+    // 400 字缓冲整体滚成围栏噪声 → 清洗为空 → 保留上一帧（不发射空预览帧）
+    rig.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: `\n${'```\n'.repeat(140)}` });
+    await new Promise((r) => setTimeout(r, 260));
+    expect(previews()).toHaveLength(countAfterValid);
+    expect(rig.service.get(HOST)?.streamPreview).toBe(kept);
+  });
+
+  it('L2 污染重试：旧预览立即清零并补发 running 帧，新 attempt 不带旧碎片', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      onPrompt: (sid, _text, emit) => {
+        if (sid === 'tempdistill_1_abcdef') {
+          emit({ type: 'text.delta', turnId: 1, text: '## 目标\n旧预览碎片' });
+          emit({
+            type: 'tool.upsert',
+            turnId: 1,
+            toolCallId: 'tc1',
+            toolKind: 'read',
+            status: 'in_progress',
+            title: 'Read',
+          });
+          return;
+        }
+        emit({ type: 'text.delta', turnId: 1, text: '## 目标\n新预览' });
+        emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+    });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'build_audit', launchRunId: '5' });
+    await vi.waitFor(() => {
+      expect(rig.events.some((e) => e.taskId === taskId && e.status === 'done')).toBe(true);
+    });
+
+    const mine = rig.events.filter((e) => e.taskId === taskId);
+    const firstPreviewIdx = mine.findIndex((e) => e.snapshot.streamPreview?.includes('旧预览碎片'));
+    expect(firstPreviewIdx).toBeGreaterThanOrEqual(0);
+    // 重试后存在一帧 running 且 streamPreview 已剥离
+    const clearedIdx = mine.findIndex(
+      (e, i) => i > firstPreviewIdx && e.status === 'running' && e.snapshot.streamPreview === undefined,
+    );
+    expect(clearedIdx).toBeGreaterThan(firstPreviewIdx);
+    // 终态一律剥离
+    const done = mine.find((e) => e.status === 'done')!;
+    expect(done.snapshot.streamPreview).toBeUndefined();
+    // 新 attempt 的预览不含旧碎片
+    const after = mine.slice(clearedIdx).filter((e) => e.snapshot.streamPreview);
+    expect(after.every((e) => !e.snapshot.streamPreview!.includes('旧预览碎片'))).toBe(true);
+  });
+
+  it('取消 / 被新任务取代 / 终态剥离 streamPreview，迟到定时器不复活 running 态', async () => {
+    const rig = createRig({ blockPromptUntilSettled: true });
+    const first = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '6' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const sid1 = rig.promptCalls[0]!.sid;
+    rig.emitSessionEvent(sid1, { type: 'text.delta', turnId: 1, text: '预览一' });
+    expect(rig.service.get(HOST)?.streamPreview).toBe('预览一');
+
+    await rig.service.cancel(HOST, first.taskId);
+    const cancelled = rig.events.find((e) => e.taskId === first.taskId && e.status === 'cancelled')!;
+    expect(cancelled.snapshot.streamPreview).toBeUndefined();
+    const countAfterCancel = rig.events.length;
+    await new Promise((r) => setTimeout(r, 260));
+    expect(rig.events.length).toBe(countAfterCancel);
+
+    // 被同宿主新任务取代：旧任务 cancelled 帧同样剥离预览
+    const second = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '7' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(2));
+    const sid2 = rig.promptCalls[1]!.sid;
+    rig.emitSessionEvent(sid2, { type: 'text.delta', turnId: 1, text: '预览二' });
+    const third = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '8' });
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(3));
+    const replaced = rig.events.filter((e) => e.taskId === second.taskId && e.status === 'cancelled').at(-1)!;
+    expect(replaced.snapshot.streamPreview).toBeUndefined();
+    const countAfterReplace = rig.events.filter((e) => e.taskId === second.taskId).length;
+    await new Promise((r) => setTimeout(r, 260));
+    expect(rig.events.filter((e) => e.taskId === second.taskId)).toHaveLength(countAfterReplace);
+    expect(third.taskId).not.toBe(second.taskId);
+  });
+
+  it('终态 done 剥离预览；dispose() 清定时器后不再发射任何 running 帧', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      onPrompt: (sid, _text, emit) => {
+        if (sid === 'tempdistill_1_abcdef') {
+          emit({ type: 'text.delta', turnId: 1, text: '## 目标\n完成 X' });
+          emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+        }
+      },
+    });
+    const done = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '9' });
+    await vi.waitFor(() => {
+      expect(rig.events.some((e) => e.taskId === done.taskId && e.status === 'done')).toBe(true);
+    });
+    const doneFrame = rig.events.find((e) => e.taskId === done.taskId && e.status === 'done')!;
+    expect(doneFrame.snapshot.streamPreview).toBeUndefined();
+    expect(doneFrame.snapshot.spec).toContain('完成 X');
+
+    // dispose：窗口内增量不得再发射
+    const rig2 = createRig({ blockPromptUntilSettled: true });
+    const job = await rig2.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '10' });
+    await vi.waitFor(() => expect(rig2.promptCalls.length).toBe(1));
+    const sid = rig2.promptCalls[0]!.sid;
+    rig2.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '首帧预览' });
+    rig2.emitSessionEvent(sid, { type: 'text.delta', turnId: 1, text: '窗口内增量' });
+    const before = rig2.events.length;
+    rig2.service.dispose();
+    await new Promise((r) => setTimeout(r, 260));
+    expect(rig2.events).toHaveLength(before);
+    expect(rig2.events.some((e) => e.taskId === job.taskId && e.snapshot.streamPreview === '窗口内增量')).toBe(false);
+  });
+});
+
+
+describe('SpecDistillService · 创建后真实模型/档位回填', () => {
+  const HOST = 'host-session-1';
+
+  it('跨引擎未显式 modelId：create 回落引擎默认模型后回填快照（不展示宿主模型）', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      createdDefaultModelId: 'gemini-hydrogen',
+    });
+    const { taskId } = await rig.service.start({
+      hostSessionId: HOST,
+      mode: 'full',
+      launchRunId: '11',
+      engine: 'codex',
+    });
+
+    // 首帧：跨引擎不继承宿主模型 → 快照无 modelId
+    const first = rig.events.find((e) => e.taskId === taskId)!;
+    expect(first.snapshot.engine).toBe('codex');
+    expect(first.snapshot.modelId).toBeUndefined();
+
+    // 创建成功后回填真实模型
+    await vi.waitFor(() => {
+      const frames = rig.events.filter((e) => e.taskId === taskId && e.status === 'running');
+      expect(frames.at(-1)!.snapshot.modelId).toBe('gemini-hydrogen');
+    });
+    expect(rig.service.get(HOST)?.modelId).toBe('gemini-hydrogen');
+  });
+
+  it('目标已是最低档：stepDownEffort 返回 undefined 后由 create 回落设置默认档位，快照与 prompt 同步补回', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      hostEffort: 'low',
+      getSupportedEfforts: () => ['low', 'medium', 'high'],
+      createdDefaultEffort: 'medium',
+    });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '12' });
+
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const running = rig.events.filter((e) => e.taskId === taskId && e.status === 'running');
+    // 降档预计算阶段：宿主已是最低档 → stepDownEffort 返回 undefined → 快照暂时无档位
+    expect(running.some((e) => e.snapshot.effort === undefined)).toBe(true);
+    // 创建后按真实会话档位补回（设置默认档位），且发题用同一真实档位
+    expect(running.at(-1)!.snapshot.effort).toBe('medium');
+    expect(rig.promptCalls[0]!.effort).toBe('medium');
+    expect(rig.createdReqs[0]!.effort).toBeUndefined();
+  });
+
+  it('槽位能力钳位：create 真实档位低于预计算值时，快照与 prompt 一律采用真实值', async () => {
+    const rig = createRig({
+      blockPromptUntilSettled: true,
+      getSupportedEfforts: () => ['low', 'medium', 'high'],
+      resolveCreatedMeta: () => ({ effort: 'low' }),
+    });
+    const { taskId } = await rig.service.start({ hostSessionId: HOST, mode: 'full', launchRunId: '13' });
+
+    await vi.waitFor(() => expect(rig.promptCalls.length).toBe(1));
+    const running = rig.events.filter((e) => e.taskId === taskId && e.status === 'running');
+    // 预计算阶段仍是降档后的 medium
+    expect(running.some((e) => e.snapshot.effort === 'medium')).toBe(true);
+    // 创建后按槽位钳位后的真实档位收口
+    expect(running.at(-1)!.snapshot.effort).toBe('low');
+    expect(rig.promptCalls[0]!.effort).toBe('low');
   });
 });

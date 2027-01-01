@@ -48,7 +48,6 @@ import { resolveRaceSurfaceActions, resolveTuneDialogRolePhase, resolveTuneDialo
 import { stripIpcError } from '@shared/ipcError';
 import {
   availableDesignateStrategies,
-  isRaceCwdConflictError,
   isRaceInvalidStateError,
   orderRolesForBatchSave,
   resolveBuilderSwapRollbackState,
@@ -68,7 +67,6 @@ import { useEngineRoleSelection } from '../../hooks/useEngineRoleSelection';
 import { RaceRoleRows, type RaceRoleRowMeta, type RaceRoleRowValue } from './RaceRoleRows';
 import {
   BuilderHandoverBar,
-  CwdWriteConflictStrip,
   MidRacePreJudgeBar,
   ReopenRoundStepper,
 } from './RaceM3Controls';
@@ -121,7 +119,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy>('adoptA');
   const [designateComment, setDesignateComment] = useState('');
-  const [conflictOpen, setConflictOpen] = useState(false);
   const [stageNotice, setStageNotice] = useState<TuneStageAdvanceNotice | null>(null);
   const [frozenDoneRoles, setFrozenDoneRoles] = useState<TuneRole[] | null>(null);
   const openRef = useRef(open);
@@ -208,7 +205,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
     openCycleRef.current += 1;
     savingRef.current = false;
     setSaving(false);
-    setConflictOpen(false);
     setStageNotice(null);
     setFrozenDoneRoles(null);
     lockedPartsRef.current = [];
@@ -260,7 +256,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
     setRosterDirty(false);
     setReopenRounds(clampReopenRounds(tuneReopenRounds ?? DEFAULT_REOPEN_ADD_ROUNDS));
     setHandoverMode('keep');
-    setConflictOpen(false);
     setPreJudgeMode(initMode);
     const validStrategies = availableDesignateStrategies(
       Boolean(race.roles.racerC),
@@ -697,7 +692,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
     closeTune();
   };
 
-  const save = async (forceConcurrentWrite = false): Promise<void> => {
+  const save = async (): Promise<void> => {
     if (savingRef.current || saving || !canSave || !race || !drafts) return;
     const cycle = openCycleRef.current;
     const reqId = ++saveReqRef.current;
@@ -728,10 +723,8 @@ export default function RoleTuneDialog(): JSX.Element | null {
           addRounds: reopenRounds,
           ...(dirty && builderCfg ? { builderConfig: builderCfg } : {}),
           ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
-          ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
         });
         if (!isSameRaceOpen()) return;
-        setConflictOpen(false);
         showToast({ message: t('raceTuneSaved'), kind: 'success' });
         closeTune();
         return;
@@ -898,9 +891,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
       closeTune();
     } catch (err) {
       if (!isSameRaceOpen()) return;
-      if (isRaceCwdConflictError(err)) {
-        setConflictOpen(true);
-      } else if (isRaceInvalidStateError(err)) {
+      if (isRaceInvalidStateError(err)) {
         showToast({ message: t(isReopenMode ? 'raceReopenError' : 'raceTuneSaveFailed'), kind: 'error' });
       } else {
         const cleaned = stripIpcError(err);
@@ -1059,6 +1050,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
                         designateComment={designateComment}
                         hasRacerC={Boolean(viewRace.roles.racerC)}
                         hasSourcePlan={viewRace.hasSourcePlan}
+                        racerEngines={viewDrafts}
                         eliminated={viewRace.eliminated}
                         onModeChange={(nextMode) => {
                           if (savingRef.current) return;
@@ -1191,14 +1183,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
             </div>
           )}
 
-          {conflictOpen && (
-            <CwdWriteConflictStrip
-              busy={saving}
-              onWait={() => setConflictOpen(false)}
-              onProceed={() => void save(true)}
-            />
-          )}
-
           <p className="mt-3 px-1 text-[11.5px] leading-relaxed text-ink-faint">
             {t(isReopenMode ? 'raceReopenTitle' : view.overall ? 'raceTuneDialogHintOverall' : 'raceTuneDialogHint')}
           </p>
@@ -1215,7 +1199,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
           </button>
           <button
             type="button"
-            onClick={() => void save(false)}
+            onClick={() => void save()}
             disabled={saving || !canSave}
             className={`flex items-center gap-1.5 rounded-xl px-5 py-2 text-[12.5px] font-semibold transition active:scale-95 ${
               canSave ? 'bg-accent text-white shadow-sm hover:opacity-90' : 'bg-bg-panel text-ink-faint cursor-default'

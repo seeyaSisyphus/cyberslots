@@ -190,12 +190,14 @@ export function RoleCost({
 export function RacerEngineBadge({
   engine,
   status,
+  awaiting = false,
 }: {
   engine?: string;
   status: RaceMemberStatus;
+  awaiting?: boolean;
 }): JSX.Element | null {
   if (!engine) return null;
-  const isRunning = status === 'running';
+  const isRunning = status === 'running' && !awaiting;
   return (
     <span
       className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
@@ -210,7 +212,7 @@ export function RacerEngineBadge({
     >
       <EngineIcon engine={engine} size={14} className="shrink-0" />
       {isRunning && <PlanetOrbit orbitRadius={14} starSizes={[3.2, 2.6, 2.0]} />}
-      {status === 'stopped' && (
+      {(status === 'stopped' || awaiting) && (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
       )}
     </span>
@@ -225,6 +227,7 @@ export interface MobileRaceRoleCardProps {
   readOnly?: boolean;
   viewStage?: RaceStage;
   statusOverride?: RaceMemberStatus;
+  awaitingApproval?: boolean;
   isWinner?: boolean;
   isDesignatedTarget?: boolean;
   eliminateConfirmMode?: RaceConfirmMode;
@@ -289,6 +292,7 @@ export function MobileRaceRoleCard({
   readOnly = false,
   viewStage,
   statusOverride,
+  awaitingApproval = false,
   isWinner = false,
   isDesignatedTarget = false,
   eliminateConfirmMode,
@@ -330,6 +334,7 @@ export function MobileRaceRoleCard({
       : undefined;
   const isSkipped = terminalState === 'skipped';
   const isTerminalStopped = terminalState === 'stopped';
+  const isAwaitingApproval = awaitingApproval && !readOnly && !viewStage;
   const badgeStatus: RaceMemberStatus = isTerminalStopped ? 'stopped' : isSkipped ? 'waiting' : status;
 
   const displayStage = readOnly || viewStage ? (status === 'finished' ? 'done' : targetStage) : race.stage;
@@ -339,11 +344,14 @@ export function MobileRaceRoleCard({
     repairRound: race.repairRound,
     status,
   });
-  const statusText = terminalState
-    ? mobileTerminalRoleDisplayText(t, terminalState)
-    : mobileRoleDisplayText(t, displayStatus);
-  const statusColor =
-    status === 'running'
+  const statusText = isAwaitingApproval
+    ? t('pendingApprovalItem')
+    : terminalState
+      ? mobileTerminalRoleDisplayText(t, terminalState)
+      : mobileRoleDisplayText(t, displayStatus);
+  const statusColor = isAwaitingApproval
+    ? 'var(--warn)'
+    : status === 'running'
       ? 'var(--accent)'
       : isTerminalStopped || (!terminalState && status === 'stopped')
         ? 'var(--warn)'
@@ -358,16 +366,22 @@ export function MobileRaceRoleCard({
       onClick={isSkipped ? undefined : onOpen}
       aria-disabled={isSkipped || undefined}
       data-terminal-state={terminalState}
+      data-race-role-card={role}
+      data-awaiting-approval={isAwaitingApproval || undefined}
       className={`w-full rounded-2xl border p-3 text-left transition ${
         isSkipped ? 'cursor-default opacity-60' : 'cursor-pointer active:scale-[0.99]'
       }`}
       style={{
-        borderColor: isWinner ? 'color-mix(in srgb, var(--accent) 30%, var(--line))' : 'var(--line)',
-        background: 'var(--bg-panel)',
+        borderColor: isAwaitingApproval
+          ? 'color-mix(in srgb, var(--warn) 38%, var(--line))'
+          : isWinner
+            ? 'color-mix(in srgb, var(--accent) 30%, var(--line))'
+            : 'var(--line)',
+        background: isAwaitingApproval ? 'color-mix(in srgb, var(--warn) 5%, var(--bg-panel))' : 'var(--bg-panel)',
       }}
     >
       <div className="flex items-center gap-2">
-        <RacerEngineBadge engine={cfg?.engine} status={badgeStatus} />
+        <RacerEngineBadge engine={cfg?.engine} status={badgeStatus} awaiting={isAwaitingApproval} />
         <span className="shrink-0 text-[13px] font-semibold leading-none" style={{ color: 'var(--ink)' }}>
           {roleLabelOverride ?? t(ROLE_KEYS[role])}
         </span>
@@ -406,7 +420,7 @@ export function MobileRaceRoleCard({
               stage={race.stage}
               role={role}
               view={view}
-              running={status === 'running'}
+              running={status === 'running' && !isAwaitingApproval}
             />
           )}
         </div>
@@ -494,8 +508,15 @@ export function MobileRaceRoleCard({
           className="mt-2 flex items-center gap-0.5 border-t pt-1.5"
           style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}
         >
-          <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
-            {!readOnly && status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
+          <span
+            className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint"
+            style={isAwaitingApproval ? { color: 'var(--warn)', fontWeight: 500 } : undefined}
+          >
+            {isAwaitingApproval
+              ? t('reviewApproval')
+              : !readOnly && status === 'running'
+                ? t('raceLaneRunningAction')
+                : t('raceLaneViewAction')}
           </span>
           {/* 按钮顺序统一（契约 687）：故障移除 → 调整配置 → 重试/暂停 → 放大视图最右。 */}
           {!readOnly && canEliminateFaultAuditor && onEliminateFaultAuditor && (

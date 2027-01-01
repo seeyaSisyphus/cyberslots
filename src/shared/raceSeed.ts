@@ -593,6 +593,8 @@ export function buildSeedItems(
   /** 手机消息窗口中间缺口在 messages 数组中的起始下标（prefix 段之后）。
    *  缺口后的前导助手正文/工具轨迹不可归属，必须丢弃到下一个 user 为止。 */
   gapIndex?: number,
+  /** 影子 git `turnChanges` 命中的写盘轮 id 集合（严格正向并集，绝不降级词法已判写盘的轮次）。 */
+  knownWriteTurnIds?: ReadonlySet<string>,
 ): RaceSeedItem[] {
   const out: RaceSeedItem[] = [];
   let round: SeedRound | null = null;
@@ -602,7 +604,7 @@ export function buildSeedItems(
     if (!round) return;
     const cur = round;
     round = null;
-    if (cur.hasWriteTools) cur.item.hasWriteTools = true;
+    if (cur.hasWriteTools || knownWriteTurnIds?.has(cur.item.id)) cur.item.hasWriteTools = true;
     if (cur.writeFiles.size > 0) cur.item.writeFileCount = cur.writeFiles.size;
     if (cur.hasPlanDoc) cur.item.hasPlanDoc = true;
     if (cur.hasRaceFinalPlan) cur.item.hasRaceFinalPlan = true;

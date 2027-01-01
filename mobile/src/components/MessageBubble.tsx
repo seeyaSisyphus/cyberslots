@@ -31,6 +31,7 @@ import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
+import { formatRaceAnnouncePrompt, parseRaceStartedDivider, type RaceStartedDividerView } from '@shared/raceAnnounce';
 import { errorCardView, retryCountdownSeconds } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
 import { appendDraftText } from '@shared/text';
@@ -255,6 +256,10 @@ export function MessageBubble({
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
       if (msg.text.startsWith('⇄')) {
         return <EngineSwitchDivider msg={msg} />;
+      }
+      const raceStarted = parseRaceStartedDivider(msg);
+      if (raceStarted) {
+        return <RaceStartedDivider view={raceStarted} />;
       }
       return <SystemNoteBubble msg={msg} locale={locale} />;
 
@@ -585,6 +590,79 @@ function EngineSwitchDivider({ msg }: { msg: RemoteMessage & { kind: 'system' } 
           open={detailOpen}
           title={t('engineSwitchDetail')}
           message={switchView.detail}
+          cancelLabel={t('close')}
+          portal
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/** 发起赛马分割线 — 与切引擎分割线同族居中单行，去冗余尾注并自愈历史多行公告。 */
+function RaceStartedDivider({ view }: { view: RaceStartedDividerView }): JSX.Element {
+  const [detailOpen, setDetailOpen] = useState(false);
+  const titleRef = useRef<HTMLSpanElement | null>(null);
+  const t = useT();
+  const dialogMessage = view.detail ?? view.title;
+
+  const handleTitleClick = (): void => {
+    if (!dialogMessage) return;
+    if (!view.detail) {
+      const el = titleRef.current;
+      if (!el || el.scrollWidth <= el.clientWidth) return;
+    }
+    haptics.impact('light');
+    setDetailOpen(true);
+  };
+
+  return (
+    <>
+      <div
+        data-race-started-divider=""
+        className="flex min-w-0 max-w-full items-center gap-2.5 px-2 py-1 text-[11px] text-ink-faint"
+        style={{ color: 'var(--ink-faint)' }}
+      >
+        <span className="h-px min-w-[12px] flex-1 bg-line" />
+        <div
+          className={`inline-flex min-w-0 shrink items-center gap-1 whitespace-nowrap${
+            view.detail ? ' cursor-pointer' : ''
+          }`}
+          onClick={dialogMessage ? handleTitleClick : undefined}
+        >
+          <RaceHorse size={16} className="shrink-0" />
+          <span className="shrink-0">{view.label}</span>
+          {view.title && (
+            <>
+              <span className="shrink-0" aria-hidden="true">·</span>
+              <span ref={titleRef} className="min-w-0 truncate">
+                {view.title}
+              </span>
+            </>
+          )}
+          {view.detail && (
+            <button
+              type="button"
+              data-action="race-started-detail"
+              onClick={(e) => {
+                e.stopPropagation();
+                haptics.impact('light');
+                setDetailOpen(true);
+              }}
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint active:bg-bg-hover active:text-ink transition"
+              aria-label={view.label}
+            >
+              <Info size={12} />
+            </button>
+          )}
+        </div>
+        <span className="h-px min-w-[12px] flex-1 bg-line" />
+      </div>
+      {dialogMessage && detailOpen && (
+        <ConfirmDialog
+          open={detailOpen}
+          title={view.label}
+          message={dialogMessage}
           cancelLabel={t('close')}
           portal
           onClose={() => setDetailOpen(false)}
@@ -1043,63 +1121,93 @@ function RaceResultDivider({
           ? t('raceResultHandoffConsumed')
           : null;
 
+  const rawPrompt = result?.prompt ?? parsed?.prompt ?? '';
+  const promptTitle = useMemo(() => (rawPrompt ? formatRaceAnnouncePrompt(rawPrompt) : ''), [rawPrompt]);
+  const showTitleText = !(promptTitle && badges.titleKind === 'audit' && badges.auditBadgeKind !== 'none');
+
   return (
     <div
       data-race-result-card=""
       data-race-handoff-state={handoffDisplayState}
-      className="my-2 flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3 py-2 text-[11px] text-ink-faint select-none"
+      className="my-2 flex w-full flex-col items-center gap-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3 py-2 text-[11px] text-ink-faint select-none"
     >
-      <span className="text-[13px] leading-none select-none">🏇</span>
-      <span className="font-medium text-ink">{titleText}</span>
-      {badges.showVersion && (
-        <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
-          v{input.version}
-        </span>
-      )}
-      {badges.auditBadgeKind !== 'none' && (
-        <span
-          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-            badges.auditBadgeKind === 'passed' ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
-          }`}
+      {promptTitle && (
+        <div
+          data-race-result-prompt=""
+          className="flex h-5 max-w-full min-w-0 items-center justify-center gap-1.5"
         >
-          {badges.auditBadgeKind === 'passed' ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
-        </span>
+          <RaceHorse size={16} className="shrink-0 text-ink" />
+          <span className="min-w-0 truncate font-medium leading-none text-ink">{promptTitle}</span>
+        </div>
       )}
-      <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${deliveryMeta.cls}`}>
-        {t(deliveryMeta.key)}
-      </span>
-      {repairRound > 0 && (
-        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
-          {t('raceResultRepairRound', { n: repairRound })}
-        </span>
-      )}
-      {handoffLabel && (
-        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
-          {handoffLabel}
-        </span>
-      )}
-      {effectiveRaceId && (
-        <>
-          <button
-            type="button"
-            data-testid="mobile-race-result-battle-report-btn"
-            onClick={() => useRaceBattleReportStore.getState().open(effectiveRaceId)}
-            className="ml-0.5 inline-flex h-5 items-center rounded-md px-1.5 text-[10.5px] font-medium text-accent transition active:bg-bg-active/50"
+      <div
+        data-race-result-meta=""
+        className="flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1"
+      >
+        {!promptTitle && (
+          <span className="inline-flex h-5 shrink-0 items-center text-ink">
+            <RaceHorse size={16} />
+          </span>
+        )}
+        {showTitleText && (
+          <span
+            className={`inline-flex h-5 shrink-0 items-center font-medium leading-none ${
+              promptTitle ? 'text-ink-soft' : 'text-ink'
+            }`}
           >
-            <span>{t('raceBattleReportResultBtn')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              window.location.hash = `#race/${effectiveRaceId}`;
-            }}
-            className="inline-flex h-5 items-center gap-0.5 rounded-md px-1.5 text-[10.5px] text-ink-soft transition active:bg-bg-active/50 active:text-accent"
+            {titleText}
+          </span>
+        )}
+        {badges.showVersion && (
+          <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-bg-active/70 px-1.5 font-mono text-[10px] leading-none text-ink-faint">
+            v{input.version}
+          </span>
+        )}
+        {badges.auditBadgeKind !== 'none' && (
+          <span
+            className={`inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md px-1.5 text-[10px] font-medium leading-none ${
+              badges.auditBadgeKind === 'passed' ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
+            }`}
           >
-            <span>{t('raceResultViewFull')}</span>
-            <ArrowUpRight size={10} />
-          </button>
-        </>
-      )}
+            {badges.auditBadgeKind === 'passed' ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+          </span>
+        )}
+        <span className={`inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md px-1.5 text-[10px] font-medium leading-none ${deliveryMeta.cls}`}>
+          {t(deliveryMeta.key)}
+        </span>
+        {repairRound > 0 && (
+          <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-bg-input px-1.5 text-[10px] leading-none text-ink-faint">
+            {t('raceResultRepairRound', { n: repairRound })}
+          </span>
+        )}
+        {handoffLabel && (
+          <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-bg-input px-1.5 text-[10px] leading-none text-ink-faint">
+            {handoffLabel}
+          </span>
+        )}
+        {effectiveRaceId && (
+          <>
+            <button
+              type="button"
+              data-testid="mobile-race-result-battle-report-btn"
+              onClick={() => useRaceBattleReportStore.getState().open(effectiveRaceId)}
+              className="ml-0.5 inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md px-1.5 text-[10.5px] font-medium leading-none text-accent transition active:bg-bg-active/50"
+            >
+              <span>{t('raceBattleReportResultBtn')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                window.location.hash = `#race/${effectiveRaceId}`;
+              }}
+              className="inline-flex h-5 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[10.5px] leading-none text-ink-soft transition active:bg-bg-active/50 active:text-accent"
+            >
+              <span>{t('raceResultViewFull')}</span>
+              <ArrowUpRight size={10} className="shrink-0" />
+            </button>
+          </>
+        )}
+      </div>
     </div>
   );
 }

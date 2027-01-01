@@ -7,7 +7,6 @@ import {
   availableDesignateStrategies,
   buildRaceCloneSource,
   hasActiveHostRace,
-  isRaceCwdConflictError,
   isRaceHostConflictError,
   isRaceInvalidStateError,
   orderRolesForBatchSave,
@@ -162,9 +161,7 @@ describe('raceM3Ui shared derivations', () => {
     expect(stepReopenRounds(1, -1)).toBe(1);
     expect(stepReopenRounds(10, 1)).toBe(10);
     expect(stepReopenRounds(2, 1)).toBe(3);
-    expect(isRaceCwdConflictError(new Error("Error invoking remote method 'race:finalize': Error: race_cwd_write_conflict"))).toBe(true);
     expect(isRaceHostConflictError(new Error('race_host_active_conflict'))).toBe(true);
-    expect(isRaceCwdConflictError(new Error('other error'))).toBe(false);
   });
 
   it('availableDesignateStrategies filters disabled C and eliminated racers; baselineBuilder prevents catalog-default false swap; resolveRaceHistoryOutcomeKey covers all 4 outcomes', () => {

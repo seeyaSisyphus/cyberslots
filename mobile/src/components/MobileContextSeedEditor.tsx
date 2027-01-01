@@ -13,11 +13,11 @@
  *
  * 纯展示 + 交互：条目与模式由 RaceFireSheet 持有，本组件只渲染与上抛事件。
  */
-import { useEffect, useState } from 'react';
-import { ChevronDown, CircleHelp } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
-import { estimateStagedSeedChars, projectSeedTurnRowView } from '@shared/raceRequirementContext';
+import { estimateStagedSeedBudget, projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -65,6 +65,10 @@ interface Props {
   defaultIsolatedCount?: number;
   /** 一键带上全部被系统默认隔离的实施汇报轮次。 */
   onIncludeAllAssistant?: () => void;
+  /** 超预算时就地触发「提炼需求」（可选）。 */
+  onStartDistill?: () => void;
+  /** 提炼任务是否运行中。 */
+  distillBusy?: boolean;
 }
 
 export default function MobileContextSeedEditor({
@@ -83,6 +87,8 @@ export default function MobileContextSeedEditor({
   onToggleAssistant,
   defaultIsolatedCount = 0,
   onIncludeAllAssistant,
+  onStartDistill,
+  distillBusy = false,
 }: Props): JSX.Element | null {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
@@ -101,14 +107,24 @@ export default function MobileContextSeedEditor({
     setPreviewOpenId(null);
   }, [open]);
 
+  const isStaged = recipients.includes('builder');
+  const stagedBudget = useMemo(
+    () => (isStaged ? estimateStagedSeedBudget(items, lang, mode) : null),
+    [isStaged, items, lang, mode],
+  );
+
   // 宿主对话此前没有用户提问 → 整块不展示（与改动前一致）。
   if (items.length === 0) return null;
 
   const checkedCount = items.filter((it) => it.checked).length;
-  const isStaged = recipients.includes('builder');
-  const chars = isStaged
-    ? estimateStagedSeedChars(items, lang, mode)
-    : serializeContextSeed(items, lang, mode).length;
+  const chars = stagedBudget ? stagedBudget.rawChars : serializeContextSeed(items, lang, mode).length;
+  const budgetOver = Boolean(enabled && isStaged && checkedCount > 0 && stagedBudget?.exceedsChannelB);
+  const budgetDetail = stagedBudget
+    ? [
+        stagedBudget.omittedCount > 0 ? t('raceSeedBudgetDetailOmitted', { n: stagedBudget.omittedCount }) : '',
+        stagedBudget.clippedCount > 0 ? t('raceSeedBudgetDetailClipped', { n: stagedBudget.clippedCount }) : '',
+      ].filter(Boolean).join(' · ')
+    : '';
   // 只有宿主轮次真的带回了助手产出时才展示双模式分段；否则保持单模式块头。
   const hasAssistantContext = hasSeedAssistantContext(items);
   /** 说明图标的收件人清单取自共享契约表（后端改分发时 UI 自动跟随）。 */
@@ -182,9 +198,18 @@ export default function MobileContextSeedEditor({
 
       {/* 计数 + 双模式分段 */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pl-[58px]">
-        <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+        <span className="text-[10.5px] tabular-nums" style={{ color: budgetOver ? 'var(--warn)' : 'var(--ink-faint)' }}>
           {t('raceSeedCount', { n: checkedCount, total: items.length })}
-          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: chars })}` : ''}
+          {enabled && checkedCount > 0
+            ? ` · ${
+                budgetOver && stagedBudget
+                  ? t('raceSeedCharsBudget', {
+                      n: chars.toLocaleString(),
+                      max: stagedBudget.channelBMax.toLocaleString(),
+                    })
+                  : t('raceSeedChars', { n: chars })
+              }`
+            : ''}
         </span>
         {hasAssistantContext && (
           <div
@@ -231,6 +256,53 @@ export default function MobileContextSeedEditor({
         </div>
       )}
 
+      {budgetOver && stagedBudget && (
+        <div
+          data-testid="mobile-race-seed-budget-notice"
+          className="mx-3 mb-2 flex items-start gap-2 rounded-xl px-3 py-2 text-[11px] leading-relaxed"
+          style={{
+            background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
+            color: 'var(--ink-soft)',
+          }}
+        >
+          <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--warn)' }} />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div>
+              {stagedBudget.exceedsChannelA
+                ? t('raceSeedBudgetOverA', {
+                    bMax: stagedBudget.channelBMax.toLocaleString(),
+                    aMax: stagedBudget.channelAMax.toLocaleString(),
+                    detail: budgetDetail,
+                  })
+                : t('raceSeedBudgetOverB', { detail: budgetDetail })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onStartDistill && (
+                <button
+                  type="button"
+                  disabled={distillBusy}
+                  onClick={onStartDistill}
+                  className="inline-flex min-h-[32px] items-center rounded px-1.5 font-medium transition active:opacity-75 disabled:opacity-45"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  {distillBusy ? t('raceDistillRunning') : t('raceDistillTrigger')}
+                </button>
+              )}
+              {!expanded && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded(true)}
+                  className="inline-flex min-h-[32px] items-center rounded px-1.5 font-medium transition active:opacity-75"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  {t('raceSeedBudgetExpandFilter')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 覆盖范围提示：手机只持有已加载窗口，未加载的早期提问不在列表里，
           而本机生成的是权威载荷（服务端不兜底）—— 必须常驻可见，不能只在展开区。 */}
       {historyIncomplete && (
@@ -252,12 +324,20 @@ export default function MobileContextSeedEditor({
             </div>
           )}
           <div className={`max-h-56 overflow-y-auto ${enabled ? '' : 'opacity-50'}`}>
-            {items.map((it) => (
-              <div key={it.id} className="flex items-start gap-2 py-1">
+            {items.map((it) => {
+              const budgetStatus = isStaged && enabled && it.checked ? stagedBudget?.statusById[it.id] : undefined;
+              const isOmitted = budgetStatus === 'omitted';
+              const isClipped = budgetStatus === 'clipped';
+              return (
+              <div
+                key={it.id}
+                data-seed-budget-status={budgetStatus}
+                className={`flex items-start gap-2 py-1 ${isOmitted ? 'opacity-65' : ''}`}
+              >
                 <input
                   type="checkbox"
                   aria-label={it.text.slice(0, 60) || t('raceWithContext')}
-                  className="mt-1.5 shrink-0"
+                  className="mt-1 h-3.5 w-3.5 shrink-0 appearance-none rounded-[4.5px] border border-line/80 bg-bg-input transition checked:border-accent checked:bg-accent checked:bg-[url('data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M3.5%208.2l3%203%206-6.2%22%2F%3E%3C%2Fsvg%3E')] checked:bg-center checked:bg-no-repeat focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 disabled:cursor-not-allowed disabled:opacity-50"
                   checked={it.checked}
                   disabled={!enabled}
                   onChange={() => onToggle(it.id)}
@@ -283,13 +363,38 @@ export default function MobileContextSeedEditor({
                       <span className="line-clamp-2 pb-0.5 leading-normal">{it.text}</span>
                     </button>
                   )}
-                  {it.kind !== 'normal' && editingId !== it.id && (
-                    <span
-                      className="mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10.5px]"
-                      style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)' }}
-                    >
-                      {t(SEED_KIND_KEY[it.kind as Exclude<RaceSeedItemKind, 'normal'>])}
-                    </span>
+                  {editingId !== it.id && (it.kind !== 'normal' || isOmitted || isClipped) && (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                      {it.kind !== 'normal' && (
+                        <span
+                          className="inline-block rounded px-1.5 py-0.5 text-[10.5px]"
+                          style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)' }}
+                        >
+                          {t(SEED_KIND_KEY[it.kind as Exclude<RaceSeedItemKind, 'normal'>])}
+                        </span>
+                      )}
+                      {isOmitted && (
+                        <span
+                          data-seed-omitted-badge=""
+                          className="inline-block rounded px-1.5 py-0.5 text-[10.5px]"
+                          style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)' }}
+                        >
+                          {t('raceSeedBudgetTurnOmitted')}
+                        </span>
+                      )}
+                      {isClipped && (
+                        <span
+                          data-seed-clipped-badge=""
+                          className="inline-block rounded px-1.5 py-0.5 text-[10.5px]"
+                          style={{
+                            background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
+                            color: 'var(--warn)',
+                          }}
+                        >
+                          {t('raceSeedBudgetTurnClipped')}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {/* 单轮助手分析开关 + 可点灰字预览（同级兄弟按钮，零嵌套与 Box-in-Box） */}
                   {it.assistantText && (() => {
@@ -346,7 +451,8 @@ export default function MobileContextSeedEditor({
                   })()}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

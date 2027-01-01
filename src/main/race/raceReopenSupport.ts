@@ -12,17 +12,20 @@ import {
   hasAuditBody,
   raceFlowSpec,
   resolveRaceWorkflowMode,
-  sameCwdWriteConflicts,
   strategyTargetRacer,
   validateDesignateStrategy,
 } from '@shared/race';
+import { buildAuditBodyForRepairDetailed } from '@shared/raceAuditParser';
+import { isJudgeProducedPlan } from '@shared/racePlanSections';
 import { countPendingConfirmItems, evaluateRaceLaunchReadiness } from '@shared/raceRequirementContext';
 import { resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import { raceRoleConfigOf } from '@shared/raceRoleState';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { preJudgeModeHasRole } from '@shared/raceSpec';
 import type { RaceRuntimeState, RaceTransition, RaceTransitionResult } from '@shared/raceReducer';
+import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
+import { RaceControlError } from './raceChainError';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import {
   continueBuildPrompt,
@@ -63,15 +66,6 @@ export interface RaceReopenSupportHost {
   runAuditing(g: RaceGroup): Promise<void>;
 }
 
-/** 当前工作区是否存在另一场正在写盘或审计（且未停摆）的赛马。 */
-export function hasSameCwdWriteConflict(
-  groups: ReadonlyMap<string, RaceGroup>,
-  raceId: string,
-  cwd: string,
-): boolean {
-  return sameCwdWriteConflicts([...groups.values()], cwd, raceId).length > 0;
-}
-
 /** §4.1b：从「修复预算耗尽未交付 (undelivered)」显式追加轮数重进 repairing。 */
 export function applyRaceReopen(
   ctx: RaceReopenSupportHost,
@@ -80,9 +74,6 @@ export function applyRaceReopen(
 ): void {
   const g = ctx.groups.get(raceId);
   if (!g || !raceCommandAllowed(g, { type: 'reopen' }).ok) return;
-  if (!opts.forceConcurrentWrite && hasSameCwdWriteConflict(ctx.groups, raceId, g.cwd)) {
-    throw new Error('race_cwd_write_conflict');
-  }
 
   let nextBuilderConfig: RaceRoleConfig | undefined;
   let respawn = false;
@@ -149,7 +140,14 @@ export function applyRaceReopen(
         const rt = ctx.runtimeOf(g.id);
         if (rt.generation !== gen || !rt.revertingBuilder || g.stage === 'done') return;
         if (!revertRes.reverted) {
-          throw cleanRollbackFailedError();
+          if (revertRes.conflictFiles?.length) {
+            log.warn('race', 'reopen builder revert failed with conflicts', {
+              raceId: g.id,
+              conflictCount: revertRes.conflictFiles.length,
+              conflictFiles: revertRes.conflictFiles.slice(0, 10),
+            });
+          }
+          throw cleanRollbackFailedError(revertRes);
         }
         revertedOk = true;
         ctx.commitTransition(g, {
@@ -184,7 +182,14 @@ export function applyRaceReopen(
     const activeAuds = Object.keys(g.roles).filter(
       (r) => (r === 'auditor' || r === 'auditor2' || r === 'auditor3') && !g.eliminatedAuditors?.includes(r),
     );
-    if (activeAuds.length === 0) return;
+    if (activeAuds.length === 0) {
+      throw new Error(
+        L(
+          '当前没有可用的活跃审计员，无法继续复审；请先在角色设置中恢复或新增审计员。',
+          'No active auditor role is available to resume review; restore or add an auditor first.',
+        ),
+      );
+    }
     const liveAudit = g.audit?.subAudits?.length
       ? {
           ...g.audit,
@@ -328,7 +333,7 @@ export function isRoleValidForReopen(role: RaceRole): boolean {
   return role === 'builder';
 }
 
-/** 建场前置校验：同宿主活跃冲突 + 模式输入门 + 同工作区写冲突（build_audit）+ designateStrategy 合法性。 */
+/** 建场前置校验：同宿主活跃冲突 + 模式输入门 + designateStrategy 合法性。 */
 export function validateRaceCreatePreconditions(
   groups: ReadonlyMap<string, RaceGroup>,
   req: PreparedRaceCreateRequest,
@@ -350,11 +355,18 @@ export function validateRaceCreatePreconditions(
     prompt: req.prompt,
     sourcePlan: trimmedSource,
     checkedContextCount,
+    ...(req.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
     hostChanges:
       req.preparedHostChanges !== undefined
         ? { ready: true, hasChanges: req.preparedHostChanges }
         : undefined,
   });
+  if (mode === 'audit_repair' && !readiness.canSubmit) {
+    if (readiness.reason === 'confirm_generic_audit_only') {
+      throw new Error('invalid_params: audit_repair requires requirement or explicit generic audit confirmation');
+    }
+    throw new Error('invalid_params: prompt');
+  }
   if (mode === 'build_audit') {
     if (!readiness.canSubmit) {
       throw new Error('invalid_params: build_audit requires non-empty plan');
@@ -364,9 +376,6 @@ export function validateRaceCreatePreconditions(
       if (problems.length > 0) {
         throw new Error(`invalid_params: ${problems.join('; ')}`);
       }
-    }
-    if (!req.forceConcurrentWrite && hasSameCwdWriteConflict(groups, req.id ?? '', req.cwd)) {
-      throw new Error('race_cwd_write_conflict');
     }
   }
   if (spec.participatesInPlanning) {
@@ -499,7 +508,17 @@ export async function prepareRepairTurnPrompt(
   myGen: number,
   forceFirstTurn = false,
 ): Promise<{ stale: boolean; needsPlanHandoff: boolean; promptText: string }> {
-  const bundle = await deps.host.readStagedBundle?.(g.id);
+  const bundleRef = g.stagedBundleRef ?? g.id;
+  const bundle = await deps.host.readStagedBundle?.(bundleRef);
+  if (g.stagedBundleRef && !bundle) {
+    throw new RaceControlError(
+      'staged-bundle-missing',
+      L(
+        '本场赛马的需求附件已丢失，已停摆防止盲修（请重新发起赛马）',
+        'Staged requirement bundle is missing; halted to avoid repairing blind (please relaunch the race)',
+      ),
+    );
+  }
   const reqSpec = resolveRaceRequirementSpec(g, bundle);
   const finalPlan = reqSpec.finalPlan;
   const cleanRedo = Boolean(g.cleanRedo);
@@ -513,8 +532,18 @@ export async function prepareRepairTurnPrompt(
     return { stale: true, needsPlanHandoff: false, promptText: '' };
   }
   const triggerAudit = reconcileAuditResult(entry.trigger);
+  const repairBodyRes =
+    hasAuditBody(triggerAudit.body) || triggerAudit.subAudits?.length
+      ? buildAuditBodyForRepairDetailed(triggerAudit, mainLang())
+      : { anyLaneRaw: false };
   const auditMeta = {
-    ...(hasAuditBody(triggerAudit.body) ? { auditBody: triggerAudit.body } : {}),
+    ...(repairBodyRes.body
+      ? {
+          auditBody: repairBodyRes.body,
+          auditBodySliced: true,
+          ...(repairBodyRes.anyLaneRaw ? { auditBodyHasRawLane: true } : {}),
+        }
+      : {}),
     ...(triggerAudit.issuesTruncated ? { issuesTruncated: true } : {}),
   };
   const taskPrompt = !finalPlan && firstTurnForBuilder ? reqSpec.supplement : undefined;
@@ -527,7 +556,12 @@ export async function prepareRepairTurnPrompt(
     : repairPrompt(triggerAudit.issues, {
         ...(cleanRedo ? { cleanRedo: true } : {}),
         ...(needsPlanHandoff
-          ? { finalPlan, ...(cleanRedo ? {} : { changesDigest: handoff?.changesDigest }), handoff }
+          ? {
+              finalPlan,
+              ...(isJudgeProducedPlan(g) ? { fromJudgeOutput: true } : {}),
+              ...(cleanRedo ? {} : { changesDigest: handoff?.changesDigest }),
+              handoff,
+            }
           : {
               ...(taskPrompt ? { taskPrompt } : {}),
               ...(!cleanRedo && handoff?.changesDigest ? { changesDigest: handoff.changesDigest } : {}),

@@ -6,18 +6,18 @@
  *   白名单/张数/体积校验），发令时文档随 race.create 的 attachments 上送
  * - 摘录由手机本机生成（默认 user-only；有助手产出时可切「完整对话脉络」），
  *   服务端仅在参数缺席（老客户端）时按旧口径兜底
- * - 无草稿：每次打开都从默认配置重新初始化，关闭即丢弃
+ * - 静默草稿：任意方式关闭均自动保存当前表单快照（文本/配置持久化，附件纯内存），
+ *   下次打开自动恢复（无「有草稿」徽标或恢复横幅）；发令成功后清空
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, CopyPlus, FileText, Flag, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CopyPlus, FileText, Flag, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
   RACE_MAX_REPAIR_OPTIONS,
-  sameCwdActiveRaces,
+  participatingRoles,
   sanitizeRaceMaxRepairRounds,
-  type RaceCwdConflictTarget,
   type RaceMaxRepairRounds,
   type RaceWorkflowMode,
 } from '@shared/race';
@@ -38,8 +38,7 @@ import {
   useRaceAuditorSelectionController,
 } from '@shared-ui/hooks/useRaceAuditorSelectionController';
 import { useRaceLaunchController } from '@shared-ui/hooks/useRaceLaunchController';
-import { isRaceCwdConflictError, isRaceHostConflictError } from '@shared/raceM3Ui';
-import { MobileCwdConflictNotice } from './RaceM3Controls';
+import { isRaceHostConflictError } from '@shared/raceM3Ui';
 import {
   seedReceiverRoles,
   serializeContextSeed,
@@ -51,6 +50,12 @@ import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { useLocale, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
+import {
+  clearRaceFireDraft,
+  getRaceFireDraft,
+  saveRaceFireDraft,
+  type RaceFireAuditorOverride,
+} from '../store/raceFireDraftStore';
 import { onRaceDistillEvent } from '../store/distillEventBus';
 import { RaceDistillReceipt } from './MobileRaceDistillReceipt';
 import type { RaceDistillJobSnapshot } from '@shared/raceDistill';
@@ -94,11 +99,19 @@ import { buildRaceContextRecipe } from '@shared/raceContext';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { PromptTextInsertButton } from './PromptTextInsertButton';
+import { MobileComposerBarExpandButton } from './ComposerExpandShell';
 import { RaceSourcePlanBar } from './RaceSourcePlanBar';
 import { RaceHorse } from './RaceHorse';
 import { Toggle } from './SettingRow';
 import { RaceRepairRoundStepper } from './RaceRepairRoundStepper';
+import { EngineIcon } from './EngineIcon';
+import { deriveEngineTargetModel } from './engineTargetModel';
+import { effortLabel } from '@shared/format';
+import { stepDownEffort } from '@shared/raceRequirementContext';
 
+
+/** running 行引擎图标插槽（模块级稳定引用：不随渲染换身份，避免击穿回执条 memo）。 */
+const renderDistillEngineIcon = (engine: string): JSX.Element => <EngineIcon engine={engine} size={13} />;
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
   enableRacerC: false,
@@ -158,8 +171,6 @@ export default function RaceFireSheet({
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const raceFirePrefill = useRemoteStore((s) => s.raceFirePrefill);
   const setRaceFirePrefill = useRemoteStore((s) => s.setRaceFirePrefill);
-  const races = useRemoteStore((s) => s.races);
-  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
   const sessions = useRemoteStore((s) => s.sessions);
   const refreshRaceDefaults = useRemoteStore((s) => s.refreshRaceDefaults);
   const updateSettings = useRemoteStore((s) => s.updateSettings);
@@ -167,23 +178,15 @@ export default function RaceFireSheet({
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
   const connState = useRemoteStore((s) => s.connState);
-  const hostCwd = sessions?.find((s) => s.id === sessionId)?.cwd ?? cloneSource?.cwd ?? '';
-  const cwdTarget = hostCwd || (cloneSource?.cwdGroupId ? { cwdGroupId: cloneSource.cwdGroupId } : '');
-  const raceCandidates: readonly RaceCwdConflictTarget[] =
-    Array.isArray(races) && races.length > 0 ? races : Object.values(raceViewModels ?? {});
-  const sameCwdRaces = sameCwdActiveRaces(raceCandidates, cwdTarget);
+  const hostSession = sessions?.find((s) => s.id === sessionId);
+  const hostCwd = hostSession?.cwd ?? cloneSource?.cwd ?? '';
 
   const wasOpenRef = useRef(false);
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = open;
-    // 只在打开后关闭时清零：SessionPage 首帧挂载 open=false 会早于父级自动打开效应执行，
-    // 直接判断 !open 会在 RacePage -> #session/<host> 跳转时把刚写入的 raceFireClone 抹掉。
-    if (wasOpen && !open) {
-      if (cloneSource) setRaceFireClone(null);
-      if (raceFirePrefill) setRaceFirePrefill(null);
-    }
-  }, [open, cloneSource, raceFirePrefill, setRaceFireClone, setRaceFirePrefill]);
+  const draftReadyRef = useRef(false);
+  const submittedSuccessRef = useRef(false);
+  const configCustomizedRef = useRef(false);
+  const activeSessionIdRef = useRef(sessionId);
+  const persistCurrentDraftRef = useRef<() => void>(() => undefined);
 
   const [prompt, setPrompt] = useState('');
   const [userPromptForSeed, setUserPromptForSeed] = useState('');
@@ -211,6 +214,8 @@ export default function RaceFireSheet({
   const [docs, setDocs] = useState<DraftDocument[]>([]);
   const [sending, setSending] = useState(false);
   const [sourcePlanExpanded, setSourcePlanExpanded] = useState(false);
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [auditGenericDefectOnly, setAuditGenericDefectOnly] = useState(false);
   const seedHistory = useMemo(() => raceSeedHistory(historyWindow), [historyWindow]);
   const {
     prebuiltItems: remoteSeedItems,
@@ -240,6 +245,7 @@ export default function RaceFireSheet({
     onIncludeAllAssistant: handleIncludeAllAssistant,
   } = useRaceSeedController({
     open,
+    hostSessionId: sessionId || undefined,
     sourceMessages: seedHistory.messages,
     gapIndex: seedHistory.gapIndex,
     prebuiltItems: remoteSeedItems,
@@ -247,6 +253,7 @@ export default function RaceFireSheet({
     prompt,
     userAuthoredPrompt: userPromptForSeed,
     workflowMode: launch.mode,
+    hasSourcePlan: launch.hasSourcePlan,
   });
   const distillTransport = useMemo<RaceDistillTransport>(
     () => ({
@@ -257,6 +264,7 @@ export default function RaceFireSheet({
             hostSessionId: req.hostSessionId,
             mode: req.mode,
             launchRunId: req.launchRunId,
+            ...(req.inheritedImageLimit !== undefined ? { inheritedImageLimit: req.inheritedImageLimit } : {}),
             ...(req.contextRecipe !== undefined ? { contextRecipe: req.contextRecipe } : {}),
             ...(req.userPrefix !== undefined ? { userPrefix: req.userPrefix } : {}),
             ...(req.previousDraft !== undefined ? { previousDraft: req.previousDraft } : {}),
@@ -269,8 +277,12 @@ export default function RaceFireSheet({
         ),
       cancel: (hostSessionId, taskId) =>
         client.call<{ cancelled: boolean }>('race.distillCancel', { hostSessionId, ...(taskId ? { taskId } : {}) }, 15_000),
-      get: (hostSessionId) =>
-        client.call<RaceDistillJobSnapshot | null>('race.distillGet', { hostSessionId }, 15_000),
+      get: (hostSessionId, taskId) =>
+        client.call<RaceDistillJobSnapshot | null>(
+          'race.distillGet',
+          { hostSessionId, ...(taskId ? { taskId } : {}) },
+          15_000,
+        ),
       subscribe: onRaceDistillEvent,
     }),
     [],
@@ -294,6 +306,7 @@ export default function RaceFireSheet({
     getWithContext: () => withContext,
     getSeedMode: () => seedMode,
     getCheckedTurnIds: () => checkedTurnIds,
+    getInheritedImageLimit: () => remainingImageLimit,
     setContextState: ({ withContext: wc, seedMode: sm }) => {
       setWithContext(wc);
       setSeedMode(sm);
@@ -390,15 +403,79 @@ export default function RaceFireSheet({
   /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */
   const docRef = useRef<HTMLInputElement>(null);
 
-  // 每次打开：不保存草稿，重置为桌面默认（raceDefaults 尚未拉到时用内置兜底）。
+  // 始终把最新表单快照同步到 ref，供关闭或直接卸载时静默落草稿（不触发额外渲染）。
+  persistCurrentDraftRef.current = () => {
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId || !draftReadyRef.current || submittedSuccessRef.current) return;
+    const auditorOverrides: Partial<Record<AuditorRole, RaceFireAuditorOverride>> = {};
+    for (const slot of auditorCtrl.slots) {
+      auditorOverrides[slot.role] = {
+        engine: slot.engine,
+        modelId: slot.modelId,
+        effort: slot.effort,
+        presetId: slot.presetId,
+      };
+    }
+    saveRaceFireDraft(
+      targetSessionId,
+      {
+        mode: launch.mode,
+        prompt,
+        sourcePlan: launch.sourcePlan,
+        roles,
+        racerC,
+        preJudgeMode,
+        designateStrategy,
+        designateComment,
+        maxRepairRounds,
+        auditorPresetIds: auditorCtrl.slots.map((s) => s.presetId),
+        auditorOverrides,
+        configCustomized: configCustomizedRef.current,
+        savedAt: Date.now(),
+      },
+      { images, docs },
+    );
+  };
+
   useEffect(() => {
+    return () => {
+      if (wasOpenRef.current && draftReadyRef.current && !submittedSuccessRef.current) {
+        persistCurrentDraftRef.current();
+      }
+    };
+  }, []);
+
+  // 打开时按优先级初始化：显式 prefill > cloneSource > 本会话草稿（静默自动恢复）> 桌面默认。
+  // 关闭时（任意方式）静默存草稿；发令成功时已清空并跳过回存。
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    const prevSessionId = activeSessionIdRef.current;
+    if (wasOpen && (!open || prevSessionId !== sessionId)) {
+      if (!submittedSuccessRef.current) {
+        persistCurrentDraftRef.current();
+      }
+      submittedSuccessRef.current = false;
+      draftReadyRef.current = false;
+      if (!open) {
+        // 只在打开后关闭时清零：SessionPage 首帧挂载 open=false 会早于父级自动打开效应执行，
+        // 直接判断 !open 会在 RacePage -> #session/<host> 跳转时把刚写入的 raceFireClone 抹掉。
+        if (cloneSource) setRaceFireClone(null);
+        if (raceFirePrefill) setRaceFirePrefill(null);
+      }
+    }
+    wasOpenRef.current = open;
     if (!open) {
       // 关闭抽屉前先把在途识别（含收尾冲刷窗口）同步结算并中止客户端，杜绝整段丢弃
       resetVoiceInput();
       setDistillProbeReady(false);
+      setPromptExpanded(false);
       return;
     }
+    activeSessionIdRef.current = sessionId;
+    submittedSuccessRef.current = false;
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
+    const savedDraft = !raceFirePrefill && !cloneSource ? getRaceFireDraft(sessionId) : null;
+    const restored = savedDraft?.persisted ?? null;
     const mergedPrefill = raceFirePrefill
       ? raceFirePrefill
       : cloneSource
@@ -409,13 +486,19 @@ export default function RaceFireSheet({
             cloneHasTextBasis: cloneSource.cloneHasTextBasis,
             promptDerived: cloneSource.promptDerived,
           }
-        : null;
+        : restored
+          ? {
+              mode: restored.mode,
+              sourcePlan: restored.sourcePlan,
+            }
+          : null;
     launch.resetFromPrefill(mergedPrefill);
     setDistillProbeReady(true);
     setSourcePlanExpanded(false);
-    setPrompt('');
-    setUserPromptForSeed('');
+    setPrompt(restored ? restored.prompt : '');
+    setUserPromptForSeed(restored ? restored.prompt : '');
     if (cloneSource) {
+      configCustomizedRef.current = true;
       const cr = cloneSource.roles;
       const clonedRoles = Object.fromEntries(
         ALL_ROLES.map((r) => {
@@ -445,7 +528,7 @@ export default function RaceFireSheet({
         rawAuditPresets,
         { allowDuplicates: true },
       );
-      const clonedOverrides: Partial<Record<AuditorRole, { engine: import('@shared/types').EngineId; modelId?: string; effort?: string; presetId?: string }>> = {};
+      const clonedOverrides: Partial<Record<AuditorRole, RaceFireAuditorOverride>> = {};
       clonedSlots.forEach((r, idx) => {
         const cfg = cr[r] ?? clonedRoles[r];
         if (cfg) {
@@ -458,7 +541,55 @@ export default function RaceFireSheet({
         }
       });
       auditorCtrl.reset(clonedPresetIds, clonedOverrides);
+      setImages([]);
+      setDocs([]);
+    } else if (restored) {
+      configCustomizedRef.current = Boolean(restored.configCustomized);
+      const restoredRoles = Object.fromEntries(
+        ALL_ROLES.map((r) => {
+          const cfg = restored.roles[r];
+          if (!cfg || typeof cfg.engine !== 'string' || !cfg.engine.trim()) {
+            return [r, roleDefaults(defaults, r)];
+          }
+          const preset = sanitizeRaceRoleAgentPreset(r, cfg.engine, cfg.agentPreset);
+          return [
+            r,
+            {
+              engine: cfg.engine,
+              modelId: typeof cfg.modelId === 'string' ? cfg.modelId : '',
+              effort: typeof cfg.effort === 'string' ? cfg.effort : '',
+              ...(r === 'builder' && engineSupportsAgentPreset(cfg.engine) ? { agentPreset: preset ?? 'standard' } : {}),
+            },
+          ];
+        }),
+      ) as Record<RemoteRaceRole, RemoteRaceRoleConfig>;
+      setRoles(restoredRoles);
+      setRacerC(restored.racerC);
+      setPreJudgeMode(restored.preJudgeMode);
+      setDesignateStrategy(restored.designateStrategy);
+      setDesignateComment(restored.designateComment);
+      setMaxRepairRounds(sanitizeRaceMaxRepairRounds(restored.maxRepairRounds));
+      const sanitizedIds = sanitizeAuditorPresetIds(restored.auditorPresetIds, rawAuditPresets, {
+        allowDuplicates: true,
+      });
+      const restoredOverrides: Partial<Record<AuditorRole, RaceFireAuditorOverride>> = {};
+      sanitizedIds.forEach((pid, idx) => {
+        const slotRole = AUDITOR_ROLES[idx]!;
+        const ov = restored.auditorOverrides[slotRole];
+        if (ov && typeof ov.engine === 'string' && ov.engine.trim()) {
+          restoredOverrides[slotRole] = {
+            engine: ov.engine,
+            modelId: ov.modelId,
+            effort: ov.effort,
+            presetId: ov.presetId ?? pid,
+          };
+        }
+      });
+      auditorCtrl.reset(sanitizedIds, restoredOverrides);
+      setImages(savedDraft?.media.images ?? []);
+      setDocs(savedDraft?.media.docs ?? []);
     } else {
+      configCustomizedRef.current = Boolean(raceFirePrefill);
       setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
       setRacerC(defaults.enableRacerC);
       setPreJudgeMode(defaults.defaultPreJudgeMode);
@@ -469,14 +600,15 @@ export default function RaceFireSheet({
         allowDuplicates: true,
       });
       auditorCtrl.reset(defaultIds);
+      setImages([]);
+      setDocs([]);
     }
-    setImages([]);
-    setDocs([]);
+    draftReadyRef.current = true;
     setSending(false);
     setRolePickerOpen(false);
     setAuditManagerOpen(false);
     setStrategyOpen(false);
-    setDefaultsApplied(Boolean(cloneSource || raceDefaults));
+    setDefaultsApplied(Boolean(cloneSource || restored || raceDefaults));
     setLoading(true);
     // 等 defaults / 引擎列表 / 模型目录全部收口后再展示表单，避免选项闪动。
     let cancelled = false;
@@ -543,6 +675,7 @@ export default function RaceFireSheet({
         }),
         onChange: (nextPresetId) => {
           if (!canPickAuditRolePreset(resolvedAuditPresets, slot.presetId, nextPresetId)) return;
+          configCustomizedRef.current = true;
           auditorCtrl.setPreset(slot.role, nextPresetId);
         },
       };
@@ -591,30 +724,39 @@ export default function RaceFireSheet({
 
   // 系统返回：自包含 LIFO 栈帧（契约 59；子弹层 SelectSheet / EnginePickerSheet 自带独立栈帧）。
   useBackIntercept(open, onClose, { modal: 'race-fire-sheet' });
+  useBackIntercept(open && promptExpanded, () => setPromptExpanded(false), { modal: 'race-fire-prompt-expand' });
   useBackIntercept(open && sttActive, stopVoiceInput, { modal: 'race-fire-voice' });
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(() => {
     const allowed = new Set(launch.validDesignateStrategies);
     return (
       [
-        { value: 'adoptA', label: t('raceAdoptAdoptA') },
-        { value: 'adoptB', label: t('raceAdoptAdoptB') },
-        { value: 'adoptC', label: t('raceAdoptAdoptC') },
-        { value: 'adoptSource', label: t('raceAdoptAdoptSource') },
-        { value: 'preferA', label: t('raceAdoptPreferA') },
-        { value: 'preferB', label: t('raceAdoptPreferB') },
-        { value: 'preferC', label: t('raceAdoptPreferC') },
-        { value: 'preferSource', label: t('raceAdoptPreferSource') },
+        { value: 'adoptA', label: t('raceAdoptAdoptA'), group: t('raceAdoptGroupDirect') },
+        { value: 'adoptB', label: t('raceAdoptAdoptB'), group: t('raceAdoptGroupDirect') },
+        { value: 'adoptC', label: t('raceAdoptAdoptC'), group: t('raceAdoptGroupDirect') },
+        { value: 'adoptSource', label: t('raceAdoptAdoptSource'), group: t('raceAdoptGroupDirect') },
+        { value: 'preferA', label: t('raceAdoptPreferA'), group: t('raceAdoptGroupMerge') },
+        { value: 'preferB', label: t('raceAdoptPreferB'), group: t('raceAdoptGroupMerge') },
+        { value: 'preferC', label: t('raceAdoptPreferC'), group: t('raceAdoptGroupMerge') },
+        { value: 'preferSource', label: t('raceAdoptPreferSource'), group: t('raceAdoptGroupMerge') },
       ] as SelectOption<RemoteRaceAdoptStrategy>[]
     ).filter((o) => allowed.has(o.value));
   }, [t, launch.validDesignateStrategies]);
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
-  // 赛马图片只随规划回合下发给**选手**（非规划模式仅计参与角色，不误触发 omp 5 张闸）。
-  const raceReceivers = launch.participatesInPlanning
-    ? [roles.racerA.engine, roles.racerB.engine, ...(racerC ? [roles.racerC.engine] : [])]
-    : visibleNonAuditorRoles.map((r) => roles[r].engine);
-  const raceImageLimit = raceImageLimitForEngines(raceReceivers);
+  // 与服务端 assertBucketLimits 共用参与角色真源，覆盖初审、执行者与全部审计槽位。
+  const imageQuotaRoleConfigs = { ...roles, ...auditorSlotValues };
+  const imageQuotaEngines = participatingRoles({
+    mode: launch.mode,
+    roles: {
+      ...imageQuotaRoleConfigs,
+      racerC: racerC ? imageQuotaRoleConfigs.racerC : undefined,
+    },
+    preJudgeMode: launch.showPreJudgeSection ? preJudgeMode : 'off',
+  }).map((role) => imageQuotaRoleConfigs[role]?.engine);
+  const raceImageLimit = raceImageLimitForEngines(imageQuotaEngines);
+  const stagedImageLimit = raceImageLimit;
+  const remainingImageLimit = Math.max(0, stagedImageLimit - images.length);
   const validDesignateStrategy =
     designateStrategy && launch.validDesignateStrategies.includes(designateStrategy as import('@shared/race').RaceAdoptStrategy)
       ? (designateStrategy as RemoteRaceAdoptStrategy)
@@ -622,20 +764,36 @@ export default function RaceFireSheet({
   const hasCwdTarget = Boolean(hostCwd || cloneSource?.cwdGroupId || sessionId);
   const voiceInFlight = sttActive || isVoiceBusy();
   const sheetLoading = loading || catalogLoading || seedInitialLoading;
+  const checkedUserCount = useMemo(
+    () =>
+      seedItems.reduce(
+        (acc, it) => (it.checked && (!it.isRaceResult || Boolean(it.hasRaceFinalPlan)) ? acc + 1 : acc),
+        0,
+      ),
+    [seedItems],
+  );
+  useEffect(() => {
+    setAuditGenericDefectOnly(false);
+  }, [open, sessionId, launch.mode]);
+  const readiness = launch.evaluateReadiness({
+    prompt: voiceInFlight ? '__voice__' : prompt,
+    preJudgeMode,
+    designateStrategy: validDesignateStrategy,
+    checkedContextCount: checkedTurnIds.length,
+    checkedUserCount,
+    auditGenericDefectOnly,
+    hostChanges,
+    hasCwd: hasCwdTarget,
+  });
   const canFire =
+    distill.status !== 'running' &&
     !incompleteAuditorPreset &&
-    launch.canSubmit({
-      prompt: voiceInFlight ? '__voice__' : prompt,
-      preJudgeMode,
-      designateStrategy: validDesignateStrategy,
-      checkedContextCount: checkedTurnIds.length,
-      hostChanges,
-      hasCwd: hasCwdTarget,
-      busy: sending || sheetLoading,
-    });
+    !sending &&
+    !sheetLoading &&
+    readiness.canSubmit;
 
-  const submit = async (forceConcurrentWrite = false): Promise<void> => {
-    if (sending || sheetLoading) return;
+  const submit = async (): Promise<void> => {
+    if (sending || sheetLoading || distill.status === 'running') return;
     if (incompleteAuditorPreset) {
       showToast(
         t('raceAuditRoleLaunchIncompleteHint', {
@@ -649,16 +807,20 @@ export default function RaceFireSheet({
       // 录音中（含收尾冲刷窗口）直接发令：同步结算全部识别文本后组装 payload
       promptText = completeVoiceFinish().trim();
     }
-    const check = launch.canSubmit({
+    const submitReadiness = launch.evaluateReadiness({
       prompt: promptText,
       preJudgeMode,
       designateStrategy: validDesignateStrategy,
       checkedContextCount: checkedTurnIds.length,
+      checkedUserCount,
+      auditGenericDefectOnly,
       hostChanges,
       hasCwd: hasCwdTarget,
     });
-    if (!check) {
-      if (
+    if (!submitReadiness.canSubmit) {
+      if (submitReadiness.reason === 'confirm_generic_audit_only') {
+        showToast(t('raceAuditGenericConfirm'));
+      } else if (
         launch.showPreJudgeSection &&
         preJudgeMode === 'designate' &&
         !validDesignateStrategy
@@ -760,10 +922,18 @@ export default function RaceFireSheet({
           }
         }
       }
-      const baseExtras = launch.buildCreateExtras({ forceConcurrentWrite });
+      const baseExtras = launch.buildCreateExtras(
+        auditGenericDefectOnly ? { auditGenericDefectOnly: true } : undefined,
+      );
       const createExtras =
         distill.inheritedAttachmentTurnIds !== undefined
-          ? { ...baseExtras, inheritedAttachmentTurnIds: [...distill.inheritedAttachmentTurnIds] }
+          ? {
+              ...baseExtras,
+              inheritedAttachmentTurnIds: [...distill.inheritedAttachmentTurnIds],
+              ...(distill.inheritedAttachmentTurnIds.length > 0 && distill.inheritedImageMode === 'latest'
+                ? { inheritedImageLimit: remainingImageLimit }
+                : {}),
+            }
           : baseExtras;
       const result = await fireRace({
         parentSessionId: sessionId,
@@ -784,16 +954,13 @@ export default function RaceFireSheet({
         contextRecipe,
         ...createExtras,
       });
-      launch.setCwdConflictOpen(false);
+      submittedSuccessRef.current = true;
+      clearRaceFireDraft(activeSessionIdRef.current || sessionId);
       onClose();
       showToast(t('raceFireSuccess'));
       // 发起成功直达赛马页（投影已就地入 store，页面立即可渲染）。
       if (result) location.hash = `race/${result.raceId}`;
     } catch (err) {
-      if (isRaceCwdConflictError(err)) {
-        launch.setCwdConflictOpen(true);
-        return;
-      }
       if (isRaceHostConflictError(err)) {
         showToast(t('raceHostActiveConflictToast'));
       } else {
@@ -819,6 +986,102 @@ export default function RaceFireSheet({
   const showBuildAuditSection = hasBuilderRole || launch.showAuditorSection || launch.showRepairBudgetSection;
   const sourcePlanLabel =
     launch.mode === 'build_audit' ? t('raceSourcePlanBuildLabel') : t('raceSourcePlanCritiqueLabel');
+
+  // 提炼器身份锚点：优先使用服务端快照（running/done 真值），idle 预展宿主引擎/模型 + 同口径降档思考档
+  const distillSnapshot = distill.snapshot;
+  const distillTargetEngine = distillSnapshot?.engine ?? hostSession?.engine;
+  const distillTargetModelId = distillSnapshot?.engine ? distillSnapshot.modelId : hostSession?.modelId;
+  const distillRunningMeta = useMemo(() => {
+    if (!distillTargetEngine) return undefined;
+    const modelState = deriveEngineTargetModel({
+      engine: distillTargetEngine,
+      target: distillTargetModelId ? { modelId: distillTargetModelId } : undefined,
+      catalog,
+      locale,
+    });
+    const label = distillTargetModelId ? modelState.modelShortText || distillTargetModelId : undefined;
+    let effort: string | undefined;
+    if (distillSnapshot?.engine) {
+      effort = distillSnapshot.effort?.trim() || undefined;
+    } else {
+      const supported = modelState.efforts.map((o) => o.value);
+      effort = supported.length > 0 ? stepDownEffort(supported, hostSession?.effort) : undefined;
+    }
+    return {
+      engine: distillTargetEngine as import('@shared/types').EngineId,
+      ...(label ? { modelLabel: label } : {}),
+      ...(effort ? { effortLabel: effortLabel(effort) } : {}),
+    };
+  }, [
+    distillTargetEngine,
+    distillTargetModelId,
+    distillSnapshot?.engine,
+    distillSnapshot?.effort,
+    hostSession?.effort,
+    catalog,
+    locale,
+  ]);
+  const distillRunning = distill.status === 'running';
+  const distillShowTrigger = !launch.hasSourcePlan && checkedTurnIds.length > 0;
+  const distillSlotVisible =
+    Boolean(sessionId) &&
+    (Boolean(distill.pendingOffer) ||
+      distill.status === 'running' ||
+      distill.status === 'done' ||
+      distill.status === 'error' ||
+      distill.status === 'contaminated' ||
+      distillShowTrigger);
+  /** 全部提炼状态统一提升到含语音按钮的外层工具容器正下方（右缘与主输入框齐平、零挤窄换行）。 */
+  const distillReceiptNode = sessionId ? (
+    <RaceDistillReceipt
+      status={distill.status}
+      showTrigger={distillShowTrigger}
+      hasPendingOffer={Boolean(distill.pendingOffer)}
+      canUndo={distill.canUndo}
+      confirmRedistillPending={distill.confirmRedistillPending}
+      pendingConfirmCount={distill.pendingConfirmCount}
+      inheritedImages={
+        distill.rawInheritedImageCount > 0
+          ? {
+              count: distill.rawInheritedImageCount,
+              limit: stagedImageLimit,
+              remaining: remainingImageLimit,
+              mode: distill.inheritedImageMode,
+              onChangeMode: distill.setInheritedImageMode,
+            }
+          : undefined
+      }
+      error={distill.error}
+      disabled={sending || sttActive || isVoiceBusy()}
+      runningMeta={distillRunningMeta}
+      streamPreview={distillSnapshot?.streamPreview}
+      renderEngineIcon={renderDistillEngineIcon}
+      onStart={() => void distill.startDistill()}
+      onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
+      onDismissConfirmRedistill={distill.dismissConfirmRedistill}
+      onCancel={() => void distill.cancelDistill()}
+      onUndo={distill.undoDistill}
+      onApplyOffer={distill.applyOffer}
+      onDismissOffer={distill.dismissOffer}
+      onJumpPendingConfirm={
+        distill.pendingConfirmRange
+          ? () => {
+              const range = distill.pendingConfirmRange;
+              const el = promptInputRef.current;
+              if (!range || !el) return;
+              el.focus();
+              try {
+                el.setSelectionRange(range.start, range.end);
+                const ratio = range.start / Math.max(1, el.value.length);
+                el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
+              } catch {
+                /* ignore */
+              }
+            }
+          : undefined
+      }
+    />
+  ) : null;
 
   return (
     <>
@@ -849,17 +1112,38 @@ export default function RaceFireSheet({
             <RaceHorse size={18} className="shrink-0 text-accent" />
             <span>{t('raceFireTitle')}</span>
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={sending}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
-            aria-label={t('close')}
-          >
-            <X size={17} />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {promptExpanded && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  haptics.impact('light');
+                  setPromptExpanded(false);
+                }}
+                className="inline-flex h-7 items-center rounded-full bg-bg-panel/85 px-2.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 active:bg-bg-hover active:text-ink"
+              >
+                {t('collapse')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={sending}
+              className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
+              aria-label={t('close')}
+            >
+              <X size={17} />
+            </button>
+          </div>
         </div>
-          <div className="relative min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-1">
+          <div
+            className={
+              promptExpanded
+                ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-3 pt-1'
+                : 'relative min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-1'
+            }
+          >
           {sheetLoading ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2">
               <div className="hero-in">
@@ -871,6 +1155,7 @@ export default function RaceFireSheet({
             </div>
           ) : (
             <>
+          <div className={promptExpanded ? 'hidden' : undefined}>
           {/* 4 档工作流模式选择器 */}
           <div className="mb-3">
             <Segmented
@@ -883,7 +1168,10 @@ export default function RaceFireSheet({
                 { id: 'build_audit', label: t('raceModeBuildAudit') },
                 { id: 'audit_repair', label: t('raceModeAuditRepair') },
               ]}
-              onChange={(id) => launch.setMode(id as RaceWorkflowMode)}
+              onChange={(id) => {
+                configCustomizedRef.current = true;
+                launch.setMode(id as RaceWorkflowMode);
+              }}
             />
             <p className="mt-1 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               {t(
@@ -897,24 +1185,12 @@ export default function RaceFireSheet({
               )}
             </p>
           </div>
+          </div>
 
-          {sameCwdRaces.length > 0 && (
-            <div
-              data-testid="mobile-race-fire-cwd-notice"
-              className="mb-3 flex items-start gap-2 rounded-xl px-3 py-2 text-[11.5px]"
-              style={{
-                background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
-                color: 'var(--ink-soft)',
-              }}
-            >
-              <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--warn)' }} />
-              <span>{t('raceCwdActiveNotice', { n: sameCwdRaces.length })}</span>
-            </div>
-          )}
-
-          {/* 一体化输入卡：正文 + 底部合一工具条（图片 / 文件 / 提示词 / 提炼需求胶囊 / 语音） */}
+          {/* 一体化输入卡：正文 + 底部合一工具条（图片 / 文件 / 提示词 / 放大 / 提炼需求胶囊 / 语音）；放大态占满主体高 */}
           <div
-            className="relative rounded-2xl"
+            data-race-prompt-card=""
+            className={`relative rounded-2xl ${promptExpanded ? 'flex min-h-0 flex-1 flex-col' : ''}`}
             style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
           >
             <VoiceInputOverlay
@@ -946,7 +1222,9 @@ export default function RaceFireSheet({
                       ? t('racePromptPlaceholderAuditRepair')
                       : t('raceFirePromptPlaceholder')
               }
-              className="no-scrollbar min-h-[78px] w-full resize-none bg-transparent px-3.5 pb-1.5 pt-3 text-[13.5px] leading-relaxed outline-none"
+              className={`no-scrollbar w-full resize-none overflow-y-auto bg-transparent px-3.5 pb-1.5 pt-3 text-[13.5px] leading-relaxed outline-none ${
+                promptExpanded ? 'min-h-0 flex-1' : 'min-h-[78px] max-h-[168px]'
+              }`}
               style={{ color: 'var(--ink)' }}
             />
             {/* 附件预览条（紧贴输入框内） */}
@@ -992,7 +1270,7 @@ export default function RaceFireSheet({
                 )}
               </div>
             )}
-            <div className="flex items-center justify-between gap-1 px-2 pb-2 pt-1">
+            <div className={`flex items-center justify-between gap-1 px-2 pt-1 ${distillSlotVisible ? 'pb-1.5' : 'pb-2'}`}>
               <div className="flex min-w-0 flex-wrap items-center gap-0.5">
                 <button
                   type="button"
@@ -1017,42 +1295,12 @@ export default function RaceFireSheet({
                   onToast={showToast}
                   disabled={sending || sttActive || isVoiceBusy()}
                 />
-                {sessionId && (
-                  <RaceDistillReceipt
-                    status={distill.status}
-                    showTrigger={!launch.hasSourcePlan && checkedTurnIds.length > 0}
-                    hasPendingOffer={Boolean(distill.pendingOffer)}
-                    canUndo={distill.canUndo}
-                    confirmRedistillPending={distill.confirmRedistillPending}
-                    pendingConfirmCount={distill.pendingConfirmCount}
-                    error={distill.error}
-                    disabled={sending || sttActive || isVoiceBusy()}
-                    onStart={() => void distill.startDistill()}
-                    onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
-                    onDismissConfirmRedistill={distill.dismissConfirmRedistill}
-                    onCancel={() => void distill.cancelDistill()}
-                    onUndo={distill.undoDistill}
-                    onApplyOffer={distill.applyOffer}
-                    onDismissOffer={distill.dismissOffer}
-                    onJumpPendingConfirm={
-                      distill.pendingConfirmRange
-                        ? () => {
-                            const range = distill.pendingConfirmRange;
-                            const el = promptInputRef.current;
-                            if (!range || !el) return;
-                            el.focus();
-                            try {
-                              el.setSelectionRange(range.start, range.end);
-                              const ratio = range.start / Math.max(1, el.value.length);
-                              el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
-                            } catch {
-                              /* ignore */
-                            }
-                          }
-                        : undefined
-                    }
-                  />
-                )}
+                <MobileComposerBarExpandButton
+                  isOverThreeLines
+                  expanded={promptExpanded}
+                  visible
+                  onToggle={() => setPromptExpanded((v) => !v)}
+                />
               </div>
               {settings?.stt?.enabled !== false && (
                 <button
@@ -1072,6 +1320,15 @@ export default function RaceFireSheet({
                 </button>
               )}
             </div>
+            {/* 提炼需求满宽状态条：统一提升到含语音按钮的外层工具容器正下方，右缘与主输入框齐平 */}
+            {distillSlotVisible && (
+              <div
+                className="px-2 pb-2"
+                data-testid={distillRunning ? 'mobile-race-distill-running-slot' : 'mobile-race-distill-slot'}
+              >
+                {distillReceiptNode}
+              </div>
+            )}
             {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202 / 358） */}
             <HiddenAttachmentInput
               inputRef={fileRef}
@@ -1089,6 +1346,7 @@ export default function RaceFireSheet({
             />
           </div>
 
+          <div className={promptExpanded ? 'hidden' : undefined}>
           {cloneSource && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               <span>{t('raceClonePrefillHint')}</span>
@@ -1187,6 +1445,8 @@ export default function RaceFireSheet({
             onToggleAssistant={handleToggleSeedAssistant}
             defaultIsolatedCount={defaultIsolatedCount}
             onIncludeAllAssistant={handleIncludeAllAssistant}
+            onStartDistill={sessionId && !launch.hasSourcePlan ? () => void distill.startDistill() : undefined}
+            distillBusy={distill.status === 'running'}
           />
 
           {/* 阶段 1：规划竞速（单行四列，去行间线） */}
@@ -1202,7 +1462,10 @@ export default function RaceFireSheet({
                   <Toggle
                     checked={racerC}
                     ariaLabel={t('raceFireRacerC')}
-                    onChange={setRacerC}
+                    onChange={(next) => {
+                      configCustomizedRef.current = true;
+                      setRacerC(next);
+                    }}
                   />
                 </div>
               )}
@@ -1219,9 +1482,10 @@ export default function RaceFireSheet({
                 showAgentPreset
                 active={open && !auditManagerOpen}
                 onPickerOpenChange={setRolePickerOpen}
-                onChangeRole={(role, patch) =>
-                  setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
-                }
+                onChangeRole={(role, patch) => {
+                  configCustomizedRef.current = true;
+                  setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }));
+                }}
               />
             )}
           </div>
@@ -1246,6 +1510,7 @@ export default function RaceFireSheet({
                         label: t(`raceFirePreJudge${mode[0].toUpperCase()}${mode.slice(1)}` as never),
                       }))}
                       onChange={(mode) => {
+                        configCustomizedRef.current = true;
                         const nextMode = mode as RemoteRacePreJudgeMode;
                         setPreJudgeMode(nextMode);
                         if (nextMode === 'designate') {
@@ -1273,9 +1538,10 @@ export default function RaceFireSheet({
                         showAgentPreset
                         active={open}
                         onPickerOpenChange={setRolePickerOpen}
-                        onChangeRole={(role, patch) =>
-                          setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
-                        }
+                        onChangeRole={(role, patch) => {
+                          configCustomizedRef.current = true;
+                          setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }));
+                        }}
                       />
                     </div>
                   )}
@@ -1325,9 +1591,10 @@ export default function RaceFireSheet({
                     showAgentPreset
                     active={open && !auditManagerOpen}
                     onPickerOpenChange={setRolePickerOpen}
-                    onChangeRole={(role, patch) =>
-                      setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
-                    }
+                    onChangeRole={(role, patch) => {
+                      configCustomizedRef.current = true;
+                      setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }));
+                    }}
                   />
                 </div>
               )}
@@ -1353,7 +1620,10 @@ export default function RaceFireSheet({
                         id: String(n),
                         label: t('raceAuditorCountOption', { n }),
                       }))}
-                      onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
+                      onChange={(id) => {
+                        configCustomizedRef.current = true;
+                        auditorCtrl.setCount(Number(id) as 1 | 2 | 3);
+                      }}
                     />
                   </div>
                   <button
@@ -1369,41 +1639,33 @@ export default function RaceFireSheet({
               )}
             </div>
             <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
-              {hasBuilderRole && (
+              {(hasBuilderRole || launch.showAuditorSection) && (
                 <RaceRoleConfigList
                   embedded
                   noDividers
-                  roles={['builder']}
-                  values={roles}
+                  inlineAuditRole={launch.showAuditorSection}
+                  roles={[
+                    ...(hasBuilderRole ? (['builder'] as RemoteRaceRole[]) : []),
+                    ...(launch.showAuditorSection ? auditorCtrl.slots.map((s) => s.role) : []),
+                  ]}
+                  values={launch.showAuditorSection ? { ...roles, ...auditorSlotValues } : roles}
                   engines={engines}
                   catalog={catalog}
                   engineDefaults={settings?.engineDefaults}
                   allowEmptyDefault={false}
                   showAgentPreset
                   active={open && !auditManagerOpen}
-                  onPickerOpenChange={setRolePickerOpen}
-                  onChangeRole={(role, patch) =>
-                    setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
-                  }
-                />
-              )}
-              {launch.showAuditorSection && (
-                <RaceRoleConfigList
-                  embedded
-                  noDividers
-                  inlineAuditRole
-                  roles={auditorCtrl.slots.map((s) => s.role)}
-                  values={auditorSlotValues}
-                  engines={engines}
-                  catalog={catalog}
-                  engineDefaults={settings?.engineDefaults}
-                  allowEmptyDefault={false}
-                  showAgentPreset
-                  active={open && !auditManagerOpen}
-                  roleLabelOverrides={auditorLabelOverrides}
-                  auditRolePicker={auditRolePickers}
+                  roleLabelOverrides={launch.showAuditorSection ? auditorLabelOverrides : undefined}
+                  auditRolePicker={launch.showAuditorSection ? auditRolePickers : undefined}
                   onPickerOpenChange={setRolePickerOpen}
                   onChangeRole={(role, patch) => {
+                    if (role === 'builder') {
+                      setRoles((prev) => ({
+                        ...prev,
+                        [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) },
+                      }));
+                      return;
+                    }
                     const slot = auditorCtrl.slots.find((s) => s.role === role);
                     if (!slot) return;
                     const nextEngine = (patch.engine ?? slot.engine) as import('@shared/types').EngineId;
@@ -1411,6 +1673,7 @@ export default function RaceFireSheet({
                       patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
                     const nextEffort =
                       patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
+                    configCustomizedRef.current = true;
                     auditorCtrl.patchConfig(role as AuditorRole, {
                       engine: nextEngine,
                       modelId: nextModelId,
@@ -1455,7 +1718,10 @@ export default function RaceFireSheet({
                   <RaceRepairRoundStepper
                     options={RACE_MAX_REPAIR_OPTIONS}
                     value={maxRepairRounds}
-                    onChange={(rounds) => setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds))}
+                    onChange={(rounds) => {
+                      configCustomizedRef.current = true;
+                      setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds));
+                    }}
                     ariaLabel={t('raceRepairBudgetLabel')}
                     formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
                   />
@@ -1465,18 +1731,9 @@ export default function RaceFireSheet({
           </div>
           )}
 
-          {launch.cwdConflictOpen && (
-            <div className="mt-3">
-              <MobileCwdConflictNotice
-                busy={sending}
-                onWait={() => launch.setCwdConflictOpen(false)}
-                onProceed={() => void submit(true)}
-              />
-            </div>
-          )}
-
           <div className="mt-3 px-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
             · {t('raceFireAutoTrust')}
+          </div>
           </div>
             </>
           )}
@@ -1490,6 +1747,17 @@ export default function RaceFireSheet({
             WebkitBackdropFilter: 'blur(20px)',
           }}
         >
+          {(readiness.reason === 'confirm_generic_audit_only' || (auditGenericDefectOnly && launch.mode === 'audit_repair' && !prompt.trim() && checkedTurnIds.length === 0 && Boolean(hostChanges?.ready && hostChanges?.hasChanges))) && (
+            <label className="mb-2 flex cursor-pointer items-center gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11.5px] text-ink-soft">
+              <input
+                type="checkbox"
+                checked={auditGenericDefectOnly}
+                onChange={(e) => setAuditGenericDefectOnly(e.target.checked)}
+                className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+              />
+              <span>{t('raceAuditGenericConfirm')}</span>
+            </label>
+          )}
           <button
             type="button"
             disabled={!canFire}
@@ -1511,7 +1779,10 @@ export default function RaceFireSheet({
         title={t('raceFireDesignateStrategy')}
         value={(validDesignateStrategy ?? '') as RemoteRaceAdoptStrategy}
         options={adoptOptions}
-        onChange={(v) => setDesignateStrategy(v)}
+        onChange={(v) => {
+          configCustomizedRef.current = true;
+          setDesignateStrategy(v);
+        }}
       />
 
       <MobileAuditRoleManagerSheet

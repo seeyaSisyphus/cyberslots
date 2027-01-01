@@ -45,9 +45,9 @@ import { RaceAuditVoteSummary } from './RaceAuditVoteSummary';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
-import { CwdWriteConflictStrip, ReopenActionBar } from './RaceM3Controls';
+import { ReopenActionBar } from './RaceM3Controls';
 import RaceSteerRail from './RaceSteerRail';
-import { buildRaceCloneSource, hasActiveHostRace, isRaceCwdConflictError } from '@shared/raceM3Ui';
+import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
 import PlanOnlyDoneSection from './PlanOnlyDoneSection';
 import {
   raceErrorDismissSignature,
@@ -162,18 +162,14 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
     setStagedContextBody('');
     setStagedContextError('');
   }, [raceId]);
-  const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
-  const handleResume = async (forceConcurrentWrite = false): Promise<void> => {
+  const handleResume = async (): Promise<void> => {
     if (resuming) return;
     setResuming(true);
     try {
-      await resumeRace(forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined);
-      setResumeConflictOpen(false);
-    } catch (err) {
-      if (isRaceCwdConflictError(err)) {
-        setResumeConflictOpen(true);
-      }
+      await resumeRace();
+    } catch {
+      // handled by store
     } finally {
       setResuming(false);
     }
@@ -247,10 +243,19 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   }, [awaitingFocus]);
 
   if (!race || !surface) {
+    // 数据未到位：不再渲染整屏加载占位（居中 BrandHero + 文案会被读成「页面卡死」），
+    // 保持安静空白，只留左上角「返回」——Esc 仍走上面的 useEscClose，两个出口都在。
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 text-[13px] text-ink-faint">
-        <BrandHero size={56} />
-        {t('raceLoading')}
+      <div data-testid="race-view-empty" className="flex h-full min-h-0 flex-col">
+        <div className="flex shrink-0 items-center px-5 py-2.5">
+          <button
+            type="button"
+            onClick={goBack}
+            className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <ArrowLeft size={13} /> {t('raceBack')}
+          </button>
+        </div>
       </div>
     );
   }
@@ -494,21 +499,11 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           )}
           <button
             disabled={resuming}
-            onClick={() => void handleResume(false)}
+            onClick={() => void handleResume()}
             className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
           >
             {t('raceResume')}
           </button>
-        </div>
-      )}
-
-      {resumeConflictOpen && (
-        <div className="mx-6 mb-2">
-          <CwdWriteConflictStrip
-            busy={resuming}
-            onWait={() => setResumeConflictOpen(false)}
-            onProceed={() => void handleResume(true)}
-          />
         </div>
       )}
 
@@ -518,7 +513,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             race={race}
             surface={surface}
             resuming={resuming}
-            onRetry={() => void handleResume(false)}
+            onRetry={() => void handleResume()}
             onTune={() => openTune()}
             onDismiss={dismissError}
           />
@@ -544,7 +539,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
               )}
               <button
                 disabled={resuming}
-                onClick={() => void handleResume(false)}
+                onClick={() => void handleResume()}
                 className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
               >
                 {t('raceRetryStage')}
@@ -1747,11 +1742,15 @@ export function BuilderSection({
             {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
               ? t('raceDoneDeliveredOverride')
               : race.outcomeKind === 'delivered' || race.delivered
-                ? t('raceDoneDelivered')
+                ? race.unaudited
+                  ? t('raceDoneDeliveredUnaudited')
+                  : t('raceDoneDelivered')
                 : race.outcomeKind === 'undelivered'
-                  // 修复预算耗尽：与「用户中止」必须分开说 —— 前者可放行/可回看，
-                  // 后者是用户自己停的。旧实现用一句 raceDoneEnded 把两类都吞了。
-                  ? t('raceDoneUndelivered')
+                  ? race.decisionReason === 'auditors_exhausted'
+                    ? t('raceDoneUndeliveredAuditorsExhausted')
+                    : race.decisionReason === 'external_target_unverified'
+                      ? t('raceDoneUndeliveredExternalTarget')
+                      : t('raceDoneUndelivered')
                   : t('raceDoneEnded')}
             <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
           </div>

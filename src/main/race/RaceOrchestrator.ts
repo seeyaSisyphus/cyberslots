@@ -127,7 +127,6 @@ import {
 import {
   applyRaceReopen,
   applyRaceSetPreJudgeMode,
-  hasSameCwdWriteConflict,
   openRepairRoundForResume,
   reconcilePersistedGroupAuditsInPlace,
   type RaceReopenSupportHost,
@@ -287,6 +286,14 @@ export class RaceOrchestrator {
   private readonly buildingHost: RaceBuildingSupportHost;
   /** 正在等待「打断并原地带着新指令续跑」的角色槽位（`${raceId}:${role}` → sessionId）。 */
   private readonly interruptTakeovers = new Map<string, string>();
+  /** 进程内有效的审计规格投递内存账本（`${raceId}:${role}` → `{ sessionId, requirementHash, compactEpoch }`）：
+   *  仅在当前进程且该会话未发生上下文压缩/丢失时有效，重启或 compact 后自动回全量重发需求与附件。 */
+  private readonly liveAuditorSpecAcks = new Map<
+    string,
+    { sessionId: string; requirementHash: string; compactEpoch: number }
+  >();
+  /** 按会话单调递增的上下文压缩/丢失代次（防提示词装配与 `onFirstDispatched` 之间发生 compact 的迟到 ACK 竞态）。 */
+  private readonly sessionCompactEpochs = new Map<string, number>();
   /** 在途建会话 single-flight 去重表（`${raceId}:${role}:${engine}:${modelId}:${preset}` → Promise<sessionId>），防并发双 spawn 泄漏孤儿会话。 */
   private readonly inflightSpawns = new Map<string, Promise<string>>();
   private readonly clock?: RaceClock;
@@ -336,6 +343,7 @@ export class RaceOrchestrator {
         adapterEpochOf: (sid) => this.host.adapterEpochOf?.(sid) ?? 0,
         commandIdForTurn: (sid, tid, ep) => this.host.commandIdForTurn?.(sid, tid, ep),
         subscribeDomainEvents: (listener) => this.host.subscribeDomainEvents?.(listener) ?? (() => undefined),
+        onSessionCompacted: (sid) => this.invalidateLiveAuditorSpecsForSession(sid),
         onBgDrainChanged: (sid, awaiting, emitEvent) => this.host.onBgDrainChanged?.(sid, awaiting, emitEvent),
         openTurnWindow: (g) => this.openTurnWindow(g),
         openRoleTurnWindow: (g, sid) => this.openRoleTurnWindow(g, sid),
@@ -344,6 +352,7 @@ export class RaceOrchestrator {
         isTerminal: (raceId) => this.groups.get(raceId)?.stage === 'done',
         resolveSessionId: (raceId, role) => this.groups.get(raceId)?.sessions[role],
         onRetireSession: (raceId, role, sessionId) => {
+          this.clearLiveAuditorSpec(raceId, role, sessionId);
           const group = this.groups.get(raceId);
           if (group) {
             this.commitTransition(group, { type: 'role.sessionUnlinked', role, expectedSessionId: sessionId }, { persist: false });
@@ -428,7 +437,6 @@ export class RaceOrchestrator {
       spawnSingleFlight: (spawnKey, spec) => this.spawnRoleSingleFlight(spawnKey, spec),
       adoptStrategy: (raceId, strategy, comment) => this.adoptStrategy(raceId, strategy, comment),
       finalize: (raceId) => this.finalize(raceId),
-      hasSameCwdWriteConflict: (g) => hasSameCwdWriteConflict(this.groups, g.id, g.cwd),
       racersOf: (g) => this.racersOf(g),
       racerLetter: (r) => this.racerLetter(r),
       planKeyOf: (r) => this.planKeyOf(r),
@@ -453,12 +461,26 @@ export class RaceOrchestrator {
       commitTransition: (g, t, opts) => this.commitTransition(g, t, opts),
       runSteerableTurn: (params) => this.runSteerableTurn(params),
       runRepair: (g, trigger) => this.runRepair(g, trigger),
-      finish: (g, outcome) => this.finish(g, outcome),
+      finish: (g, outcome, meta) => this.finish(g, outcome, meta),
       safe: (raceId, fn) => this.safe(raceId, fn),
       sleepMs: (ms) => this.sleepMs(ms),
       nowMs: () => this.nowMs(),
       clearInterruptTakeover: (raceId, role) => {
         this.interruptTakeovers.delete(`${raceId}:${role}`);
+      },
+      getSessionCompactEpoch: (sessionId) => this.sessionCompactEpochs.get(sessionId) ?? 0,
+      isLiveAuditorSpecValid: (raceId, role, sessionId, requirementHash) => {
+        const ack = this.liveAuditorSpecAcks.get(`${raceId}:${role}`);
+        const curEpoch = this.sessionCompactEpochs.get(sessionId) ?? 0;
+        return Boolean(
+          ack &&
+            ack.sessionId === sessionId &&
+            ack.requirementHash === requirementHash &&
+            ack.compactEpoch === curEpoch,
+        );
+      },
+      markLiveAuditorSpecDelivered: (raceId, role, sessionId, requirementHash, compactEpoch) => {
+        this.liveAuditorSpecAcks.set(`${raceId}:${role}`, { sessionId, requirementHash, compactEpoch });
       },
       settleStageTimer: (g) => this.settleStageTimer(g),
       setChainActive: (g, active) => {
@@ -511,6 +533,7 @@ export class RaceOrchestrator {
         this.runTurnWithRetry(g, role, sid, text, cfg, retryText, atts, echoId, onDispatched),
       runAuditing: (g) => this.runAuditing(g),
       stopForHuman: (g) => this.stopForHuman(g),
+      finish: (g, outcome, meta) => this.finish(g, outcome, meta),
       checkRepairEntryConflict: (g) => this.checkRepairEntryConflict(g),
     };
     // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
@@ -631,12 +654,18 @@ export class RaceOrchestrator {
     if (this.groups.has(raceId)) {
       throw new Error('race_id_conflict');
     }
+    const upstreamRace =
+      mode === 'build_audit' && req.continuation?.fromRaceId ? this.groups.get(req.continuation.fromRaceId) : undefined;
+    const judgeProducedPlan = Boolean(
+      buildPlan && upstreamRace?.finalPlan?.trim() && buildPlan === upstreamRace.finalPlan.trim(),
+    );
     const g: RaceGroup = {
       id: raceId,
       mode,
       prompt: req.prompt,
       ...(spec.participatesInPlanning && trimmedSource ? { planSubject: trimmedSource } : {}),
       ...(mode === 'build_audit' && req.continuation ? { continuation: req.continuation } : {}),
+      ...(judgeProducedPlan ? { judgeProducedPlan: true } : {}),
       ...(mode === 'build_audit' && req.continuationRequestId ? { continuationRequestId: req.continuationRequestId } : {}),
       attachments: req.attachments?.length ? req.attachments : undefined,
       cwd: req.cwd,
@@ -769,7 +798,7 @@ export class RaceOrchestrator {
   }
 
   /** User approved the final plan → hand off to the Builder, or finish read-only for `plan_only`. */
-  finalize(raceId: string, opts: RaceFinalizeOptions = {}): void {
+  finalize(raceId: string, _opts: RaceFinalizeOptions = {}): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'finalize' }).ok) return;
     // 入口再拦一次：防旧数据/被篡改的 race 携带占位方案直接进实施或定稿。
@@ -793,9 +822,6 @@ export class RaceOrchestrator {
       this.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
       this.finish(g, 'delivered');
       return;
-    }
-    if (!opts?.forceConcurrentWrite && hasSameCwdWriteConflict(this.groups, g.id, g.cwd)) {
-      throw new Error('race_cwd_write_conflict');
     }
     if (g.sessions.judge || g.preparingRoles?.includes('judge')) {
       this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede', { cancelIfIdle: false });
@@ -844,6 +870,10 @@ export class RaceOrchestrator {
     auditors: Array<{ role: AuditorRole; config: RaceRoleConfig; binding: RaceAuditRoleBinding }>,
   ): void {
     setRaceAuditorRoster(this.auditHost, raceId, auditors);
+    for (const ar of AUDITOR_ROLES) {
+      const g = this.groups.get(raceId);
+      if (!g || !g.sessions[ar]) this.clearLiveAuditorSpec(raceId, ar);
+    }
   }
 
   /** 单槽位审计重试：仅中断目标槽位并推进其独立重试令牌，绝不打断并发兄弟槽位。 */
@@ -854,6 +884,30 @@ export class RaceOrchestrator {
   /** 方案 A：永久移除当轮无有效裁决的故障审计槽位，并立即尝试屏障收口防死锁。 */
   eliminateAuditor(raceId: string, role: AuditorRole): void {
     eliminateRaceAuditor(this.auditHost, raceId, role);
+    this.clearLiveAuditorSpec(raceId, role);
+  }
+
+  private invalidateLiveAuditorSpecsForSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.sessionCompactEpochs.set(sessionId, (this.sessionCompactEpochs.get(sessionId) ?? 0) + 1);
+    for (const [k, v] of this.liveAuditorSpecAcks) {
+      if (v.sessionId === sessionId) this.liveAuditorSpecAcks.delete(k);
+    }
+  }
+
+  private clearLiveAuditorSpec(raceId: string, role?: RaceRole, expectedSessionId?: string): void {
+    if (role !== undefined) {
+      const key = `${raceId}:${role}`;
+      const cur = this.liveAuditorSpecAcks.get(key);
+      if (cur && (!expectedSessionId || cur.sessionId === expectedSessionId)) {
+        this.liveAuditorSpecAcks.delete(key);
+      }
+      return;
+    }
+    const prefix = `${raceId}:`;
+    for (const key of [...this.liveAuditorSpecAcks.keys()]) {
+      if (key.startsWith(prefix)) this.liveAuditorSpecAcks.delete(key);
+    }
   }
 
   /** 摘掉打断标记与残留错误（重试/续跑/重跑裁判 = 恢复运行），免得链被此路径拉活后
@@ -933,6 +987,10 @@ export class RaceOrchestrator {
   dropSession(sessionId: string): void {
     if (!sessionId) return;
     this.roleRunner.abortSessionTurns(sessionId);
+    for (const [k, v] of this.liveAuditorSpecAcks) {
+      if (v.sessionId === sessionId) this.liveAuditorSpecAcks.delete(k);
+    }
+    this.sessionCompactEpochs.delete(sessionId);
     let dropped = 0;
     for (const g of this.groups.values()) {
       for (const role of RACE_RUNTIME_ROLES) {
@@ -967,14 +1025,11 @@ export class RaceOrchestrator {
    * ensureRuntime 会自动复活引擎进程）。judging 纯等待态无需重跑，
    * 仅重发事件让 UI 对齐。由用户手动触发，不自动（防重启风暴）。
    */
-  resume(raceId: string, opts?: { forceTakeover?: boolean; forceConcurrentWrite?: boolean }): void {
+  resume(raceId: string, opts?: { forceTakeover?: boolean }): void {
     const g = this.groups.get(raceId);
     const forceTakeover = Boolean(opts?.forceTakeover);
     if (!g || !raceCommandAllowed(g, { type: 'resume', forceTakeover }).ok) return;
     if (resolveRaceWorkflowMode(g.mode) === 'audit_repair' && g.stage === 'repairing' && !forceTakeover) {
-      if (!opts?.forceConcurrentWrite && hasSameCwdWriteConflict(this.groups, g.id, g.cwd)) {
-        throw new Error('race_cwd_write_conflict');
-      }
       if (g.parentSessionId && this.host.isHostBusyForRepair?.(g.parentSessionId)) {
         const msg = L(
           '宿主对话正在运行或待审批，暂缓进入审修写盘；请待宿主空闲后再点「继续」',
@@ -1355,12 +1410,6 @@ export class RaceOrchestrator {
         'Host conversation is busy or awaiting approval; paused before repair writes to release the write lock. Click Resume once the host is idle.',
       );
     }
-    if (hasSameCwdWriteConflict(this.groups, g.id, g.cwd)) {
-      return L(
-        '同工作区有另一场赛马正在实施或审计，已暂停于修复写盘前；请待其结束后点「继续」或确认并发修复',
-        'Another race in the same workspace is implementing or auditing; paused before repair writes. Click Resume once it finishes or force concurrent repair.',
-      );
-    }
     return null;
   }
 
@@ -1386,15 +1435,29 @@ export class RaceOrchestrator {
   /** 收官并盖章终局性质。`outcome` 必须由调用方明确传入 —— 四类终局里
    *  「用户中止」与「修复预算耗尽」在 `delivered` 上同为 false，靠既有字段
    *  事后无法区分（见 {@link RaceOutcome}），这个字段是唯一的记录点。 */
-  private finish(g: RaceGroup, outcome: RaceOutcome): void {
+  private finish(
+    g: RaceGroup,
+    outcome: RaceOutcome,
+    meta?: { decisionReason?: import('@shared/race').RaceDecisionReason; unaudited?: boolean },
+  ): void {
     // done 是硬终态：仅允许「修复预算耗尽未交付 (undelivered) → 人工放行 (overridden)」这一次终态翻案，
     // 其余重复 cancel / 迟到 delivered 一律幂等跳过（防用户中止被迟到回调改写或连击 cancel 覆盖 delivered）。
     if (g.stage === 'done' && !(outcome === 'overridden' && g.outcome === 'undelivered')) return;
     this.settleStageTimer(g);
     this.tracker.beginStage(g);
     log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: 'done', repairRound: g.repairRound });
-    const res = this.commitTransition(g, { type: 'finish', outcome }, { emit: false });
+    const res = this.commitTransition(
+      g,
+      {
+        type: 'finish',
+        outcome,
+        ...(meta?.decisionReason ? { decisionReason: meta.decisionReason } : {}),
+        ...(meta?.unaudited ? { unaudited: true } : {}),
+      },
+      { emit: false },
+    );
     // 修复预算耗尽收官时停掉已解耦但仍在跑的 builder/auditor（须在状态切入 done 之后、广播 race.done 清 bgDrain 之前执行）。
+    this.clearLiveAuditorSpec(g.id);
     if (outcome === 'undelivered') {
       for (const role of ['builder', ...AUDITOR_ROLES] as const) {
         this.roleRunner.abortRoleTurn(g.id, role, 'supersede', { cancelIfIdle: false });

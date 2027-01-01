@@ -228,6 +228,8 @@ export interface RaceBuilderRevertResult {
   reverted: boolean;
   reason?: string;
   revertedFiles?: string[];
+  /** 回退因三方合并冲突整体回滚时，冲突文件相对/绝对路径清单（供 UI 明确告知用户）。 */
+  conflictFiles?: string[];
 }
 
 export interface RaceUpdateRoleOptions {
@@ -255,14 +257,9 @@ export interface RaceReopenOptions {
   builderConfig?: RaceRoleConfig;
   /** 更换执行者时是否回退前任改动。 */
   revertBuilderChanges?: boolean;
-  /** 同工作区已有另一场赛马正在执行写盘/审计时强制并发执行。 */
-  forceConcurrentWrite?: boolean;
 }
 
-export interface RaceFinalizeOptions {
-  /** 同工作区已有另一场赛马正在执行写盘/审计时强制并发定稿。 */
-  forceConcurrentWrite?: boolean;
-}
+export interface RaceFinalizeOptions {}
 
 export interface RaceSetPreJudgeModeOptions {
   mode: RacePreJudgeMode;
@@ -515,6 +512,31 @@ export function tuneRolePhase(role: RaceRole, stage: RaceStage): TuneRolePhase {
  */
 export type RaceOutcome = 'delivered' | 'overridden' | 'undelivered' | 'aborted';
 
+/** 统一终局等待人工裁决原因（仅在 `outcome === 'undelivered'` 时携带，双端同源投影，不新增 RaceStage）。 */
+export type RaceDecisionReason =
+  | 'auditors_exhausted'
+  | 'external_target_unverified'
+  | 'accept_partial';
+
+/** 主进程私有：单个工作区外目标快照（raw 路径与哈希严禁进入远端投影）。 */
+export interface RaceExternalTargetEntry {
+  path: string;
+  exists: boolean;
+  kind: 'missing' | 'file' | 'dir' | 'symlink' | 'other';
+  size?: number;
+  mtimeMs?: number;
+  sha256?: string;
+  status: 'ok' | 'unverifiable';
+}
+
+/** 主进程私有：建场/执行前捕获的外部目标基线（仅驻留主进程 `RaceGroup`）。 */
+export interface RaceExternalTargetBaseline {
+  capturedAt: number;
+  targets: RaceExternalTargetEntry[];
+  ambiguous?: boolean;
+  hasProjectPathMention?: boolean;
+}
+
 /** `raceOutcome` 的最小结构子集（不把任一端协议类型带进本模块）。 */
 export interface RaceOutcomeLike {
   stage: string;
@@ -744,22 +766,6 @@ export function sameCwdActiveRaces<T extends RaceCwdConflictTarget>(
   const target = resolveCwdTarget(cwdOrTarget);
   if (!target.cwdNorm && !target.groupId) return [];
   return races.filter((r) => r.id !== excludeRaceId && r.stage !== 'done' && matchesRaceCwdTarget(r, target));
-}
-
-/** 同工作区内当前正在执行写盘/审计（且未停摆）的赛马（用于定稿/续修强写冲突阻断；消费 raceHoldsWriteLock 唯一真源）。 */
-export function sameCwdWriteConflicts<T extends RaceCwdConflictTarget>(
-  races: readonly T[],
-  cwdOrTarget: string | { cwd?: string; cwdGroupId?: string },
-  excludeRaceId?: string,
-): T[] {
-  const target = resolveCwdTarget(cwdOrTarget);
-  if (!target.cwdNorm && !target.groupId) return [];
-  return races.filter(
-    (r) =>
-      r.id !== excludeRaceId &&
-      raceHoldsWriteLock(r) &&
-      matchesRaceCwdTarget(r, target),
-  );
 }
 
 export interface RaceHostLockInfo {
@@ -1381,6 +1387,8 @@ export interface RaceGroup {
   planSubject?: string;
   /** 从 `plan_only` 定稿页转 `build_audit` 时的上游血缘。 */
   continuation?: RaceContinuationRef;
+  /** `build_audit` 续接时 `finalPlan` 是否与上游赛马裁判 `finalPlan` 逐字一致（未手工改写）。 */
+  judgeProducedPlan?: boolean;
   /** 转 `build_audit` 的幂等防重请求键。 */
   continuationRequestId?: string;
   /** `audit_repair` 重跑期间工作区仍持续外部变更时的注记标记。 */
@@ -1420,6 +1428,10 @@ export interface RaceGroup {
    *  故必须显式记录「为什么结束」。缺省 = 旧持久化数据，读取方一律走
    *  {@link raceOutcome} 的回落分支派生，不要直接读本字段。 */
   outcome?: RaceOutcome;
+  /** 当 `outcome === 'undelivered'` 且需人工明确裁决时的原因枚举（双端投影复用既有 `undelivered` 入口）。 */
+  decisionReason?: RaceDecisionReason;
+  /** 本场天生未配置任何审计员（与「全部审计员失效/被剔除」区分）。 */
+  unaudited?: boolean;
   /** 审计未通过但用户人工放行交付（overrideAudit）。UI/结果卡片据此显示
    *  「人工放行」而非普通「已交付」，避免把流程放行误读为审计通过/已实施。 */
   auditOverridden?: boolean;
@@ -1454,6 +1466,10 @@ export interface RaceGroup {
    *  没有这个标记时只能无条件重发整份方案 —— 已在盘上做了一半的改动会被
    *  从头再做一遍（用户 2026-09-29 报障的实态）。 */
   buildingStartedFor?: string;
+  /** 全模式：building 首轮方案已获引擎受理确认的 builder 会话 id（防 start→dispatch 之间崩溃误走 continueBuildPrompt）。 */
+  buildingAcceptedFor?: string;
+  /** 主进程私有：工作区外目标基线快照（严禁外发到远端投影）。 */
+  externalTargetBaseline?: RaceExternalTargetBaseline;
   /** 已收到过当前【最终方案】正文的 builder 会话 id 列表（跨 building / repairing 持久保留）。
    *  用于区分「沿用原执行者（上下文已有方案，修复只发审计意见）」与「修复期切换的新执行者/空白会话
    *  （必须附带最终方案、已有改动摘要与接手说明，避免无方案盲修）」。仅在最终方案变更或回炉重赛时清空。 */
@@ -1574,8 +1590,8 @@ export interface RaceCreateRequest {
   continuation?: RaceContinuationRef;
   /** 转 `build_audit` 幂等防重请求键（主进程 `requestId → raceId` 台账去重）。 */
   continuationRequestId?: string;
-  /** `build_audit` 同目录存在其他写盘/审计中赛马时显式强制并发。 */
-  forceConcurrentWrite?: boolean;
+  /** `audit_repair` 空框且无勾选上下文时，用户显式确认「无需求，仅查通用缺陷」。 */
+  auditGenericDefectOnly?: boolean;
   /** conversation 的快照引用，由 RaceManager 写入；消息正文在专用存储。 */
   contextSnapshotId?: string;
   /** 发令需求入口路由（外部/预处理共用可选标）。 */
@@ -1586,6 +1602,8 @@ export interface RaceCreateRequest {
   critiqueSourceMessageId?: string;
   /** 独立于 withContext 的继承附件轮次 id 列表。 */
   inheritedAttachmentTurnIds?: string[];
+  /** 可选：限制继承历史图片张数（按最新出现去重保留最新 N 张，0 表示不带历史图；文档不受限）。 */
+  inheritedImageLimit?: number;
   /** 克隆复跑完整 sidecar bundle 引用（主框手写补充仍经 `prompt` 运输）。 */
   cloneFromBundleRef?: string;
   prompt: string;

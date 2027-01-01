@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
+import type { UnifiedMessage } from '@shared/types';
 import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -127,12 +128,20 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
   });
 });
 
-describe('JudgePanel · 初审评审中卡片高度稳定', () => {
+describe('JudgePanel · 初审评审中实时过程与高度稳定', () => {
   let container: HTMLDivElement;
   let root: Root;
+  let sessionMessagesGetMock: ReturnType<typeof vi.fn<(sessionId: string) => Promise<UnifiedMessage[]>>>;
 
   beforeEach(() => {
-    useChatStore.setState({ settings: { language: 'zh' } as never, ui: {} as never });
+    sessionMessagesGetMock = vi.fn<(sessionId: string) => Promise<UnifiedMessage[]>>().mockResolvedValue([]);
+    window.cyberslots = {
+      ...window.cyberslots,
+      sessionShadowRefusal: vi.fn().mockResolvedValue(null),
+      sessionMessagesGet: sessionMessagesGetMock,
+      sessionWarmUp: vi.fn().mockResolvedValue(undefined),
+    };
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {} as never });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -143,11 +152,12 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
       root.unmount();
     });
     container.remove();
+    document.body.innerHTML = '';
     useRaceStore.setState({ races: {} });
-    useChatStore.setState({ ui: {} } as never);
+    useChatStore.setState({ sessions: [], ui: {} } as never);
   });
 
-  it('预览槽位恒定 48px：正文从空到多行、再变短都不改变卡片高度', async () => {
+  it('有会话时复用固定高度 RaceLane 水合直播（含工具/思考/正文），并支持 LaneZoom 放大', async () => {
     const race = makeRace({
       preJudgeMode: 'suggest',
       sessions: { racerA: 'sess-a', racerB: 'sess-b', preJudge: 'sess-pre' },
@@ -155,42 +165,104 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
     await act(async () => {
       root.render(<JudgePanel race={race} />);
     });
+    expect(sessionMessagesGetMock).toHaveBeenCalledWith('sess-pre');
     expect(container.textContent).toContain('AI 初审评审中');
-    const slot = container.querySelector('[data-testid="race-prejudge-preview"]');
-    expect(slot).toBeTruthy();
-    // 高度由固定槽位承担，而不是由流式正文撑开（maxHeight 会随内容 0→48 跳变）。
-    expect(slot!.className).toContain('h-12');
-    expect(slot!.className).not.toContain('max-h');
-    const fixedClass = slot!.className;
+    expect(container.textContent).toContain('Codex · gpt-5');
+    const laneWrap = container.querySelector('[data-testid="race-prejudge-lane"]');
+    expect(laneWrap).toBeTruthy();
+    expect(laneWrap!.className).toContain('h-[clamp(240px,34vh,340px)]');
+    expect(laneWrap!.className).toContain('max-h-full');
+    const fixedClass = laneWrap!.className;
 
-    const seed = async (text: string): Promise<Element | null> => {
+    const seed = async (messages: unknown[]): Promise<void> => {
       await act(async () => {
-        // 预览取正文要先过 fork 继承切片（`sliceInheritedHistory` 需要会话 meta 的
-        // forkSeedCount）；此前只 seed ui 时预览恒为空，槽位高度测试因此假红。
         useChatStore.setState({
-          sessions: [{ id: 'sess-pre', forkSeedCount: 0, status: 'running' } as never],
-          ui: { 'sess-pre': { messages: [{ kind: 'text', id: 't1', turnId: 1, text, createdAt: 1 }] } },
+          sessions: [{ id: 'sess-pre', engine: 'codex', forkSeedCount: 0, status: 'running' } as never],
+          ui: { 'sess-pre': { hydrated: true, messages } },
         } as never);
       });
-      return container.querySelector('[data-testid="race-prejudge-preview"]');
     };
 
-    // 多行正文：槽位类名（含 h-12）不变。
-    const long = await seed('第一行\n第二行\n第三行\n第四行\n第五行');
-    expect(long).toBeTruthy();
-    expect(long!.className).toBe(fixedClass);
-    expect(long!.textContent).toContain('第五行');
+    // 工具调用过程可见（旧 3 行预览会完全空白）
+    await seed([
+      {
+        kind: 'tool_call',
+        id: 'tc1',
+        turnId: 1,
+        callId: 'c1',
+        name: 'read_file',
+        title: 'Read src/main/race/racePrompts.ts',
+        status: 'in_progress',
+        createdAt: 1,
+      },
+    ]);
+    expect(laneWrap!.className).toBe(fixedClass);
+    expect(container.textContent).toContain('racePrompts.ts');
 
-    // 正文变短：仍不变。
-    const short = await seed('一行');
-    expect(short).toBeTruthy();
-    expect(short!.className).toBe(fixedClass);
+    // 多行正文与思考流到达：外框高度类恒定不变，且内容完整呈现
+    await seed([
+      {
+        kind: 'thinking',
+        id: 'th1',
+        turnId: 1,
+        text: '对比方案 A 与方案 B 的边界条件',
+        streaming: true,
+        createdAt: 1,
+      },
+      {
+        kind: 'text',
+        id: 't1',
+        turnId: 1,
+        text: '第一行\n第二行\n第三行\n第四行\n第五行',
+        streaming: true,
+        createdAt: 2,
+      },
+    ]);
+    expect(laneWrap!.className).toBe(fixedClass);
+    expect(container.textContent).toContain('第五行');
+
+    // 调整角色为纯图标（契约 664），放大钮可打开 LaneZoom（契约 666）
+    const tuneBtn = container.querySelector('button[aria-label="调整角色"]');
+    expect(tuneBtn).toBeTruthy();
+    expect(tuneBtn!.querySelector('svg.lucide-sliders-horizontal')).not.toBeNull();
+    const zoomBtn = container.querySelector('button[aria-label="放大查看"]') as HTMLButtonElement | null;
+    expect(zoomBtn).toBeTruthy();
+    await act(async () => {
+      zoomBtn!.click();
+    });
+    const overlay = document.querySelector('[data-layer-source="race.laneZoom"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.textContent).toContain('AI 初审评审中');
+    expect(overlay!.textContent).toContain('第五行');
+    expect(overlay!.querySelector('button[aria-label="关闭（Esc）"]')).not.toBeNull();
   });
+
+  it('无会话（spawn 窗口）时退回静态等待态，不挂 RaceLane 也不谎报已停止', async () => {
+    const now = Date.now();
+    const race = makeRace({
+      preJudgeMode: 'suggest',
+      stageAt: now - 25_000,
+      sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+    expect(container.querySelector('[data-testid="race-prejudge-lane"]')).toBeNull();
+    expect(container.textContent).toContain('AI 初审评审中');
+    expect(container.textContent).toContain('25s');
+    expect(container.textContent).not.toContain('已停止');
+    const tuneBtn = [...container.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('调整角色'),
+    );
+    expect(tuneBtn).toBeTruthy();
+    expect(tuneBtn!.querySelector('svg.lucide-sliders-horizontal')).not.toBeNull();
+  });
+
   it('AI 初审等待态显示实时已耗时（取 turnStartedAt / race.stageAt）', async () => {
     const now = Date.now();
     useChatStore.setState({
-      sessions: [{ id: 'sess-pre', forkSeedCount: 0, status: 'running' } as never],
-      ui: { 'sess-pre': { messages: [], turnStartedAt: now - 25_000 } },
+      sessions: [{ id: 'sess-pre', engine: 'codex', forkSeedCount: 0, status: 'running' } as never],
+      ui: { 'sess-pre': { hydrated: true, messages: [], turnStartedAt: now - 25_000 } },
     } as never);
     const race = makeRace({
       preJudgeMode: 'suggest',

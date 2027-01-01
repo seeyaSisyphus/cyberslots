@@ -42,11 +42,12 @@ export interface RaceFireInput {
   sourcePlan?: string;
   continuation?: import('@shared/race').RaceContinuationRef;
   continuationRequestId?: string;
-  forceConcurrentWrite?: boolean;
+  auditGenericDefectOnly?: boolean;
   inputRoute?: import('@shared/race').RaceInputRoute;
   critiqueSourceMessageId?: string;
   cloneFromBundleRef?: string;
   inheritedAttachmentTurnIds?: string[];
+  inheritedImageLimit?: number;
 }
 
 export type LoadRaceArtifactOptions = RaceArtifactCacheKeyOptions;

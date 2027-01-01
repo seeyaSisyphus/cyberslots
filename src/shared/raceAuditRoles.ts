@@ -55,19 +55,19 @@ export interface BuiltinAuditRolePreset {
   focusPrompt: Readonly<Record<AuditLang, string>>;
 }
 
-/** 5 个内置中英双语审计角色预设（默认 `builtin:general` 不改变单审计语义）。 */
+/** 5 个内置中英双语审计角色预设（默认 `builtin:general` 同样向审计员注入其职责提示词）。 */
 export const BUILTIN_AUDIT_ROLE_PRESETS: readonly BuiltinAuditRolePreset[] = [
   {
     id: 'builtin:general',
     builtin: true,
     name: { zh: '综合审计', en: 'General Audit' },
     description: {
-      zh: '对照最终方案检查功能完整度、正确性与交付质量。',
-      en: 'Check plan completeness, correctness, and delivery quality.',
+      zh: '对照最终方案全盘核查需求落地、逻辑正确性与回归风险。',
+      en: 'Check requirement coverage, correctness, and regressions against the plan.',
     },
     focusPrompt: {
-      zh: '请以全面均衡的视角逐项核对实现与最终方案：确认核心需求已落地、逻辑正确、无明显回归或遗漏的测试/验证问题。',
-      en: 'Review the implementation holistically against the final plan: verify all core requirements are met, logic is sound, and there are no obvious regressions or missing checks.',
+      zh: '请以全盘视角审计，不偏废任一维度：①逐条核对最终方案的每项需求与验收标准是否真正落地，无遗漏、无私自偏离、无越出方案的无关改动；②沿实际调用链核对核心逻辑正确；③检查是否破坏既有功能与调用方行为；④方案要求的测试/验证是否已补齐。发现严重的安全或数据丢失风险同样列为必改。',
+      en: 'Audit holistically without neglecting any dimension: (1) check every requirement and acceptance criterion in the final plan is truly implemented — nothing missing, no unauthorized deviation, no out-of-scope edits; (2) verify core logic along the real call chain; (3) check existing features and caller behavior are not broken; (4) confirm tests/verification required by the plan were added. Serious security or data-loss risks are also must-fix.',
     },
   },
   {
@@ -75,12 +75,12 @@ export const BUILTIN_AUDIT_ROLE_PRESETS: readonly BuiltinAuditRolePreset[] = [
     builtin: true,
     name: { zh: '逻辑与方案', en: 'Logic & Plan' },
     description: {
-      zh: '重点核查方案一致性、状态流转与业务语义漏洞。',
-      en: 'Focus on plan fidelity, state transitions, and business logic flaws.',
+      zh: '核查方案落地一致性、分支与状态流转、数据不变量。',
+      en: 'Check plan fidelity, branches, state transitions, and data invariants.',
     },
     focusPrompt: {
-      zh: '请重点审查核心业务逻辑与最终方案的对齐程度：核查需求遗漏、私自偏离方案、条件分支错误、状态机/并发一致性以及数据不变量是否被破坏。',
-      en: 'Focus on alignment with the final plan and core logic: check for missing requirements, unauthorized deviations, flawed branches, state/concurrency inconsistencies, and broken data invariants.',
+      zh: '本路专注「做得对不对」：沿改动涉及的真实调用链（不止看 diff 行）核对——方案每项需求与验收标准是否落地，有无私自偏离、偷换实现或夸大完成；条件分支、早退与默认值是否正确；状态机流转与异步时序下状态是否一致；数据不变量、持久化与内存/界面状态是否同步。必改项须给出会产生错误结果的具体输入或执行序列。其他维度若发现严重问题也应列出。',
+      en: 'This lane focuses on "is it correct": trace the real call chain touched by the change (not just diff lines) — is every requirement and acceptance criterion implemented, with no unauthorized deviation, substituted approach, or overstated completion; are branches, early returns, and defaults correct; do state-machine transitions and async ordering keep state consistent; are data invariants, persistence, and in-memory/UI state kept in sync. Each must-fix needs a concrete input or execution sequence producing a wrong result. Also report serious issues found in other dimensions.',
     },
   },
   {
@@ -88,12 +88,12 @@ export const BUILTIN_AUDIT_ROLE_PRESETS: readonly BuiltinAuditRolePreset[] = [
     builtin: true,
     name: { zh: '边界与回归', en: 'Edge & Regression' },
     description: {
-      zh: '专查空值、异常路径、兼容性与既有功能回归。',
-      en: 'Focus on null/empty paths, errors, compatibility, and regressions.',
+      zh: '用反例专查空值、异常/取消路径、旧数据兼容与既有功能回归。',
+      en: 'Counterexample-driven checks of empty inputs, failure/cancel paths, compatibility, and regressions.',
     },
     focusPrompt: {
-      zh: '请重点排查边界条件与回归风险：核查空值/越界/超长/并发重入、失败与取消路径、旧数据/跨端兼容、默认值回退以及是否破坏了既有调用方行为。',
-      en: 'Focus on edge cases and regression risks: check empty/boundary/oversized/re-entrant inputs, failure and cancel paths, legacy/cross-client compatibility, fallback defaults, and existing caller contracts.',
+      zh: '本路专注「极端情况下会不会坏」：对每个新增/改动的入口主动构造反例——空值/空集合/缺字段、越界与超长、重复调用与并发重入；失败、超时、取消与重试路径是否正确清理资源和状态；旧版持久化数据、旧客户端与跨端协议是否兼容；既有调用方与默认行为是否被悄悄改变；这些路径是否有测试覆盖。必改项须附可复现的具体反例。其他维度若发现严重问题也应列出。',
+      en: 'This lane focuses on "does it break at the edges": actively construct counterexamples for every new/changed entry point — null/empty/missing fields, out-of-range and oversized input, repeated calls and concurrent re-entry; do failure, timeout, cancel, and retry paths clean up resources and state; are legacy persisted data, older clients, and cross-client protocols still compatible; has existing caller or default behavior silently changed; are these paths covered by tests. Each must-fix needs a reproducible concrete counterexample. Also report serious issues found in other dimensions.',
     },
   },
   {
@@ -101,12 +101,12 @@ export const BUILTIN_AUDIT_ROLE_PRESETS: readonly BuiltinAuditRolePreset[] = [
     builtin: true,
     name: { zh: '安全与权限', en: 'Security & Auth' },
     description: {
-      zh: '检查权限校验、输入消毒、越权与敏感信息泄露。',
-      en: 'Check authorization, input sanitization, privilege escalation, and leaks.',
+      zh: '追踪外部输入到敏感操作，查注入、越权、护栏绕过与敏感信息泄露。',
+      en: 'Trace untrusted input to sensitive operations: injection, authz gaps, guardrail bypass, leaks.',
     },
     focusPrompt: {
-      zh: '请重点从安全与信任边界视角审查：核查输入校验与注入风险、路径穿越、越权/未鉴权操作、敏感数据落盘或外发、命令执行与只读护栏是否可能被绕过。',
-      en: 'Focus on security and trust boundaries: check input validation and injection risks, path traversal, missing authorization, sensitive data leaks in logs/payloads, command execution, and read-only guardrails.',
+      zh: '本路专注信任边界：找出改动涉及的所有外部可控输入（用户输入、IPC/RPC 参数、网络/远端数据、文件路径、模型输出），追踪其是否未经校验流入敏感操作——命令/子进程执行与参数拼接、路径穿越与任意文件读写、各类注入、缺失鉴权或越权、只读/审批护栏被绕过；并检查密钥、令牌、用户正文等敏感数据是否写入日志、落盘或外发。能给出具体攻击路径的才列为必改，理论风险放入建议。其他维度若发现严重问题也应列出。',
+      en: 'This lane focuses on trust boundaries: identify every externally controllable input touched by the change (user input, IPC/RPC params, network/remote data, file paths, model output) and trace whether it reaches sensitive operations unvalidated — command/subprocess execution and argument building, path traversal and arbitrary file read/write, injection of any kind, missing authorization or privilege escalation, bypass of read-only/approval guardrails; also check whether secrets, tokens, or user content are written to logs, disk, or sent out. Only issues with a concrete attack path are must-fix; theoretical risks go to suggestions. Also report serious issues found in other dimensions.',
     },
   },
   {
@@ -114,12 +114,12 @@ export const BUILTIN_AUDIT_ROLE_PRESETS: readonly BuiltinAuditRolePreset[] = [
     builtin: true,
     name: { zh: '架构与规范', en: 'Architecture & Standards' },
     description: {
-      zh: '关注职责边界、耦合度、复用与可维护性。',
-      en: 'Focus on boundaries, coupling, reuse, and maintainability.',
+      zh: '对照仓库明文规范检查模块边界、复用、改动范围与可维护性。',
+      en: 'Check boundaries, reuse, change scope, and maintainability against repo conventions.',
     },
     focusPrompt: {
-      zh: '请重点审查代码结构与仓库规范：核查是否违背模块边界或引入循环依赖、是否存在重复造轮子、是否过度设计或留下死代码、类型与错误处理是否清晰可维护。',
-      en: 'Focus on structure and repository conventions: check for boundary violations or circular deps, duplicated logic, over-engineering or dead code, and clear, maintainable types and error handling.',
+      zh: '本路专注可维护性与仓库规范：先阅读仓库约定（如 AGENTS.md 及相关规范文档），再核查改动是否违背模块边界与分层、引入循环依赖或跨端依赖泄漏；是否重复实现已有公共件；是否越出方案范围做无关重构、顺手格式化或留下死代码/调试残留；类型是否有 any/忽略注释等绕过，错误处理是否明确、不吞错。仅违反明文规范或方案要求的列为必改，纯风格偏好放入建议。其他维度若发现严重问题也应列出。',
+      en: 'This lane focuses on maintainability and repository conventions: first read the repo rules (e.g., AGENTS.md and related docs), then check whether the change violates module boundaries or layering, introduces circular or cross-platform dependency leaks; reimplements existing shared utilities; makes unrelated refactors, drive-by formatting, or leaves dead/debug code beyond the plan scope; bypasses typing (any, ignore comments) or swallows errors. Only violations of written conventions or plan requirements are must-fix; pure style preferences go to suggestions. Also report serious issues found in other dimensions.',
     },
   },
 ] as const;
@@ -210,6 +210,8 @@ export interface RaceSubAuditSummary {
 /** 持久化在 `RaceGroup.pendingSubAudits` 的当轮已完成子审计（绑定 diff 摘要哈希，供重启续跑校验）。 */
 export interface RacePendingSubAudit extends RaceSubAuditResult {
   digestHash: string;
+  /** 本槽位结构化判决块声明已核验的外部路径（仅驻留主进程屏障，汇总剥离不进远端）。 */
+  verifiedExternalPaths?: string[];
 }
 
 export function isBuiltinAuditPresetId(id: string | undefined): boolean {
@@ -607,13 +609,8 @@ export function buildAuditRoleBinding(
     const hasCustomName = override?.name !== undefined;
     const isBuiltinText =
       override?.name === undefined && override?.description === undefined && override?.focusPrompt === undefined;
-    // 未覆写文案的默认 `builtin:general` 留空 focusPrompt，保持单路默认审计提示词与旧版逐字一致。
-    const focusPrompt =
-      override?.focusPrompt !== undefined
-        ? override.focusPrompt
-        : presetId === DEFAULT_BUILTIN_AUDIT_PRESET_ID
-          ? ''
-          : builtin.focusPrompt[lang];
+    // 内置预设（含默认 `builtin:general`）未覆写时一律注入当前语言的内置职责提示词。
+    const focusPrompt = override?.focusPrompt !== undefined ? override.focusPrompt : builtin.focusPrompt[lang];
     return {
       presetId,
       ...(ordinal && ordinal > 1 ? { ordinal } : {}),

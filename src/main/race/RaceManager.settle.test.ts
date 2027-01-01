@@ -11,9 +11,10 @@
  * 「无需改动」也是秒级且有 token 的；重放帧两条都占。两条同时成立才算空转。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { isNoOpTurnEnd } from './RaceManager';
+import { isNoOpTurnEnd, RaceManager } from './RaceManager';
+import type { RaceGroup } from '@shared/race';
 
 describe('isNoOpTurnEnd（--resume 重放帧判据）', () => {
   it('★ 事故实测签名：零 usage + 22~31ms → 判为空转（不得当交卷）', () => {
@@ -46,5 +47,42 @@ describe('isNoOpTurnEnd（--resume 重放帧判据）', () => {
   it('★ durationMs 缺席不算空转（omp 后台回合不带该字段，不得误伤）', () => {
     expect(isNoOpTurnEnd(undefined, undefined)).toBe(false);
     expect(isNoOpTurnEnd({ inputTokens: 0, outputTokens: 0 }, undefined)).toBe(false);
+  });
+});
+
+describe('reconcileDoneRaceCards 冷消息读取', () => {
+  it('启动结果卡对账走 getMessagesAsync，不在投递链外同步冷读', async () => {
+    const manager = Object.create(RaceManager.prototype) as RaceManager;
+    const getMessagesAsync = vi.fn(async () => []);
+    const getMessages = vi.fn(() => {
+      throw new Error('sync cold read forbidden');
+    });
+    const deliverPassiveRaceResultCard = vi.fn(async () => undefined);
+    Reflect.set(manager, 'deletingHosts', new Set());
+    Reflect.set(manager, 'deliveryChains', new Map());
+    Reflect.set(manager, 'orchestrator', { recordDeliveryReceipt: vi.fn() });
+    Reflect.set(manager, 'sessions', {
+      hasSession: () => true,
+      getMessages,
+      getMessagesAsync,
+      deliverPassiveRaceResultCard,
+    });
+    const group = {
+      id: 'race-cold-card',
+      parentSessionId: 'host-cold-card',
+      stage: 'done',
+      sessions: {},
+      roles: {},
+      finalPlanVersion: 0,
+      repairRound: 0,
+      delivered: false,
+      prompt: 'synthetic',
+    } as unknown as RaceGroup;
+
+    Reflect.get(manager, 'reconcileDoneRaceCards').call(manager, [group]);
+    await vi.waitFor(() => expect(deliverPassiveRaceResultCard).toHaveBeenCalledTimes(1));
+
+    expect(getMessagesAsync).toHaveBeenCalledWith('host-cold-card');
+    expect(getMessages).not.toHaveBeenCalled();
   });
 });

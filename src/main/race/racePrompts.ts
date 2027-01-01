@@ -13,8 +13,9 @@ import type {
   RaceSteerableRole,
 } from '@shared/race';
 import { isAuditorRole } from '@shared/race';
-import { MAX_AUDIT_ISSUES } from '@shared/raceAuditParser';
+import { MAX_AUDIT_ISSUES, sliceAuditMustFixForRepair } from '@shared/raceAuditParser';
 import { READ_ONLY_PLAN_RE, VIRTUAL_REF_RE } from '@shared/racePlanGuard';
+import { stripJudgePlanProvenance } from '@shared/racePlanSections';
 import { isConversationSeed } from '@shared/raceSeed';
 import { L, mainLang } from '../i18n';
 
@@ -82,9 +83,9 @@ export function taskWithSeed(prompt: string, seed?: string, inheritedHistory = f
 }
 
 /** 赛马任务上下文唯一出口：规划角色吃用户发令时冻结的快照。 */
-export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' | 'contextSnapshotId'>): string {
+export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'promptDerived' | 'contextSeed' | 'contextSnapshotId'>): string {
   const inherited = !!g.contextSnapshotId;
-  return taskWithSeed(g.prompt, inherited ? undefined : g.contextSeed, inherited);
+  return taskWithSeed(g.promptDerived ? '' : g.prompt, inherited ? undefined : g.contextSeed, inherited);
 }
 
 /** ① Planning: each racer plans the task independently (blind, parallel).
@@ -297,12 +298,12 @@ export function judgeFusePrompt(
           'You run inside a platform-enforced read-only planning mode: do NOT attempt to implement changes (file writes/edits will be rejected and waste turns);',
           'Engine-private artifacts (virtual paths such as local://) and approvals are completely invisible to the downstream builder (a separate engine process); the plan can only be delivered via this reply body.',
           'II. Design Provenance (Table): | Design Point | Source | Notes |',
-          '   · Granularity at major design points (section/step level); every major point must appear in the table;',
+          '   · Aggregate major design points at section/step level (at most 12 rows, concise phrase per cell);',
           subject
             ? '   · Source must be one of: Original Plan (Source) / Racer X / Consensus (agreed or mutually adopted) / Judge Addition;'
             : '   · Source must be one of: Racer X / Consensus (agreed or mutually adopted) / Judge Addition;',
           '   · "Judge Addition" is strictly limited to essential fusion glue, and the Notes column must explain why it cannot be omitted;',
-          'III. Trade-offs: summarize what points were dropped relative to the user\'s decision and why.',
+          'III. Trade-offs: at most 3 concise items summarizing what points were dropped relative to the user\'s decision and why.',
         ]
       : [
           '请输出三个部分（标题固定）：',
@@ -318,12 +319,12 @@ export function judgeFusePrompt(
           '你运行在本平台施加的只读规划模式中：不要尝试实施（写文件/edit 一律会被拒绝，反复尝试只会浪费回合）；',
           '引擎私有工件（local:// 等虚拟路径）与审批单对下游执行者（另一个引擎进程）完全不可见，方案只能通过本回复正文交付。',
           '二、设计溯源（表格）：| 设计点 | 来源 | 说明 |',
-          '   · 粒度为主要设计点（章节/步骤级），每个主要设计点都必须入表，不许遗漏；',
+          '   · 按章节/步骤级聚合主要设计点，最多 12 行，每格用短句；',
           subject
             ? '   · 来源只能是：原方案（Source） ／ 选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；'
             : '   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；',
           '   · 「裁判补充」仅限融合所必需的粘合设计，必须在说明列解释为什么缺它不行；',
-          '三、取舍说明：对照用户决策，说明舍弃了哪些点及原因。',
+          '三、取舍说明：最多 3 条，简明对照用户决策说明舍弃了哪些点及原因。',
         ]),
     '',
     `${isEn ? '[Task]' : '【任务】'}\n${task}`,
@@ -347,8 +348,8 @@ export function judgeRevisePrompt(currentPlan: string, annotation: string): stri
       ? 'Maintain the three-section output format (I. Final Plan / II. Design Provenance / III. Trade-offs): update the provenance table as well,'
       : '输出仍保持三段式（一、最终方案 / 二、设计溯源 / 三、取舍说明）：溯源表同步更新，',
     isEn
-      ? 'marking new or modified points introduced by this feedback as "User Annotation" and preserving existing sources for unchanged points.'
-      : '因本次批注新增或改动的设计点，来源标为「用户批注」；未变动的设计点保留原来源。',
+      ? 'marking new or modified points introduced by this feedback as "User Annotation" and preserving existing sources for unchanged points (keep II. Design Provenance aggregated to at most 12 rows with concise cells, and III. Trade-offs to at most 3 items).'
+      : '因本次批注新增或改动的设计点，来源标为「用户批注」；未变动的设计点保留原来源（二、设计溯源按章节/步骤聚合最多 12 行、每格短句；三、取舍说明最多 3 条）。',
     isEn
       ? 'The revised Final Plan body must remain complete and auditable (with Goal, itemized Implementation Steps, and Acceptance Criteria); never emit only status declarations or external file pointers.'
       : '修订后的最终方案正文仍需完整、可审计（含目标、分点步骤与验收标准），禁止只写状态声明或指向外部文件。',
@@ -378,8 +379,8 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
     isEn ? '- Acceptance criteria or verification methods;' : '- 验收标准或验证方法；',
     isEn ? '- Risks and rollback considerations.' : '- 风险与回滚考量。',
     isEn
-      ? 'Never write status-only statements ("Done", "Approved", "Todos cleared"), and never substitute file paths (including engine-private virtual paths like local://) or external approvals for the plan body.'
-      : '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径（包括 local:// 等引擎私有虚拟路径）或外部审批代替正文。',
+      ? 'Never write status-only statements ("Done", "Approved", "Todos cleared"), and never substitute file paths (including engine-private virtual paths like local://) or external approvals for the plan body. Keep II. Design Provenance aggregated to at most 12 rows with concise cells, and III. Trade-offs to at most 3 items.'
+      : '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径（包括 local:// 等引擎私有虚拟路径）或外部审批代替正文。二、设计溯源按章节/步骤聚合最多 12 行（每格短句），三、取舍说明最多 3 条。',
     '',
     `${isEn ? '[Your Previous Final Plan (for reference only — do not copy placeholder text back)]' : '【你上一版的最终方案（仅供你回顾，不得把占位内容照抄回来）】'}\n${plan}`,
   ].join('\n');
@@ -406,6 +407,27 @@ export interface BuilderHandoffContext {
   supplement?: string;
   /** 需求中是否存在未消解的 `## 待确认项`。 */
   hasPendingConfirm?: boolean;
+  /** true = `finalPlan` 确定来源于裁判三段式输出，提示词正文仅发送「一、最终方案」。 */
+  fromJudgeOutput?: boolean;
+}
+
+/** 仅在提示词正文装配点剥离裁判「二、设计溯源 / 三、取舍说明」（不动 `g.finalPlan` 与需求解析真源）。 */
+function formatPlanForExecutionPrompt(
+  finalPlan: string,
+  fromJudgeOutput: boolean | undefined,
+  isEn: boolean,
+): string {
+  const res = stripJudgePlanProvenance(finalPlan, { fromJudgeOutput: Boolean(fromJudgeOutput) });
+  if (!res.stripped) return res.text;
+  const hasTradeoffs = res.strippedSections.includes('tradeoffs');
+  const note = isEn
+    ? hasTradeoffs
+      ? '(Note: review-only sections "II. Design Provenance" and "III. Trade-offs" are omitted here; see the race replay for the full three-section plan.)'
+      : '(Note: review-only section "II. Design Provenance" is omitted here; see the race replay for the full plan.)'
+    : hasTradeoffs
+      ? '（注：已省略仅供评审的「二、设计溯源」与「三、取舍说明」；完整三段式见赛马回看。）'
+      : '（注：已省略仅供评审的「二、设计溯源」；完整方案见赛马回看。）';
+  return `${res.text}\n\n${note}`;
 }
 
 /** 追加第三人称参考数据块及严格角色边界声明（防将历史前任助手分析/汇报当成既成事实或指令）。 */
@@ -483,6 +505,7 @@ function appendPlanAndDigest(
   finalPlan: string,
   changesDigest: string | undefined,
   isEn: boolean,
+  fromJudgeOutput?: boolean,
 ): void {
   const digest = changesDigest?.trim();
   if (digest) {
@@ -492,7 +515,11 @@ function appendPlanAndDigest(
       digest,
     );
   }
-  lines.push('', isEn ? '[Final Plan]' : '【最终方案】', finalPlan);
+  lines.push(
+    '',
+    isEn ? '[Final Plan]' : '【最终方案】',
+    formatPlanForExecutionPrompt(finalPlan, fromJudgeOutput, isEn),
+  );
 }
 
 function appendHandoffNotes(lines: string[], handoff?: Pick<BuilderHandoffContext, 'errorSummary' | 'lastProgress' | 'userNotes'>): void {
@@ -553,7 +580,7 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
     ];
     appendPendingConfirmNote(lines, handoff.hasPendingConfirm, isEn);
     appendHandoffNotes(lines, { userNotes: handoff.userNotes });
-    appendPlanAndDigest(lines, finalPlan, undefined, isEn);
+    appendPlanAndDigest(lines, finalPlan, undefined, isEn, handoff.fromJudgeOutput);
     if (handoff.supplement?.trim()) {
       lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', handoff.supplement.trim());
     }
@@ -572,7 +599,7 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
     appendPendingConfirmNote(lines, handoff.hasPendingConfirm, isEn);
     appendHandoffNotes(lines, { userNotes: handoff.userNotes });
     if (finalPlan.trim()) {
-      appendPlanAndDigest(lines, finalPlan, undefined, isEn);
+      appendPlanAndDigest(lines, finalPlan, undefined, isEn, handoff.fromJudgeOutput);
     }
     if (handoff.supplement?.trim()) {
       lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', handoff.supplement.trim());
@@ -592,7 +619,7 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
   ];
   appendPendingConfirmNote(lines, handoff.hasPendingConfirm, isEn);
   appendHandoffNotes(lines, handoff);
-  appendPlanAndDigest(lines, finalPlan, handoff.changesDigest, isEn);
+  appendPlanAndDigest(lines, finalPlan, handoff.changesDigest, isEn, handoff.fromJudgeOutput);
   if (handoff.supplement?.trim()) {
     lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', handoff.supplement.trim());
   }
@@ -622,8 +649,16 @@ export interface AuditPromptOptions {
   hasPendingConfirm?: boolean;
   /** 工作区绝对路径（仅用于空改动摘要标明作用域，避免把工作区外交付误写成全局零改动）。 */
   workspaceCwd?: string;
-  /** 仅当工作区 diff 为空时附带的执行者交付摘要（未核实线索，严禁直接作为 PASS 依据）。 */
-  externalClaimHint?: string;
+  /** true = `finalPlan` 确定来源于裁判三段式输出，提示词正文仅发送「一、最终方案」。 */
+  fromJudgeOutput?: boolean;
+  /** true = 同一审计会话已在首轮受理过同份需求规格（且未重启/压缩），本轮省略 finalPlan / supplement / stagedContextBlock。 */
+  omitDeliveredSpecBlocks?: boolean;
+  /** 与 `omitDeliveredSpecBlocks` 配合展示的需求规格核哈希短指纹（供审计员自检）。 */
+  deliveredSpecFingerprint?: string;
+  /** 上轮必改项列表（单路或换会话复审时显式带给审计员逐条独立核查，不含执行者自辩）。 */
+  priorIssues?: readonly string[];
+  /** `priorIssues` 是否因达到上限被截断。 */
+  priorIssuesTruncated?: boolean;
 }
 
 /**
@@ -642,19 +677,31 @@ export function auditPrompt(
   const focusPrompt = opts?.roleFocusPrompt?.trim();
   const isWorkspaceReview = opts?.auditEvidence === 'workspace_review';
   const isWorkspaceRound0 = isWorkspaceReview && (opts?.repairRound ?? 0) === 0;
-  const specText = isWorkspaceReview ? (opts?.taskPrompt?.trim() || finalPlan) : finalPlan;
+  const omitDeliveredSpec = Boolean(opts?.omitDeliveredSpecBlocks) && !isWorkspaceRound0;
+  const specText = isWorkspaceReview
+    ? (opts?.taskPrompt?.trim() || finalPlan)
+    : finalPlan.trim() || opts?.taskPrompt?.trim() || '';
+  const MAX_PRIOR_ISSUE_CHARS = 400;
+  const priorIssues = (opts?.priorIssues ?? [])
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => (s.length > MAX_PRIOR_ISSUE_CHARS ? `${s.slice(0, MAX_PRIOR_ISSUE_CHARS)}…` : s));
   const lines: string[] = [
-    isWorkspaceRound0
+    omitDeliveredSpec
       ? isEn
-        ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Inspect the current workspace directly (read relevant files, git diff/status, and tests as needed) against the [Audit Task & Focus] below to identify real bugs, contract violations, security/concurrency hazards, or missing requirements.`
-        : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请直接审阅当前工作区（按需读取相关文件、git diff/status 与测试），围绕下方【审修任务与关注点】核查真实缺陷、契约违背、并发/安全隐患或遗漏要求。`
-      : isWorkspaceReview
+        ? `You are an independent auditor${roleLabel ? ` (${roleLabel})` : ''}. Re-audit the repair changes in [Diff Digest] and the current workspace against the requirements and reference data delivered in your first turn of this session (unchanged; not resent here) and prior audit issues, verifying completeness and zero regressions.`
+        : `你是独立审计员${roleLabel ? `（${roleLabel}）` : ''}。请结合下方【改动摘要】与当前工作区代码，对照你本会话首轮收到的需求与参考数据（指纹未变，本轮未重复发送）及上轮审计问题进行复审，核查需求覆盖、修复落实且无回归。`
+      : isWorkspaceRound0
         ? isEn
-          ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Re-audit the builder's repair changes in [Diff Digest] and the current workspace against the full [Audit Task & Focus] and prior audit issues to verify that every requirement and issue is satisfied without regressions.`
-          : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请结合下方【改动摘要】与当前工作区代码，对照完整【审修任务与关注点】及上轮审计问题进行复审，核查需求覆盖与修复落实且无回归。`
-        : isEn
-          ? `You are an independent auditor${roleLabel ? ` (${roleLabel})` : ''}. Review the [Diff Digest] below against the [Final Plan] to determine whether the implementation is correct, complete, free of unauthorized edits, and free of clear risks.`
-          : `你是独立审计员${roleLabel ? `（${roleLabel}）` : ''}。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。`,
+          ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Inspect the current workspace directly (read relevant files, git diff/status, and tests as needed) against the [Audit Task & Focus] below to identify real bugs, contract violations, security/concurrency hazards, or missing requirements.`
+          : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请直接审阅当前工作区（按需读取相关文件、git diff/status 与测试），围绕下方【审修任务与关注点】核查真实缺陷、契约违背、并发/安全隐患或遗漏要求。`
+        : isWorkspaceReview
+          ? isEn
+            ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Re-audit the builder's repair changes in [Diff Digest] and the current workspace against the full [Audit Task & Focus] and prior audit issues to verify that every requirement and issue is satisfied without regressions.`
+            : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请结合下方【改动摘要】与当前工作区代码，对照完整【审修任务与关注点】及上轮审计问题进行复审，核查需求覆盖与修复落实且无回归。`
+          : isEn
+            ? `You are an independent auditor${roleLabel ? ` (${roleLabel})` : ''}. Review the [Diff Digest] below against the [${finalPlan.trim() ? 'Final Plan' : 'Audit Task & Focus'}] to determine whether the implementation is correct, complete, free of unauthorized edits, and free of clear risks.`
+            : `你是独立审计员${roleLabel ? `（${roleLabel}）` : ''}。请对照【${finalPlan.trim() ? '最终方案' : '审修任务与关注点'}】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。`,
     ...(focusPrompt
       ? [
           '',
@@ -675,6 +722,22 @@ export function auditPrompt(
             isEn
               ? '[Re-Audit Focus] Independently verify the actual workspace code and [Diff Digest] against the full requirements and every prior Must-Fix item. Do NOT rely on builder self-reported explanations.'
               : '【复审重点】请直接对照真实工作区代码与【改动摘要】独立复核全盘需求与每条历史必改项；严禁依赖执行者自辩或自我总结作为通过依据。',
+            ...(priorIssues.length
+              ? [
+                  '',
+                  isEn
+                    ? '[Prior Must-Fix Issues (verify each independently)]'
+                    : '【上轮必改项（请逐条独立复核是否已落实）】',
+                  ...priorIssues.map((s, i) => `${i + 1}. ${s}`),
+                  ...(opts.priorIssuesTruncated
+                    ? [
+                        isEn
+                          ? `(Note: prior list shows the first ${MAX_AUDIT_ISSUES} items only; verify remaining confirmed items as well.)`
+                          : `（注：上轮必改清单仅列出前 ${MAX_AUDIT_ISSUES} 项，其余已确认问题也请一并复核。）`,
+                      ]
+                    : []),
+                ]
+              : []),
           ]
         : []),
     ...(isWorkspaceRound0
@@ -696,13 +759,19 @@ export function auditPrompt(
         ]),
     '',
     isEn
-      ? 'Must-Fix evidence bar: every item listed under `### Must-Fix Issues` MUST cite concrete file/line (or symbol) evidence and a real trigger path or verifiable defect. Put style preferences, speculative risks, or unverified concerns into non-blocking suggestions only. When checking host change clues, remember: (1) clues are starting hints and do NOT restrict your review scope; (2) unrelated dirty files from parallel work must NOT be blamed on the current task; (3) never ask the builder to revert unrelated parallel edits.'
-      : '必改项实锤门槛：`### 必须修复的问题` 中每条问题都必须给出具体文件/行号（或符号）实锤证据与真实触发路径或可验证缺陷；纯风格偏好、臆测风险与无证据担忧只能放进非阻塞建议。参考宿主改动线索时遵守三条纪律：(1) 线索只是定位起点，不限定审计范围；(2) 工作区中与本任务无关的并行脏改动不得归咎于当前任务；(3) 严禁要求回退无关并行改动。',
+      ? 'Must-Fix evidence bar: every item listed under `### Must-Fix Issues` MUST include BOTH `Location: <path:line>` and `Trigger: <real trigger path or concrete counterexample>`. Items missing either are treated as unsubmitted and cannot enter repair. Put style preferences, speculative risks, or unverified concerns into non-blocking suggestions only. When checking host change clues, remember: (1) clues are starting hints and do NOT restrict your review scope; (2) unrelated dirty files from parallel work must NOT be blamed on the current task; (3) never ask the builder to revert unrelated parallel edits.'
+      : '必改项实锤门槛：`### 必须修复的问题` 中每条问题都必须同时写明 `位置: <路径:行号>` 与 `触发: <真实触发路径或具体反例>`；缺任意一项都按未交卷处理，不得进入修复。纯风格偏好、臆测风险与无证据担忧只能放进非阻塞建议。参考宿主改动线索时遵守三条纪律：(1) 线索只是定位起点，不限定审计范围；(2) 工作区中与本任务无关的并行脏改动不得归咎于当前任务；(3) 严禁要求回退无关并行改动。',
+    isEn
+      ? 'Output brevity discipline: summarize passed checks in at most 5 lines; list at most 3 non-blocking suggestions; never paste full source code blocks (cite single lines or path:line only). **`### Must-Fix Issues` is EXEMPT from this cap** — list every confirmed issue in full with its Location, Trigger, and minimal necessary repro snippet. Keep standard section headings unchanged.'
+      : '精简输出纪律：已通过项最多 5 行概括；非阻塞建议最多 3 条；禁止粘贴整段源码（引用单行或路径:行号即可）。**`### 必须修复的问题` 不受本条限制** —— 仍须逐条写全位置、触发路径与必要最小复现片段，并保持既有小节标题不变。',
     '',
     isEn
       ? 'On the **very last line** of your reply, output ONLY one of the following verdicts (for machine parsing):'
       : '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
     isEn ? '`VERDICT: PASS` or `VERDICT: FAIL`' : '`VERDICT: PASS` 或 `VERDICT: FAIL`',
+    isEn
+      ? 'Prefer also emitting a structured ```race-verdict JSON block immediately above the verdict line: `{"verdict":"PASS"|"FAIL","issues":[{"location":"path:line","summary":"...","trigger":"..."}],"verifiedExternalPaths":["/abs/path"]}` (`verifiedExternalPaths` only when external targets were verified read-only).'
+      : '推荐同时在裁决行上方输出结构化 ```race-verdict JSON 块：`{"verdict":"PASS"|"FAIL","issues":[{"location":"路径:行号","summary":"...","trigger":"..."}],"verifiedExternalPaths":["/绝对路径"]}`（仅只读核实工作区外目标时填 `verifiedExternalPaths`）。',
     isEn
       ? 'If FAIL, include a `### Must-Fix Issues` section immediately before the verdict line, listing each required fix item by item (put passed checks and non-blocking suggestions in separate sections so they do not mix).'
       : '若为 FAIL，请在裁决行之前使用「### 必须修复的问题」小节，逐条列出必须修复的问题（已通过项与非阻塞建议请单独分节书写，不要混入该小节）。',
@@ -718,16 +787,36 @@ export function auditPrompt(
       : []),
   ];
   appendPendingConfirmNote(lines, opts?.hasPendingConfirm, isEn);
-  if (specText.trim()) {
+  if (omitDeliveredSpec) {
+    const fp = opts?.deliveredSpecFingerprint?.trim();
     lines.push(
       '',
-      `${isWorkspaceReview ? (isEn ? '[Audit Task & Focus]' : '【审修任务与关注点】') : isEn ? '[Final Plan]' : '【最终方案】'}\n${specText}`,
+      isEn
+        ? `[Requirements & Reference Data] Unchanged from your first turn in this session${fp ? ` (fingerprint \`${fp}\`)` : ''}; omitted here to avoid duplication. Verify against the full requirements and reference data already delivered in your first turn.`
+        : `【需求与参考数据】与本会话首轮完全一致${fp ? `（指纹 \`${fp}\`）` : ''}，本轮未重复发送；请对照你本会话首轮收到的需求正文与参考数据复核。`,
     );
+  } else {
+    if (specText.trim()) {
+      const usePlanHeader = !isWorkspaceReview && Boolean(finalPlan.trim());
+      const fp = opts?.deliveredSpecFingerprint?.trim();
+      const fpSuffix = fp
+        ? isEn
+          ? ` (spec fingerprint \`${fp}\`)`
+          : `（需求指纹 \`${fp}\`）`
+        : '';
+      const bodyText = usePlanHeader
+        ? formatPlanForExecutionPrompt(specText, opts?.fromJudgeOutput, isEn)
+        : specText;
+      lines.push(
+        '',
+        `${usePlanHeader ? (isEn ? '[Final Plan]' : '【最终方案】') : isEn ? '[Audit Task & Focus]' : '【审修任务与关注点】'}${fpSuffix}\n${bodyText}`,
+      );
+    }
+    if (opts?.supplement?.trim()) {
+      lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', opts.supplement.trim());
+    }
+    appendStagedReferenceBlock(lines, opts?.stagedContextBlock, isEn);
   }
-  if (opts?.supplement?.trim()) {
-    lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', opts.supplement.trim());
-  }
-  appendStagedReferenceBlock(lines, opts?.stagedContextBlock, isEn);
   if ((opts?.repairRound ?? 0) === 0 && opts?.hostChangeClue?.trim()) {
     lines.push(
       '',
@@ -735,15 +824,6 @@ export function auditPrompt(
         ? '[Host Workspace Change Clue (Hint Only — Not Scope Limit)]'
         : '【宿主未提交改动线索（仅供参考定位，不限审计范围）】',
       opts.hostChangeClue.trim(),
-    );
-  }
-  if (!isWorkspaceRound0 && !diffDigest.trim() && opts?.externalClaimHint?.trim()) {
-    lines.push(
-      '',
-      isEn
-        ? '[Builder Delivery Claim (Provided Only Because Workspace Diff Is Empty — Unverified Hint Only, NEVER Sufficient for PASS)]'
-        : '【执行者声称的交付摘要（仅因工作区无改动附带，属未核实线索，严禁直接作为 PASS 依据）】',
-      opts.externalClaimHint.trim(),
     );
   }
   const cwdHint = opts?.workspaceCwd?.trim();
@@ -782,6 +862,40 @@ export interface RepairPromptContext {
   stagedContextBlock?: string;
   /** 需求中是否存在未消解 `## 待确认项`。 */
   hasPendingConfirm?: boolean;
+  /** true = `finalPlan` 确定来源于裁判三段式输出，提示词正文仅发送「一、最终方案」。 */
+  fromJudgeOutput?: boolean;
+  /** true = 调用方已按 `subAudits` 逐路完成 Must-Fix 裁剪，避免二次剥离多路 `## label` 头。 */
+  auditBodySliced?: boolean;
+  /** true = 至少有一路保留了未裁剪完整原文（如单路 `sub.issuesTruncated`），表头不得谎称已全部裁出必改项。 */
+  auditBodyHasRawLane?: boolean;
+}
+
+const MERGED_MULTI_AUDIT_HEADER_RE = /^##\s+.+[（(](?:通过|未通过|异常|PASS|FAIL|Fault)[）)]\s*$/m;
+
+function resolveRepairAuditBody(
+  context: Pick<RepairPromptContext, 'auditBody' | 'issuesTruncated' | 'auditBodySliced' | 'auditBodyHasRawLane'> | undefined,
+): { body?: string; hasRawContent: boolean } {
+  const raw = context?.auditBody?.trim();
+  if (!raw) return { hasRawContent: false };
+  const looksMerged = MERGED_MULTI_AUDIT_HEADER_RE.test(raw);
+  if (context?.issuesTruncated || context?.auditBodySliced) {
+    return { body: raw, hasRawContent: Boolean(context?.issuesTruncated || context?.auditBodyHasRawLane) };
+  }
+  if (looksMerged) {
+    // 导出 API 兜底：调用方漏传 `auditBodySliced` 时不对多路合并正文二次裁剪，防止丢失 `## label（状态）` 头与故障说明。
+    return { body: raw, hasRawContent: true };
+  }
+  return { body: sliceAuditMustFixForRepair(raw), hasRawContent: false };
+}
+
+function repairAuditBodyHeader(hasRawContent: boolean, isEn: boolean): string {
+  return hasRawContent
+    ? isEn
+      ? '[Full Audit Report (for context, sub-item details & file locations — address every listed issue above along with its sub-items/details in this report; ignore passed checks and non-blocking suggestions)]'
+      : '【完整审计报告（供核对上下文、子项细节与具体定位——请结合本报告中对应问题的子项要求逐条表态与修复，已通过项及非阻塞建议除外）】'
+    : isEn
+      ? '[Full Audit Report (Must-Fix excerpt for context, sub-item details & file locations — the checklist above is the authoritative fix set; do not add downgraded or non-blocking items)]'
+      : '【完整审计报告（已裁出必改项原文供核对上下文、子项细节与具体定位——以上方清单为权威修复集合，勿引入已降级意见、已通过项或非阻塞建议）】';
 }
 
 /** ⑥ Repair: feed audit issues back to the builder for another pass. Builder
@@ -796,7 +910,7 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
   const finalPlan = context?.finalPlan?.trim();
   const cleanRedo = Boolean(context?.cleanRedo);
   const changesDigest = cleanRedo ? undefined : context?.changesDigest?.trim();
-  const auditBody = context?.auditBody?.trim();
+  const { body: auditBody, hasRawContent: auditBodyHasRaw } = resolveRepairAuditBody(context);
   const flowGuard = executionFlowGuard('repair', isEn);
 
   const lines: string[] = cleanRedo
@@ -853,13 +967,7 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
   appendPendingConfirmNote(lines, context?.hasPendingConfirm, isEn);
   appendHandoffNotes(lines, cleanRedo ? { userNotes: context?.handoff?.userNotes } : context?.handoff);
   if (auditBody) {
-    lines.push(
-      '',
-      isEn
-        ? '[Full Audit Report (for context, sub-item details & file locations — address every listed issue above along with its sub-items/details in this report; ignore passed checks and non-blocking suggestions)]'
-        : '【完整审计报告（供核对上下文、子项细节与具体定位——请结合本报告中对应问题的子项要求逐条表态与修复，已通过项及非阻塞建议除外）】',
-      auditBody,
-    );
+    lines.push('', repairAuditBodyHeader(auditBodyHasRaw, isEn), auditBody);
     if (context?.issuesTruncated) {
       lines.push(
         isEn
@@ -869,7 +977,7 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
     }
   }
   if (finalPlan) {
-    appendPlanAndDigest(lines, finalPlan, changesDigest, isEn);
+    appendPlanAndDigest(lines, finalPlan, changesDigest, isEn, context?.fromJudgeOutput);
   } else {
     const taskPrompt = context?.taskPrompt?.trim();
     if (changesDigest) {
@@ -894,10 +1002,10 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
  *  保留已完成的正确改动、不推倒重做，同时一次性补交纠偏后的完整待修复清单避免遗漏。 */
 export function continueRepairAfterReconcilePrompt(
   issues: string[],
-  context?: Pick<RepairPromptContext, 'auditBody' | 'issuesTruncated'>,
+  context?: Pick<RepairPromptContext, 'auditBody' | 'issuesTruncated' | 'auditBodySliced' | 'auditBodyHasRawLane'>,
 ): string {
   const isEn = mainLang() === 'en';
-  const auditBody = context?.auditBody?.trim();
+  const { body: auditBody, hasRawContent: auditBodyHasRaw } = resolveRepairAuditBody(context);
   const lines: string[] = isEn
     ? [
         'The previous repair turn was interrupted. Resume from where you stopped and **preserve all correct changes you already made — do not redo completed work from scratch**.',
@@ -924,13 +1032,7 @@ export function continueRepairAfterReconcilePrompt(
         ...issues.map((s, i) => `${i + 1}. ${s}`),
       ];
   if (auditBody) {
-    lines.push(
-      '',
-      isEn
-        ? '[Full Audit Report (for context, sub-item details & file locations — address every listed issue above along with its sub-items/details in this report; ignore passed checks and non-blocking suggestions)]'
-        : '【完整审计报告（供核对上下文、子项细节与具体定位——请结合本报告中对应问题的子项要求逐条表态与修复，已通过项及非阻塞建议除外）】',
-      auditBody,
-    );
+    lines.push('', repairAuditBodyHeader(auditBodyHasRaw, isEn), auditBody);
     if (context?.issuesTruncated) {
       lines.push(
         isEn

@@ -1,8 +1,8 @@
 /**
  * rpcHandler.raceM3 — 远端 RPC M3 契约测试：
- *  - race.reopen 参数归一化与 race_cwd_write_conflict -> 4009
+ *  - race.reopen 参数归一化与静默忽略旧版 forceConcurrentWrite
  *  - race.setPreJudgeMode 模式/strategy 白名单与 4009 状态门控
- *  - race.finalize forceConcurrentWrite 与冲突映射
+ *  - race.finalize 静默忽略旧版 forceConcurrentWrite
  *  - race.updateRole revertBuilderChanges 透传
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -104,7 +104,7 @@ function createTestHost(overrides: Record<string, unknown> = {}) {
 const RPC_CTX = { deviceId: 'dev-1' } as never;
 
 describe('rpcHandler race M3 endpoints', () => {
-  it('race.reopen forwards addRounds/builderConfig/revertBuilderChanges/forceConcurrentWrite and maps conflict to 4009', async () => {
+  it('race.reopen forwards addRounds/builderConfig/revertBuilderChanges and silently ignores legacy forceConcurrentWrite', async () => {
     const { handler, calls } = createTestHost();
     await handler.handle(
       'race.reopen',
@@ -122,13 +122,7 @@ describe('rpcHandler race M3 endpoints', () => {
       addRounds: 3,
       builderConfig: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' },
       revertBuilderChanges: true,
-      forceConcurrentWrite: true,
     });
-
-    const conflictHost = createTestHost({ reopenThrow: 'race_cwd_write_conflict' });
-    await expect(
-      conflictHost.handler.handle('race.reopen', { raceId: 'race-1', addRounds: 2 }, RPC_CTX),
-    ).rejects.toMatchObject({ code: 4009 });
   });
 
   it('race.setPreJudgeMode validates mode and designateStrategy', async () => {
@@ -157,10 +151,10 @@ describe('rpcHandler race M3 endpoints', () => {
     ).rejects.toThrow(/invalid_params: designateStrategy/);
   });
 
-  it('race.finalize and race.updateRole forward M3 flags and map conflict', async () => {
+  it('race.finalize ignores legacy forceConcurrentWrite and race.updateRole forwards M3 flags', async () => {
     const { handler, calls } = createTestHost({ stage: 'judging', outcome: undefined, adopt: { strategy: 'adoptA' } });
     await handler.handle('race.finalize', { raceId: 'race-1', forceConcurrentWrite: true }, RPC_CTX);
-    expect(calls.finalize[0]!.opts).toEqual({ forceConcurrentWrite: true });
+    expect(calls.finalize[0]!.opts).toBeUndefined();
 
     const { handler: roleH, calls: roleCalls } = createTestHost({ stage: 'building', outcome: undefined });
     await roleH.handle(
@@ -186,16 +180,6 @@ describe('rpcHandler race M3 endpoints', () => {
       RPC_CTX,
     );
     expect(roleCalls.updateRole[1]!.opts).toEqual({ deferResume: true });
-
-    const conflictHost = createTestHost({
-      stage: 'judging',
-      outcome: undefined,
-      adopt: { strategy: 'adoptA' },
-      finalizeThrow: 'race_cwd_write_conflict',
-    });
-    await expect(conflictHost.handler.handle('race.finalize', { raceId: 'race-1' }, RPC_CTX)).rejects.toMatchObject({
-      code: 4009,
-    });
   });
 
   it('P2-1 parseRpcRoleConfig 拒绝非法 engine 抛出 -32602，P1-3 race.create 无 C 时拒绝 adoptC', async () => {

@@ -41,6 +41,7 @@ import RacePage from './RacePage';
 import SessionPage from './SessionPage';
 import { useI18nStore } from '../i18n';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { resetRaceFireDrafts } from '../store/raceFireDraftStore';
 
 const callMock = vi.mocked(client.call);
 const now = 1_700_000_000_000;
@@ -210,6 +211,7 @@ function installDefaultRpc(sessionId = SID): void {
 describe('SessionPage & RacePage Mobile M3 集成验证', () => {
   beforeEach(() => {
     localStorage.clear();
+    resetRaceFireDrafts();
     if (window.location.hash) history.replaceState(null, '', window.location.pathname + window.location.search);
     useI18nStore.getState().setLocale('zh');
     useRemoteStore.setState({
@@ -225,7 +227,6 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       raceDefaults: null,
       raceHostUnlockedKeys: {},
       raceFireClone: null,
-      raceLastCwdConflict: null,
       raceMessages: {},
       raceMessageWindows: {},
       raceArtifacts: {},
@@ -257,6 +258,7 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     for (const root of roots.splice(0)) {
       act(() => root.unmount());
     }
+    resetRaceFireDrafts();
     document.body.innerHTML = '';
     if (window.location.hash) history.replaceState(null, '', window.location.pathname + window.location.search);
   });
@@ -600,7 +602,134 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     await flushAsync();
 
     const notice = el.querySelector('[data-testid="mobile-race-fire-cwd-notice"]');
-    expect(notice).not.toBeNull();
-    expect(notice?.textContent).toContain('同工作区另有 1 场未完成赛马');
+    expect(notice).toBeNull();
+  });
+
+  it('同工作区存在其他未完成赛马时，发令前后均不展示并发提示', async () => {
+    const newRemoteRace = toTestRemoteRaceGroup(
+      makeRaceVm({
+        id: 'r-mobile-new',
+        parentSessionId: SID,
+        cwd: '/repo/app',
+        stage: 'planning',
+        prompt: '移动端发令测试',
+      }),
+    );
+    const otherRemoteRace = toTestRemoteRaceGroup(
+      makeRaceVm({
+        id: 'r-mobile-other',
+        parentSessionId: 'other-host-session',
+        cwd: '/repo/app',
+        stage: 'planning',
+        prompt: '同目录另一场赛马',
+      }),
+    );
+
+    const openFireSheet = async (el: HTMLDivElement): Promise<void> => {
+      const moreBtn = el.querySelector('button[aria-label="会话选项"]') as HTMLButtonElement;
+      expect(moreBtn).not.toBeNull();
+      act(() => {
+        moreBtn.click();
+      });
+      const fireNewBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('发起新赛马'),
+      ) as HTMLButtonElement;
+      expect(fireNewBtn).toBeTruthy();
+      await act(async () => {
+        fireNewBtn.click();
+      });
+      await flushAsync();
+    };
+
+    const setPromptAndFire = async (el: HTMLDivElement, text: string): Promise<void> => {
+      // SessionPage 主输入框在前、RaceFireSheet 输入框在后，取最后一个 textarea。
+      const textareas = Array.from(el.querySelectorAll('textarea'));
+      const ta = textareas[textareas.length - 1] as HTMLTextAreaElement | undefined;
+      expect(ta).toBeDefined();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      act(() => {
+        setter.call(ta!, text);
+        ta!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const fireBtn = Array.from(el.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '发令',
+      ) as HTMLButtonElement | undefined;
+      expect(fireBtn).toBeDefined();
+      expect(fireBtn!.disabled).toBe(false);
+      await act(async () => {
+        fireBtn!.click();
+        await Promise.resolve();
+      });
+      expect(callMock).toHaveBeenCalledWith('race.create', expect.anything(), expect.anything());
+    };
+
+    // 场景 1：0 场起步 → 在途收到推送 & 完成后离场 240ms 期间均不出提示条
+    let deferred = Promise.withResolvers<unknown>();
+    const prevImpl = callMock.getMockImplementation();
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'race.create') return deferred.promise;
+      return prevImpl ? prevImpl(method, params) : Promise.resolve({});
+    });
+
+    try {
+      useRemoteStore.setState({ races: [], raceViewModels: {} });
+      const el1 = mount(<SessionPage sessionId={SID} />);
+      await flushAsync();
+      await openFireSheet(el1);
+      expect(el1.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+
+      await setPromptAndFire(el1, '移动端发令测试');
+      act(() => {
+        useRemoteStore.setState({
+          races: [newRemoteRace],
+          raceViewModels: { [newRemoteRace.id]: newRemoteRace.viewModel! },
+        });
+      });
+      expect(el1.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+
+      await act(async () => {
+        deferred.resolve({ raceId: newRemoteRace.id, race: newRemoteRace });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(el1.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+
+      // 卸载场景 1，避免重复挂载干扰选择器
+      act(() => roots.pop()?.unmount());
+      el1.remove();
+      callMock.mockClear();
+
+      // 场景 2：已有 1 场同目录赛马 → 发令后离场期间维持「1 场」，不跳变到「2 场」
+      deferred = Promise.withResolvers<unknown>();
+      useRemoteStore.setState({
+        races: [otherRemoteRace],
+        raceViewModels: { [otherRemoteRace.id]: otherRemoteRace.viewModel! },
+      });
+      const el2 = mount(<SessionPage sessionId={SID} />);
+      await flushAsync();
+      await openFireSheet(el2);
+      expect(el2.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+
+      await setPromptAndFire(el2, '移动端第二场');
+      act(() => {
+        useRemoteStore.setState({
+          races: [otherRemoteRace, newRemoteRace],
+          raceViewModels: {
+            [otherRemoteRace.id]: otherRemoteRace.viewModel!,
+            [newRemoteRace.id]: newRemoteRace.viewModel!,
+          },
+        });
+      });
+      expect(el2.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+
+      await act(async () => {
+        deferred.resolve({ raceId: newRemoteRace.id, race: newRemoteRace });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(el2.querySelector('[data-testid="mobile-race-fire-cwd-notice"]')).toBeNull();
+    } finally {
+      if (prevImpl) callMock.mockImplementation(prevImpl);
+    }
   });
 });

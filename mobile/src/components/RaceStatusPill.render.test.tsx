@@ -388,6 +388,9 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       finalPlanVersion: 1,
       artifacts: { planA: '1', planB: '1', rebuttalA: '1' },
       audit: { passed: true, issues: ['无安全缺陷'], body: 'full' },
+    }, {
+      hasContextSeed: true,
+      contextSeedCount: 1,
     });
     useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
@@ -420,6 +423,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     expect(text).toContain('方案');
     expect(text).toContain('反驳');
     expect(text).toContain('独立审计');
+    expect(text).not.toContain('带入 1 条上下文');
     expect(text).not.toContain('📋');
     expect(text).not.toContain('🏎');
     expect(text).not.toContain('⚔');
@@ -433,6 +437,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     // 选手 A 同时有方案和反驳：点「引用 ▾」菜单可选「引用反驳」
     const triggerA = container.querySelector<HTMLButtonElement>('[data-mobile-race-quote-trigger="racerA"]')!;
     expect(triggerA).not.toBeNull();
+    expect(triggerA.querySelector('.lucide-message-square-plus')).not.toBeNull();
     await act(async () => {
       triggerA.click();
     });
@@ -454,6 +459,53 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       openRaceBtn!.click();
     });
     expect(location.hash).toBe('#race/race-done-1');
+  });
+
+  it('点击「查看」打开居中弹窗并展示对应产物正文', async () => {
+    const race = makeRace({
+      id: 'race-done-1',
+      stage: 'done',
+      delivered: true,
+      finalPlan: 'plan',
+      finalPlanVersion: 1,
+    });
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+    });
+
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
+    });
+
+    const finalPlanRow = container.querySelector('[data-mobile-race-artifact-row="finalPlan"]');
+    const viewBtn = Array.from(finalPlanRow?.querySelectorAll('button') ?? []).find(
+      (b) => b.textContent?.trim() === '查看',
+    );
+    expect(viewBtn).toBeTruthy();
+    await act(async () => {
+      viewBtn!.click();
+    });
+
+    const dialog = document.querySelector('[data-testid="race-artifact-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('role')).toBe('dialog');
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(dialog?.textContent).toContain('最终实施方案');
+    expect(dialog?.textContent).toContain('已交付代码');
+
+    const closeBtn = dialog?.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(document.querySelector('[data-testid="race-artifact-dialog"]')).toBeNull();
   });
 
   it('换场（race.id 变化）不沿用上一场的展开态，新场回到默认收起', async () => {

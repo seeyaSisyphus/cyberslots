@@ -336,3 +336,66 @@ describe('BuilderSection · 已移除打开执行会话入口与底栏去重', (
     }
   });
 });
+
+/**
+ * 页面级加载占位已删除（用户裁决 2026-01-01）：进入赛马视图而 race 尚未进入 store 时
+ * 保持安静空白，只留左上角「返回」+ Esc 两个出口 —— 静止居中占位会被误读成「页面卡死」。
+ * 移动端「赛马同步中…」成因不同（锁屏唤醒需区分同步中与确实不存在），不在本用例范围。
+ */
+describe('RaceView · 数据未到位时不渲染页面级加载占位', () => {
+  const HOST = 'sess-host';
+
+  async function mountGhost(): Promise<HTMLDivElement> {
+    useChatStore.setState({ sessions: [], activeSessionId: HOST, ui: {} });
+    useRaceStore.setState({
+      races: {},
+      activeRaceId: 'ghost',
+      raceViews: { [HOST]: 'ghost' },
+      tuneOpen: false,
+      tuneOverall: false,
+      errorDismissed: {},
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceView raceId="ghost" />);
+    });
+    return container;
+  }
+
+  const backButton = (c: HTMLElement): HTMLButtonElement | undefined =>
+    Array.from(c.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('返回')) as
+      | HTMLButtonElement
+      | undefined;
+
+  it('race 不在 store：无「加载」文案、无品牌加载动效，仅左上角「返回」', async () => {
+    const c = await mountGhost();
+    expect(c.textContent ?? '').not.toContain('加载');
+    // BrandHero（拉霸仪式）不再是加载占位：brand-machine / brand-lever / brand-jack 全不得出现
+    expect(c.querySelector('.brand-machine, .brand-lever, .brand-jack')).toBeNull();
+    const back = backButton(c);
+    expect(back, '数据未到位时仍必须有明确的退出出口').toBeDefined();
+    expect((back!.textContent ?? '').trim()).toBe('返回对话');
+    // 幽灵态无边框（UI 公理 D2：禁 Box-in-Box）
+    expect(back!.className).toContain('text-ink-faint');
+    expect(back!.className).not.toContain('border');
+  });
+
+  it('「返回」与 Esc 都能回到宿主会话（不出现无法退出的死路）', async () => {
+    const clicked = await mountGhost();
+    await act(async () => {
+      backButton(clicked)!.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+    expect(useRaceStore.getState().raceViews[HOST]).toBeUndefined();
+
+    await mountGhost();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+    expect(useRaceStore.getState().raceViews[HOST]).toBeUndefined();
+  });
+});

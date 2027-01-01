@@ -165,7 +165,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
   it('T9 正常回环不受误伤：FAIL 带条目 → 修复一轮 → PASS → 已交付', async () => {
     const { host, prompts } = makeHarness({
       'role-spawned-1': [
-        { transcript: '## 审计结论\n### 必须修复的问题\n1. 缺少 SessionPage 的定位事务实现，方案主体未落地。\nVERDICT: FAIL' },
+        { transcript: '## 审计结论\n### 必须修复的问题\n1. 位置: src/pages/SessionPage.tsx:42 缺少 SessionPage 的定位事务实现；触发：切会话时方案主体未落地导致定位失效。\nVERDICT: FAIL' },
         { transcript: '## 审计结论\n实现与方案一致。\nVERDICT: PASS' },
       ],
     });
@@ -191,7 +191,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
         // 有裁决行但零条目 → 不可执行 → 重审（不计数、不进修复）。
         { transcript: '## 审计结论\n整体不达标。\nVERDICT: FAIL' },
         // 重审给出真条目 → 这一轮才消耗配额。
-        { transcript: '### 必须修复的问题\n1. 验收用例缺失，A–F 六组均未落地。\n2. 改动摘要失真，遗漏方案主体文件。\nVERDICT: FAIL' },
+        { transcript: '### 必须修复的问题\n1. 位置: test/session.test.ts:10 验收用例缺失；触发：A–F 六组均未落地导致回归漏测。\n2. 位置: src/main/race/raceAuditSupport.ts:20 改动摘要失真；触发：遗漏方案主体文件无法核验。\nVERDICT: FAIL' },
         { transcript: '一切符合要求。\nVERDICT: PASS' },
       ],
     });

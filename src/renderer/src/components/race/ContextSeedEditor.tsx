@@ -11,11 +11,11 @@
  *
  * 组件是纯展示 + 交互：状态（条目、勾选态）由 RaceSetup 持有。
  */
-import { useState } from 'react';
-import { ChevronDown, CircleHelp } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AlertTriangle, ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
-import { estimateStagedSeedChars, projectSeedTurnRowView } from '@shared/raceRequirementContext';
+import { estimateStagedSeedBudget, projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -74,6 +74,10 @@ interface Props {
   defaultIsolatedCount?: number;
   /** 一键带上全部被系统默认隔离的实施汇报轮次。 */
   onIncludeAllAssistant?: () => void;
+  /** 超预算时就地触发「提炼需求」（可选）。 */
+  onStartDistill?: () => void;
+  /** 提炼任务是否运行中。 */
+  distillBusy?: boolean;
   /** 嵌入式底座态（挂在发令台左栏底部时去外框圆角，仅留顶部分隔线）。 */
   embedded?: boolean;
 }
@@ -92,6 +96,8 @@ export default function ContextSeedEditor({
   onToggleAssistant,
   defaultIsolatedCount = 0,
   onIncludeAllAssistant,
+  onStartDistill,
+  distillBusy = false,
   embedded = false,
 }: Props): JSX.Element {
   const t = useT();
@@ -100,9 +106,18 @@ export default function ContextSeedEditor({
   const [previewOpenId, setPreviewOpenId] = useState<string | null>(null);
   const checkedCount = items.filter((it) => it.checked).length;
   const isStaged = recipients.includes('builder');
-  const chars = isStaged
-    ? estimateStagedSeedChars(items, lang, mode)
-    : serializeContextSeed(items, lang, mode).length;
+  const stagedBudget = useMemo(
+    () => (isStaged ? estimateStagedSeedBudget(items, lang, mode) : null),
+    [isStaged, items, lang, mode],
+  );
+  const chars = stagedBudget ? stagedBudget.rawChars : serializeContextSeed(items, lang, mode).length;
+  const budgetOver = Boolean(enabled && isStaged && checkedCount > 0 && stagedBudget?.exceedsChannelB);
+  const budgetDetail = stagedBudget
+    ? [
+        stagedBudget.omittedCount > 0 ? t('raceSeedBudgetDetailOmitted', { n: String(stagedBudget.omittedCount) }) : '',
+        stagedBudget.clippedCount > 0 ? t('raceSeedBudgetDetailClipped', { n: String(stagedBudget.clippedCount) }) : '',
+      ].filter(Boolean).join(' · ')
+    : '';
   // 只有宿主轮次真的带回了助手产出时才展示双模式分段；否则保持旧的单模式块头。
   const hasAssistantContext = hasSeedAssistantContext(items);
 
@@ -165,9 +180,18 @@ export default function ContextSeedEditor({
       </div>
 
       <div className={`flex flex-wrap items-center justify-between gap-2 ${embedded ? 'px-5 pb-3' : 'px-2.5 pb-2'}`}>
-        <span className="text-[11px] tabular-nums text-ink-faint">
+        <span className={`text-[11px] tabular-nums ${budgetOver ? 'text-warn' : 'text-ink-faint'}`}>
           {t('raceSeedCount', { n: String(checkedCount), total: String(items.length) })}
-          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: String(chars) })}` : ''}
+          {enabled && checkedCount > 0
+            ? ` · ${
+                budgetOver && stagedBudget
+                  ? t('raceSeedCharsBudget', {
+                      n: chars.toLocaleString(),
+                      max: stagedBudget.channelBMax.toLocaleString(),
+                    })
+                  : t('raceSeedChars', { n: String(chars) })
+              }`
+            : ''}
         </span>
         {hasAssistantContext && (
           <Tip content={t('raceContextModeHint')} maxWidth={320}>
@@ -221,6 +245,49 @@ export default function ContextSeedEditor({
         </div>
       )}
 
+      {budgetOver && stagedBudget && (
+        <div
+          data-testid="race-seed-budget-notice"
+          className={`flex items-start gap-2 rounded-xl bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-ink-soft ${
+            embedded ? 'mx-5 mb-2.5' : 'mx-2.5 mb-2'
+          }`}
+        >
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warn" />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div>
+              {stagedBudget.exceedsChannelA
+                ? t('raceSeedBudgetOverA', {
+                    bMax: stagedBudget.channelBMax.toLocaleString(),
+                    aMax: stagedBudget.channelAMax.toLocaleString(),
+                    detail: budgetDetail,
+                  })
+                : t('raceSeedBudgetOverB', { detail: budgetDetail })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onStartDistill && (
+                <button
+                  type="button"
+                  disabled={distillBusy}
+                  onClick={onStartDistill}
+                  className="rounded px-1.5 py-0.5 font-medium text-accent transition hover:bg-accent-soft disabled:opacity-45"
+                >
+                  {distillBusy ? t('raceDistillRunning') : t('raceDistillTrigger')}
+                </button>
+              )}
+              {!expanded && (
+                <button
+                  type="button"
+                  onClick={() => setExpanded(true)}
+                  className="rounded px-1.5 py-0.5 font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('raceSeedBudgetExpandFilter')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {expanded && (
         <div className={`border-t border-line/50 py-2 ${embedded ? 'px-5' : 'px-2.5'}`}>
           <div className="mb-1 flex items-center gap-3 text-[11px] text-ink-faint">
@@ -233,8 +300,16 @@ export default function ContextSeedEditor({
             <span className="ml-auto">{t('raceSeedEditHint')}</span>
           </div>
           <div className={`max-h-56 overflow-y-auto ${enabled ? '' : 'opacity-50'}`}>
-            {items.map((it) => (
-              <div key={it.id} className="flex items-start gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
+            {items.map((it) => {
+              const budgetStatus = isStaged && enabled && it.checked ? stagedBudget?.statusById[it.id] : undefined;
+              const isOmitted = budgetStatus === 'omitted';
+              const isClipped = budgetStatus === 'clipped';
+              return (
+              <div
+                key={it.id}
+                data-seed-budget-status={budgetStatus}
+                className={`flex items-start gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover ${isOmitted ? 'opacity-65' : ''}`}
+              >
                 <input
                   type="checkbox"
                   aria-label={it.text.slice(0, 60) || t('raceWithContext')}
@@ -261,10 +336,30 @@ export default function ContextSeedEditor({
                       <span className="line-clamp-2 pb-0.5 leading-normal">{it.text}</span>
                     </button>
                   )}
-                  {it.kind !== 'normal' && editingId !== it.id && (
-                    <span className="mt-0.5 inline-block rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-faint">
-                      {t(KIND_KEY[it.kind])}
-                    </span>
+                  {editingId !== it.id && (it.kind !== 'normal' || isOmitted || isClipped) && (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                      {it.kind !== 'normal' && (
+                        <span className="inline-block rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-faint">
+                          {t(KIND_KEY[it.kind])}
+                        </span>
+                      )}
+                      {isOmitted && (
+                        <span
+                          data-seed-omitted-badge=""
+                          className="inline-block rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-faint"
+                        >
+                          {t('raceSeedBudgetTurnOmitted')}
+                        </span>
+                      )}
+                      {isClipped && (
+                        <span
+                          data-seed-clipped-badge=""
+                          className="inline-block rounded bg-warn/10 px-1.5 py-0.5 text-[10.5px] text-warn"
+                        >
+                          {t('raceSeedBudgetTurnClipped')}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {it.assistantText && (() => {
                     const rowView = projectSeedTurnRowView(it, lang);
@@ -323,7 +418,8 @@ export default function ContextSeedEditor({
                   })()}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

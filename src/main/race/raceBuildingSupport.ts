@@ -31,7 +31,9 @@ import {
   parseRepairDecision,
   withGuard,
 } from './racePrompts';
+import { isJudgeProducedPlan } from '@shared/racePlanSections';
 import { countPendingConfirmItems } from '@shared/raceRequirementContext';
+import { captureExternalTargetBaseline } from './raceExternalTarget';
 import { computeAuditSpecHash, resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import {
   buildRepairRollbackTransition,
@@ -75,7 +77,12 @@ export interface RaceBuildingSupportHost {
   ): Promise<string>;
   runAuditing(g: RaceGroup): Promise<void>;
   stopForHuman(g: RaceGroup): never;
-  /** `audit_repair` 首次切入修复写盘前校验宿主忙态与同目录写冲突；返回阻断文案时落 interrupted 释放写锁。 */
+  finish?: (
+    g: RaceGroup,
+    outcome: import('@shared/race').RaceOutcome,
+    meta?: { decisionReason?: import('@shared/race').RaceDecisionReason; unaudited?: boolean },
+  ) => void;
+  /** `audit_repair` 首次切入修复写盘前校验宿主忙态；返回阻断文案时落 interrupted 释放写锁。 */
   checkRepairEntryConflict?(g: RaceGroup): string | null;
 }
 
@@ -243,19 +250,32 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
     if (ctx.stageAborted(g, myGen, 'building')) return;
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const cfg = g.roles.builder;
-    const bundle = await ctx.host.readStagedBundle?.(g.id);
+    const bundleRef = g.stagedBundleRef ?? g.id;
+    const bundle = await ctx.host.readStagedBundle?.(bundleRef);
+    if (g.stagedBundleRef && !bundle) {
+      throw new RaceControlError(
+        'staged-bundle-missing',
+        L(
+          '本场赛马的需求附件已丢失，已停摆防止盲跑（请重新发起赛马）',
+          'Staged requirement bundle is missing; halted to avoid running blind (please relaunch the race)',
+        ),
+      );
+    }
     const reqSpec = resolveRaceRequirementSpec(g, bundle);
     const specHash = computeAuditSpecHash(g);
-    const hasStagedOrManifest = Boolean(g.stagedBundleRef || g.attachmentManifest?.length);
     const prevBuilderAck = g.roleDeliveredSpecs?.builder;
     const hasManifestAttachments = Boolean(g.attachmentManifest?.length);
+    const hasStagedOrManifest = Boolean(g.stagedBundleRef || g.attachmentManifest?.length);
     const ackMatches = Boolean(
       prevBuilderAck &&
         prevBuilderAck.sessionId === builderId &&
         prevBuilderAck.specHash === specHash &&
         (!hasManifestAttachments || prevBuilderAck.attachmentsDelivered),
     );
-    const resuming = g.buildingStartedFor === builderId && (!hasStagedOrManifest || ackMatches);
+    const resuming =
+      g.buildingStartedFor === builderId &&
+      g.buildingAcceptedFor === builderId &&
+      (!hasStagedOrManifest || ackMatches);
     const handoff = resuming
       ? undefined
       : await collectBuilderHandoffContext(ctx.host, g, builderId, 'building', myGen, (grp, gen) =>
@@ -277,8 +297,17 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
           ...(countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0
             ? { hasPendingConfirm: true }
             : {}),
+          ...(isJudgeProducedPlan(g) ? { fromJudgeOutput: true } : {}),
         };
     const buildSpecBody = reqSpec.finalPlan ?? reqSpec.supplement ?? '';
+    if (!resuming && !g.externalTargetBaseline) {
+      const extText = [reqSpec.finalPlan, reqSpec.supplement].filter(Boolean).join('\n');
+      const baseline = await captureExternalTargetBaseline(g.cwd, extText, ctx.nowMs());
+      if (ctx.stageAborted(g, myGen, 'building')) return;
+      if (baseline) {
+        ctx.commitTransition(g, { type: 'externalTargets.recordBaseline', baseline }, { generation: myGen });
+      }
+    }
     ctx.commitTransition(g, { type: 'building.markStarted', sessionId: builderId }, { generation: myGen });
     const turnPromise = executeSteerableTurn(ctx, {
       g,
@@ -292,6 +321,7 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
       myGen,
       onFirstDispatched: () => {
         if (!resuming) {
+          ctx.commitTransition(g, { type: 'building.markAccepted', sessionId: builderId }, { generation: myGen });
           const alreadyDelivered = Boolean(
             prevBuilderAck &&
               prevBuilderAck.sessionId === builderId &&
@@ -383,7 +413,7 @@ export async function executeRaceRepairTurn(
     const resuming =
       entry.builderStartedFor === builderId &&
       entry.decision !== 'reject_all' &&
-      (!hasStagedOrManifest || roundAccepted);
+      roundAccepted;
     const { stale, needsPlanHandoff, promptText } = await prepareRepairTurnPrompt(
       { host: ctx.host, stale: (grp, gen) => ctx.repairAborted(grp, gen) },
       g,

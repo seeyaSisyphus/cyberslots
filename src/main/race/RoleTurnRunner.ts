@@ -13,6 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isCompletedCompactionToolEvent } from '@shared/compaction';
 import type { EngineEventEnvelope, UsageInfo } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceWorkStage } from '@shared/race';
 import { RACE_RUNTIME_ROLES, isWorkStage } from '@shared/race';
@@ -122,6 +123,8 @@ export interface RoleTurnRunnerHost {
   adapterEpochOf?(sessionId: string): number;
   commandIdForTurn?(sessionId: string, turnId: number, producerEpoch?: number): string | undefined;
   subscribeDomainEvents?(listener: (batch: readonly EngineEventEnvelope[]) => void): () => void;
+  /** 会话上下文压缩完成后回调（用于使该会话的需求已投递内存账本失效，下一轮强制全量重发）。 */
+  onSessionCompacted?(sessionId: string): void;
   onBgDrainChanged?(sessionId: string, awaiting: boolean, emitEvent: boolean): void;
   openTurnWindow(group: RaceGroup): () => void;
   openRoleTurnWindow(group: RaceGroup, sessionId: string): () => void;
@@ -210,6 +213,14 @@ export class RoleTurnRunner {
   /** 将收到的领域事件信封按七元因果身份过滤并推进十态尝试状态机；旧 generation/attemptId/epoch 入口即丢弃。 */
   handleDomainEnvelopes(batch: readonly EngineEventEnvelope[]): void {
     for (const envelope of batch) {
+      const ev = envelope.event;
+      if (
+        (ev.type === 'tool.upsert' && isCompletedCompactionToolEvent(ev)) ||
+        (ev.type === 'usage.update' && ev.origin === 'compaction-reset') ||
+        ev.type === 'session.contextLost'
+      ) {
+        this.host.onSessionCompacted?.(envelope.sessionId);
+      }
       const slotKey = this.sessionToKey.get(envelope.sessionId);
       if (!slotKey) continue;
       const attempt = this.attempts.get(slotKey);
@@ -219,7 +230,6 @@ export class RoleTurnRunner {
       if (this.host.isTerminal(causal.raceId)) continue;
       if (this.host.currentGeneration(causal.raceId) !== causal.generation) continue;
 
-      const ev = envelope.event;
       const epoch = readStampedEventProducerEpoch(ev) ?? envelope.producerEpoch;
       if (epoch !== undefined && epoch < causal.adapterEpoch) {
         continue;

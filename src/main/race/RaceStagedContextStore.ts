@@ -234,6 +234,13 @@ export class RaceStagedContextStore {
         await this.assertExistingSafeDir(dir, rootInfo.realDir);
         await fsp.copyFile(sourceAbsPath, dest);
         await assertNotSymlinkFileWithin(attInfo.realDir, dest);
+        if (sha256) {
+          const actualSha = await computeFileSha256(dest);
+          if (actualSha !== sha256) {
+            await fsp.rm(dest, { force: true }).catch(() => undefined);
+            throw new Error('invalid_params: race_attachment_hash_mismatch');
+          }
+        }
         return attFile;
       } catch (err) {
         if (attInfo.created) {
@@ -344,13 +351,16 @@ export class RaceStagedContextStore {
           }
         }
         const cloned: RaceStagedBundle = {
-          ...src,
           version: 1,
           raceId: newRaceId,
-          ...(copiedManifest.length ? { attachmentManifest: copiedManifest } : { attachmentManifest: undefined }),
+          ...(typeof src.stagedContextBlock === 'string' ? { stagedContextBlock: src.stagedContextBlock } : {}),
+          ...(typeof src.stagedContextHash === 'string' ? { stagedContextHash: src.stagedContextHash } : {}),
+          ...(typeof src.stagedTurnCount === 'number' ? { stagedTurnCount: src.stagedTurnCount } : {}),
+          ...(typeof src.launchSupplement === 'string' ? { launchSupplement: src.launchSupplement } : {}),
+          ...(typeof src.launchSupplementHash === 'string' ? { launchSupplementHash: src.launchSupplementHash } : {}),
+          ...(copiedManifest.length ? { attachmentManifest: copiedManifest } : {}),
           createdAt: Date.now(),
         };
-        if (!cloned.attachmentManifest) delete cloned.attachmentManifest;
         this.cache.delete(newRaceId);
         const rootInfo = await this.ensureSafeDir(this.dir);
         const jsonFile = this.jsonPath(newRaceId);

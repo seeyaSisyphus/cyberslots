@@ -177,7 +177,20 @@ export class RaceRepository {
         auditsChanged ||= a.changed;
         const v6 = migrateRaceRecordV5ToV6(a.group as unknown as Record<string, unknown>);
         schemaChanged ||= v6.changed;
-        return v6.record as unknown as RaceGroup;
+        const rec = v6.record as unknown as RaceGroup;
+        // 兼容升级前已在跑的旧存档：仅在持久化载入期把既有 *StartedFor 回填为 *AcceptedFor，
+        // 避免升级重启后误判为未受理而重发整份方案/修复清单。
+        if (rec.buildingStartedFor && rec.buildingAcceptedFor === undefined) {
+          rec.buildingAcceptedFor = rec.buildingStartedFor;
+        }
+        if (rec.repairHistory?.length) {
+          for (const entry of rec.repairHistory) {
+            if (entry.builderStartedFor && entry.builderAcceptedFor === undefined) {
+              entry.builderAcceptedFor = entry.builderStartedFor;
+            }
+          }
+        }
+        return rec;
       });
       const groups = reconcileLoaded(normalized, aliveSessionIds);
       const needsBackup = auditsChanged || schemaChanged || parsed.version < RACES_FILE_VERSION;

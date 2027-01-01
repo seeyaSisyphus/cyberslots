@@ -1,7 +1,6 @@
 /**
  * RaceM3Controls — 桌面端 M3 赛马交互控件组件集：
  *  - ReopenRoundStepper / ReopenActionBar（§4.1b 未交付追加续修 / 换执行者续修）
- *  - CwdWriteConflictStrip（§4.3B 同工作区并发写盘轻量确认）
  *  - BuilderHandoverBar（§4.2 换执行者改动保留交接 vs 清空回退）
  *  - MidRacePreJudgeBar（§4.3C 赛中总控切换 AI 初审策略）
  *  - HostRaceLockBanner（§4.3A 宿主 Composer 锁定条）
@@ -9,7 +8,7 @@
  */
 
 import { useState, type ReactNode } from 'react';
-import { AlertTriangle, CopyPlus, Lock, Minus, Plus, RotateCcw } from 'lucide-react';
+import { CopyPlus, Lock, Minus, Plus, RotateCcw } from 'lucide-react';
 
 import {
   DEFAULT_REOPEN_ADD_ROUNDS,
@@ -19,13 +18,14 @@ import {
   type RaceAdoptStrategy,
   type RacePreJudgeMode,
   type RaceRole,
+  type RacerRole,
 } from '@shared/race';
+import type { EngineId } from '@shared/types';
 import { RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import {
   availableDesignateStrategies,
   buildRaceCloneSource,
-  isRaceCwdConflictError,
   resolveRaceHistoryOutcomeKey,
   stepReopenRounds,
   type BuilderHandoverMode,
@@ -40,50 +40,6 @@ import { Tip } from '../Tip';
 import { raceStageKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
-
-export function CwdWriteConflictStrip({
-  busy = false,
-  onWait,
-  onProceed,
-}: {
-  busy?: boolean;
-  onWait: () => void;
-  onProceed: () => void;
-}): JSX.Element {
-  const t = useT();
-  return (
-    <div
-      data-testid="race-cwd-conflict-strip"
-      className="mt-2 rounded-xl border border-warn/40 bg-warn/10 px-3 py-2.5 text-[12px]"
-    >
-      <div className="flex items-start gap-2">
-        <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warn" />
-        <div className="min-w-0 flex-1">
-          <div className="font-semibold text-ink">{t('raceCwdConflictTitle')}</div>
-          <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-soft">{t('raceCwdConflictDesc')}</p>
-        </div>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onWait}
-          className="rounded-lg border border-line bg-bg-input px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-40"
-        >
-          {t('raceCwdConflictWait')}
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onProceed}
-          className="rounded-lg bg-warn px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
-        >
-          {t('raceCwdConflictProceed')}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 export function ReopenRoundStepper({
   rounds,
@@ -138,23 +94,14 @@ export function ReopenActionBar({
   const reopen = useRaceStore((s) => s.reopen);
   const [rounds, setRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
   const [submitting, setSubmitting] = useState(false);
-  const [conflictOpen, setConflictOpen] = useState(false);
 
-  const submitReopen = async (forceConcurrentWrite = false): Promise<void> => {
+  const submitReopen = async (): Promise<void> => {
     if (submitting) return;
     setSubmitting(true);
     try {
-      await reopen(raceId, {
-        addRounds: rounds,
-        ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-      });
-      setConflictOpen(false);
+      await reopen(raceId, { addRounds: rounds });
     } catch (err) {
-      if (isRaceCwdConflictError(err)) {
-        setConflictOpen(true);
-      } else {
-        showToast({ message: err instanceof Error ? err.message : t('raceReopenError') });
-      }
+      showToast({ message: err instanceof Error ? err.message : t('raceReopenError') });
     } finally {
       setSubmitting(false);
     }
@@ -168,7 +115,7 @@ export function ReopenActionBar({
         <button
           type="button"
           disabled={submitting}
-          onClick={() => void submitReopen(false)}
+          onClick={() => void submitReopen()}
           className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
         >
           {submitting ? <BrandSpinner size={12} color="#fff" /> : <RotateCcw size={12} />}
@@ -184,13 +131,6 @@ export function ReopenActionBar({
         </button>
         {trailing}
       </div>
-      {conflictOpen && (
-        <CwdWriteConflictStrip
-          busy={submitting}
-          onWait={() => setConflictOpen(false)}
-          onProceed={() => void submitReopen(true)}
-        />
-      )}
     </div>
   );
 }
@@ -266,6 +206,7 @@ export function MidRacePreJudgeBar({
   designateComment,
   hasRacerC,
   hasSourcePlan,
+  racerEngines,
   eliminated,
   embedded = false,
   disabled = false,
@@ -278,6 +219,7 @@ export function MidRacePreJudgeBar({
   designateComment: string;
   hasRacerC: boolean;
   hasSourcePlan?: boolean;
+  racerEngines?: Partial<Record<RacerRole, { engine: EngineId }>>;
   eliminated?: readonly RaceRole[];
   embedded?: boolean;
   disabled?: boolean;
@@ -328,6 +270,7 @@ export function MidRacePreJudgeBar({
             <RaceAdoptStrategySelect
               value={designateStrategy}
               strategies={allowedStrategies}
+              racerEngines={racerEngines}
               disabled={disabled}
               onChange={onStrategyChange}
             />
@@ -351,7 +294,7 @@ export function HostRaceLockBanner({ onUnlockOnce }: { onUnlockOnce: () => void 
   return (
     <div
       data-testid="host-race-lock-banner"
-      className="mx-3 mb-1.5 flex items-center gap-1.5 text-[11px] leading-none"
+      className="mx-4 mt-3 flex items-center gap-1.5 text-[11px] leading-none"
     >
       <Lock size={12} className="shrink-0 text-warn" />
       <span className="min-w-0 flex-1 truncate text-ink-soft">{t('raceHostLockBanner')}</span>

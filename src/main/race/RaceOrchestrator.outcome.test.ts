@@ -53,7 +53,7 @@ const BUILDER_SID = 'role-builder';
 const AUDITOR_SID = 'role-auditor';
 const FINAL_PLAN = '## 目标\n把 X 改成 Y。\n## 实施步骤\n1. 改 a.ts；\n2. 改 b.ts。\n## 验收标准\n单测全绿。';
 const BUILD_DONE = '已按方案实施完毕。';
-const FAIL = '### 必须修复的问题\n1. 缺少方案主体实现。\nVERDICT: FAIL';
+const FAIL = '### 必须修复的问题\n1. 位置: src/a.ts:1 缺少方案主体实现；触发：执行主流程时缺少返回分支\nVERDICT: FAIL';
 const PASS = '## 审计结论\n实现与方案一致。\nVERDICT: PASS';
 
 type Canned = { transcript: string };

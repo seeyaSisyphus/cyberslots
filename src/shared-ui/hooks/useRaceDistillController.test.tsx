@@ -6,6 +6,7 @@ import type { RaceDistillEvent, RaceDistillJobSnapshot, RaceDistillStartRequest 
 import {
   advanceDistillAnchor,
   extractUserPrefixForDistill,
+  remapInheritedImageRefs,
   spliceDistilledSpec,
   useRaceDistillController,
   type RaceDistillControllerResult,
@@ -329,5 +330,514 @@ describe('useRaceDistillController', () => {
     expect(latest.snapshot).toBeNull();
     expect(latest.pendingOffer).toBeNull();
     expect(latest.canUndo).toBe(false);
+  });
+
+  it('inheritedImageMode 支持 none 置空/all 恢复/latest 在原位重提炼保留，撤销与切宿主自动归位', async () => {
+    const listeners = new Set<(ev: RaceDistillEvent) => void>();
+    let seq = 0;
+    const startMock = vi.fn(async (_req: RaceDistillStartRequest) => ({ taskId: `t-${++seq}` }));
+    const transport: RaceDistillTransport = {
+      start: startMock,
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: vi.fn(async () => null),
+      subscribe: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+    let prompt = '';
+    let latest!: RaceDistillControllerResult;
+    function Harness({ hostId }: { hostId: string }) {
+      latest = useRaceDistillController({
+        open: true,
+        hostSessionId: hostId,
+        mode: 'build_audit',
+        launchRunId: 1,
+        hasSourcePlan: false,
+        prompt,
+        onPromptChange: (next) => {
+          prompt = next;
+        },
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        getCheckedTurnIds: () => ['u1', 'u2', 'u3'],
+        getInheritedImageLimit: () => 2,
+        transport,
+      });
+      return null;
+    }
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    const emitDone = async (taskId: string, spec: string, inheritedImageCount: number) => {
+      await act(async () => {
+        for (const cb of listeners) {
+          cb({
+            hostSessionId: 'h1',
+            taskId,
+            launchRunId: '1',
+            mode: 'build_audit',
+            status: 'done',
+            snapshot: {
+              taskId,
+              hostSessionId: 'h1',
+              mode: 'build_audit',
+              launchRunId: '1',
+              status: 'done',
+              spec,
+              inheritedImageCount,
+              startedAt: 1,
+              endedAt: 2,
+            },
+            ts: 2,
+          });
+        }
+        mountedRoot!.render(<Harness hostId="h1" />);
+      });
+    };
+
+    await act(async () => {
+      await latest.startDistill();
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    await emitDone('t-1', '## 目标\nv1', 26);
+    expect(latest.rawInheritedImageCount).toBe(26);
+    expect(latest.inheritedImageMode).toBe('all');
+    expect(latest.inheritedAttachmentTurnIds).toEqual(['u1', 'u2', 'u3']);
+
+    // 切到 none → 发出空数组，但保留 rawInheritedImageCount 以便一键恢复
+    await act(async () => {
+      latest.setInheritedImageMode('none');
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    expect(latest.inheritedAttachmentTurnIds).toEqual([]);
+    expect(latest.rawInheritedImageCount).toBe(26);
+
+    // 恢复 all → 找回轮次；切到 latest → 原位重提炼保留用户选择
+    await act(async () => {
+      latest.setInheritedImageMode('all');
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    expect(latest.inheritedAttachmentTurnIds).toEqual(['u1', 'u2', 'u3']);
+    await act(async () => {
+      latest.setInheritedImageMode('latest');
+      await latest.startDistill();
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    expect(startMock.mock.calls[1]![0]).toMatchObject({ inheritedImageLimit: 2 });
+    const redistillRecipe = JSON.parse(startMock.mock.calls[1]![0].contextRecipe!);
+    expect(redistillRecipe).toMatchObject({ mode: 'conversation', includedIds: ['u1', 'u2', 'u3'] });
+    await emitDone('t-2', '## 目标\nv2', 26);
+    expect(latest.inheritedImageMode).toBe('latest');
+    expect(latest.inheritedAttachmentTurnIds).toEqual(['u1', 'u2', 'u3']);
+
+    // 撤销 → 复位为 all 且清空计数
+    await act(async () => {
+      latest.undoDistill();
+      mountedRoot!.render(<Harness hostId="h1" />);
+    });
+    expect(latest.inheritedImageMode).toBe('all');
+    expect(latest.rawInheritedImageCount).toBe(0);
+    expect(latest.inheritedAttachmentTurnIds).toBeUndefined();
+  });
+});
+
+
+describe('useRaceDistillController · running 态元数据与流式预览透传', () => {
+  it('连续 running 快照（引擎/模型/档位/滚尾预览）逐帧透传：不重拉 distillGet、不重建订阅、不干扰自动写入锚点', async () => {
+    const listeners = new Set<(ev: RaceDistillEvent) => void>();
+    const getMock = vi.fn(async (): Promise<RaceDistillJobSnapshot | null> => null);
+    const subscribeMock = vi.fn((cb: (ev: RaceDistillEvent) => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    });
+    const transport: RaceDistillTransport = {
+      start: vi.fn(async () => ({ taskId: 't-1' })),
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: getMock,
+      subscribe: subscribeMock,
+    };
+
+    let prompt = '手写前缀';
+    let latest!: RaceDistillControllerResult;
+
+    function Harness({ runId, hostId }: { runId: number; hostId: string }) {
+      latest = useRaceDistillController({
+        open: true,
+        hostSessionId: hostId,
+        mode: 'build_audit',
+        launchRunId: runId,
+        hasSourcePlan: false,
+        prompt,
+        onPromptChange: (next) => {
+          prompt = next;
+        },
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        getCheckedTurnIds: () => ['u1'],
+        transport,
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+
+    await act(async () => {
+      mountedRoot!.render(<Harness runId={1} hostId="h1" />);
+    });
+    expect(getMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await latest.startDistill();
+      mountedRoot!.render(<Harness runId={1} hostId="h1" />);
+    });
+
+    const emitRunning = async (preview: string, effort: string): Promise<void> => {
+      await act(async () => {
+        for (const cb of listeners) {
+          cb({
+            hostSessionId: 'h1',
+            taskId: 't-1',
+            launchRunId: '1',
+            mode: 'build_audit',
+            status: 'running',
+            snapshot: {
+              taskId: 't-1',
+              hostSessionId: 'h1',
+              mode: 'build_audit',
+              launchRunId: '1',
+              status: 'running',
+              startedAt: 1,
+              engine: 'claude',
+              modelId: 'claude-sonnet',
+              effort,
+              streamPreview: preview,
+            },
+            ts: 1,
+          });
+        }
+        mountedRoot!.render(<Harness runId={1} hostId="h1" />);
+      });
+    };
+
+    await emitRunning('首帧预览', 'high');
+    expect(latest.status).toBe('running');
+    expect(latest.snapshot?.engine).toBe('claude');
+    expect(latest.snapshot?.modelId).toBe('claude-sonnet');
+    expect(latest.snapshot?.effort).toBe('high');
+    expect(latest.snapshot?.streamPreview).toBe('首帧预览');
+
+    await emitRunning('第二帧预览', 'medium');
+    expect(latest.snapshot?.streamPreview).toBe('第二帧预览');
+    expect(latest.snapshot?.effort).toBe('medium');
+
+    // 逐帧透传不重拉 distillGet、不重建订阅；running 帧不写主框、不建锚点
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(subscribeMock).toHaveBeenCalledTimes(1);
+    expect(prompt).toBe('手写前缀');
+    expect(latest.canUndo).toBe(false);
+
+    // 终态：自动写入照旧（running 帧未污染锚点），终态快照已剥离预览
+    await act(async () => {
+      for (const cb of listeners) {
+        cb({
+          hostSessionId: 'h1',
+          taskId: 't-1',
+          launchRunId: '1',
+          mode: 'build_audit',
+          status: 'done',
+          snapshot: {
+            taskId: 't-1',
+            hostSessionId: 'h1',
+            mode: 'build_audit',
+            launchRunId: '1',
+            status: 'done',
+            spec: '## 目标\n完成 A',
+            startedAt: 1,
+            endedAt: 2,
+          },
+          ts: 2,
+        });
+      }
+      mountedRoot!.render(<Harness runId={1} hostId="h1" />);
+    });
+    expect(prompt).toContain('## 目标');
+    expect(latest.anchorValid).toBe(true);
+    expect(latest.canUndo).toBe(true);
+    expect(latest.snapshot?.streamPreview).toBeUndefined();
+  });
+
+  it('关重开从 distillGet 立即恢复 running 元数据与当前最新预览', async () => {
+    const job: RaceDistillJobSnapshot = {
+      taskId: 't-run',
+      hostSessionId: 'h1',
+      mode: 'build_audit',
+      launchRunId: '1',
+      status: 'running',
+      startedAt: 1,
+      engine: 'codex',
+      modelId: 'gpt-5-codex',
+      effort: 'low',
+      streamPreview: '恢复的预览',
+    };
+    const getMock = vi.fn(async (): Promise<RaceDistillJobSnapshot | null> => job);
+    const transport: RaceDistillTransport = {
+      start: vi.fn(async () => ({ taskId: 't-run' })),
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: getMock,
+      subscribe: () => () => {},
+    };
+
+    let latest!: RaceDistillControllerResult;
+    function Harness({ open }: { open: boolean }) {
+      latest = useRaceDistillController({
+        open,
+        hostSessionId: 'h1',
+        mode: 'build_audit',
+        launchRunId: 2,
+        hasSourcePlan: false,
+        prompt: '',
+        onPromptChange: () => {},
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        transport,
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+
+    await act(async () => {
+      mountedRoot!.render(<Harness open={false} />);
+    });
+    expect(getMock).toHaveBeenCalledTimes(0);
+    expect(latest.status).toBe('idle');
+
+    await act(async () => {
+      mountedRoot!.render(<Harness open />);
+    });
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(latest.status).toBe('running');
+    expect(latest.snapshot?.engine).toBe('codex');
+    expect(latest.snapshot?.modelId).toBe('gpt-5-codex');
+    expect(latest.snapshot?.effort).toBe('low');
+    expect(latest.snapshot?.streamPreview).toBe('恢复的预览');
+  });
+
+  it('重开遇到 done 但空规格时显式失败，不静默吞掉且主框不被污染', async () => {
+    const job: RaceDistillJobSnapshot = {
+      taskId: 't-empty',
+      hostSessionId: 'h1',
+      mode: 'build_audit',
+      launchRunId: '1',
+      status: 'done',
+      spec: null,
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const transport: RaceDistillTransport = {
+      start: vi.fn(async () => ({ taskId: 't-empty' })),
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: vi.fn(async () => job),
+      subscribe: () => () => {},
+    };
+    let prompt = '保留我的手写草稿';
+    let latest!: RaceDistillControllerResult;
+    function Harness(): null {
+      latest = useRaceDistillController({
+        open: true,
+        hostSessionId: 'h1',
+        mode: 'build_audit',
+        launchRunId: 1,
+        hasSourcePlan: false,
+        prompt,
+        onPromptChange: (next) => { prompt = next; },
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        transport,
+      });
+      return null;
+    }
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<Harness />);
+    });
+    expect(latest.status).toBe('error');
+    expect(latest.error).toBe('distill_empty_output');
+    expect(prompt).toBe('保留我的手写草稿');
+  });
+
+  it('切换最新 N 张或不重新提炼时也同步删除/重排主框图片引用', () => {
+    const refs = [
+      { index: 1, sourceTurnId: 'u1' },
+      { index: 2, sourceTurnId: 'u2' },
+      { index: 3, sourceTurnId: 'u3' },
+    ];
+    const text = '## 目标\n按 [图 1] 与 [图 2] 修改，同时参考 [图 3]。';
+    const latest = remapInheritedImageRefs(text, refs, 'latest', 1);
+    expect(latest).toContain('[图 1]');
+    expect(latest).not.toContain('[图 2]');
+    expect(latest).not.toContain('[图 3]');
+    expect(remapInheritedImageRefs(text, refs, 'latest', 2)).toContain('[图 2]');
+    const dropped = remapInheritedImageRefs(text, refs, 'none');
+    expect(dropped).not.toMatch(/\[(?:图|Image)\s+\d+\]/i);
+    expect(dropped).toContain('## 目标');
+  });
+
+  it('历史图裁剪与恢复可逆，连续切换始终从原规格重排图片引用', async () => {
+    const spec = '## 目标\n首图 [图 1]，二图 [Image 2]。';
+    const job: RaceDistillJobSnapshot = {
+      taskId: 't-images-restore',
+      hostSessionId: 'h1',
+      mode: 'build_audit',
+      launchRunId: '1',
+      status: 'done',
+      spec,
+      inheritedImageCount: 2,
+      inheritedImageRefs: [
+        { index: 1, sourceTurnId: 'u1' },
+        { index: 2, sourceTurnId: 'u2' },
+      ],
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const transport: RaceDistillTransport = {
+      start: vi.fn(async () => ({ taskId: job.taskId })),
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: vi.fn(async () => job),
+      subscribe: () => () => {},
+    };
+    let prompt = '';
+    let latest!: RaceDistillControllerResult;
+    function Harness(): null {
+      latest = useRaceDistillController({
+        open: true,
+        hostSessionId: 'h1',
+        mode: 'build_audit',
+        launchRunId: 1,
+        hasSourcePlan: false,
+        prompt,
+        onPromptChange: (next) => { prompt = next; },
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        getCheckedTurnIds: () => ['u1', 'u2'],
+        getInheritedImageLimit: () => 1,
+        transport,
+      });
+      return null;
+    }
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).toBe(spec);
+
+    await act(async () => {
+      latest.setInheritedImageMode('none');
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).not.toMatch(/\[(?:图|Image)\s+\d+\]/i);
+    expect(latest.inheritedAttachmentTurnIds).toEqual([]);
+
+    await act(async () => {
+      latest.setInheritedImageMode('all');
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).toBe(spec);
+    expect(latest.inheritedAttachmentTurnIds).toEqual(['u1', 'u2']);
+
+    await act(async () => {
+      latest.setInheritedImageMode('latest');
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).not.toContain('首图 [');
+    expect(prompt).toContain('二图 [Image 1]');
+
+    await act(async () => {
+      latest.setInheritedImageMode('none');
+      latest.setInheritedImageMode('latest');
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).toContain('二图 [Image 1]');
+    expect(prompt).not.toContain('[Image 2]');
+
+    await act(async () => {
+      latest.setInheritedImageMode('all');
+      mountedRoot!.render(<Harness />);
+    });
+    expect(prompt).toBe(spec);
+  });
+
+  it('提炼完成后切模式仅提供采用/忽略，不自动覆写；重开也按 job.mode 判旧', async () => {
+    const job: RaceDistillJobSnapshot = {
+      taskId: 't-mode',
+      hostSessionId: 'h1',
+      mode: 'full',
+      launchRunId: '1',
+      status: 'done',
+      spec: '## 目标\n保留这段规格',
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const transport: RaceDistillTransport = {
+      start: vi.fn(async () => ({ taskId: 't-mode' })),
+      cancel: vi.fn(async () => ({ cancelled: true })),
+      get: vi.fn(async () => job),
+      subscribe: () => () => {},
+    };
+    let prompt = '';
+    let latest!: RaceDistillControllerResult;
+    function Harness({ mode }: { mode: 'full' | 'audit_repair' }): null {
+      latest = useRaceDistillController({
+        open: true,
+        hostSessionId: 'h1',
+        mode,
+        launchRunId: 1,
+        hasSourcePlan: false,
+        prompt,
+        onPromptChange: (next) => { prompt = next; },
+        getContextRecipe: () => undefined,
+        getWithContext: () => true,
+        getSeedMode: () => 'conversation',
+        transport,
+      });
+      return null;
+    }
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<Harness mode="full" />);
+    });
+    expect(latest.status).toBe('done');
+    expect(latest.pendingOffer).toBeNull();
+
+    await act(async () => {
+      mountedRoot!.render(<Harness mode="audit_repair" />);
+    });
+    expect(latest.pendingOffer?.taskId).toBe('t-mode');
+    expect(prompt).toBe('## 目标\n保留这段规格');
+
+    await act(async () => {
+      latest.applyOffer();
+    });
+    expect(latest.pendingOffer).toBeNull();
+    expect(prompt).toBe('## 目标\n保留这段规格');
   });
 });

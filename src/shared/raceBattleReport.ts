@@ -286,6 +286,7 @@ export interface BattleReportStrings {
   verdictDeliveredCode: string;
   verdictDeliveredPlan: string;
   verdictDeliveredAudit: string;
+  verdictDeliveredUnaudited: string;
   verdictOverridden: string;
   verdictUndelivered: string;
   verdictAborted: string;
@@ -402,6 +403,7 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     verdictDeliveredCode: '审计通过 · 已交付',
     verdictDeliveredPlan: '方案已定稿',
     verdictDeliveredAudit: '审计通过 · 已交付',
+    verdictDeliveredUnaudited: '未配置审计 · 已交付',
     verdictOverridden: '人工放行交付',
     verdictUndelivered: '修复耗尽 · 未交付',
     verdictAborted: '赛中中止快照',
@@ -542,6 +544,7 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     verdictDeliveredCode: 'Audit Passed · Delivered',
     verdictDeliveredPlan: 'Plan Finalized',
     verdictDeliveredAudit: 'Audit Cleared · Delivered',
+    verdictDeliveredUnaudited: 'Unaudited · Delivered',
     verdictOverridden: 'Delivered (Override)',
     verdictUndelivered: 'Repair Limit · Undelivered',
     verdictAborted: 'Aborted Snapshot',
@@ -774,6 +777,9 @@ function resolveVerdict(
     return { label: S.verdictOverridden, tone: 'warn', icon: 'warn' };
   }
   if (outcome === 'delivered') {
+    if (race.unaudited) {
+      return { label: S.verdictDeliveredUnaudited, tone: 'warn', icon: 'warn' };
+    }
     if (mode === 'plan_only') {
       return { label: S.verdictDeliveredPlan, tone: 'ok', icon: 'check' };
     }

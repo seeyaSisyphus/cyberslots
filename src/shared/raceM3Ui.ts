@@ -4,7 +4,7 @@
  * 收口范围：
  *  - §4.2 换执行者改动清单判定与回退资格（resolveBuilderSwapRollbackState）
  *  - §4.3A 宿主对话并发写锁键与生效判定（resolveEffectiveHostRaceLock / hasActiveHostRace）
- *  - §4.3B 同工作区冲突错误识别（isRaceCwdConflictError / isRaceHostConflictError）
+ *  - §4.3B 同宿主活跃冲突错误识别（isRaceHostConflictError）与跨端 cwd 匹配 helper
  *  - §4.4 宿主历史赛马拆分与配置克隆载荷构造（partitionHostRaces / buildRaceCloneSource）
  */
 
@@ -19,7 +19,6 @@ import {
   resolveHostRaceLock,
   resolveRaceWorkflowMode,
   sameCwdActiveRaces,
-  sameCwdWriteConflicts,
   sanitizeRaceMaxRepairRounds,
   strategyTargetRacer,
   tuneRolePhase,
@@ -49,7 +48,6 @@ export {
   raceCwdGroupId,
   raceHostLockKey,
   sameCwdActiveRaces,
-  sameCwdWriteConflicts,
   strategyTargetRacer,
   validateDesignateStrategy,
   type DesignateStrategyValidationContext,
@@ -278,11 +276,6 @@ export function resolveRaceHistoryOutcomeKey(
 
 export function stepReopenRounds(current: number, delta: -1 | 1): number {
   return clampReopenRounds(current + delta, DEFAULT_REOPEN_ADD_ROUNDS);
-}
-
-export function isRaceCwdConflictError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return msg.includes('race_cwd_write_conflict');
 }
 
 export function isRaceHostConflictError(err: unknown): boolean {

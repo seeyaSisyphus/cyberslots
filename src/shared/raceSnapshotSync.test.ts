@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  applyRaceModelLabelResolver,
   classifyRaceSnapshotPull,
   classifyRaceSnapshotPush,
   fallbackRemoteGroupToViewModel,
@@ -80,6 +81,42 @@ describe('raceSnapshotSync · 单调序列判定', () => {
     expect(vm.roleViews.builder?.presetLocked).toBe(true);
     expect(vm.roleViews.preJudge?.memberStatus).toBe('stopped');
     expect(vm.roleViews.preJudge?.failed).toBe(true);
+  });
+
+  it('老快照支持目录就绪后的延迟别名解析，目录未命中保留有效投影', () => {
+    const legacy: RemoteRaceGroup = {
+      id: 'r-labels',
+      prompt: 'labels',
+      stage: 'building',
+      repairRound: 0,
+      roles: {
+        builder: { engine: 'dsh', modelId: 'common-agent' },
+        racerA: { engine: 'kimi', modelId: 'kimi-user-alias' },
+        racerB: { engine: 'opencode', modelId: 'oc/raw-id' },
+        judge: { engine: 'omp', modelId: 'omp/raw-id' },
+        auditor: { engine: 'pi', modelId: 'pi/raw-id' },
+      },
+      sessions: {},
+      roleViews: {},
+      finalPlanVersion: 1,
+      hasFinalPlan: true,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const resolved = fallbackRemoteGroupToViewModel(legacy, (_engine, modelId) => `alias:${modelId}`);
+    expect(resolved.roleViews.builder?.displayModelLabel).toBe('alias:common-agent');
+    expect(resolved.roleViews.racerA?.displayModelLabel).toBe('alias:kimi-user-alias');
+    expect(resolved.roleViews.racerB?.displayModelLabel).toBe('alias:oc/raw-id');
+    expect(resolved.roleViews.judge?.displayModelLabel).toBe('alias:omp/raw-id');
+    expect(resolved.roleViews.auditor?.displayModelLabel).toBe('alias:pi/raw-id');
+    const fallback = fallbackRemoteGroupToViewModel(legacy);
+    const deferred = applyRaceModelLabelResolver(fallback, (_engine, modelId) => `alias:${modelId}`);
+    expect(deferred.roleViews.builder?.displayModelLabel).toBe('alias:common-agent');
+    expect(applyRaceModelLabelResolver(resolved, () => undefined).roleViews.builder?.displayModelLabel).toBe('alias:common-agent');
   });
 
   it('fallbackRemoteGroupToViewModel：打断态开放 haltedBanner 并抑制单角色 canTune；正常审计态仅审计可调', () => {

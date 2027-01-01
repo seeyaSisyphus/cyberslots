@@ -130,8 +130,8 @@ function makeGroup(extra: Partial<RaceGroup> = {}): RaceGroup {
   };
 }
 
-const FAIL_1 = '### 必须修复的问题\n1. 缺少 SessionPage 的定位事务实现。\nVERDICT: FAIL';
-const FAIL_2 = '### 必须修复的问题\n1. 验收用例缺失，A–F 六组均未落地。\nVERDICT: FAIL';
+const FAIL_1 = '### 必须修复的问题\n1. SessionPage.tsx:10 缺少 SessionPage 的定位事务实现，导致无法定位。\nVERDICT: FAIL';
+const FAIL_2 = '### 必须修复的问题\n1. RacePage.test.tsx:10 验收用例缺失，A–F 六组均未落地，导致回归失败。\nVERDICT: FAIL';
 const PASS = '## 审计结论\n实现与方案一致。\nVERDICT: PASS';
 
 /** builder 会话的罐装序列首项 = build 回合（resume 自 building 时先跑它），
@@ -352,7 +352,7 @@ describe('赛马修复回环台账', () => {
     const nestedBody = [
       '### 必须修复的问题',
       ...Array.from({ length: 10 }, (_, i) => [
-        `${i + 1}. **第 ${i + 1} 处阻塞问题**：模块边界缺失。`,
+        `${i + 1}. **第 ${i + 1} 处阻塞问题**：src/m${i + 1}.ts:10 模块边界缺失，导致异常。`,
         `   - 子项说明 ${i + 1}-1：文件定位。`,
         `   - 子项说明 ${i + 1}-2：补充单测。`,
       ]).flat(),
@@ -444,6 +444,7 @@ describe('赛马修复回环台账', () => {
           trigger: { passed: false, issues: [...legacyFlat20], body: nestedBody },
           startedAt: 1,
           builderStartedFor: BUILDER_SID,
+          builderAcceptedFor: BUILDER_SID,
         },
       ],
     });
@@ -486,6 +487,7 @@ describe('赛马修复回环台账', () => {
           trigger: { passed: false, issues: [...legacyFlat20], body: nestedBody },
           startedAt: 1,
           builderStartedFor: BUILDER_SID,
+          builderAcceptedFor: BUILDER_SID,
         },
       ],
     });
@@ -523,7 +525,7 @@ describe('赛马修复回环台账', () => {
     const makeReport = (n: number) =>
       [
         '### 必须修复的问题',
-        ...Array.from({ length: n }, (_, i) => `${i + 1}. **独立问题 #${i + 1}**：缺少边界校验与测试覆盖。`),
+        ...Array.from({ length: n }, (_, i) => `${i + 1}. **独立问题 #${i + 1}**：src/f${i + 1}.ts:1 缺少边界校验与测试覆盖，导致异常。`),
         'VERDICT: FAIL',
       ].join('\n');
 

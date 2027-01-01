@@ -149,13 +149,6 @@ export function getMobileRaceArtifactEntries(
       icon: '⚖️',
     });
   }
-  if (race.hasContextSeed) {
-    entries.push({
-      kind: 'contextSeed',
-      title: race.contextSeedCount ? t('raceSeedReadback', { n: race.contextSeedCount }) : t('raceContextSeedTab'),
-      icon: '📋',
-    });
-  }
   if (race.hasStagedContext) {
     entries.push({
       kind: 'stagedContext',
@@ -191,7 +184,7 @@ function groupMobileArtifactRows(entries: readonly MobileRaceArtifactEntry[]): M
     const rebuttal = byKind.get(rebKind);
     if (plan || rebuttal) rows.push({ type: 'racer', role, plan, rebuttal });
   }
-  for (const kind of ['audit', 'preJudgeDetail', 'sourcePlan', 'contextSeed', 'stagedContext'] as const) {
+  for (const kind of ['audit', 'preJudgeDetail', 'sourcePlan', 'stagedContext'] as const) {
     const entry = byKind.get(kind);
     if (entry) rows.push({ type: 'single', entry });
   }
@@ -814,7 +807,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                               </button>
                             )}
                           </div>
-                          <div className="w-[54px] shrink-0">
+                          <div className={`${hasBoth ? 'w-[64px]' : 'w-[54px]'} shrink-0`}>
                             {hasBoth ? (
                               <button
                                 type="button"
@@ -835,6 +828,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                                 className="inline-flex h-6 w-full items-center justify-center gap-0.5 rounded px-1.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:scale-95"
                                 style={menuOpen ? { background: 'var(--bg-hover)' } : undefined}
                               >
+                                <MessageSquarePlus size={11} className="shrink-0" />
                                 <span>{t('raceQuoteShort')}</span>
                                 <ChevronDown size={11} className="shrink-0 opacity-75" />
                               </button>
@@ -1011,9 +1005,10 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
           document.body,
         )}
 
-      {/* 产物正文查看抽屉：点击具体产物的查看时弹出（与原地展开同口径） */}
+      {/* rail 的产物正文统一用居中弹窗查看。 */}
       {canExpandInline && (
         <RaceArtifactSheet
+          presentation="dialog"
           race={race}
           raceId={race.id}
           kind={viewArtifactKind}

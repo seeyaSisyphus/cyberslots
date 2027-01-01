@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RaceStagedContextStore } from './RaceStagedContextStore';
-import { buildAndFreezeStagedInputs, resolvePlanningAttachmentsSafe } from './raceStagedInputSupport';
+import { buildAndFreezeStagedInputs, collectHostChangeClue, resolvePlanningAttachmentsSafe } from './raceStagedInputSupport';
 import { validateRaceCreatePreconditions } from './raceReopenSupport';
 import type { RaceCreateRequest, RaceGroup } from '@shared/race';
 import type { SessionQueryPort } from '../app/sessionPort';
@@ -826,5 +826,105 @@ describe('RaceStagedContextStore & buildAndFreezeStagedInputs', () => {
     const includeAllBlock = (await store.readStagedBundle('policy-include-all'))?.stagedContextBlock ?? '';
     expect(includeAllBlock).toContain('第一轮排查分析');
     expect(includeAllBlock).not.toContain('第二轮讨论回复');
+  });
+
+  it('inheritedImageLimit 按最新出现去重保留最新 N 张历史图，保留继承文档与直传图片，0 表示不带历史图', async () => {
+    const root = makeTmp();
+    const store = new RaceStagedContextStore(join(root, 'race-staged'));
+    const srcDir = join(root, 'src');
+    mkdirSync(srcDir, { recursive: true });
+    const imgA = join(srcDir, 'a.png');
+    const imgB = join(srcDir, 'b.png');
+    const imgC = join(srcDir, 'c.png');
+    const imgADup = join(srcDir, 'a-dup.png');
+    const imgDirect = join(srcDir, 'direct.png');
+    const doc1 = join(srcDir, 'spec.txt');
+    writeFileSync(imgA, 'IMG-A');
+    writeFileSync(imgB, 'IMG-B');
+    writeFileSync(imgC, 'IMG-C');
+    writeFileSync(imgADup, 'IMG-A');
+    writeFileSync(imgDirect, 'IMG-DIRECT');
+    writeFileSync(doc1, 'DOC-1');
+
+    const messages = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 't1', createdAt: 1, attachments: [imgA, doc1] },
+      { kind: 'user', id: 'u2', turnId: 2, text: 't2', createdAt: 2, attachments: [imgB] },
+      { kind: 'user', id: 'u3', turnId: 3, text: 't3', createdAt: 3, attachments: [imgC] },
+      { kind: 'user', id: 'u4', turnId: 4, text: 't4', createdAt: 4, attachments: [imgADup] },
+    ];
+    const sessions = { getMessages: () => messages } as unknown as SessionQueryPort;
+    const roles = {
+      racerA: { engine: 'codex', modelId: 'm' },
+      racerB: { engine: 'codex', modelId: 'm' },
+      judge: { engine: 'codex', modelId: 'm' },
+      builder: { engine: 'codex', modelId: 'm' },
+      auditor: { engine: 'codex', modelId: 'm' },
+    } as const;
+
+    // 按最新出现顺序：imgB(t2) < imgC(t3) < imgA/imgADup(t4)；limit=2 保留 imgC + imgA，并保留 doc1 与直传 imgDirect。
+    const prep = await buildAndFreezeStagedInputs({
+      preparedId: 'trim-latest-2',
+      req: {
+        mode: 'build_audit',
+        prompt: '实现',
+        cwd: srcDir,
+        parentSessionId: 'host-1',
+        inheritedAttachmentTurnIds: ['u1', 'u2', 'u3', 'u4'],
+        inheritedImageLimit: 2,
+        attachments: [imgDirect],
+        roles,
+      },
+      sessions,
+      stagedStore: store,
+    });
+    const manifest = prep.attachmentManifest ?? [];
+    const imgs = manifest.filter((m) => m.kind === 'image');
+    const docs = manifest.filter((m) => m.kind === 'document');
+    expect(docs).toHaveLength(1);
+    expect(imgs).toHaveLength(3);
+    expect(imgs.map((m) => m.source)).toEqual(['inherited', 'inherited', 'direct']);
+    expect(imgs.map((m) => m.index)).toEqual([1, 2, 3]);
+    expect(imgs.map((m) => m.sourceTurnId)).toEqual(['u1', 'u3', undefined]);
+
+    // inheritedImageLimit=0 时丢弃全部继承图片，但仍保留文档与直传图片。
+    const prepZero = await buildAndFreezeStagedInputs({
+      preparedId: 'trim-latest-0',
+      req: {
+        mode: 'build_audit',
+        prompt: '实现',
+        cwd: srcDir,
+        parentSessionId: 'host-1',
+        inheritedAttachmentTurnIds: ['u1', 'u2', 'u3', 'u4'],
+        inheritedImageLimit: 0,
+        attachments: [imgDirect],
+        roles,
+      },
+      sessions,
+      stagedStore: store,
+    });
+    const zeroManifest = prepZero.attachmentManifest ?? [];
+    expect(zeroManifest.filter((m) => m.kind === 'document')).toHaveLength(1);
+    expect(zeroManifest.filter((m) => m.kind === 'image').map((m) => m.source)).toEqual(['direct']);
+  });
+
+  it('collectHostChangeClue 与 UI 同源过滤 ignored，并携带增删行数', async () => {
+    const sessions = {
+      awaitChangeRecovery: vi.fn(async () => undefined),
+      changesList: vi.fn(async () => [
+        { path: 'src/a.ts', name: 'a.ts', adds: 12, dels: 3, status: 'modified', sessions: 1 },
+        { path: 'src/ignored.ts', name: 'ignored.ts', adds: 99, dels: 0, status: 'added', sessions: 1, gitState: 'ignored' },
+        { path: 'src/committed.ts', name: 'committed.ts', adds: 4, dels: 1, status: 'modified', sessions: 1, gitState: 'committed' },
+        { path: 'src/suspect.ts', name: 'suspect.ts', adds: 2, dels: 0, status: 'modified', sessions: 1, confidence: 'suspected' },
+        { path: 'src/b.ts', name: 'b.ts', adds: 0, dels: 8, status: 'deleted', sessions: 1 },
+      ]),
+    } as unknown as SessionQueryPort;
+    const result = await collectHostChangeClue(sessions, 'host-1');
+    expect(result.fileCount).toBe(2);
+    expect(result.ready).toBe(true);
+    expect(result.clue).toContain('src/a.ts (+12 / −3)');
+    expect(result.clue).toContain('src/b.ts (+0 / −8)');
+    expect(result.clue).not.toContain('ignored.ts');
+    expect(result.clue).not.toContain('committed.ts');
+    expect(result.clue).not.toContain('suspect.ts');
   });
 });

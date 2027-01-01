@@ -236,4 +236,34 @@ describe('useRaceSeedController', () => {
     expect(api.seedItems[0]!.includeAssistant).toBe(true);
     expect(api.seedItems[0]!.assistantIsolationSource).toBeUndefined();
   });
+
+  it('有源方案默认不勾主对话历史，翻转来源不覆写用户手动开关', async () => {
+    let api!: Api;
+    const render = (hasSourcePlan: boolean) => act(async () => {
+      root.render(
+        <Harness
+          open
+          hasSourcePlan={hasSourcePlan}
+          sourceMessages={msg('1', '已有方案')}
+          lang="zh"
+          prompt="补充要求"
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await render(true);
+    expect(api.withContext).toBe(false);
+
+    await act(async () => {
+      api.setWithContext(true);
+    });
+    await render(false);
+    expect(api.withContext).toBe(true);
+
+    await act(async () => {
+      api.setWithContext(false);
+    });
+    await render(true);
+    expect(api.withContext).toBe(false);
+  });
 });

@@ -28,6 +28,7 @@ import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
   assignAuditPresetOrdinals,
+  auditRolePresetDisplayName,
   buildAuditRoleBinding,
   buildAuditRolePickerState,
   canPickAuditRolePreset,
@@ -66,7 +67,6 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import {
   MobileBuilderHandoverBar,
-  MobileCwdConflictNotice,
   MobileMidRacePreJudgeBar,
   MobileReopenRoundStepper,
 } from './RaceM3Controls';
@@ -153,7 +153,6 @@ export default function RaceTuneSheet({
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy>('adoptA');
   const [designateComment, setDesignateComment] = useState('');
-  const [conflictOpen, setConflictOpen] = useState(false);
   const [stageNotice, setStageNotice] = useState<TuneStageAdvanceNotice | null>(null);
   const [frozenDoneRoles, setFrozenDoneRoles] = useState<TuneRole[] | null>(null);
   const openRef = useRef(open);
@@ -297,7 +296,6 @@ export default function RaceTuneSheet({
     setOrig(init);
     setReopenRounds(clampReopenRounds(initialReopenRounds ?? DEFAULT_REOPEN_ADD_ROUNDS));
     setHandoverMode('keep');
-    setConflictOpen(false);
     setPreJudgeMode(initMode);
     setDesignateStrategy(
       race.designateStrategy && validStrategies.includes(race.designateStrategy)
@@ -713,7 +711,7 @@ export default function RaceTuneSheet({
   const rosterDirty = canEditAuditorRoster && rosterSignature !== rosterInitialSignature;
   const canSave = !isDoneLocked && (dirty || isReopenMode || preJudgeDirty || revertBuilderChanges || rosterDirty);
 
-  const save = async (forceConcurrentWrite = false): Promise<void> => {
+  const save = async (): Promise<void> => {
     if (savingRef.current || saving || loading || catalogLoading) return;
     if (!canSave) {
       onClose();
@@ -771,22 +769,15 @@ export default function RaceTuneSheet({
           addRounds: reopenRounds,
           ...(snapshotChangedRoles.includes('builder') && builderCfg ? { builderConfig: builderCfg } : {}),
           ...(snapshotRevertBuilderChanges ? { revertBuilderChanges: true } : {}),
-          ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
         });
         if (!isSameRaceOpen()) return;
         if (ok) {
-          setConflictOpen(false);
           haptics.notification('success');
           showToast(t('raceTuneSaved'));
           onClose();
         } else {
-          const conflict = useRemoteStore.getState().raceLastCwdConflict;
-          if (conflict?.raceId === targetRaceId && conflict.action === 'reopen') {
-            setConflictOpen(true);
-          } else {
-            haptics.notification('error');
-            showToast(t('raceReopenError'));
-          }
+          haptics.notification('error');
+          showToast(t('raceReopenError'));
         }
         return;
       }
@@ -995,13 +986,21 @@ export default function RaceTuneSheet({
     });
     return out;
   }, [auditorCtrl.slots, t]);
+  const auditorOrdinals = useMemo(
+    () => assignAuditPresetOrdinals(auditorCtrl.slots.map((slot) => slot.presetId)),
+    [auditorCtrl.slots],
+  );
   const auditRolePickers = useMemo<Partial<Record<RaceRole, RaceAuditRolePickerConfig>>>(() => {
     const out: Partial<Record<RaceRole, RaceAuditRolePickerConfig>> = {};
-    for (const slot of auditorCtrl.slots) {
+    auditorCtrl.slots.forEach((slot, idx) => {
+      const preset = resolvedAuditPresets.find((item) => item.id === slot.presetId);
+      const baseName = auditRolePresetDisplayName(preset, t('raceAuditRoleUnnamed'), slot.presetId);
+      const ordinal = auditorOrdinals[idx];
       out[slot.role] = {
         ...buildAuditRolePickerState(resolvedAuditPresets, slot.presetId, {
           unnamedLabel: t('raceAuditRoleUnnamed'),
           incompleteBadge: t('raceAuditRoleIncompleteBadge'),
+          displayName: ordinal ? `${baseName} #${ordinal}` : baseName,
         }),
         onChange: (nextPresetId) => {
           if (savingRef.current || isDoneLocked || !canPickAuditRolePreset(resolvedAuditPresets, slot.presetId, nextPresetId)) return;
@@ -1016,9 +1015,9 @@ export default function RaceTuneSheet({
           );
         },
       };
-    }
+    });
     return out;
-  }, [auditorCtrl, canEditAuditorRoster, isDoneLocked, resolvedAuditPresets, t]);
+  }, [auditorCtrl, auditorOrdinals, canEditAuditorRoster, isDoneLocked, resolvedAuditPresets, t]);
   const roleMeta = useMemo<Partial<Record<RaceRole, RaceRoleItemMeta>>>(() => {
     const out: Partial<Record<RaceRole, RaceRoleItemMeta>> = {};
     for (const role of tuneRoles) {
@@ -1363,14 +1362,6 @@ export default function RaceTuneSheet({
                   </div>
                 )}
 
-                {conflictOpen && (
-                  <MobileCwdConflictNotice
-                    busy={saving}
-                    onWait={() => setConflictOpen(false)}
-                    onProceed={() => void save(true)}
-                  />
-                )}
-
                 <p className="mt-2.5 px-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
                   {t(isReopenMode ? 'raceReopenTitle' : overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
                 </p>
@@ -1384,7 +1375,7 @@ export default function RaceTuneSheet({
           <button
             type="button"
             disabled={saving || loading || catalogLoading || !canSave}
-            onClick={() => void save(false)}
+            onClick={() => void save()}
             className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold transition active:scale-[0.99] ${
               canSave && !loading && !catalogLoading ? 'text-white shadow-sm' : 'cursor-default'
             }`}

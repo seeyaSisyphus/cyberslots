@@ -10,9 +10,118 @@
 
 import type { RaceAuditResult, RaceGroup } from './race';
 
-/** 裁决行正则：冒号接受半角与全角（中文标点习惯的审计员会写 `VERDICT：FAIL`，
- *  只认半角会把它误判成「未交卷」而白烧一次重审）。 */
-const VERDICT_LINE = /VERDICT[:：]\s*(PASS|FAIL)/i;
+/** 从可信需求/提炼稿中抽取的外部路径候选与语义意图（供主进程拍照对比，不采信审计员自由文本）。 */
+export interface ExtractedExternalTargetPath {
+  path: string;
+  intent: 'write' | 'reference' | 'ambiguous';
+}
+
+export interface ExternalTargetExtractionResult {
+  paths: ExtractedExternalTargetPath[];
+  ambiguous: boolean;
+  hasGlob: boolean;
+  hasUnc: boolean;
+}
+
+const WRITE_INTENT_RE =
+  /(?:写入|写出|写到|输出到?|保存到?|生成到?|导出到?|创建|新建|修改|编辑|更新|删除|移除|覆盖|write\s+to|save\s+to|output\s+to|export\s+to|create|update|modify|edit|delete|remove)\s*$/i;
+const REF_INTENT_RE =
+  /(?:参考|读取|阅读|依据|参照|基于|查看|读入|对比|根据|read\s+from|based\s+on|refer(?:ence)?(?:\s+to)?|compare\s+with)\s*$/i;
+const GLOB_META_RE = /[*?[\]]/;
+const PROJECT_REL_FILE_RE =
+  /(?:^|[\s`'"（(【])(?:\.\/)?(?:[A-Za-z0-9._-]+\/[\w./-]+\.[A-Za-z0-9]{1,8}|(?:package\.json|package-lock\.json|pnpm-lock\.yaml|tsconfig(?:\.[A-Za-z0-9_-]+)?\.json|[\w.-]+\.config\.(?:ts|js|mjs|cjs)|AGENTS\.md|README\.md|Dockerfile|Makefile|index\.html))(?=$|[\s`'"）)】，,。;；:：])/i;
+
+function trimTrailingPunctuation(raw: string): string {
+  return raw.replace(/[，,。;；:：)）\]】'"]+$/, '').trim();
+}
+
+function classifyPathIntent(prefix: string): 'write' | 'reference' | 'ambiguous' {
+  const tail = prefix.slice(-32);
+  if (WRITE_INTENT_RE.test(tail)) return 'write';
+  if (REF_INTENT_RE.test(tail)) return 'reference';
+  return 'ambiguous';
+}
+
+/** 从需求文本抽取绝对路径或 `~` 路径（引号/反引号优先以保留空格路径；最多 `maxPaths` 个）。 */
+export function extractExternalTargetPaths(
+  text: string,
+  opts: { maxPaths?: number; isWin32: boolean },
+): ExternalTargetExtractionResult {
+  const maxPaths = opts.maxPaths ?? 16;
+  const allowDrive = opts.isWin32;
+  const paths: ExtractedExternalTargetPath[] = [];
+  const seen = new Set<string>();
+  let ambiguous = false;
+  let hasGlob = false;
+  let hasUnc = false;
+
+  const isCandidateExternal = (raw: string): boolean => {
+    if (/^\\\\/.test(raw)) return true;
+    if (/^~(?:[\\/]|$)/.test(raw)) return true;
+    if (/^\/(?!\/)/.test(raw) && !raw.startsWith('/api/')) return true;
+    if (allowDrive && /^[A-Za-z]:[\\/]/.test(raw)) return true;
+    return false;
+  };
+
+  const pushCandidate = (raw: string, startIdx: number): void => {
+    const cleaned = trimTrailingPunctuation(raw.trim());
+    if (!cleaned || !isCandidateExternal(cleaned)) return;
+    if (/^\\\\/.test(cleaned)) {
+      hasUnc = true;
+      return;
+    }
+    if (GLOB_META_RE.test(cleaned)) {
+      hasGlob = true;
+      return;
+    }
+    if (seen.has(cleaned)) return;
+    seen.add(cleaned);
+    if (paths.length >= maxPaths) {
+      ambiguous = true;
+      return;
+    }
+    const intent = classifyPathIntent(text.slice(Math.max(0, startIdx - 40), startIdx));
+    if (intent === 'ambiguous') ambiguous = true;
+    paths.push({ path: cleaned, intent });
+  };
+
+  // 1) 引号 / 反引号包裹（支持带空格与中文路径）
+  const maskedSpans: Array<[number, number]> = [];
+  const quotedRe = /[`'"]([^`'"\r\n]{2,260})[`'"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = quotedRe.exec(text)) !== null) {
+    maskedSpans.push([m.index, m.index + m[0].length]);
+    pushCandidate(m[1]!, m.index);
+  }
+
+  const inMasked = (idx: number): boolean => maskedSpans.some(([s, e]) => idx >= s && idx < e);
+
+  // 2) 裸路径（POSIX `/...`、`~/...`、Win32 `C:\...` / `\\host\...`）
+  const bareRe = allowDrive
+    ? /(?:\\\\[^\s`'"]+|[A-Za-z]:[\\/][^\s`'"，,。;；)）]+|~[\\/][^\s`'"，,。;；)）]+|\/[^\s`'"，,。;；)）]+)/g
+    : /(?:\\\\[^\s`'"]+|~[\\/][^\s`'"，,。;；)）]+|\/[^\s`'"，,。;；)）]+)/g;
+  while ((m = bareRe.exec(text)) !== null) {
+    if (inMasked(m.index)) continue;
+    const prev = m.index > 0 ? text[m.index - 1]! : '';
+    if (prev && /[A-Za-z0-9:._-]/.test(prev)) continue;
+    pushCandidate(m[0]!, m.index);
+  }
+
+  return { paths, ambiguous, hasGlob, hasUnc };
+}
+
+/** 保守检测需求文本是否提及项目内常见相对路径（供混合任务防误豁免）。 */
+export function textMentionsProjectFile(text: string): boolean {
+  return PROJECT_REL_FILE_RE.test(text);
+}
+
+/** 历史扁平解析器的无锚点裁决行正则，专供 {@link extractAuditIssuesLegacy} 精确重放旧版落盘数据。 */
+const LEGACY_VERDICT_LINE = /VERDICT[:：]\s*(PASS|FAIL)/i;
+
+/** 独立裁决行正则：仅匹配独占一行的 `VERDICT: PASS/FAIL`（接受全角冒号及行级 Markdown 修饰），
+ *  防止正文摘要行内提及 `` `VERDICT: FAIL` `` 时误截断问题提取或吞掉整段结论（2027-01-01 事故）。 */
+const VERDICT_LINE =
+  /^\s*(?:#{1,6}\s+)?(?:\*\*|__|`|~~)?\s*VERDICT(?:\*\*|__)?\s*[:：](?:\*\*|__)?\s*(PASS|FAIL)(?:\*\*|__|`|~~)?\s*[.。]?\s*$/i;
 
 /** 仅在工作区 diff 为空、且审计员经只读取证核实工作区外目标路径/非文件终态满足方案时声明的显式凭据行。 */
 const EXTERNAL_VERIFIED_LINE = /^\s*EXTERNAL_TARGET_VERIFIED[:：]\s*(.+?)\s*$/i;
@@ -229,7 +338,7 @@ function extractAuditIssuesLegacy(text: string, afterHeaderOnly: boolean): strin
       continue;
     }
     if (inFence) continue;
-    if (VERDICT_LINE.test(line)) break;
+    if (LEGACY_VERDICT_LINE.test(line)) break;
     const header = parseAuditSectionHeader(raw, true);
     if (afterHeaderOnly) {
       if (!captureHeader) {
@@ -315,6 +424,44 @@ function appendSubText(title: string, sub: string): string {
   if (/：\s*$/.test(title)) return `${title.trimEnd()}${sub}`;
   if (/:\s*$/.test(title)) return `${title.trimEnd()} ${sub}`;
   return `${title}：${sub}`;
+}
+
+/** 判定当前小节头是否终止「必须修复的问题」采集（供层级提取与修复正文裁剪共用单一真源）。 */
+function doesHeaderEndMustFixCapture(
+  captureHeader: ParsedAuditSectionHeader,
+  header: ParsedAuditSectionHeader,
+  parsedLines: readonly ParsedLine[],
+  idx: number,
+  quoteDepth: number,
+  sectionHadIndentedItem: boolean,
+): { endsCapture: boolean; isIssueBullet: boolean } {
+  const isNonIssue = NON_ISSUE_SECTION_RE.test(header.title);
+  const isIssueBullet = isIssueBulletHeader(header, parsedLines, idx, quoteDepth);
+  if (isNonIssue) return { endsCapture: true, isIssueBullet };
+  if (captureHeader.kind === 'atx') {
+    return { endsCapture: header.kind === 'atx' && header.level <= captureHeader.level, isIssueBullet };
+  }
+  if (captureHeader.kind === 'bold' || captureHeader.kind === 'plain') {
+    return {
+      endsCapture:
+        header.kind === 'atx' ||
+        ((header.kind === 'bold' || header.kind === 'plain') && header.indent <= captureHeader.indent),
+      isIssueBullet,
+    };
+  }
+  // captureHeader 为 bullet-bold（如 `- **必须修复的问题**：`）：
+  // 若节内条目确实缩进在它之下，回到同级同类型 bullet-bold 视为下一节；
+  // 若节内条目本身是零缩进平铺写法（如直接跟 `1. ...` / `- **...**：`），则不因同级问题条目提前终止。
+  return {
+    endsCapture:
+      header.kind === 'atx' ||
+      ((header.kind === 'bold' || header.kind === 'plain') && header.indent <= captureHeader.indent) ||
+      (header.kind === 'bullet-bold' &&
+        header.indent <= captureHeader.indent &&
+        Boolean(header.numbered) === Boolean(captureHeader.numbered) &&
+        (sectionHadIndentedItem || !isIssueBullet)),
+    isIssueBullet,
+  };
 }
 
 /**
@@ -460,31 +607,21 @@ function extractAuditIssuesHierarchical(text: string, afterHeaderOnly: boolean):
         continue;
       }
       if (header) {
-        const isNonIssue = NON_ISSUE_SECTION_RE.test(header.title);
-        const isIssueBullet = isIssueBulletHeader(header, parsedLines, i, p.quoteDepth);
-        let endsCapture = isNonIssue;
-        if (!endsCapture) {
-          if (captureHeader.kind === 'atx') {
-            endsCapture = header.kind === 'atx' && header.level <= captureHeader.level;
-          } else if (captureHeader.kind === 'bold' || captureHeader.kind === 'plain') {
-            endsCapture =
-              header.kind === 'atx' ||
-              ((header.kind === 'bold' || header.kind === 'plain') && header.indent <= captureHeader.indent);
-          } else {
-            // captureHeader 为 bullet-bold（如 `- **必须修复的问题**：`）：
-            // 若节内条目确实缩进在它之下，回到同级同类型 bullet-bold 视为下一节；
-            // 若节内条目本身是零缩进平铺写法（如直接跟 `1. ...` / `- **...**：`），则不因同级问题条目提前终止。
-            endsCapture =
-              header.kind === 'atx' ||
-              ((header.kind === 'bold' || header.kind === 'plain') && header.indent <= captureHeader.indent) ||
-              (header.kind === 'bullet-bold' &&
-                header.indent <= captureHeader.indent &&
-                Boolean(header.numbered) === Boolean(captureHeader.numbered) &&
-                (sectionHadIndentedItem || !isIssueBullet));
-          }
-        }
+        const { endsCapture, isIssueBullet } = doesHeaderEndMustFixCapture(
+          captureHeader,
+          header,
+          parsedLines,
+          i,
+          p.quoteDepth,
+          sectionHadIndentedItem,
+        );
         if (endsCapture) {
           flushOpenIssue();
+          if (MUST_FIX_SECTION_RE.test(header.title)) {
+            captureHeader = header;
+            sectionHadIndentedItem = false;
+            continue;
+          }
           break;
         }
         if (!isIssueBullet) {
@@ -601,13 +738,23 @@ function extractAuditIssuesHierarchical(text: string, afterHeaderOnly: boolean):
     titleCounts.set(c.text, (titleCounts.get(c.text) ?? 0) + 1);
   }
   return collected.map((c) => {
+    let text = c.text;
     if ((titleCounts.get(c.text) ?? 0) > 1) {
       const distinctSub =
         c.subLines.find((s) => !isBareSubLabel(s) && !c.text.includes(s)) ??
         (c.rescued ? undefined : (c.firstSubItem ?? c.fallbackSubItem));
-      if (distinctSub) return appendSubText(c.text, distinctSub);
+      if (distinctSub) text = appendSubText(c.text, distinctSub);
     }
-    return c.text;
+    // 父标题与子行合起来满足实锤门槛时，仅附加证据行；路径孤证不改变问题清单展示。
+    if (auditIssueHasConcreteEvidence(text)) return text;
+    const hasSubPath = c.subLines.some((line) => AUDIT_PATH_LINE_RE.test(line));
+    if (!auditIssueHasConcreteEvidence([text, ...c.subLines].join('\n')) && !(hasSubPath && /不会恢复|超时|阻塞/.test(text))) {
+      return text;
+    }
+    const evidenceLines = c.subLines.filter((line) =>
+      AUDIT_PATH_LINE_RE.test(line) || AUDIT_TRIGGER_RE.test(line) || AUDIT_OUTCOME_RE.test(line),
+    );
+    return evidenceLines.length > 0 ? `${text}\n${evidenceLines.join('\n')}` : text;
   });
 }
 
@@ -800,26 +947,473 @@ export function migrateRacesAuditIssues(data: unknown): unknown {
  * 走「未交卷重审」而不是把它当成「FAIL 且无可修条目」去空转修复回合
  * （2026-08-19 事故：空条目修复指令烧掉了最后一个修复配额）。
  */
-export function parseAuditVerdict(transcript: string): {
+const AUDIT_PATH_LINE_RE = /(?:^|[\s`'"([{<])(?:[A-Za-z]:[\\/]|\/|\.{0,2}[\\/])?[^\s`'"<>()[\]{}]+\.[A-Za-z0-9]+:\d+(?::\d+)?(?:-\d+)?/;
+const AUDIT_TRIGGER_RE = /触发|复现|反例|调用链|执行路径|触发路径|使用[^\n]{0,40}时|when\b|repro(?:duce|duction)?\b|trigger(?:ed|ing)?\b|scenario\b/i;
+const AUDIT_OUTCOME_RE = /导致|抛(?:出|异常)?|报错|崩溃|绕过|无法|拒绝|失败|异常|错误|返回(?:了)?\s*\S+|throws?\b|fails?\b|errors?\b|crash(?:es)?\b|bypass(?:es|ed)?\b|reject(?:s|ed)?\b|invalid\b|unexpected\b/i;
+
+/** Must-Fix 进入修复回环的最低机械证据：文件/行号与真实触发路径（或反例）缺一不可。 */
+export function auditIssueHasConcreteEvidence(issue: string): boolean {
+  const pathLine = AUDIT_PATH_LINE_RE.test(issue);
+  const trigger = AUDIT_TRIGGER_RE.test(issue) || AUDIT_OUTCOME_RE.test(issue);
+  return pathLine && trigger;
+}
+
+/** 仅匹配显式 `race-verdict` 围栏（严禁匹配普通 `json` 围栏，防代码引用劫持裁决）。 */
+const VERDICT_JSON_FENCE_ALL_RE = /```race-verdict[ \t]*\r?\n([\s\S]*?)\r?\n```/gi;
+const ABS_EXTERNAL_PATH_RE = /^(?:\/(?!\/)|~(?:[\\/]|$)|[A-Za-z]:[\\/])/;
+
+export interface ParsedAuditVerdict {
   passed: boolean;
   issues: string[];
   issuesTruncated: boolean;
   body: string;
   hasVerdict: boolean;
-} {
+  /** 结构化判决块中显式声明已核验的外部目标路径（仅供主进程与快照变更全覆盖校验）。 */
+  verifiedExternalPaths?: string[];
+  /** 是否命中结构化 JSON 判决块。 */
+  structured?: boolean;
+}
+
+function findStandaloneVerdictLine(text: string): RegExpExecArray | null {
+  let inFence = false;
+  let last: RegExpExecArray | null = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (FENCE_LINE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = VERDICT_LINE.exec(line);
+    if (m) last = m;
+  }
+  return last;
+}
+
+function stripVerdictFencesAndLines(text: string): string {
+  const withoutFences = text.replace(VERDICT_JSON_FENCE_ALL_RE, '');
+  const out: string[] = [];
+  let inFence = false;
+  for (const raw of withoutFences.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (FENCE_LINE.test(line)) {
+      inFence = !inFence;
+      out.push(raw);
+      continue;
+    }
+    if (!inFence && VERDICT_LINE.test(line)) continue;
+    out.push(raw);
+  }
+  return out.join('\n').trim();
+}
+
+function sanitizeVerifiedExternalPaths(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const p = item.trim();
+    if (!p || p.length > 1024 || !ABS_EXTERNAL_PATH_RE.test(p) || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+    if (out.length >= 16) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function tryParseStructuredVerdict(text: string, lineVerdictMatch: RegExpExecArray | null): ParsedAuditVerdict | null {
+  VERDICT_JSON_FENCE_ALL_RE.lastIndex = 0;
+  let lastRawJson: string | undefined;
+  let match: RegExpExecArray | null;
+  while ((match = VERDICT_JSON_FENCE_ALL_RE.exec(text)) !== null) {
+    lastRawJson = match[1];
+  }
+  if (!lastRawJson) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lastRawJson.trim());
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const rawVerdict = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
+  if (rawVerdict !== 'PASS' && rawVerdict !== 'FAIL') return null;
+  const passed = rawVerdict === 'PASS';
+  const strippedBody = stripVerdictFencesAndLines(text);
+
+  // 若同时存在显式 `VERDICT:` 行且两者矛盾，一律判未交卷走重审，绝不静默采信任一方。
+  if (lineVerdictMatch) {
+    const linePassed = lineVerdictMatch[1]!.toUpperCase() === 'PASS';
+    if (linePassed !== passed) {
+      return {
+        passed: false,
+        issues: [],
+        issuesTruncated: false,
+        body: strippedBody,
+        hasVerdict: false,
+      };
+    }
+  }
+
+  const rawIssues = Array.isArray(obj.issues) ? obj.issues : [];
+  const issues: string[] = [];
+  for (const item of rawIssues) {
+    if (typeof item === 'string' && item.trim()) {
+      issues.push(item.trim());
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const it = item as Record<string, unknown>;
+      const loc = typeof it.location === 'string' ? it.location.trim() : '';
+      const summary = typeof it.summary === 'string' ? it.summary.trim() : '';
+      const trigger = typeof it.trigger === 'string' ? it.trigger.trim() : '';
+      const parts = [loc, summary, trigger ? `触发：${trigger}` : ''].filter(Boolean);
+      if (parts.length > 0) issues.push(parts.join('；'));
+    }
+  }
+  const verifiedExternalPaths = sanitizeVerifiedExternalPaths(obj.verifiedExternalPaths);
+  const textWithoutFences = text.replace(VERDICT_JSON_FENCE_ALL_RE, '').trim();
+  // 结构化 FAIL 缺/空 issues 时回落正文 markdown 必改小节提取（保留 VERDICT 行供截断尾注），防止误停摆。
+  const finalIssues = passed
+    ? []
+    : issues.length > 0
+      ? issues
+      : extractAuditIssuesForText(textWithoutFences, false);
+  const issuesTruncated = !passed && finalIssues.length > MAX_AUDIT_ISSUES;
+  return {
+    passed,
+    issues: finalIssues.slice(0, MAX_AUDIT_ISSUES),
+    issuesTruncated,
+    body: strippedBody,
+    hasVerdict: true,
+    structured: true,
+    ...(verifiedExternalPaths ? { verifiedExternalPaths } : {}),
+  };
+}
+
+export function parseAuditVerdict(transcript: string): ParsedAuditVerdict {
   const text = transcript.trim();
-  const m = VERDICT_LINE.exec(text);
-  const keywordPass = /审计通过|通过审计|no issues/i.test(text);
-  const passed = m ? m[1]!.toUpperCase() === 'PASS' : keywordPass;
-  // Strip the machine-readable VERDICT line from the display body.
-  const body = text.replace(/^.*VERDICT[:：]\s*(PASS|FAIL).*$/im, '').trim();
-  const extracted = passed ? [] : extractAuditIssuesForText(text, false);
+  const m = findStandaloneVerdictLine(text);
+  const structured = tryParseStructuredVerdict(text, m);
+  if (structured) return structured;
+  // 移除 keywordPass 兜底：`/审计通过|通过审计|no issues/i` 会把「尚未审计通过」误判成 PASS；
+  // 无显式 `VERDICT: PASS/FAIL` 一律视为 `hasVerdict: false` 走重审。
+  const passed = m ? m[1]!.toUpperCase() === 'PASS' : false;
+  // 展示正文统一剥离 race-verdict 围栏（含解析失败的残片）与 VERDICT 行；
+  // 问题提取保留 VERDICT 行边界，避免把 VERDICT 之后的附注误收进问题清单。
+  const textWithoutFences = text.replace(VERDICT_JSON_FENCE_ALL_RE, '').trim();
+  const body = stripVerdictFencesAndLines(text);
+  const extracted = passed ? [] : extractAuditIssuesForText(textWithoutFences, false);
   const issuesTruncated = !passed && extracted.length > MAX_AUDIT_ISSUES;
   return {
     passed,
     issues: extracted.slice(0, MAX_AUDIT_ISSUES),
     issuesTruncated,
     body,
-    hasVerdict: !!m || keywordPass,
+    hasVerdict: Boolean(m),
   };
+}
+
+const FENCE_OPEN_CAPTURE_RE = /^\s*(`{3,}|~{3,})/;
+
+function advanceFenceState(
+  line: string,
+  state: { char: '`' | '~' | null; len: number },
+): boolean {
+  const m = FENCE_OPEN_CAPTURE_RE.exec(line);
+  if (!state.char) {
+    if (!m) return false;
+    state.char = m[1]![0] as '`' | '~';
+    state.len = m[1]!.length;
+    return true;
+  }
+  if (!m) return false;
+  if (m[1]![0] === state.char && m[1]!.length >= state.len && line.trim() === m[1]) {
+    state.char = null;
+    state.len = 0;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 裁剪单路审计正文以供修复提示词使用（复用解析器同一套小节词法、缩进与代码围栏状态机）：
+ * - 命中一个或多个标准「必须修复的问题」小节且**标题下含非空正文** → 原样保留这些小节（含全部子项、代码围栏与表格）；
+ * - 必改小节只有裸标题或未命中标准小节（如结构化 `race-verdict` 或自由正文）→ 剔除「已通过项 / 非阻塞建议 / 总结」等非待修小节；
+ * - 异常或裁剪结果为空 → fail-open 返回原文（绝不漏修）。
+ */
+export function sliceAuditMustFixForRepair(body: string): string {
+  const trimmedBody = body.trim();
+  if (!trimmedBody) return '';
+  try {
+    const rawLines = trimmedBody.split('\n');
+    const parsedLines = rawLines.map(parseLine);
+
+    const sections: string[] = [];
+    const fence = { char: null as '`' | '~' | null, len: 0 };
+    let captureHeader: ParsedAuditSectionHeader | null = null;
+    let sectionLines: string[] = [];
+    let sectionHadIndentedItem = false;
+    let openListIndent: number | null = null;
+    let openListQuoteDepth = 0;
+
+    const flushSection = (): void => {
+      if (sectionLines.length > 0) {
+        const joined = sectionLines.join('\n').trimEnd();
+        const bodyOnly = sectionLines.slice(1).join('\n').trim();
+        if (joined && bodyOnly) sections.push(joined);
+      }
+      captureHeader = null;
+      sectionLines = [];
+      sectionHadIndentedItem = false;
+      openListIndent = null;
+    };
+
+    for (let i = 0; i < parsedLines.length; i++) {
+      const raw = rawLines[i]!;
+      const p = parsedLines[i]!;
+      const line = p.trimmed;
+
+      const wasInFence = fence.char !== null;
+      const toggled = advanceFenceState(line, fence);
+      if (wasInFence || toggled) {
+        if (captureHeader) sectionLines.push(raw);
+        continue;
+      }
+      if (VERDICT_LINE.test(line)) {
+        flushSection();
+        break;
+      }
+
+      const nestedInOpenList =
+        captureHeader !== null &&
+        openListIndent !== null &&
+        ((p.quoteDepth === openListQuoteDepth && p.indent > openListIndent) ||
+          (p.quoteDepth > openListQuoteDepth && (p.quoteLevelIndents[openListQuoteDepth] ?? 0) > openListIndent));
+
+      const nestedAtx = nestedInOpenList ? MD_HEADING_CAPTURE.exec(line) : null;
+      const nestedAtxBreaksOuter = Boolean(
+        nestedAtx && captureHeader?.kind === 'atx' && nestedAtx[1]!.length <= captureHeader.level,
+      );
+      if (captureHeader && nestedInOpenList && !nestedAtxBreaksOuter) {
+        sectionLines.push(raw);
+        continue;
+      }
+
+      const header = parseAuditSectionHeader(p.unquoted, false);
+      if (!captureHeader) {
+        if (header && MUST_FIX_SECTION_RE.test(header.title)) {
+          captureHeader = header;
+          sectionLines = [raw];
+          sectionHadIndentedItem = false;
+          openListIndent = null;
+        }
+        continue;
+      }
+
+      if (header) {
+        const { endsCapture } = doesHeaderEndMustFixCapture(
+          captureHeader,
+          header,
+          parsedLines,
+          i,
+          p.quoteDepth,
+          sectionHadIndentedItem,
+        );
+        if (endsCapture) {
+          flushSection();
+          if (MUST_FIX_SECTION_RE.test(header.title)) {
+            captureHeader = header;
+            sectionLines = [raw];
+            sectionHadIndentedItem = false;
+            openListIndent = null;
+          }
+          continue;
+        }
+      }
+
+      sectionLines.push(raw);
+      if (!line) continue;
+      if (AUDIT_ISSUE_LIST_LINE.test(line)) {
+        if (captureHeader.kind === 'bullet-bold' && p.indent > captureHeader.indent) {
+          sectionHadIndentedItem = true;
+        }
+        openListIndent = p.indent;
+        openListQuoteDepth = p.quoteDepth;
+      } else if (openListIndent !== null && (p.quoteDepth < openListQuoteDepth || p.indent <= openListIndent)) {
+        openListIndent = null;
+      }
+    }
+    flushSection();
+
+    if (sections.length > 0) {
+      return sections.join('\n\n');
+    }
+
+    // 兜底：无可用标准「必须修复的问题」小节时，剔除非待修小节（保留其余全部正文与结构细节）。
+    const kept: string[] = [];
+    let skipping: ParsedAuditSectionHeader | null = null;
+    const fbFence = { char: null as '`' | '~' | null, len: 0 };
+    let fbOpenListIndent: number | null = null;
+    let fbOpenListQuoteDepth = 0;
+
+    for (let i = 0; i < parsedLines.length; i++) {
+      const raw = rawLines[i]!;
+      const p = parsedLines[i]!;
+      const line = p.trimmed;
+
+      const wasInFence = fbFence.char !== null;
+      const toggled = advanceFenceState(line, fbFence);
+      if (wasInFence || toggled) {
+        if (!skipping) kept.push(raw);
+        continue;
+      }
+      if (VERDICT_LINE.test(line)) break;
+
+      const fbNestedInList =
+        !skipping &&
+        fbOpenListIndent !== null &&
+        ((p.quoteDepth === fbOpenListQuoteDepth && p.indent > fbOpenListIndent) ||
+          (p.quoteDepth > fbOpenListQuoteDepth && (p.quoteLevelIndents[fbOpenListQuoteDepth] ?? 0) > fbOpenListIndent));
+      if (fbNestedInList) {
+        kept.push(raw);
+        continue;
+      }
+
+      if (
+        skipping &&
+        skipping.kind === 'bullet-bold' &&
+        line &&
+        !parseAuditSectionHeader(p.unquoted, false) &&
+        p.indent <= skipping.indent
+      ) {
+        skipping = null;
+      }
+
+      const header = parseAuditSectionHeader(p.unquoted, false);
+      if (header) {
+        if (NON_ISSUE_SECTION_RE.test(header.title)) {
+          skipping = header;
+          fbOpenListIndent = null;
+          continue;
+        }
+        if (skipping) {
+          const endsSkip =
+            skipping.kind === 'atx'
+              ? header.kind === 'atx' && header.level <= skipping.level
+              : header.kind === 'atx' || header.indent <= skipping.indent;
+          if (endsSkip) skipping = null;
+        }
+      }
+      if (skipping) continue;
+      kept.push(raw);
+      if (!line) continue;
+      if (AUDIT_ISSUE_LIST_LINE.test(line)) {
+        fbOpenListIndent = p.indent;
+        fbOpenListQuoteDepth = p.quoteDepth;
+      } else if (fbOpenListIndent !== null && (p.quoteDepth < fbOpenListQuoteDepth || p.indent <= fbOpenListIndent)) {
+        fbOpenListIndent = null;
+      }
+    }
+
+    const fallbackResult = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    return fallbackResult || trimmedBody;
+  } catch {
+    return trimmedBody;
+  }
+}
+
+export interface RepairAuditBodyResult {
+  body?: string;
+  /** true = 至少有一路保留了未裁剪完整原文（供修复提示词选用准确表头）。 */
+  anyLaneRaw: boolean;
+}
+
+/**
+ * 为修复提示词构造按槽位裁剪的审计正文（含是否包含未裁剪原文路标记）：
+ * - 多路 `subAudits` 逐路处理，跳过通过路、保留 `## label（状态）` 头行；
+ * - 某路自身 `issuesTruncated` 或提取异常时仅该路保留完整原文，其余路照常裁剪；
+ * - 单路与多路口径统一（含 `fault.message` 与空 `body` 回落 `- issue`）。
+ */
+export function buildAuditBodyForRepairDetailed(
+  audit: Pick<RaceAuditResult, 'body' | 'issuesTruncated' | 'subAudits'>,
+  lang: 'zh' | 'en' = 'zh',
+): RepairAuditBodyResult {
+  try {
+    const subs = audit.subAudits;
+    if (Array.isArray(subs) && subs.length > 0) {
+      if (subs.length === 1) {
+        const single = subs[0]!;
+        if (single.fault?.message?.trim()) {
+          return { body: single.fault.message.trim(), anyLaneRaw: true };
+        }
+        const raw = single.body?.trim() || audit.body?.trim() || '';
+        if (!raw) {
+          if (single.issues.length > 0) {
+            return { body: single.issues.map((it) => `- ${it}`).join('\n'), anyLaneRaw: false };
+          }
+          return { anyLaneRaw: false };
+        }
+        if (single.issuesTruncated || audit.issuesTruncated) return { body: raw, anyLaneRaw: true };
+        const sliced = sliceAuditMustFixForRepair(raw);
+        return sliced ? { body: sliced, anyLaneRaw: false } : { body: raw, anyLaneRaw: true };
+      }
+      const sections: string[] = [];
+      let anyLaneRaw = false;
+      for (let i = 0; i < subs.length; i++) {
+        const sub = subs[i]!;
+        if (sub.passed && !sub.fault) continue;
+        const label = sub.label?.trim() || (lang === 'en' ? `Auditor ${i + 1}` : `审计 ${i + 1}`);
+        const statusText = sub.fault
+          ? lang === 'en'
+            ? 'Fault'
+            : '异常'
+          : lang === 'en'
+            ? 'FAIL'
+            : '未通过';
+        const rawSubBody = sub.body?.trim() ?? '';
+        let content: string;
+        if (sub.fault) {
+          content = sub.fault.message?.trim() || rawSubBody || statusText;
+          anyLaneRaw = true;
+        } else if (rawSubBody) {
+          if (sub.issuesTruncated) {
+            content = rawSubBody;
+            anyLaneRaw = true;
+          } else {
+            const sliced = sliceAuditMustFixForRepair(rawSubBody);
+            if (sliced) content = sliced;
+            else {
+              content = rawSubBody;
+              anyLaneRaw = true;
+            }
+          }
+        } else if (sub.issues.length > 0) {
+          content = sub.issues.map((it) => `- ${it}`).join('\n');
+        } else {
+          content = statusText;
+        }
+        sections.push(`## ${label}（${statusText}）\n\n${content}`);
+      }
+      if (sections.length > 0) return { body: sections.join('\n\n---\n\n'), anyLaneRaw };
+      const fallback = audit.body?.trim();
+      return fallback ? { body: fallback, anyLaneRaw: true } : { anyLaneRaw: false };
+    }
+
+    const rawBody = audit.body?.trim();
+    if (!rawBody) return { anyLaneRaw: false };
+    if (audit.issuesTruncated) return { body: rawBody, anyLaneRaw: true };
+    const sliced = sliceAuditMustFixForRepair(rawBody);
+    return sliced ? { body: sliced, anyLaneRaw: false } : { body: rawBody, anyLaneRaw: true };
+  } catch {
+    const rawFallback = audit.body?.trim();
+    return rawFallback ? { body: rawFallback, anyLaneRaw: true } : { anyLaneRaw: false };
+  }
+}
+
+export function buildAuditBodyForRepair(
+  audit: Pick<RaceAuditResult, 'body' | 'issuesTruncated' | 'subAudits'>,
+  lang: 'zh' | 'en' = 'zh',
+): string | undefined {
+  return buildAuditBodyForRepairDetailed(audit, lang).body;
 }

@@ -25,8 +25,9 @@ import RaceLaneSheet from "./RaceLaneSheet";
 import { buildRenderItems } from "./StreamItems";
 import { client, useRemoteStore } from "../store/remoteStore";
 import { useI18nStore } from "../i18n";
-import type { RemoteMessage } from "../rpc/protocol";
+import type { PendingApproval, RemoteMessage } from "../rpc/protocol";
 import type { RaceRole } from "@shared/race";
+import { MOBILE_Z_CLASS } from "../layers/zIndex";
 import type { RaceViewModel } from "@shared/raceViewModel";
 import {
   makeTestRaceViewModel,
@@ -65,6 +66,20 @@ const RACE: RaceViewModel<string> = {
     ...RACE_BASE.roleViews,
     racerB: { ...RACE_BASE.roleViews.racerB!, inputTokens: 1234, outputTokens: 567 },
   },
+};
+
+const LANE_APPROVAL: PendingApproval = {
+  sessionId: 'sess-race-b',
+  requestId: 'computer:activate-1',
+  isQuestion: false,
+  title: '[桌面] 激活窗口 handle 81788932',
+  dangerous: false,
+  origin: 'computer',
+  options: [
+    { optionId: 'deny', name: '拒绝', kind: 'deny' },
+    { optionId: 'allow_once', name: '允许一次', kind: 'allow_once' },
+  ],
+  createdAt: 2300,
 };
 
 /** 已结束回合：user -> thinking -> Bash -> 正文 -> turn_end。 */
@@ -336,6 +351,68 @@ describe("RaceLaneSheet 执行过程渲染", () => {
       thinkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(r.host.textContent ?? "").toContain("Let me search common dev directories.");
+  });
+
+  it("待审批时去审批在执行过程抽屉上层打开，并可提交允许", async () => {
+    const r = await renderSheet(RUNNING_MSGS);
+    root = r.root;
+    await act(async () => {
+      useRemoteStore.setState({ approvals: [LANE_APPROVAL], connState: 'ready' });
+    });
+
+    const openButton = Array.from(r.host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('去审批'),
+    );
+    expect(openButton).toBeTruthy();
+    await clickEl(openButton);
+
+    const approvalOverlay = Array.from(document.body.querySelectorAll<HTMLElement>('.fixed.inset-0')).find((el) =>
+      (el.textContent ?? '').includes('允许一次'),
+    );
+    expect(approvalOverlay).toBeTruthy();
+    expect(approvalOverlay?.className).toContain(MOBILE_Z_CLASS.highSheet);
+    expect(approvalOverlay?.parentElement).toBe(document.body);
+
+    const allowButton = Array.from(approvalOverlay!.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('允许一次'),
+    );
+    await clickEl(allowButton);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(callMock).toHaveBeenCalledWith('approval.respond', {
+      sessionId: LANE_APPROVAL.sessionId,
+      requestId: LANE_APPROVAL.requestId,
+      optionId: 'allow_once',
+      note: undefined,
+    });
+  });
+
+  it("去审批对账发现已失效时收卡并明确提示", async () => {
+    const r = await renderSheet(RUNNING_MSGS);
+    root = r.root;
+    await act(async () => {
+      useRemoteStore.setState({ approvals: [LANE_APPROVAL], connState: 'ready' });
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'approval.list') return [];
+      if (method === 'race.messages') return { total: RUNNING_MSGS.length, items: RUNNING_MSGS };
+      return {};
+    });
+
+    const openButton = Array.from(r.host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('去审批'),
+    );
+    await clickEl(openButton);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(callMock).toHaveBeenCalledWith('approval.list', undefined, 8_000);
+    expect(useRemoteStore.getState().toast?.message).toContain('已处理或已超时');
+    expect(useRemoteStore.getState().approvals).toEqual([]);
+    expect(document.body.textContent).not.toContain('允许一次');
   });
 
   it("完整对话脉络：继承消息不进入过程流，交接与裁剪说明按整列排列", async () => {

@@ -311,4 +311,56 @@ describe('ContextSeedEditor', () => {
     click(includeAllBtn!);
     expect(onIncludeAllAssistant).toHaveBeenCalledTimes(1);
   });
+
+  it('分阶段超直带上限（100k）显示真实字数、分两档提示，并支持展开标记超限省略与将截断', () => {
+    const onStartDistill = vi.fn();
+    const overBItems: RaceSeedItem[] = [
+      { id: 'u1', text: 'A'.repeat(40_000), kind: 'normal', checked: true },
+      { id: 'u2', text: 'B'.repeat(55_000), kind: 'normal', checked: true },
+      { id: 'u3', text: 'C'.repeat(55_000), kind: 'normal', checked: true },
+      { id: 'u4', text: '最后方案', kind: 'normal', checked: true },
+    ];
+    render({
+      items: overBItems,
+      recipients: ['builder', 'auditor'],
+      mode: 'conversation',
+      onStartDistill,
+    });
+    const noticeB = container.querySelector('[data-testid="race-seed-budget-notice"]');
+    expect(noticeB).not.toBeNull();
+    expect(noticeB?.textContent).toContain('超出直带上限');
+    expect(container.textContent).toContain('/ 100,000 字');
+    const distillBtn = buttonByText(translate('raceDistillTrigger'));
+    expect(distillBtn).toBeDefined();
+    click(distillBtn!);
+    expect(onStartDistill).toHaveBeenCalledTimes(1);
+
+    const filterBtn = buttonByText(translate('raceSeedBudgetExpandFilter'));
+    expect(filterBtn).toBeDefined();
+    click(filterBtn!);
+    expect(container.querySelector('[data-seed-clipped-badge]')?.textContent).toBe('将截断');
+    expect(container.querySelector('[data-seed-omitted-badge]')?.textContent).toBe('超限省略');
+    const u4Row = container.querySelectorAll('[data-seed-budget-status="kept"]');
+    expect(u4Row.length).toBeGreaterThanOrEqual(1);
+
+    // 超出提炼上限（160k）时切换为两上限并列的诚实提示
+    act(() => roots.pop()?.unmount());
+    container.innerHTML = '';
+    const overAItems: RaceSeedItem[] = [
+      { id: 'u1', text: 'A'.repeat(60_000), kind: 'normal', checked: true },
+      { id: 'u2', text: 'B'.repeat(60_000), kind: 'normal', checked: true },
+      { id: 'u3', text: 'C'.repeat(60_000), kind: 'normal', checked: true },
+      { id: 'u4', text: '最后方案', kind: 'normal', checked: true },
+    ];
+    render({
+      items: overAItems,
+      recipients: ['builder', 'auditor'],
+      mode: 'conversation',
+      onStartDistill,
+    });
+    const noticeA = container.querySelector('[data-testid="race-seed-budget-notice"]');
+    expect(noticeA?.textContent).toContain('100,000');
+    expect(noticeA?.textContent).toContain('160,000');
+    expect(noticeA?.textContent).toContain('写清最终要求');
+  });
 });

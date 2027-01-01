@@ -28,7 +28,10 @@ import {
   type RaceFlowSpec,
 } from '@shared/raceFlow';
 import { availableDesignateStrategies } from '@shared/raceM3Ui';
-import { evaluateRaceLaunchReadiness } from '@shared/raceRequirementContext';
+import {
+  evaluateRaceLaunchReadiness,
+  type RaceLaunchReadinessResult,
+} from '@shared/raceRequirementContext';
 import { preJudgeModeSpec } from '@shared/raceSpec';
 
 export interface RaceLaunchPrefill {
@@ -66,7 +69,6 @@ export interface RaceLaunchControllerResult {
   readonly promptDerived: boolean;
   readonly continuation: RaceContinuationRef | undefined;
   readonly continuationRequestId: string | undefined;
-  readonly cwdConflictOpen: boolean;
   readonly participatesInPlanning: boolean;
   readonly participatesInBuilding: boolean;
   readonly participatesInAuditing: boolean;
@@ -81,22 +83,33 @@ export interface RaceLaunchControllerResult {
   readonly validDesignateStrategies: readonly RaceAdoptStrategy[];
   setMode: (next: RaceWorkflowMode) => void;
   setSourcePlan: (next: string) => void;
-  setCwdConflictOpen: (open: boolean) => void;
   bumpLaunchRunId: () => void;
   resetFromPrefill: (prefill?: RaceLaunchPrefill | null) => void;
   convergeDesignateStrategy: (
     strategy: RaceAdoptStrategy | undefined,
   ) => DesignateStrategyValidation;
+  evaluateReadiness: (params: {
+    prompt: string;
+    preJudgeMode: RacePreJudgeMode;
+    designateStrategy?: RaceAdoptStrategy;
+    checkedContextCount?: number;
+    checkedUserCount?: number;
+    auditGenericDefectOnly?: boolean;
+    hostChanges?: { ready: boolean; hasChanges: boolean };
+    hasCwd?: boolean;
+  }) => RaceLaunchReadinessResult;
   canSubmit: (params: {
     prompt: string;
     preJudgeMode: RacePreJudgeMode;
     designateStrategy?: RaceAdoptStrategy;
     checkedContextCount?: number;
+    checkedUserCount?: number;
+    auditGenericDefectOnly?: boolean;
     hostChanges?: { ready: boolean; hasChanges: boolean };
     hasCwd?: boolean;
     busy?: boolean;
   }) => boolean;
-  buildCreateExtras: (opts?: { forceConcurrentWrite?: boolean }) => {
+  buildCreateExtras: (opts?: { auditGenericDefectOnly?: boolean }) => {
     mode: RaceWorkflowMode;
     sourcePlan?: string;
     critiqueSourceMessageId?: string;
@@ -104,7 +117,7 @@ export interface RaceLaunchControllerResult {
     inheritedAttachmentTurnIds?: string[];
     continuation?: RaceContinuationRef;
     continuationRequestId?: string;
-    forceConcurrentWrite?: boolean;
+    auditGenericDefectOnly?: boolean;
   };
 }
 
@@ -123,7 +136,6 @@ export function useRaceLaunchController(opts: {
   const [promptDerived, setPromptDerived] = useState(false);
   const [continuation, setContinuation] = useState<RaceContinuationRef | undefined>(undefined);
   const [continuationRequestId, setContinuationRequestId] = useState<string | undefined>(undefined);
-  const [cwdConflictOpen, setCwdConflictOpen] = useState(false);
 
   const spec = RACE_FLOW_SPECS[mode];
   const participatesInPlanning = spec.participatesInPlanning;
@@ -163,7 +175,6 @@ export function useRaceLaunchController(opts: {
     const resolved = resolveRaceWorkflowMode(next);
     setModeState(resolved);
     setLaunchRunId((n) => n + 1);
-    setCwdConflictOpen(false);
     if (resolved !== 'build_audit') {
       setContinuation(undefined);
       setContinuationRequestId(undefined);
@@ -172,7 +183,6 @@ export function useRaceLaunchController(opts: {
 
   const setSourcePlan = useCallback((next: string) => {
     setSourcePlanState(next);
-    setCwdConflictOpen(false);
   }, []);
 
   const resetFromPrefill = useCallback((prefill?: RaceLaunchPrefill | null) => {
@@ -189,7 +199,6 @@ export function useRaceLaunchController(opts: {
     setPromptDerived(Boolean(prefill?.promptDerived));
     setContinuation(nextMode === 'build_audit' ? prefill?.continuation : undefined);
     setContinuationRequestId(nextMode === 'build_audit' ? prefill?.continuationRequestId : undefined);
-    setCwdConflictOpen(false);
   }, []);
 
   const convergeDesignateStrategy = useCallback(
@@ -202,17 +211,17 @@ export function useRaceLaunchController(opts: {
     [participatesInPlanning, validDesignateStrategies],
   );
 
-  const canSubmit = useCallback(
+  const evaluateReadiness = useCallback(
     (params: {
       prompt: string;
       preJudgeMode: RacePreJudgeMode;
       designateStrategy?: RaceAdoptStrategy;
       checkedContextCount?: number;
+      checkedUserCount?: number;
+      auditGenericDefectOnly?: boolean;
       hostChanges?: { ready: boolean; hasChanges: boolean };
       hasCwd?: boolean;
-      busy?: boolean;
-    }): boolean => {
-      if (params.busy) return false;
+    }): RaceLaunchReadinessResult => {
       const designateInvalid =
         participatesInPlanning &&
         preJudgeModeSpec(params.preJudgeMode).usesDesignateStrategy &&
@@ -221,17 +230,37 @@ export function useRaceLaunchController(opts: {
         prompt: params.prompt,
         sourcePlan: trimmedSourcePlan || undefined,
         checkedContextCount: params.checkedContextCount,
+        ...(params.checkedUserCount !== undefined ? { checkedUserCount: params.checkedUserCount } : {}),
+        ...(params.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
         hasCloneBundle: Boolean(cloneFromBundleRef && cloneHasTextBasis),
         hostChanges: params.hostChanges,
         hasCwd: params.hasCwd,
         designateInvalid,
-      }).canSubmit;
+      });
     },
     [cloneFromBundleRef, cloneHasTextBasis, mode, participatesInPlanning, trimmedSourcePlan, validDesignateStrategies],
   );
 
+  const canSubmit = useCallback(
+    (params: {
+      prompt: string;
+      preJudgeMode: RacePreJudgeMode;
+      designateStrategy?: RaceAdoptStrategy;
+      checkedContextCount?: number;
+      checkedUserCount?: number;
+      auditGenericDefectOnly?: boolean;
+      hostChanges?: { ready: boolean; hasChanges: boolean };
+      hasCwd?: boolean;
+      busy?: boolean;
+    }): boolean => {
+      if (params.busy) return false;
+      return evaluateReadiness(params).canSubmit;
+    },
+    [evaluateReadiness],
+  );
+
   const buildCreateExtras = useCallback(
-    (extraOpts?: { forceConcurrentWrite?: boolean }) => ({
+    (extraOpts?: { auditGenericDefectOnly?: boolean }) => ({
       mode,
       ...(trimmedSourcePlan && spec.acceptsSourcePlan ? { sourcePlan: trimmedSourcePlan } : {}),
       ...(critiqueSourceMessageId ? { critiqueSourceMessageId } : {}),
@@ -239,7 +268,7 @@ export function useRaceLaunchController(opts: {
       ...(inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: [...inheritedAttachmentTurnIds] } : {}),
       ...(mode === 'build_audit' && continuation ? { continuation } : {}),
       ...(mode === 'build_audit' && continuationRequestId ? { continuationRequestId } : {}),
-      ...(extraOpts?.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+      ...(extraOpts?.auditGenericDefectOnly ? { auditGenericDefectOnly: true } : {}),
     }),
     [cloneFromBundleRef, continuation, continuationRequestId, critiqueSourceMessageId, inheritedAttachmentTurnIds, mode, spec.acceptsSourcePlan, trimmedSourcePlan],
   );
@@ -258,7 +287,6 @@ export function useRaceLaunchController(opts: {
     promptDerived,
     continuation,
     continuationRequestId,
-    cwdConflictOpen,
     participatesInPlanning,
     participatesInBuilding,
     participatesInAuditing,
@@ -273,10 +301,10 @@ export function useRaceLaunchController(opts: {
     validDesignateStrategies,
     setMode,
     setSourcePlan,
-    setCwdConflictOpen,
     bumpLaunchRunId,
     resetFromPrefill,
     convergeDesignateStrategy,
+    evaluateReadiness,
     canSubmit,
     buildCreateExtras,
   };

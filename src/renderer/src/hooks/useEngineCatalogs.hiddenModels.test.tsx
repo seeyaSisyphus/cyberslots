@@ -360,12 +360,22 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
     useChatStore.setState({
       opencodeCatalog: null,
       dshCatalog: {
-        models: [{ slug: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'deepseek-v4.1-flash' }],
+        models: [
+          { slug: 'deepseek/deepseek-v4.1-flash', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: 'deepseek-v4.1-flash' },
+          { slug: 'common-agent', provider: 'deepseek', model: 'deepseek-v4.1-flash', displayName: undefined },
+        ],
         presets: [],
       },
       claudeModelLabels: null,
       codexProviderCatalogs: {},
     });
+    setEngineConfigsSnapshot({
+      ...CONFIG_SNAPSHOT,
+      kimi: {
+        exists: true,
+        providers: [{ id: 'moonshot', type: 'openai', baseUrl: '', hasKey: false, models: [{ alias: 'kimi-user-alias', model: 'upstream-id', efforts: ['high'] }] }],
+      },
+    } as unknown as EngineConfigsSnapshot);
     let labelFn: ReturnType<typeof useEngineModelLabel> | null = null;
     const el = document.createElement('div');
     document.body.appendChild(el);
@@ -379,6 +389,8 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
     });
     expect(labelFn!('opencode', 'openrouter/anthropic/claude-3.5-sonnet', 'Claude 3.5 Sonnet')).toBe('Claude 3.5 Sonnet');
     expect(labelFn!('dsh', 'deepseek/deepseek-v4.1-flash', 'Stale Old Label')).toBe('deepseek-v4.1-flash');
+    expect(labelFn!('dsh', 'common-agent', 'Stale Old Label')).toBe('common-agent');
+    expect(labelFn!('kimi', 'kimi-user-alias', 'upstream-id')).toBe('kimi-user-alias');
     expect(labelFn!('claude', 'sonnet', 'deepseek-v4-pro')).toBe('deepseek-v4-pro');
     expect(labelFn!('claude', 'default', 'Default（跟随登录）')).toBe('Default (follows login)');
     await act(async () => {

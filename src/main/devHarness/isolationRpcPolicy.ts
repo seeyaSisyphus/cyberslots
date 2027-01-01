@@ -206,6 +206,7 @@ export function assertHarnessRpcAllowed(
     'race.reopen',
     'race.setPreJudgeMode',
     'race.artifact',
+    'race.handoffToHost',
     'race.messageBody',
     'race.workflowTranscript',
     'race.overrideAudit',

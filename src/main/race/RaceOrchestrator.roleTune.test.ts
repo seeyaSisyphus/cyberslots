@@ -1274,7 +1274,7 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
         busySet.delete(sid);
       },
       isSessionBusy: (sid) => busySet.has(sid),
-      transcript: () => '### 必须修复的问题\n1. 缺少方案主体实现。\nVERDICT: FAIL',
+      transcript: () => '### 必须修复的问题\n1. 位置: src/a.ts:1 缺少方案主体实现；触发：执行主流程时缺少返回分支\nVERDICT: FAIL',
       changesDigest: async () => 'M src/shared/types.ts',
       onTurnEnded: (sid, cb) => {
         listeners.set(sid, cb as never);
@@ -1392,7 +1392,7 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
   }, 60000);
 
   it('T17 审计期提前切换执行者引擎：解绑空闲旧会话并保留改动账本，审计 FAIL 后新执行者带最终方案上场', async () => {
-    const failAudit = '### 必须修复的问题\n1. 补齐 b.ts 实现\nVERDICT: FAIL';
+    const failAudit = '### 必须修复的问题\n1. 位置: b.ts:1 补齐实现；触发：调用方执行时缺少返回分支\nVERDICT: FAIL';
     const digestCalls: string[] = [];
     const { host, spawns, prompts, cancels } = makeHarness({
       'role-auditor-old': ['__HANG__', PASS_AUDIT],

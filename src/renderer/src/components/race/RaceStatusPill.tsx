@@ -111,6 +111,9 @@ export type RacePillTitleKey =
   | 'raceStatusFinalize'
   | 'raceStatusInterrupted'
   | 'raceStatusUndelivered'
+  | 'raceStatusUndeliveredAuditorsExhausted'
+  | 'raceStatusUndeliveredExternalTarget'
+  | 'raceStatusDeliveredUnaudited'
   | 'raceStatusError'
   | 'raceStatusDone';
 
@@ -127,7 +130,13 @@ const PILL_TITLE_KEY_BY_KIND: Record<RacePillKind, RacePillTitleKey> = {
 
 /** 标题键选择（纯函数，供单测）。 */
 export function pillTitleKeyForRace(race: RaceViewModel): RacePillTitleKey {
-  return PILL_TITLE_KEY_BY_KIND[resolveRaceSurfaceActions(race, { platform: 'desktop' }).pill.kind];
+  const kind = resolveRaceSurfaceActions(race, { platform: 'desktop' }).pill.kind;
+  if (kind === 'undelivered') {
+    if (race.decisionReason === 'auditors_exhausted') return 'raceStatusUndeliveredAuditorsExhausted';
+    if (race.decisionReason === 'external_target_unverified') return 'raceStatusUndeliveredExternalTarget';
+  }
+  if (kind === 'done' && race.unaudited) return 'raceStatusDeliveredUnaudited';
+  return PILL_TITLE_KEY_BY_KIND[kind];
 }
 
 export type RacePillActionKey =

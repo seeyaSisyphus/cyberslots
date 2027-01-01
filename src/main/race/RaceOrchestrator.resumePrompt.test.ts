@@ -58,7 +58,7 @@ const ROLES: RaceRoleConfigs = {
 
 /** 带唯一标记的最终方案：断言「重发整份方案」时按它判定。 */
 const FINAL_PLAN = '## 目标\n把 X 改成 Y。\n## 实施步骤\n1. 改 a.ts；\n2. 改 b.ts。\n## 验收标准\n单测全绿。';
-const AUDIT_FAIL = '## 审计结论\n改动不完整。\n必须修复的问题\n- 改 b.ts 未完成\nVERDICT: FAIL';
+const AUDIT_FAIL = '## 审计结论\n改动不完整。\n必须修复的问题\n- b.ts:1 改 b.ts 未完成，导致验收失败\nVERDICT: FAIL';
 
 interface Sent {
   sessionId: string;
@@ -156,8 +156,8 @@ describe('赛马中断恢复的提示词口径', () => {
 
   it('T2 building 中断恢复发「从中断点继续」，不再重发整份方案', async () => {
     const h = makeHarness();
-    // 已开跑过（模拟：首次进入时已发过方案、回合在飞时被打断）
-    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    // 已开跑过且引擎已受理（模拟：首次进入时已发过方案、回合在飞时被打断）
+    const g = makeGroup({ buildingStartedFor: 'b1', buildingAcceptedFor: 'b1', interrupted: true });
     const orch = new RaceOrchestrator(h.host, [g]);
     orch.resume(g.id);
     await flush();
@@ -171,7 +171,7 @@ describe('赛马中断恢复的提示词口径', () => {
 
   it('T3 切离 building 即清标记（否则回炉再进会只发「继续」而执行者手里没有方案）', async () => {
     const h = makeHarness();
-    const g = makeGroup({ buildingStartedFor: 'b1' });
+    const g = makeGroup({ buildingStartedFor: 'b1', buildingAcceptedFor: 'b1' });
     const orch = new RaceOrchestrator(h.host, [g]);
     orch.resume(g.id);
     await flush();
@@ -224,6 +224,7 @@ describe('赛马中断恢复的提示词口径', () => {
           trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
           startedAt: 1,
           builderStartedFor: 'b1', // 本轮修复指令已发给该 builder（中断在收笔前）
+          builderAcceptedFor: 'b1',
         },
       ],
     });
@@ -243,7 +244,7 @@ describe('赛马中断恢复的提示词口径', () => {
     // RaceManager.prompt 的 busy-guard 同步抛出 → safe() 把 interrupted/error
     // 写回 —— 第一条链明明在正常跑，界面却被标成「已打断」并弹错误横幅。
     const h = makeHarness();
-    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    const g = makeGroup({ buildingStartedFor: 'b1', buildingAcceptedFor: 'b1', interrupted: true });
     const orch = new RaceOrchestrator(h.host, [g]);
 
     orch.resume(g.id); // 第一条链（builder 回合保持「在飞」，不 endTurn）
@@ -280,7 +281,7 @@ describe('赛马中断恢复的提示词口径', () => {
     // 若无条件撤回标记，下次恢复会重发整份【最终方案】—— 正是本次要修的
     // 原始 bug（把已做了一半的改动从头再做一遍）。
     const h = makeHarness({ failPromptFor: (sid) => sid === 'b1' });
-    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    const g = makeGroup({ buildingStartedFor: 'b1', buildingAcceptedFor: 'b1', interrupted: true });
     const orch = new RaceOrchestrator(h.host, [g]);
     orch.resume(g.id);
     await flush();
@@ -324,6 +325,7 @@ describe('赛马中断恢复的提示词口径', () => {
           trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
           startedAt: 1,
           builderStartedFor: 'b1',
+          builderAcceptedFor: 'b1',
         },
       ],
     });
@@ -472,7 +474,7 @@ describe('赛马中断恢复的提示词口径', () => {
     expect(reauditPrompt).toContain('M b.ts (+8/-0)');
 
     // 5) 复审再次 FAIL → 第 2 轮修复仍由同一个 newBuilderSid 承担 → 不再重复灌【最终方案】
-    auditorReply = '### 必须修复的问题\n1. 补充边界单测\nVERDICT: FAIL';
+    auditorReply = '### 必须修复的问题\n1. b.test.ts:12 补充边界单测，否则空输入导致异常\nVERDICT: FAIL';
     h.endTurn(auditorSid);
     await flush();
     expect(g.stage).toBe('repairing');

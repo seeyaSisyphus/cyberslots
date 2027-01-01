@@ -13,7 +13,6 @@ import { useI18nStore } from '../i18n';
 import RaceAuditCard from './RaceAuditCard';
 import {
   MobileBuilderHandoverBar,
-  MobileCwdConflictNotice,
   MobileHostRaceLockBanner,
   MobileMidRacePreJudgeBar,
   MobileRaceMenuRows,
@@ -74,11 +73,12 @@ function makeUndeliveredVm(): RaceViewModel<string> {
 }
 
 describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
-  it('RaceAuditCard undelivered 渲染追加轮数步进器 / 续修 / 换执行者续修，支持 cwd 冲突二级确认', async () => {
+  it('RaceAuditCard undelivered 渲染追加轮数步进器 / 续修 / 换执行者续修，不渲染 cwd 并发确认条', async () => {
     const reopenSpy = vi.fn().mockResolvedValue(false);
+    const showToast = vi.fn();
     useRemoteStore.setState({
       reopenRace: reopenSpy,
-      raceLastCwdConflict: { raceId: 'r-undeliv', action: 'reopen', seq: 1 },
+      showToast,
     } as never);
     const onSwapBuilder = vi.fn();
     const el = mount(
@@ -97,7 +97,8 @@ describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
       resumeBtn.click();
     });
     expect(reopenSpy).toHaveBeenCalledWith('r-undeliv', { addRounds: 3 });
-    expect(el.querySelector('[data-testid="mobile-race-cwd-conflict"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="mobile-race-cwd-conflict"]')).toBeNull();
+    expect(showToast).toHaveBeenCalled();
 
     const swapBtn = Array.from(el.querySelectorAll('button')).find((b) => b.textContent?.includes('换执行者续修'))!;
     act(() => {
@@ -156,7 +157,7 @@ describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
     expect(el.textContent).toContain('等共 6 个文件');
   });
 
-  it('MobileMidRacePreJudgeBar, MobileHostRaceLockBanner, MobileCwdConflictNotice, MobileRaceMenuRows 交互完整', () => {
+  it('MobileMidRacePreJudgeBar, MobileHostRaceLockBanner, MobileRaceMenuRows 交互完整', () => {
     const onModeChange = vi.fn();
     const onStrategyChange = vi.fn();
     const elPre = mount(
@@ -184,16 +185,6 @@ describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
       unlockBtn.click();
     });
     expect(onUnlock).toHaveBeenCalledTimes(1);
-
-    const onWait = vi.fn();
-    const onProceed = vi.fn();
-    const elConf = mount(<MobileCwdConflictNotice onWait={onWait} onProceed={onProceed} />);
-    act(() => {
-      Array.from(elConf.querySelectorAll('button'))[0]!.click();
-      Array.from(elConf.querySelectorAll('button'))[1]!.click();
-    });
-    expect(onWait).toHaveBeenCalledTimes(1);
-    expect(onProceed).toHaveBeenCalledTimes(1);
 
     const onClone = vi.fn();
     const doneRace = makeUndeliveredVm();

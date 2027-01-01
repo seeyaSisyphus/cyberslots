@@ -51,12 +51,17 @@ export function collectBuilderSessionIds(g: RaceGroup): string[] {
   return ids;
 }
 
-/** 丢弃前任改动失败时的统一用户可理解报错。 */
-export function cleanRollbackFailedError(): Error {
+/** 丢弃前任改动失败时的统一用户可理解报错（契约 694：透传冲突文件清单）。 */
+export function cleanRollbackFailedError(revertRes?: { reason?: string; conflictFiles?: string[] }): Error {
+  const files = revertRes?.conflictFiles?.filter(Boolean) ?? [];
+  const sample = files.slice(0, 5).join(', ');
+  const more = files.length > 5 ? ` …(+${files.length - 5})` : '';
+  const suffixZh = sample ? `；冲突文件：${sample}${more}` : '';
+  const suffixEn = sample ? ` (conflicts: ${sample}${more})` : '';
   return new Error(
     L(
-      '无法干净回退前任执行者改动（存在冲突或缺少影子快照），已暂停续修以避免混杂修改；请在宿主变更面板处置，或改选「保留改动续修」。',
-      'Could not cleanly revert previous builder changes (conflict or missing shadow baseline); paused to avoid mixed edits. Resolve in Host Changes or choose keep & continue.',
+      `无法干净回退前任执行者改动（存在冲突或缺少影子快照）${suffixZh}，已暂停续修以避免混杂修改；请在宿主变更面板处置，或改选「保留改动续修」。`,
+      `Could not cleanly revert previous builder changes (conflict or missing shadow baseline)${suffixEn}; paused to avoid mixed edits. Resolve in Host Changes or choose keep & continue.`,
     ),
   );
 }
@@ -535,7 +540,14 @@ function applyRaceUpdateBuilder(
         const rt = ctx.runtimeOf(g.id);
         if (rt.generation !== gen || !rt.revertingBuilder || g.stage === 'done') return;
         if (!revertRes.reverted) {
-          throw cleanRollbackFailedError();
+          if (revertRes.conflictFiles?.length) {
+            log.warn('race', 'builder revert failed with conflicts', {
+              raceId: g.id,
+              conflictCount: revertRes.conflictFiles.length,
+              conflictFiles: revertRes.conflictFiles.slice(0, 10),
+            });
+          }
+          throw cleanRollbackFailedError(revertRes);
         }
         revertedOk = true;
         ctx.commitTransition(g, {

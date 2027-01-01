@@ -827,6 +827,160 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(excRecipe.assistantPolicy).toBe('exclude-all');
   });
 
+  it('发令瞬间（在途推送与离场动画期间）不把刚发起的赛马计入同工作区提示，失败后恢复实时计数', async () => {
+    const workCwd = '/repo/app';
+    useChatStore.setState({
+      sessions: [{ id: 's1', title: '测试会话', engine: 'codex', chatMode: 'work', cwd: workCwd } as never],
+      activeSessionId: 's1',
+    });
+
+    const newRaceVm = makeTestRaceViewModel({
+      id: 'r-new',
+      parentSessionId: 's1',
+      cwd: workCwd,
+      stage: 'planning',
+      prompt: '发令测试任务',
+    });
+    const siblingRaceVm = makeTestRaceViewModel({
+      id: 'r-sibling',
+      parentSessionId: 'other-host',
+      cwd: workCwd,
+      stage: 'planning',
+      prompt: '同目录另一场赛马',
+    });
+
+    let deferred = Promise.withResolvers<unknown>();
+    const cyberslots = (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots;
+    cyberslots.raceCreate = async (payload: Record<string, unknown>) => {
+      raceCreatePayload = payload;
+      return deferred.promise;
+    };
+
+    // 场景 1：0 场起步 → 发令在途收到新赛马推送 → 成功收起离场动画期间，始终不出提示条
+    useRaceStore.setState({ setupOpen: true, creating: false, races: {} });
+    renderSetup();
+    await flush();
+    typePrompt('发令测试任务');
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    await act(async () => {
+      fireButton().click();
+      await Promise.resolve();
+    });
+    act(() => {
+      useRaceStore.setState({ races: { [newRaceVm.id]: newRaceVm } });
+    });
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    await act(async () => {
+      deferred.resolve(newRaceVm);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(false);
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    // 卸载旧实例以干净测下一场景
+    while (roots.length > 0) {
+      const r = roots.pop();
+      act(() => r?.unmount());
+    }
+
+    // 场景 2：已有 1 场同目录赛马 → 打开与发令前后均不展示并发提示
+    deferred = Promise.withResolvers<unknown>();
+    useRaceStore.setState({ setupOpen: true, creating: false, races: { [siblingRaceVm.id]: siblingRaceVm } });
+    renderSetup();
+    await flush();
+    typePrompt('第二场任务');
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    await act(async () => {
+      fireButton().click();
+      await Promise.resolve();
+    });
+    act(() => {
+      useRaceStore.setState({
+        races: { [siblingRaceVm.id]: siblingRaceVm, [newRaceVm.id]: newRaceVm },
+      });
+    });
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    await act(async () => {
+      deferred.resolve(newRaceVm);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(false);
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    while (roots.length > 0) {
+      const r = roots.pop();
+      act(() => r?.unmount());
+    }
+
+    // 场景 3：发令异常时弹窗保持打开，但不出同工作区并发提示条
+    deferred = Promise.withResolvers<unknown>();
+    useRaceStore.setState({ setupOpen: true, creating: false, races: {} });
+    renderSetup();
+    await flush();
+    typePrompt('冲突测试任务');
+    await act(async () => {
+      fireButton().click();
+      await Promise.resolve();
+    });
+    act(() => {
+      useRaceStore.setState({ races: { [siblingRaceVm.id]: siblingRaceVm } });
+    });
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+
+    await act(async () => {
+      deferred.reject(new Error('network_failed'));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(true);
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+    expect(document.querySelector('[data-testid="race-cwd-conflict-strip"]')).toBeNull();
+
+    while (roots.length > 0) {
+      const r = roots.pop();
+      act(() => r?.unmount());
+    }
+
+    // 场景 4：trustCheck 审批后由 store 直接 resume() startRace（本地 starting=false）→ store.creating 同样冻结计数
+    deferred = Promise.withResolvers<unknown>();
+    useRaceStore.setState({ setupOpen: true, creating: false, races: {} });
+    renderSetup();
+    await flush();
+    let storeStartPromise!: Promise<void>;
+    await act(async () => {
+      storeStartPromise = useRaceStore.getState().startRace(
+        '审批恢复发令',
+        workCwd,
+        {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+        's1',
+      );
+      await Promise.resolve();
+    });
+    expect(useRaceStore.getState().creating).toBe(true);
+    act(() => {
+      useRaceStore.setState({ races: { [newRaceVm.id]: newRaceVm } });
+    });
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+    await act(async () => {
+      deferred.resolve(newRaceVm);
+      await storeStartPromise;
+    });
+    expect(useRaceStore.getState().creating).toBe(false);
+    expect(useRaceStore.getState().setupOpen).toBe(false);
+    expect(document.querySelector('[data-testid="race-setup-cwd-notice"]')).toBeNull();
+  });
+
   it('activeSessionId 为空时优先按 setupHostSessionId 解析宿主会话、cwd、上下文摘录与 parentSessionId，并在关闭/发令后清空', async () => {
     const hostCwd = '/zoom/host/repo';
     const prevRaceCreate = window.cyberslots.raceCreate;
@@ -875,5 +1029,236 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     } finally {
       window.cyberslots.raceCreate = prevRaceCreate;
     }
+  });
+
+  it('提炼完成且历史图超限时展示告警并提供「仅留最新 N 张」与「不带历史图」一键处理', async () => {
+    let distillListener: ((ev: unknown) => void) | undefined;
+    let startedRunId = '1';
+    const prev = window.cyberslots as unknown as Record<string, unknown>;
+    prev.raceDistillStart = async (req: { launchRunId: string }) => {
+      startedRunId = req.launchRunId;
+      return { taskId: 'd-26' };
+    };
+    prev.raceDistillCancel = async () => ({ cancelled: true });
+    prev.raceDistillGet = async () => null;
+    prev.onRaceDistillEvent = (cb: (ev: unknown) => void) => {
+      distillListener = cb;
+      return () => {
+        distillListener = undefined;
+      };
+    };
+    useRichMessages();
+    renderSetup();
+    await flush();
+
+    const trigger = document.querySelector('[data-testid="race-distill-trigger"]') as HTMLButtonElement;
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      distillListener?.({
+        hostSessionId: 's1',
+        taskId: 'd-26',
+        launchRunId: startedRunId,
+        mode: 'full',
+        status: 'done',
+        snapshot: {
+          taskId: 'd-26',
+          hostSessionId: 's1',
+          mode: 'full',
+          launchRunId: startedRunId,
+          status: 'done',
+          spec: '## 目标\n完成改造',
+          sourceTurnCount: 1,
+          inheritedImageCount: 26,
+          startedAt: 1,
+          endedAt: 2,
+        },
+        ts: 2,
+      });
+      await Promise.resolve();
+    });
+
+    const warnBanner = document.querySelector('[data-testid="race-distill-inherited-images-warning"]');
+    expect(warnBanner?.textContent).toContain('26');
+    expect(warnBanner?.textContent).toContain('6');
+
+    // 选「仅留最新 6 张」后发令 → 透传 inheritedAttachmentTurnIds + inheritedImageLimit: 6
+    const keepLatest = document.querySelector('[data-testid="race-distill-inherited-keep-latest"]') as HTMLButtonElement;
+    expect(keepLatest.textContent).toContain('仅留最新 6 张');
+    act(() => keepLatest.click());
+    expect(document.querySelector('[data-testid="race-distill-inherited-images-latest"]')?.textContent).toContain('6');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(raceCreatePayload?.inheritedAttachmentTurnIds).toEqual(['u1']);
+    expect(raceCreatePayload?.inheritedImageLimit).toBe(6);
+
+    // 点胶囊上的 ×（不带历史图）后发令 → 传空数组且不传 inheritedImageLimit
+    const readPayload = (): Record<string, unknown> | undefined => raceCreatePayload;
+    raceCreatePayload = undefined;
+    const dropBtn = document.querySelector('[data-testid="race-distill-inherited-images-latest"] button') as HTMLButtonElement;
+    act(() => dropBtn.click());
+    expect(document.querySelector('[data-testid="race-distill-inherited-images-none"]')?.textContent).toContain('未带历史图');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(readPayload()?.inheritedAttachmentTurnIds).toEqual([]);
+    expect(readPayload()?.inheritedImageLimit).toBeUndefined();
+  });
+
+  it('提炼 running 态在工具栏正下方渲染五段式状态条：引擎图标 + 目录短模型名 + 实际档位 + 滚尾预览 + 取消', async () => {
+    let distillListener: ((ev: unknown) => void) | undefined;
+    let startedRunId = '1';
+    const prev = window.cyberslots as unknown as Record<string, unknown>;
+    prev.raceDistillStart = async (req: { launchRunId: string }) => {
+      startedRunId = req.launchRunId;
+      return { taskId: 'd-run' };
+    };
+    prev.raceDistillCancel = async () => ({ cancelled: true });
+    prev.raceDistillGet = async () => null;
+    prev.onRaceDistillEvent = (cb: (ev: unknown) => void) => {
+      distillListener = cb;
+      return () => {
+        distillListener = undefined;
+      };
+    };
+    useRichMessages();
+    renderSetup();
+    await flush();
+
+    const trigger = document.querySelector('[data-testid="race-distill-trigger"]') as HTMLButtonElement;
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+
+    const emitRunning = async (opts: {
+      engine: string;
+      modelId: string;
+      effort?: string;
+      preview?: string;
+    }): Promise<void> => {
+      await act(async () => {
+        distillListener?.({
+          hostSessionId: 's1',
+          taskId: 'd-run',
+          launchRunId: startedRunId,
+          mode: 'full',
+          status: 'running',
+          snapshot: {
+            taskId: 'd-run',
+            hostSessionId: 's1',
+            mode: 'full',
+            launchRunId: startedRunId,
+            status: 'running',
+            startedAt: 1,
+            engine: opts.engine,
+            modelId: opts.modelId,
+            ...(opts.effort ? { effort: opts.effort } : {}),
+            ...(opts.preview ? { streamPreview: opts.preview } : {}),
+          },
+          ts: 1,
+        });
+        await Promise.resolve();
+      });
+    };
+    const runningRow = (): HTMLElement =>
+      document.querySelector('[data-testid="race-distill-running"]') as HTMLElement;
+
+    // 首字前：等待文案（.activity-text 双层流光）+ 身份锚点（目录短名 + 实际档位）
+    await emitRunning({ engine: 'claude', modelId: 'sonnet', effort: 'low' });
+    expect(fireButton().disabled).toBe(true);
+    fireButton().click();
+    expect(raceCreatePayload).toBeUndefined();
+    // 满宽独立槽位（位于工具栏正下方）
+    const slot = document.querySelector('[data-testid="race-distill-slot"]') as HTMLElement;
+    expect(slot).toBeTruthy();
+    const row = runningRow();
+    expect(row).toBeTruthy();
+    expect(slot.contains(row)).toBe(true);
+    expect(row.querySelector('.activity-text')?.getAttribute('data-text')).toContain('正在提炼');
+    // 目录短名（claude 静态别名表），不是裸 modelId
+    expect(document.querySelector('[data-testid="race-distill-running-model"]')?.textContent).toContain('Sonnet');
+    expect(document.querySelector('[data-testid="race-distill-running-effort"]')?.textContent).toBe('Low');
+    expect(row.querySelector('svg')).not.toBeNull();
+    expect(document.querySelector('[data-testid="race-distill-running-cursor"]')).toBeNull();
+    // 外层满宽容器
+    expect(row.className).toContain('basis-full');
+    expect(row.textContent).toContain('✦');
+
+    // 流式到达：撤掉流光切实色滚尾 + 细光标；目录缺失回落 modelId；无有效档位省略胶囊
+    await emitRunning({ engine: 'codex', modelId: 'wb/g:unknown-model', preview: '正在整理目标范围与待确认项' });
+    const row2 = runningRow();
+    expect(row2.querySelector('.activity-text')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="race-distill-running-preview"]')?.textContent,
+    ).toContain('正在整理目标范围与待确认项');
+    expect(document.querySelector('[data-testid="race-distill-running-cursor"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="race-distill-running-effort"]')).toBeNull();
+    expect(document.querySelector('[data-testid="race-distill-running-model"]')?.textContent).toBe('wb/g:unknown-model');
+  });
+
+  it('宿主变更探针与主进程同源排除 ignored；真实未提交改动仍可发起审计', async () => {
+    Object.assign(window.cyberslots, {
+      sessionChangesList: async () => [
+        { path: 'src/ignored.ts', name: 'ignored.ts', adds: 9, dels: 0, status: 'added', sessions: 1, gitState: 'ignored', confidence: 'confirmed' },
+      ],
+    });
+    renderSetup();
+    await flush();
+    clickButtonByText('审计现有改动');
+    await flush();
+    expect(fireButton().disabled).toBe(true);
+
+    Object.assign(window.cyberslots, {
+      sessionChangesList: async () => [
+        { path: 'src/a.ts', name: 'a.ts', adds: 2, dels: 1, status: 'modified', sessions: 1, confidence: 'confirmed' },
+      ],
+    });
+    act(() => {
+      const tick = useChatStore.getState().changesRefreshTick.s1 ?? 0;
+      useChatStore.setState({ changesRefreshTick: { s1: tick + 1 } });
+    });
+    await flush();
+    // 空主框仅宿主改动时需先勾选通用缺陷审计确认框才解锁发令按钮。
+    expect(fireButton().disabled).toBe(true);
+    const confirmBox = document.querySelector('[data-race-audit-generic-confirm]') as HTMLInputElement | null;
+    expect(confirmBox).not.toBeNull();
+    act(() => {
+      confirmBox!.click();
+    });
+    await flush();
+    expect(fireButton().disabled).toBe(false);
+  });
+
+  it('输入框支持点击放大占满弹窗主体，Esc 优先收起而不关闭弹窗，且保留同一 textarea 内容', async () => {
+    useRichMessages();
+    renderSetup();
+    await flush();
+
+    const ta = document.querySelector('textarea[placeholder^="描述要赛马"]') as HTMLTextAreaElement;
+    typeInto(ta, '长篇提炼规格内容');
+
+    const expandBtn = document.querySelector('button[aria-label="放大输入框"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    click(expandBtn);
+    expect(expandBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(ta.className).toContain('flex-1');
+    expect(ta.value).toBe('长篇提炼规格内容');
+    expect(document.querySelector('textarea[placeholder^="描述要赛马"]')).toBe(ta);
+
+    // 放大态下 Esc 只收起输入框，不关闭赛马发令弹窗
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(true);
+    expect(document.querySelector('button[aria-label="放大输入框"]')?.getAttribute('aria-pressed')).toBe('false');
+    expect(ta.value).toBe('长篇提炼规格内容');
   });
 });

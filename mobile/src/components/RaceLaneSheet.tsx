@@ -20,7 +20,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CircleAlert, GitFork, MessageCircle, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
-import type { RemoteMessage, RemoteRaceLaneSubscribeResult, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+import type { PendingApproval, RemoteMessage, RemoteRaceLaneSubscribeResult, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -538,6 +538,39 @@ export default function RaceLaneSheet({
   );
   const approvalCard =
     (approvalId ? laneApprovals.find((a) => a.requestId === approvalId) : undefined) ?? laneApprovals[0];
+  const approvalSessionIdRef = useRef(sessionId);
+  const laneApprovalsRef = useRef(laneApprovals);
+  approvalSessionIdRef.current = sessionId;
+  laneApprovalsRef.current = laneApprovals;
+
+  const openApproval = useCallback((requestId?: string): void => {
+    const targetSessionId = approvalSessionIdRef.current;
+    if (!targetSessionId || readOnly) return;
+    const pick = (list: readonly PendingApproval[]): PendingApproval | undefined => {
+      const sessionList = list.filter((a) => a.sessionId === targetSessionId).sort((a, b) => a.createdAt - b.createdAt);
+      return requestId ? sessionList.find((a) => a.requestId === requestId) : sessionList[0];
+    };
+    const cached = pick(laneApprovalsRef.current);
+    if (cached) {
+      setApprovalId(cached.requestId);
+      setApprovalOpen(true);
+    }
+    void (async () => {
+      const reconciled = await useRemoteStore.getState().reconcileApprovals();
+      if (approvalSessionIdRef.current !== targetSessionId) return;
+      if (reconciled === null) return;
+      const fresh = pick(reconciled);
+      if (fresh) {
+        setApprovalId(fresh.requestId);
+        setApprovalOpen(true);
+        return;
+      }
+      setApprovalOpen(false);
+      setApprovalId(null);
+      showToast(t('approvalGone'));
+      useRemoteStore.getState().invalidateMessages(targetSessionId);
+    })();
+  }, [readOnly, showToast, t]);
 
   useEffect(() => {
     if (!role) {
@@ -825,10 +858,7 @@ export default function RaceLaneSheet({
       sessionEngine: cfg?.engine,
       sessionModelId: cfg?.modelId,
       onToast: showToast,
-      onOpenApproval: (requestId) => {
-        setApprovalId(requestId);
-        setApprovalOpen(true);
-      },
+      onOpenApproval: openApproval,
       onCopyUserPrompt: (text) => {
         // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
         // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
@@ -840,7 +870,7 @@ export default function RaceLaneSheet({
       renderToolCall: renderToolStandalone,
       fold: foldDefaults(resolveFoldProfile(mobileVerboseTranscript, cfg?.engine), 'mobile'),
     }),
-    [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t, mobileVerboseTranscript],
+    [cfg?.engine, cfg?.modelId, showToast, state, awaiting, openApproval, t, mobileVerboseTranscript],
   );
 
   const terminalState = !reviewStage && race?.stage === 'done' ? view?.terminalRoleState : undefined;
@@ -1071,10 +1101,7 @@ export default function RaceLaneSheet({
           {laneApprovals.length > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  setApprovalId(laneApprovals[0]!.requestId);
-                  setApprovalOpen(true);
-                }}
+                onClick={() => openApproval(laneApprovals[0]!.requestId)}
                 className="mb-2.5 flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-left transition active:scale-[0.99]"
                 style={{
                   borderColor: 'color-mix(in srgb, var(--warn) 35%, transparent)',
@@ -1183,6 +1210,8 @@ export default function RaceLaneSheet({
         open={approvalOpen && !!approvalCard}
         onClose={() => setApprovalOpen(false)}
         dock={planDock}
+        portal
+        zLayer="highSheet"
         cardClassName={planDock ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
       >
         {approvalCard && (

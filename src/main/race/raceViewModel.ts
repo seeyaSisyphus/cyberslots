@@ -4,8 +4,8 @@
  * 设计纪律：
  *  - D4 feature-type-only：`src/main/race` 只 `import type` 会话端口，值能力（Claude 别名读取、
  *    awaitingBgDrain 查询等）一律经构造函数/选项注入；
- *  - 契约 376 主进程算价：`sessionUsageCost` 仅在终态（`isTerminalStage`）或真正定格打断
- *    （`interrupted === true && !liveBusy`）时计算，禁止在流式热路径重算；
+ *  - 契约 376 主进程算价：仅在终态（`isTerminalStage`）或真正定格打断
+ *    （`interrupted === true && !liveBusy`）时读取缓存或异步回填，禁止在流式热路径重算；
  *  - `backgroundPending` 与 `memberStatus` 正交保持，失败态保持 `'stopped'`；
  *  - `RaceViewPushCoalescer` 对高频计时/统计/同步脉冲做 250ms 尾沿合并，关键阶段/决策/错误/
  *    终态跃迁零延迟立即推送。
@@ -42,7 +42,7 @@ import {
   type RaceViewModel,
   type RaceViewRoleConfig,
 } from '@shared/raceViewModel';
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, SessionMeta, SessionUsageCost, UnifiedMessage } from '@shared/types';
 import type { SessionQueryPort } from '../app/sessionPort';
 
 export type ClaudeAliasModelMap = Record<string, { actualId: string; label?: string }>;
@@ -157,6 +157,105 @@ function cacheForSessions(sessions: Partial<SessionQueryPort>): Map<string, Role
   return fresh;
 }
 
+export type RaceUsageCostResolvedFn = (raceId: string, sessionId: string) => void;
+
+interface RoleUsageCostCache {
+  epoch: number;
+  costs: Map<string, { stamp: string; contextKey: string; cost: SessionUsageCost }>;
+  inFlight: Map<string, {
+    stamp: string | undefined;
+    contextKey: string;
+    listeners: Map<string, RaceUsageCostResolvedFn>;
+  }>;
+}
+
+const roleUsageCostCaches = new WeakMap<object, RoleUsageCostCache>();
+
+function usageCostCacheForSessions(sessions: Partial<SessionQueryPort>): RoleUsageCostCache {
+  const existing = roleUsageCostCaches.get(sessions);
+  if (existing && existing.epoch === roleSummaryCacheEpoch) return existing;
+  const fresh: RoleUsageCostCache = { epoch: roleSummaryCacheEpoch, costs: new Map(), inFlight: new Map() };
+  roleUsageCostCaches.set(sessions, fresh);
+  return fresh;
+}
+
+function usageCostStamp(sessions: Partial<SessionQueryPort>, sessionId: string, meta: SessionMeta | undefined): string | undefined {
+  if (typeof sessions.messageStampForRemote === 'function') {
+    const messageStamp = sessions.messageStampForRemote(sessionId);
+    return messageStamp === undefined ? undefined : `${messageStamp}|u${meta?.updatedAt ?? ''}`;
+  }
+  return meta ? `u${meta.updatedAt}` : undefined;
+}
+
+function readRoleUsageCost(
+  g: RaceGroup,
+  role: RaceRole,
+  sessions: Partial<SessionQueryPort>,
+  meta: SessionMeta | undefined,
+  liveBusy: boolean,
+  contextKey: string,
+  onResolved?: RaceUsageCostResolvedFn,
+): SessionUsageCost | undefined {
+  const sessionId = g.sessions[role];
+  if (!sessionId || !(isTerminalStage(g.stage) || (g.interrupted === true && !liveBusy))) return undefined;
+  if (typeof sessions.sessionUsageCostAsync !== 'function') {
+    if (sessions.isMessageResident?.(sessionId) === false) return undefined;
+    return sessions.sessionUsageCost?.(sessionId);
+  }
+
+  const cache = usageCostCacheForSessions(sessions);
+  const stamp = usageCostStamp(sessions, sessionId, meta);
+  const hit = stamp !== undefined ? cache.costs.get(sessionId) : undefined;
+  if (hit && hit.stamp === stamp && hit.contextKey === contextKey) {
+    cache.costs.delete(sessionId);
+    cache.costs.set(sessionId, hit);
+    return hit.cost;
+  }
+
+  const existing = cache.inFlight.get(sessionId);
+  if (existing && existing.stamp === stamp && existing.contextKey === contextKey) {
+    if (onResolved) existing.listeners.set(g.id, onResolved);
+    return undefined;
+  }
+
+  const listeners = new Map<string, RaceUsageCostResolvedFn>(existing?.listeners);
+  if (onResolved) listeners.set(g.id, onResolved);
+  const flight = { stamp, contextKey, listeners };
+  cache.inFlight.set(sessionId, flight);
+  let request: Promise<SessionUsageCost>;
+  try {
+    request = sessions.sessionUsageCostAsync(sessionId);
+  } catch {
+    cache.inFlight.delete(sessionId);
+    return undefined;
+  }
+  void request
+    .then((cost) => {
+      const current = roleUsageCostCaches.get(sessions);
+      const postStamp = usageCostStamp(sessions, sessionId, sessions.metaOf?.(sessionId) ?? meta);
+      if (
+        current !== cache ||
+        cache.epoch !== roleSummaryCacheEpoch ||
+        cache.inFlight.get(sessionId) !== flight ||
+        stamp === undefined ||
+        postStamp !== stamp
+      ) {
+        return;
+      }
+      if (cache.costs.size >= ROLE_SUMMARY_CACHE_MAX) {
+        const oldest = cache.costs.keys().next().value;
+        if (oldest !== undefined) cache.costs.delete(oldest);
+      }
+      cache.costs.set(sessionId, { stamp, contextKey, cost });
+      for (const [raceId, notify] of listeners) notify(raceId, sessionId);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      if (cache.inFlight.get(sessionId) === flight) cache.inFlight.delete(sessionId);
+    });
+  return undefined;
+}
+
 /** 读取某个赛马角色会话（已剔除继承自宿主的种子气泡）的消息视图与上下文交接回执。 */
 export function raceRoleMessages(
   sessions: Partial<SessionQueryPort>,
@@ -181,27 +280,118 @@ function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number
   return { inputTokens: input, outputTokens: output };
 }
 
+interface RoleSummaryFlight {
+  stamp: string;
+  listeners: Map<string, RaceUsageCostResolvedFn>;
+}
+
+const roleSummaryFlights = new WeakMap<
+  object,
+  { epoch: number; map: Map<string, RoleSummaryFlight> }
+>();
+
+function summaryFlightsForSessions(sessions: Partial<SessionQueryPort>): Map<string, RoleSummaryFlight> {
+  const existing = roleSummaryFlights.get(sessions);
+  if (existing && existing.epoch === roleSummaryCacheEpoch) return existing.map;
+  const fresh = new Map<string, RoleSummaryFlight>();
+  roleSummaryFlights.set(sessions, { epoch: roleSummaryCacheEpoch, map: fresh });
+  return fresh;
+}
+
+function scheduleRoleSummaryRead(
+  sessions: Partial<SessionQueryPort>,
+  sessionId: string,
+  meta: SessionMeta | undefined,
+  preStamp: string,
+  raceId: string,
+  onResolved: RaceUsageCostResolvedFn | undefined,
+): void {
+  if (!onResolved || typeof sessions.readMessagesColdAsync !== 'function') return;
+  const flights = summaryFlightsForSessions(sessions);
+  const existing = flights.get(sessionId);
+  if (existing && existing.stamp === preStamp) {
+    existing.listeners.set(raceId, onResolved);
+    return;
+  }
+  const flight: RoleSummaryFlight = {
+    stamp: preStamp,
+    listeners: new Map(existing?.listeners),
+  };
+  flight.listeners.set(raceId, onResolved);
+  flights.set(sessionId, flight);
+  let request: ReturnType<NonNullable<SessionQueryPort['readMessagesColdAsync']>>;
+  try {
+    request = sessions.readMessagesColdAsync(sessionId);
+  } catch {
+    flights.delete(sessionId);
+    return;
+  }
+  void request
+    .then((cold) => {
+      const currentFlights = roleSummaryFlights.get(sessions);
+      const postStamp = sessions.messageStampForRemote?.(sessionId);
+      const currentMeta = sessions.metaOf?.(sessionId) ?? meta;
+      if (
+        cold.degraded === true ||
+        currentFlights?.epoch !== roleSummaryCacheEpoch ||
+        flights.get(sessionId) !== flight ||
+        postStamp !== preStamp ||
+        currentMeta?.forkSeedCount !== meta?.forkSeedCount
+      ) {
+        return;
+      }
+      const messages = sliceInheritedHistory(cold.messages, currentMeta?.forkSeedCount);
+      const tokens = roleTokens(messages);
+      const activity = raceLatestActivity(messages) ?? undefined;
+      const cache = cacheForSessions(sessions);
+      if (cache.has(sessionId)) cache.delete(sessionId);
+      else if (cache.size >= ROLE_SUMMARY_CACHE_MAX) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(sessionId, {
+        stampA: preStamp,
+        stampB: postStamp,
+        forkSeedCount: currentMeta?.forkSeedCount,
+        inputTokens: tokens.inputTokens,
+        outputTokens: tokens.outputTokens,
+        activity,
+      });
+      for (const [resolvedRaceId, notify] of flight.listeners) notify(resolvedRaceId, sessionId);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      if (flights.get(sessionId) === flight) flights.delete(sessionId);
+    });
+}
+
 function readRoleMessageSummary(
   sessions: Partial<SessionQueryPort>,
   sessionId: string | undefined,
   meta: SessionMeta | undefined,
+  raceId: string,
+  onResolved?: RaceUsageCostResolvedFn,
 ): { inputTokens?: number; outputTokens?: number; activity?: string; handover?: RaceHandoverReceipt } {
   const handover = meta?.raceHandoverReceipt;
   if (!sessionId) return { handover };
   const cache = cacheForSessions(sessions);
   const preStamp = sessions.messageStampForRemote?.(sessionId);
-  if (preStamp !== undefined) {
-    const hit = cache.get(sessionId);
-    if (hit && (hit.stampA === preStamp || hit.stampB === preStamp) && hit.forkSeedCount === meta?.forkSeedCount) {
-      cache.delete(sessionId);
-      cache.set(sessionId, hit);
-      return {
-        inputTokens: hit.inputTokens,
-        outputTokens: hit.outputTokens,
-        activity: hit.activity,
-        handover,
-      };
-    }
+  const hit = cache.get(sessionId);
+  if (preStamp !== undefined && hit && (hit.stampA === preStamp || hit.stampB === preStamp) && hit.forkSeedCount === meta?.forkSeedCount) {
+    cache.delete(sessionId);
+    cache.set(sessionId, hit);
+    return {
+      inputTokens: hit.inputTokens,
+      outputTokens: hit.outputTokens,
+      activity: hit.activity,
+      handover,
+    };
+  }
+  // 冷会话不触发同步全量读盘（避免 race:list 启动期阻塞主线程）：仅在磁盘戳校验匹配（已于前文命中）时复用缓存，
+  // 戳失配或无戳一律返回空摘要待会话驻留/后续异步刷新补齐，绝不展示过期 token/activity。
+  if (typeof sessions.isMessageResident === 'function' && !sessions.isMessageResident(sessionId)) {
+    if (preStamp !== undefined) scheduleRoleSummaryRead(sessions, sessionId, meta, preStamp, raceId, onResolved);
+    return { handover };
   }
   const { messages, handover: resolvedHandover } = raceRoleMessages(sessions, sessionId, meta);
   const tokens = roleTokens(messages);
@@ -254,18 +444,23 @@ function projectRoleView(
   includeBodies = true,
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean,
   resolveModelLabel?: ResolveModelLabelFn,
+  onUsageCostResolved?: RaceUsageCostResolvedFn,
+  onRoleSummaryResolved?: RaceUsageCostResolvedFn,
+  usageCostContextKey = '',
 ): RaceRoleViewModel {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf?.(sessionId) : undefined;
-  const { inputTokens, outputTokens, activity, handover } = readRoleMessageSummary(sessions, sessionId, meta);
+  const { inputTokens, outputTokens, activity, handover } = readRoleMessageSummary(
+    sessions,
+    sessionId,
+    meta,
+    g.id,
+    onRoleSummaryResolved,
+  );
   const liveBusy = meta?.status !== undefined && RACE_MEMBER_BUSY_STATUSES.has(meta.status);
 
-  // 契约 376 + 性能热路径红线：仅在终态（done）或真正定格的打断（interrupted && !liveBusy）时
-  // 调用主进程算价 `sessionUsageCost`；进行期或底层仍在飞的会话一律跳过。
-  const cost =
-    sessionId && (isTerminalStage(g.stage) || (g.interrupted === true && !liveBusy))
-      ? sessions.sessionUsageCost?.(sessionId)
-      : undefined;
+  // 终态/定格只读已验证缓存；冷会话经异步端口单飞回填，严禁同步 MessageStore.get()。
+  const cost = readRoleUsageCost(g, role, sessions, meta, liveBusy, usageCostContextKey, onUsageCostResolved);
 
   const backgroundPending =
     sessionId && !g.interrupted && !isTerminalStage(g.stage)
@@ -384,6 +579,9 @@ export interface BuildRaceViewModelOptions {
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
   resolveModelLabel?: ResolveModelLabelFn;
+  onUsageCostResolved?: RaceUsageCostResolvedFn;
+  onRoleSummaryResolved?: RaceUsageCostResolvedFn;
+  usageCostContextKey?: () => string;
   /** 是否在 `bodies` 携带完整产物正文（桌面本机 IPC 启用；远程中继禁止下发）。 */
   includeBodies?: boolean;
   /** 本机 workspace 显示名（仅供桌面侧栏按工作区筛选）。 */
@@ -403,6 +601,7 @@ export function buildRaceViewModel(
   const includeBodies = Boolean(options.includeBodies);
   const claudeLabels = claudeRaceLabels(g.roles, options.readClaudeAliases);
   const staticMeta = computeRaceViewStaticMeta(g);
+  const usageCostContextKey = isTerminalStage(g.stage) || g.interrupted ? options.usageCostContextKey?.() ?? '' : '';
 
   const roles: Partial<Record<RaceRole, RaceViewRoleConfig>> = {};
   const roleViews: Partial<Record<RaceRole, RaceRoleViewModel>> = {};
@@ -430,6 +629,9 @@ export function buildRaceViewModel(
       includeBodies,
       options.isRoleTurnSettling,
       options.resolveModelLabel,
+      options.onUsageCostResolved,
+      options.onRoleSummaryResolved,
+      usageCostContextKey,
     );
   }
 
@@ -456,6 +658,9 @@ export function buildRaceViewModel(
       includeBodies,
       options.isRoleTurnSettling,
       options.resolveModelLabel,
+      options.onUsageCostResolved,
+      options.onRoleSummaryResolved,
+      usageCostContextKey,
     );
   }
 
@@ -529,6 +734,8 @@ export function buildRaceViewModel(
     ...(g.revertingBuilder ? { revertingBuilder: true } : {}),
     error: g.error,
     outcomeKind: staticMeta.outcomeKind,
+    ...(staticMeta.decisionReason ? { decisionReason: staticMeta.decisionReason } : {}),
+    ...(staticMeta.unaudited ? { unaudited: true } : {}),
     delivered: g.delivered,
     running,
     needsAttention: staticMeta.needsAttention,
@@ -635,6 +842,9 @@ export interface RaceViewModelProjectorOptions {
   isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
   resolveModelLabel?: ResolveModelLabelFn;
+  onUsageCostResolved?: RaceUsageCostResolvedFn;
+  onRoleSummaryResolved?: RaceUsageCostResolvedFn;
+  usageCostContextKey?: () => string;
   resolveWorkspace?: (cwd: string) => string | undefined;
   initialEpoch?: number;
   now?: () => number;
@@ -693,6 +903,9 @@ export class RaceViewModelProjector {
       isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
       resolveModelLabel: this.options.resolveModelLabel,
+      onUsageCostResolved: this.options.onUsageCostResolved,
+      onRoleSummaryResolved: this.options.onRoleSummaryResolved,
+      usageCostContextKey: this.options.usageCostContextKey,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,
       head,
@@ -711,6 +924,9 @@ export class RaceViewModelProjector {
       isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
       resolveModelLabel: this.options.resolveModelLabel,
+      onUsageCostResolved: this.options.onUsageCostResolved,
+      onRoleSummaryResolved: this.options.onRoleSummaryResolved,
+      usageCostContextKey: this.options.usageCostContextKey,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,
       head,

@@ -23,7 +23,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { MdInline } from './MdBody';
 import { RaceAuditVoteSummary } from './race/RaceAuditVoteSummary';
-import { MobileCwdConflictNotice, MobileReopenRoundStepper } from './RaceM3Controls';
+import { MobileReopenRoundStepper } from './RaceM3Controls';
 import { StopRoleButton } from './RaceStopRoleButton';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
@@ -53,7 +53,6 @@ export default function RaceAuditCard({
   const [sending, setSending] = useState(false);
   const [stoppingBuilder, setStoppingBuilder] = useState(false);
   const [reopenRounds, setReopenRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
-  const [reopenConflict, setReopenConflict] = useState(false);
 
   const audit = race.audit;
   const stage = race.stage;
@@ -255,23 +254,13 @@ export default function RaceAuditCard({
           {/* 未交付显式追加续修 + 换执行者续修 + 人工放行（严格控制 ≤2 排按钮，契约 66） */}
           {!review && (surface.stageBody.canReopen || (surface.stageBody.canOverrideAudit && !hideOverride)) && (() => {
             const showOverrideBtn = surface.stageBody.canOverrideAudit && !hideOverride;
-            const submitReopen = async (forceConcurrentWrite = false): Promise<void> => {
+            const submitReopen = async (): Promise<void> => {
               if (sending) return;
               setSending(true);
-              const ok = await reopenRace(race.id, {
-                addRounds: reopenRounds,
-                ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
-              });
+              const ok = await reopenRace(race.id, { addRounds: reopenRounds });
               setSending(false);
-              if (ok) {
-                setReopenConflict(false);
-              } else {
-                const conflict = useRemoteStore.getState().raceLastCwdConflict;
-                if (conflict?.raceId === race.id && conflict.action === 'reopen') {
-                  setReopenConflict(true);
-                } else {
-                  showToast(t('raceReopenError'));
-                }
+              if (!ok) {
+                showToast(t('raceReopenError'));
               }
             };
             return (
@@ -282,7 +271,7 @@ export default function RaceAuditCard({
                     <button
                       type="button"
                       disabled={sending}
-                      onClick={() => void submitReopen(false)}
+                      onClick={() => void submitReopen()}
                       className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-40"
                       style={{ background: 'var(--accent)' }}
                     >
@@ -372,13 +361,6 @@ export default function RaceAuditCard({
                       />
                     )}
                   </div>
-                )}
-                {reopenConflict && (
-                  <MobileCwdConflictNotice
-                    busy={sending}
-                    onWait={() => setReopenConflict(false)}
-                    onProceed={() => void submitReopen(true)}
-                  />
                 )}
               </div>
             );

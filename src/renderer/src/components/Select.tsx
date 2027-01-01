@@ -552,6 +552,7 @@ export function Select(props: SelectProps): JSX.Element {
                         onPick={commit}
                         emptyText={emptyText}
                         keyboard={{ activeValue: activeItem?.value, rowIdPrefix: listId }}
+                        renderLeading={optionIcon ? (item) => optionIcon(item.value) : undefined}
                       />
                     </div>
                   </>

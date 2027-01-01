@@ -28,6 +28,7 @@ export type RaceControlErrorKind =
   | 'user-abort'
   | 'builder-rejected-all'
   | 'audit-stalled'
+  | 'staged-bundle-missing'
   | 'automated-blocked'
   | 'quota-exhausted'
   | 'turn-failed';

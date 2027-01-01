@@ -206,6 +206,8 @@ export class RaceManager implements RaceSessionHost {
   /** 远程 WS 推送经 250ms 合并后出队，独立分配单调序号以免被合并的帧制造假 gap。 */
   private readonly remoteProjector: RaceViewModelProjector;
   private readonly syncCoalescer: RaceViewPushCoalescer;
+  private readonly pricingTableIds = new WeakMap<object, number>();
+  private nextPricingTableId = 1;
   private readonly offDomainSync: (() => void) | undefined;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
 
@@ -227,6 +229,22 @@ export class RaceManager implements RaceSessionHost {
   private readonly continuationLedger = new Map<string, string>();
   private readonly lastRevisionSent = new Map<string, number>();
   private readonly deletingHosts = new Set<string>();
+
+  private usageCostContextKey(): string {
+    const settings = this.settings.get();
+    const table = pricingTable();
+    let tableId = this.pricingTableIds.get(table);
+    if (tableId === undefined) {
+      tableId = this.nextPricingTableId++;
+      this.pricingTableIds.set(table, tableId);
+    }
+    const aliases = this.options.readClaudeAliases?.() ?? {};
+    const aliasKey = Object.keys(aliases)
+      .sort()
+      .map((key) => `${key}=${aliases[key]!.actualId}:${aliases[key]!.label ?? ''}`)
+      .join('\0');
+    return [settings.cnyRate, settings.usageGrouping?.enabled === true ? 1 : 0, tableId, aliasKey].join('|');
+  }
 
   constructor(
     private readonly sessions: SessionPort,
@@ -277,6 +295,13 @@ export class RaceManager implements RaceSessionHost {
       isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
       resolveModelLabel: options.resolveModelLabel,
+      onUsageCostResolved: (raceId) => {
+        if (this.orchestrator.get(raceId)) this.syncCoalescer.schedule(raceId, { type: 'race.sync' });
+      },
+      onRoleSummaryResolved: (raceId) => {
+        if (this.orchestrator.get(raceId)) this.syncCoalescer.schedule(raceId, { type: 'race.sync' });
+      },
+      usageCostContextKey: () => this.usageCostContextKey(),
       initialEpoch: options.initialEpoch,
       now: this.nowMs,
     });
@@ -285,6 +310,13 @@ export class RaceManager implements RaceSessionHost {
       isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
       resolveModelLabel: options.resolveModelLabel,
+      onUsageCostResolved: (raceId) => {
+        if (this.orchestrator.get(raceId)) this.syncCoalescer.schedule(raceId, { type: 'race.sync' });
+      },
+      onRoleSummaryResolved: (raceId) => {
+        if (this.orchestrator.get(raceId)) this.syncCoalescer.schedule(raceId, { type: 'race.sync' });
+      },
+      usageCostContextKey: () => this.usageCostContextKey(),
       initialEpoch: this.projector.currentEpoch,
       now: this.nowMs,
     });
@@ -542,7 +574,7 @@ export class RaceManager implements RaceSessionHost {
 
   finalize(raceId: string, opts?: RaceFinalizeOptions): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'finalize' })) return;
-    log.info('race', 'finalize plan → building', { raceId, forceConcurrentWrite: Boolean(opts?.forceConcurrentWrite) });
+    log.info('race', 'finalize plan → building', { raceId });
     this.runSynchronizedCommand(raceId, () => this.orchestrator.finalize(raceId, opts));
   }
 
@@ -570,9 +602,9 @@ export class RaceManager implements RaceSessionHost {
     this.runSynchronizedCommand(raceId, () => this.orchestrator.setPreJudgeMode(raceId, opts));
   }
 
-  /** 重启后继续被打断的赛马（重跑当前阶段；支持 `forceConcurrentWrite` 覆盖并发写盘提示）。 */
-  resume(raceId: string, opts?: { forceConcurrentWrite?: boolean }): void {
-    log.info('race', 'resume requested', { raceId, forceConcurrentWrite: Boolean(opts?.forceConcurrentWrite) });
+  /** 重启后继续被打断的赛马（重跑当前阶段）。 */
+  resume(raceId: string, opts?: { forceTakeover?: boolean }): void {
+    log.info('race', 'resume requested', { raceId });
     this.runSynchronizedCommand(raceId, () => this.orchestrator.resume(raceId, opts));
   }
 
@@ -1341,9 +1373,6 @@ export class RaceManager implements RaceSessionHost {
         raceOutcome(g) ?? (g.delivered ? (g.auditOverridden ? 'overridden' : 'delivered') : 'aborted');
       const receiptKey = `${g.id}:${g.finalPlanVersion}:${g.repairRound}:${outcome}`;
       if (g.deliveredReceiptKey === receiptKey) continue;
-      const hostMsgs = this.sessions.getMessages(g.parentSessionId);
-      const hasExistingCard = hostMsgs.some((m) => isRaceResultMessage(m) && m.raceResult?.raceId === g.id);
-      if (!hasExistingCard && g.deliveredReceiptKey) continue;
       const delivery = buildRaceResultDeliveryFromGroup(g, {
         delivered: Boolean(g.delivered),
         overridden: Boolean(g.auditOverridden),
@@ -1352,6 +1381,11 @@ export class RaceManager implements RaceSessionHost {
       const parentSessionId = g.parentSessionId;
       this.enqueueHostDelivery(g.id, async () => {
         if (!this.isHostDeliveryAllowed(parentSessionId)) return;
+        const hostMsgs = port.getMessagesAsync
+          ? await port.getMessagesAsync(parentSessionId)
+          : this.sessions.getMessages(parentSessionId);
+        const hasExistingCard = hostMsgs.some((m) => isRaceResultMessage(m) && m.raceResult?.raceId === g.id);
+        if (!hasExistingCard && g.deliveredReceiptKey) return;
         await port.deliverPassiveRaceResultCard?.({
           sessionId: parentSessionId,
           raceId: g.id,
@@ -1390,9 +1424,10 @@ export class RaceManager implements RaceSessionHost {
         const port = this.sessions as Partial<SessionPort>;
         const followUpText = raceDoneFollowUpAnnouncementText(prompt, version, outcome, lang);
         if (typeof port.deliverPassiveRaceResultCard === 'function') {
-          const hadExistingCard = this.sessions
-            .getMessages(parentSessionId)
-            .some((m) => isRaceResultMessage(m) && m.raceResult?.raceId === raceId);
+          const hostMsgs = port.getMessagesAsync
+            ? await port.getMessagesAsync(parentSessionId)
+            : this.sessions.getMessages(parentSessionId);
+          const hadExistingCard = hostMsgs.some((m) => isRaceResultMessage(m) && m.raceResult?.raceId === raceId);
           await port.deliverPassiveRaceResultCard({
             sessionId: parentSessionId,
             raceId,
