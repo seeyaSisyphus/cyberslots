@@ -101,14 +101,14 @@ export function resolveMobileComposerViewProps(opts: {
   enterKeyHint: 'enter' | 'send';
 } {
   const draftRowClass = '';
-  // 左右内边距恢复自然对称，彻底消除破坏排版的全局 pr-11 让位；
-  // 角落操作按钮悬浮在顶部留白层上方，正文每一行右侧绝对平齐。
+  // 左右内边距对称 16px：与输入卡圆角（R=24px）的 16px 视觉切点、宿主锁条（mx-4）及桌面
+  // Composer（COMPOSER_INPUT_PX = px-4）同轴；彻底消除破坏排版的全局 pr-11 让位，正文每一行右侧绝对平齐。
   const padRight = 'pr-4';
   const padTop = opts.hasAttachmentRows ? 'pt-1.5' : 'pt-2.5';
   const sizing = opts.expanded
     ? 'min-h-0 flex-1 text-[13.5px] leading-[20px]'
     : 'max-h-[82px] min-h-[52px] text-[13.5px] leading-[20px]';
-  const textareaClass = `no-scrollbar w-full resize-none overflow-y-auto bg-transparent pl-[18px] ${padRight} ${padTop} pb-1 outline-none ${sizing}`;
+  const textareaClass = `no-scrollbar w-full resize-none overflow-y-auto bg-transparent pl-4 ${padRight} ${padTop} pb-1 outline-none ${sizing}`;
   const enterKeyHint = opts.touch || opts.expanded ? 'enter' : 'send';
   return { draftRowClass, textareaClass, enterKeyHint };
 }

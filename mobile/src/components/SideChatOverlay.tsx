@@ -1645,7 +1645,7 @@ export default function SideChatOverlay({
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || docs.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-4 pr-4 ${images.length > 0 || docs.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* Sidechat 没有加号菜单：附件与语音固定内联，不消费主会话的位置偏好。 */}

@@ -311,7 +311,7 @@ export function MobileHostRaceLockBanner({ onUnlockOnce }: { onUnlockOnce: () =>
   return (
     <div
       data-testid="mobile-host-race-lock-banner"
-      className="mx-3 mt-2 flex items-center gap-1.5 text-[11px] leading-none"
+      className="mx-4 mt-2 flex items-center gap-1.5 text-[11px] leading-none"
     >
       <Lock size={12} className="shrink-0" style={{ color: 'var(--warn)' }} />
       <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
