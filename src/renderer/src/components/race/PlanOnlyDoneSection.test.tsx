@@ -198,6 +198,33 @@ describe('PlanOnlyDoneSection · 桌面 plan_only 完赛三出口', () => {
     expect((container.querySelector('[data-testid="race-exit-continue-build"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('Exit ② 从切引擎子对话进入时引用并返回该子对话', async () => {
+    const vm = makePlanOnlyVm();
+    const { selectSession, addSelection } = mount(vm);
+    const host = useChatStore.getState().sessions[0]!;
+    act(() => {
+      useChatStore.setState({
+        activeSessionId: 'child-1',
+        sessions: [
+          host,
+          { ...host, id: 'child-1', parentId: 'host-1', engine: 'kimi', title: '切引擎子对话' },
+        ],
+      } as never);
+    });
+
+    const exit2Btn = container.querySelector('[data-testid="race-exit-quote-discuss"]') as HTMLButtonElement;
+    await act(async () => {
+      exit2Btn.click();
+    });
+
+    expect(addSelection).toHaveBeenCalledWith(
+      'child-1',
+      expect.objectContaining({ kind: 'race_artifact', raceId: 'r-plan-done', artifactKind: 'finalPlan' }),
+    );
+    expect(selectSession).toHaveBeenCalledWith('child-1', { restoreRace: false });
+    expect(selectSession).not.toHaveBeenCalledWith('host-1', { restoreRace: false });
+  });
+
   it('完赛页仅在定稿卡内嵌迷你海报入口，赛后统计卡不再重复渲染导出战报按钮', () => {
     const onOpenBattleReport = vi.fn();
     const vm = makePlanOnlyVm({

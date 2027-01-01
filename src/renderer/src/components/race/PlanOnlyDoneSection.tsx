@@ -3,7 +3,7 @@
  *
  * 视觉约束（UI 公理 D2 / v12）：
  *  - 1 个主 CTA：Exit ①「交回主对话实施」（宿主忙时内联展开冷静接管确认条，绝不静默强杀）；
- *  - 1 行无边框次级按钮（禁 Box-in-Box）：Exit ②「带回主对话讨论」+ Exit ③「转执行并审修」。
+ *  - 1 行无边框次级按钮（禁 Box-in-Box）：Exit ②「引用到当前对话」+ Exit ③「转执行并审修」。
  */
 
 import { useState } from 'react';
@@ -11,6 +11,7 @@ import { ArrowRight, Hammer, Maximize2, MessageSquarePlus } from 'lucide-react';
 
 import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
 import type { RaceViewModel } from '@shared/raceViewModel';
+import type { SessionMeta } from '@shared/types';
 import { useRaceHostRelayController } from '@shared-ui/hooks/useRaceHostRelayController';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -23,6 +24,22 @@ import { Tip } from '../Tip';
 import ArtifactZoom from './ArtifactZoom';
 import BattleReportThumbnail from './BattleReportThumbnail';
 import RaceStatsCard from './RaceStatsCard';
+
+function isSameOrDescendantSession(
+  sessions: readonly Pick<SessionMeta, 'id' | 'parentId'>[],
+  sessionId: string,
+  ancestorSessionId: string,
+): boolean {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const visited = new Set<string>();
+  let currentId: string | undefined = sessionId;
+  while (currentId && !visited.has(currentId)) {
+    if (currentId === ancestorSessionId) return true;
+    visited.add(currentId);
+    currentId = byId.get(currentId)?.parentId;
+  }
+  return false;
+}
 
 export default function PlanOnlyDoneSection({
   race,
@@ -39,10 +56,16 @@ export default function PlanOnlyDoneSection({
   const openSetup = useRaceStore((s) => s.openSetup);
   const selectSession = useChatStore((s) => s.selectSession);
   const addSelection = useChatStore((s) => s.addSelection);
+  const sessions = useChatStore((s) => s.sessions);
+  const activeSessionId = useChatStore((s) => s.activeSessionId);
   const hostMeta = useChatStore((s) =>
     race.parentSessionId ? s.sessions.find((m) => m.id === race.parentSessionId) : undefined,
   );
 
+  const quoteTargetSessionId =
+    activeSessionId && race.parentSessionId && isSameOrDescendantSession(sessions, activeSessionId, race.parentSessionId)
+      ? activeSessionId
+      : race.parentSessionId;
   const finalPlanText = race.bodies?.finalPlan ?? '';
   const hasDeliverablePlan = Boolean(race.hasFinalPlan && race.delivered);
   const hostAvailable = Boolean(race.parentSessionId && hostMeta && !hostMeta.archived && !hostMeta.locked);
@@ -64,10 +87,10 @@ export default function PlanOnlyDoneSection({
       });
     },
     onQuoteToChat: async () => {
-      if (!race.parentSessionId) return;
+      if (!quoteTargetSessionId) return;
       const body = finalPlanText || (await fetchRaceArtifact({ raceId: race.id, kind: 'finalPlan' }).catch(() => ''));
       if (!body.trim()) return;
-      addSelection(race.parentSessionId, {
+      addSelection(quoteTargetSessionId, {
         id: crypto.randomUUID(),
         kind: 'race_artifact',
         raceId: race.id,
@@ -77,7 +100,7 @@ export default function PlanOnlyDoneSection({
         text: body,
       });
       showToast({ message: t('raceQuotedToChat'), kind: 'info' });
-      selectSession(race.parentSessionId, { restoreRace: false });
+      selectSession(quoteTargetSessionId, { restoreRace: false });
     },
     onPrepareContinuePlan: async () => {
       if (finalPlanText.trim()) return finalPlanText;
@@ -204,7 +227,7 @@ export default function PlanOnlyDoneSection({
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
                 >
                   <MessageSquarePlus size={13} />
-                  <span>{t('raceExitQuoteDiscuss')}</span>
+                  <span>{t(quoteTargetSessionId === race.parentSessionId ? 'raceExitQuoteDiscuss' : 'raceQuoteToChat')}</span>
                 </button>
                 <span className="select-none text-ink-faint/40" aria-hidden>·</span>
                 <Tip content={hostActive ? t('raceHostActiveNoNewTip') : undefined} disabled={!hostActive}>
