@@ -1157,6 +1157,20 @@ function ApprovalCard({
           <div className={`truncate font-medium ${compact ? 'text-[13px]' : 'text-sm'}`}>{msg.title}</div>
         </div>
         {pager}
+        {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待），与提问卡同置卡头右上角 */}
+        <Tip content={t('decideLaterHint')} side="bottom" align="end">
+          <button
+            type="button"
+            onClick={onSnooze}
+            data-approval-snooze=""
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap text-ink-faint transition hover:bg-bg-hover hover:text-ink ${
+              compact ? 'h-6 rounded-md px-1.5 text-[11.5px]' : 'h-7 rounded-lg px-2 text-[12px]'
+            }`}
+          >
+            <ChevronDown size={compact ? 13 : 14} />
+            {t('decideLater')}
+          </button>
+        </Tip>
       </div>
       {/* 方案 B：轻量辅助模型自动异步解读脚本用途与风险 */}
       {loading && (
@@ -1329,100 +1343,105 @@ function ApprovalCard({
       )}
       {(() => {
         const { primary, elevated } = splitPermissionSheetOptions(msg.options);
-        const primaryBottomPad = elevated.length > 0 ? 'pb-1.5' : compact ? 'pb-2.5' : 'pb-3.5';
+        const nonRejectPrimary = primary.filter(
+          ({ option: o }) => classifyApprovalButtonRole(o) !== 'reject',
+        );
+        const rejectPrimary = primary.filter(
+          ({ option: o }) => classifyApprovalButtonRole(o) === 'reject',
+        );
+        const renderPrimaryButton = ({
+          option: o,
+          shortcutKey,
+        }: (typeof primary)[number]): JSX.Element => {
+          const role = classifyApprovalButtonRole(o);
+          const rejecting = role === 'reject';
+          const desc = o.description?.trim() ?? '';
+          const inlineDescribed = isPlanReview && desc.length > 0;
+          const widthClass = inlineDescribed
+            ? 'w-full items-start'
+            : role === 'allow_session'
+              ? 'min-w-0 max-w-full items-center'
+              : 'shrink-0 items-center whitespace-nowrap';
+          const button = (
+            <button
+              key={o.optionId}
+              disabled={planWt.busy}
+              onClick={() => onAnswer(o.optionId)}
+              className={`flex gap-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
+              } ${widthClass} ${SHEET_APPROVAL_BUTTON_CLASS[role]}`}
+            >
+              {/* 快捷键角标：仅非卡片模式展示（与 shortcuts.ts answerByIndex 过滤口径 1:1 对齐） */}
+              {!compact && shortcutKey !== undefined && (
+                <kbd
+                  className={`shrink-0 rounded px-1 font-mono text-[10px] leading-4 ${SHEET_APPROVAL_KEYCAP_CLASS[role]}`}
+                >
+                  {shortcutKey}
+                </kbd>
+              )}
+              <span className="min-w-0 text-left">
+                <span className={`block ${inlineDescribed || role === 'allow_session' ? 'break-words' : ''}`}>
+                  {o.name}
+                </span>
+                {inlineDescribed && (
+                  <span
+                    className={`mt-0.5 block text-[11px] font-normal leading-4 ${
+                      role === 'allow_once' ? 'text-white/80' : rejecting ? 'text-ink-faint' : 'text-ink-soft'
+                    }`}
+                  >
+                    {desc}
+                  </span>
+                )}
+              </span>
+            </button>
+          );
+          if (inlineDescribed || !desc) return button;
+          return (
+            <Tip key={o.optionId} content={desc} side="top">
+              {button}
+            </Tip>
+          );
+        };
         return (
-          <>
-            <div className={`flex flex-wrap items-center ${compact ? 'gap-1.5 px-3 pt-1.5' : 'gap-2 px-4 pt-2'} ${primaryBottomPad}`}>
-              {primary.map(({ option: o, shortcutKey }) => {
-                const role = classifyApprovalButtonRole(o);
-                const rejecting = role === 'reject';
-                const described = o.description !== undefined && o.description.trim().length > 0;
-                return (
+          <div
+            data-approval-actions=""
+            className={`flex flex-wrap items-center ${compact ? 'gap-1.5 px-3 pb-2.5 pt-1.5' : 'gap-2 px-4 pb-3.5 pt-2'}`}
+          >
+            {/* 顺序与总控台/赛马泳道统一：常规允许 → Worktree → 本会话允许全部（弱红+盾牌，无数字键）→ 拒绝恒置末 */}
+            {nonRejectPrimary.map(renderPrimaryButton)}
+            {isPlanReview && planWt.eligible && (
+              <button
+                type="button"
+                disabled={planWt.busy}
+                onClick={() => void planWt.implementInWorktree()}
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap bg-ink/5 font-medium text-ink-soft transition hover:bg-ink/10 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
+                  compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
+                }`}
+              >
+                {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
+                {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+              </button>
+            )}
+            {elevated.map((o) => {
+              const desc = o.description?.trim();
+              return (
+                <Tip key={o.optionId} content={desc} side="top" disabled={!desc}>
                   <button
-                    key={o.optionId}
+                    type="button"
                     disabled={planWt.busy}
                     onClick={() => onAnswer(o.optionId)}
-                    className={`flex gap-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-40 ${
                       compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
-                    } ${described ? 'w-full items-start' : 'items-center'} ${SHEET_APPROVAL_BUTTON_CLASS[role]}`}
+                    } ${SHEET_APPROVAL_BUTTON_CLASS.allow_all}`}
                   >
-                    {/* 快捷键角标：仅非卡片模式展示（与 shortcuts.ts answerByIndex 过滤口径 1:1 对齐） */}
-                    {!compact && shortcutKey !== undefined && (
-                      <kbd
-                        className={`shrink-0 rounded px-1 font-mono text-[10px] leading-4 ${SHEET_APPROVAL_KEYCAP_CLASS[role]}`}
-                      >
-                        {shortcutKey}
-                      </kbd>
-                    )}
-                    <span className="min-w-0 text-left">
-                      <span className="block">{o.name}</span>
-                      {described && (
-                        <span
-                          className={`mt-0.5 block text-[11px] font-normal leading-4 ${
-                            role === 'allow_once' ? 'text-white/80' : rejecting ? 'text-ink-faint' : 'text-ink-soft'
-                          }`}
-                        >
-                          {o.description}
-                        </span>
-                      )}
-                    </span>
+                    <ShieldAlert size={compact ? 12 : 13} className="shrink-0" />
+                    <span>{o.name}</span>
                   </button>
-                );
-              })}
-              {isPlanReview && planWt.eligible && (
-                <button
-                  type="button"
-                  disabled={planWt.busy}
-                  onClick={() => void planWt.implementInWorktree()}
-                  className={`flex items-center gap-1.5 bg-ink/5 font-medium text-ink-soft transition hover:bg-ink/10 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
-                    compact ? 'rounded-md px-2.5 py-1 text-[12px]' : 'rounded-lg px-3.5 py-1.5 text-ui'
-                  }`}
-                >
-                  {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
-                  {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
-                </button>
-              )}
-              {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
-              <Tip content={t('decideLaterHint')} side="top">
-                <button
-                  onClick={onSnooze}
-                  className={`ml-auto flex items-center gap-1 rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink ${
-                    compact ? 'px-2 py-1 text-[12px]' : 'px-2.5 py-1.5 text-ui'
-                  }`}
-                >
-                  <ChevronDown size={14} />
-                  {t('decideLater')}
-                </button>
-              </Tip>
-            </div>
-            {/* 高权限会话级允许全部：独立隔离在主操作行之下、弱红警示底衬、无数字键（仅接受显式点击） */}
-            {elevated.length > 0 && (
-              <div className={`flex flex-wrap items-center gap-2 ${compact ? 'px-3 pb-2.5 pt-0.5' : 'px-4 pb-3 pt-1'}`}>
-                {elevated.map((o) => {
-                  const desc = o.description?.trim();
-                  return (
-                    <button
-                      key={o.optionId}
-                      type="button"
-                      disabled={planWt.busy}
-                      onClick={() => onAnswer(o.optionId)}
-                      className={`inline-flex max-w-full items-center gap-1.5 text-left transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                        compact ? 'rounded-md px-2 py-0.5 text-[11px]' : 'rounded-lg px-2.5 py-1 text-[12px]'
-                      } ${SHEET_APPROVAL_BUTTON_CLASS.allow_all}`}
-                    >
-                      <ShieldAlert size={compact ? 12 : 13} className="shrink-0" />
-                      <span className="min-w-0">
-                        <span>{o.name}</span>
-                        {desc && !compact && (
-                          <span className="ml-1.5 text-[11px] font-normal text-ink-faint">{desc}</span>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </>
+                </Tip>
+              );
+            })}
+            {rejectPrimary.map(renderPrimaryButton)}
+          </div>
         );
       })()}
     </div>
