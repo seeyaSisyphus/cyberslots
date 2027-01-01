@@ -71,6 +71,8 @@ interface RaceState {
   setupCloneSource: RaceCloneSource | null;
   /** 4 模式发令预填（PlanDoc「多模型审辩」/ Exit ③「转执行并审修」等）。 */
   setupPrefill: RaceLaunchPrefill | null;
+  /** 显式指定的发令宿主会话 id（如总控台 Quick Zoom 中 activeSessionId 为空时由入口传入）。 */
+  setupHostSessionId: string | null;
   /** 桌面按需拉取的赛马产物正文缓存（`raceArtifactCacheKey` 索引，与手机端同键）。 */
   artifactCache: Record<string, string>;
   /** 角色配置调整弹窗（按当前环节 / 整场总控两档，可选聚焦单角色）。 */
@@ -94,8 +96,8 @@ interface RaceState {
   /** 人工放行被拒绝的瞬态提示（含 workspace busy / 常规失败，由 AuditCard 展示）。 */
   overrideRejectNotice: { raceId: string; kind: 'blocked' | 'error'; seq: number } | null;
   init(): Promise<void>;
-  openSetup(cloneFrom?: RaceCloneSource, prefill?: RaceLaunchPrefill): void;
-  openSetupWithPrefill(prefill: RaceLaunchPrefill): void;
+  openSetup(cloneFrom?: RaceCloneSource, prefill?: RaceLaunchPrefill, hostSessionId?: string): void;
+  openSetupWithPrefill(prefill: RaceLaunchPrefill, hostSessionId?: string): void;
   closeSetup(): void;
   startRace(
     prompt: string,
@@ -123,7 +125,7 @@ interface RaceState {
       forceConcurrentWrite?: boolean;
     },
   ): Promise<void>;
-  openRace(raceId: string): void;
+  openRace(raceId: string, hostSessionId?: string): void;
   closeRace(): void;
   openBattleReport(raceId: string): void;
   closeBattleReport(): void;
@@ -320,6 +322,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   setupOpen: false,
   setupCloneSource: null,
   setupPrefill: null,
+  setupHostSessionId: null,
   artifactCache: {},
   tuneOpen: false,
   tuneReopenRounds: null,
@@ -353,24 +356,28 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     unsubscribe = window.cyberslots.onRaceEvent((envelope) => applyRaceEnvelope(set, envelope));
   },
 
-  openSetup(cloneFrom, prefill) {
+  openSetup(cloneFrom, prefill, hostSessionId) {
+    getChatRaceBridge().closeMissionZoom();
     set({
       setupOpen: true,
       setupCloneSource: cloneFrom ?? null,
       setupPrefill: prefill ?? null,
+      setupHostSessionId: hostSessionId ?? null,
     });
   },
 
-  openSetupWithPrefill(prefill) {
+  openSetupWithPrefill(prefill, hostSessionId) {
+    getChatRaceBridge().closeMissionZoom();
     set({
       setupOpen: true,
       setupCloneSource: null,
       setupPrefill: prefill,
+      setupHostSessionId: hostSessionId ?? null,
     });
   },
 
   closeSetup() {
-    set({ setupOpen: false, setupCloneSource: null, setupPrefill: null });
+    set({ setupOpen: false, setupCloneSource: null, setupPrefill: null, setupHostSessionId: null });
   },
 
   async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe, maxRepairRounds, auditRoleBindings, launchExtras) {
@@ -438,16 +445,18 @@ export const useRaceStore = create<RaceState>((set, get) => ({
       setupOpen: false,
       setupCloneSource: null,
       setupPrefill: null,
+      setupHostSessionId: null,
       errorDismissed: { ...s.errorDismissed, [vm.id]: undefined },
       ...(parentSessionId ? { raceViews: { ...s.raceViews, [parentSessionId]: vm.id } } : {}),
     }));
   },
 
-  openRace(raceId) {
-    const activeSessionId = getChatRaceBridge().getActiveSessionId();
+  openRace(raceId, hostSessionId) {
+    getChatRaceBridge().closeMissionZoom();
+    const rememberedSessionId = hostSessionId ?? getChatRaceBridge().getActiveSessionId();
     set((s) => ({
       activeRaceId: raceId,
-      ...(activeSessionId ? { raceViews: { ...s.raceViews, [activeSessionId]: raceId } } : {}),
+      ...(rememberedSessionId ? { raceViews: { ...s.raceViews, [rememberedSessionId]: raceId } } : {}),
     }));
     refreshRace(set, raceId);
   },

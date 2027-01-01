@@ -608,7 +608,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     });
   }
   const goRace = (): void => {
-    openRace(race.id);
+    openRace(race.id, sessionId);
   };
 
   const handleQuoteArtifact = (entry: RaceArtifactEntry): void => {

@@ -56,7 +56,7 @@ const POLICIES: Record<ComposerHostMode, ComposerHostPolicy> = {
     portalMenus: true,
     compactAutocomplete: false,
     autoFocusOnMount: false,
-    allowRaceAction: false,
+    allowRaceAction: true,
     allowExpandAction: false,
     allowSwarmModalHost: false,
     showOnboardingTip: false,

@@ -127,11 +127,18 @@ export default function RaceSetup(): JSX.Element | null {
   const open = useRaceStore((s) => s.setupOpen);
   const cloneSource = useRaceStore((s) => s.setupCloneSource);
   const setupPrefill = useRaceStore((s) => s.setupPrefill);
+  const setupHostSessionId = useRaceStore((s) => s.setupHostSessionId);
   const races = useRaceStore((s) => s.races);
   const closeSetup = useRaceStore((s) => s.closeSetup);
   const startRace = useRaceStore((s) => s.startRace);
-  const activeMeta = useChatStore((s) => s.sessions.find((m) => m.id === s.activeSessionId));
-  const parentMessages = useChatStore((s) => (s.activeSessionId ? s.ui[s.activeSessionId]?.messages : undefined));
+  const activeMeta = useChatStore((s) => {
+    const hostId = setupHostSessionId ?? s.activeSessionId;
+    return hostId ? s.sessions.find((m) => m.id === hostId) : undefined;
+  });
+  const parentMessages = useChatStore((s) => {
+    const hostId = setupHostSessionId ?? s.activeSessionId;
+    return hostId ? s.ui[hostId]?.messages : undefined;
+  });
   const raceDefaults = useChatStore((s) => s.settings?.race);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
@@ -370,7 +377,7 @@ export default function RaceSetup(): JSX.Element | null {
       auditorCtrl.reset(preferredIds);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, cloneSource, setupPrefill]);
+  }, [open, cloneSource, setupPrefill, setupHostSessionId]);
 
   // 同步审计槽位草稿到 roles（保持 modelId/effort 默认物化走同一套 reconcileConcreteDrafts）。
   useEffect(() => {

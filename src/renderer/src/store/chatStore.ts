@@ -1750,4 +1750,9 @@ registerChatRaceBridge({
   getActiveSessionId() {
     return useChatStore.getState().activeSessionId;
   },
+  closeMissionZoom() {
+    if (useChatStore.getState().missionZoomSessionId !== null) {
+      useChatStore.getState().setMissionZoomSessionId(null);
+    }
+  },
 });

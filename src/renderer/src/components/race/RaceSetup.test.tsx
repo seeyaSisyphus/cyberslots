@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { useToastStore } from '../../store/toastStore';
@@ -824,5 +825,55 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     });
     expect(excRecipe.mode).toBe('user-only');
     expect(excRecipe.assistantPolicy).toBe('exclude-all');
+  });
+
+  it('activeSessionId 为空时优先按 setupHostSessionId 解析宿主会话、cwd、上下文摘录与 parentSessionId，并在关闭/发令后清空', async () => {
+    const hostCwd = '/zoom/host/repo';
+    const prevRaceCreate = window.cyberslots.raceCreate;
+    window.cyberslots.raceCreate = async (payload) => {
+      raceCreatePayload = payload as unknown as Record<string, unknown>;
+      return makeTestRaceViewModel({
+        id: 'r-zoom',
+        cwd: hostCwd,
+        parentSessionId: 's-zoom',
+        prompt: '总控台发起的赛马',
+      });
+    };
+    try {
+      useChatStore.setState({
+        activeSessionId: null,
+        sessions: [{ id: 's-zoom', title: '总控台宿主', engine: 'codex', chatMode: 'work', cwd: hostCwd } as never],
+        ui: { 's-zoom': { messages: RICH_MESSAGES } } as never,
+      });
+      useRaceStore.setState({
+        setupOpen: true,
+        setupHostSessionId: 's-zoom',
+        races: {},
+      });
+
+      renderSetup();
+      await flush();
+      expect(document.body.textContent).toContain(hostCwd);
+      typePrompt('总控台发起的赛马');
+      await act(async () => {
+        fireButton().click();
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(raceCreatePayload).toMatchObject({
+        cwd: hostCwd,
+        parentSessionId: 's-zoom',
+      });
+      expect(typeof raceCreatePayload?.contextSeed).toBe('string');
+      expect(useRaceStore.getState().setupHostSessionId).toBeNull();
+
+      // 关闭弹窗也会清空 setupHostSessionId，避免串用到下一次主对话发令
+      useRaceStore.setState({ setupOpen: true, setupHostSessionId: 's-zoom' });
+      useRaceStore.getState().closeSetup();
+      expect(useRaceStore.getState().setupHostSessionId).toBeNull();
+    } finally {
+      window.cyberslots.raceCreate = prevRaceCreate;
+    }
   });
 });

@@ -976,7 +976,7 @@ function Composer({
           {effectiveHostLock?.locked && !archived && (
             <HostRaceLockBanner onUnlockOnce={() => unlockHostLockOnce(effectiveHostLock.lockKey)} />
           )}
-          <RaceModeHint sessionId={sessionId} />
+          {hostPolicy.allowRaceAction && <RaceModeHint sessionId={sessionId} />}
 
           <ChipInput
             ref={chipRef}
@@ -1971,10 +1971,10 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
             doneOnes.length
               ? setOpen(!open)
               : roleRace
-                ? openRace(roleRace.id)
+                ? openRace(roleRace.id, sessionId)
                 : unfinished.length
-                  ? openRace(unfinished[0]!.id)
-                  : openSetup()
+                  ? openRace(unfinished[0]!.id, sessionId)
+                  : openSetup(undefined, undefined, sessionId)
           }
         className={`group flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${tint}`}
         >
@@ -1986,8 +1986,8 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
           <ComposerRaceHistoryMenu
             unfinished={unfinished}
             doneOnes={doneOnes}
-            onOpenRace={openRace}
-            onOpenSetup={openSetup}
+            onOpenRace={(raceId) => openRace(raceId, sessionId)}
+            onOpenSetup={(clone) => openSetup(clone, undefined, sessionId)}
             onClose={() => setOpen(false)}
           />
         </Dropdown>
@@ -2537,9 +2537,9 @@ export function AddMenu({
   const doneRaces = mineRaces.filter((r) => r.stage === 'done');
   const raceRunning = unfinishedRaces.some((r) => !r.interrupted);
   const handleRace = (): void => {
-    if (unfinishedRaces.length > 0) openRace(unfinishedRaces[0]!.id);
-    else if (doneRaces.length > 0) openRace(doneRaces[0]!.id);
-    else openSetup();
+    if (unfinishedRaces.length > 0) openRace(unfinishedRaces[0]!.id, sessionId);
+    else if (doneRaces.length > 0) openRace(doneRaces[0]!.id, sessionId);
+    else openSetup(undefined, undefined, sessionId);
   };
 
   // 3. Permission（值域/当前档/可见性/切换统一走 usePermissionModes）

@@ -6,6 +6,7 @@ export interface ChatRaceBridge {
   getWorkspaceAutoTrust(): boolean;
   autoTitleIfDefault(sessionId: string, sourceText: string): void;
   getActiveSessionId(): string | null;
+  closeMissionZoom(): void;
 }
 
 let bridge: ChatRaceBridge = {
@@ -20,6 +21,7 @@ let bridge: ChatRaceBridge = {
   getActiveSessionId() {
     return null;
   },
+  closeMissionZoom() {},
 };
 
 export function registerChatRaceBridge(impl: ChatRaceBridge): void {

@@ -52,11 +52,14 @@ export function RaceModeHint({ sessionId }: { sessionId: string }): JSX.Element 
       <button
         type="button"
         onClick={() =>
-          useRaceStore.getState().openSetupWithPrefill({
-            mode: 'plan_only',
-            sourcePlan: latestUnimplementedPlan.text,
-            critiqueSourceMessageId: latestUnimplementedPlan.id,
-          })
+          useRaceStore.getState().openSetupWithPrefill(
+            {
+              mode: 'plan_only',
+              sourcePlan: latestUnimplementedPlan.text,
+              critiqueSourceMessageId: latestUnimplementedPlan.id,
+            },
+            sessionId,
+          )
         }
         className="rounded px-1.5 py-0.5 font-medium text-accent transition hover:bg-bg-active/60"
       >
@@ -66,10 +69,13 @@ export function RaceModeHint({ sessionId }: { sessionId: string }): JSX.Element 
       <button
         type="button"
         onClick={() =>
-          useRaceStore.getState().openSetupWithPrefill({
-            mode: 'build_audit',
-            sourcePlan: latestUnimplementedPlan.text,
-          })
+          useRaceStore.getState().openSetupWithPrefill(
+            {
+              mode: 'build_audit',
+              sourcePlan: latestUnimplementedPlan.text,
+            },
+            sessionId,
+          )
         }
         className="rounded px-1.5 py-0.5 font-medium text-ink transition hover:bg-bg-active/60"
       >

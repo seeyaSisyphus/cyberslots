@@ -388,7 +388,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
       portalMenus: true,
       compactAutocomplete: false,
       autoFocusOnMount: false,
-      allowRaceAction: false,
+      allowRaceAction: true,
       allowExpandAction: false,
       allowSwarmModalHost: false,
       showOnboardingTip: false,
@@ -856,5 +856,89 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
       await Promise.resolve();
     });
     expect(sentOutcomes).toEqual(['failed']);
+  });
+
+  it('mission-zoom 放开赛马入口并显式传递宿主 sessionId、收起 Quick Zoom；mission-card 仍隐藏赛马按钮与 RaceModeHint', async () => {
+    const planDocMsg: UnifiedMessage = {
+      kind: 'text',
+      id: 'plan-doc-1',
+      turnId: 1,
+      text: '# 待实施计划',
+      streaming: false,
+      planDoc: true,
+      createdAt: 100,
+    };
+    useRaceStore.setState({
+      races: {},
+      activeRaceId: null,
+      raceViews: {},
+      setupOpen: false,
+      setupCloneSource: null,
+      setupPrefill: null,
+      setupHostSessionId: null,
+    });
+    useChatStore.setState({
+      activeSessionId: null,
+      homeView: 'dashboard',
+      missionZoomSessionId: SID,
+      sessions: [mockMeta(SID, { status: 'idle' })],
+      ui: {
+        [SID]: makeUi({ messages: [planDocMsg] }),
+      },
+    });
+
+    // mission-card：保持干净，底栏赛马按钮隐匿（inert/hidden）且不挂载 RaceModeHint
+    const { container: cardContainer, root: cardRoot } = await mount(
+      <Composer sessionId={SID} hostMode="mission-card" />,
+    );
+    const cardRaceItem = cardContainer
+      .querySelector('[data-testid="race-setup-trigger"]')
+      ?.closest('[data-composer-bar-item]');
+    expect(cardRaceItem?.getAttribute('data-composer-bar-item')).toBe('hidden');
+    expect(cardRaceItem?.getAttribute('aria-hidden')).toBe('true');
+    expect(cardContainer.querySelector('[data-testid="race-mode-hint"]')).toBeNull();
+    await act(async () => cardRoot.unmount());
+    roots.pop();
+
+    // mission-zoom：露出赛马按钮与 RaceModeHint；点击赛马按钮写入 setupHostSessionId 并关闭 Quick Zoom
+    const { container: zoomContainer, root: zoomRoot } = await mount(
+      <Composer sessionId={SID} hostMode="mission-zoom" />,
+    );
+    const raceBtn = zoomContainer.querySelector<HTMLButtonElement>('[data-testid="race-setup-trigger"]');
+    expect(raceBtn).not.toBeNull();
+    expect(raceBtn?.closest('[data-composer-bar-item]')?.getAttribute('data-composer-bar-item')).toBe('visible');
+    expect(zoomContainer.querySelector('[data-testid="race-mode-hint"]')).not.toBeNull();
+    await act(async () => {
+      raceBtn!.click();
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(true);
+    expect(useRaceStore.getState().setupHostSessionId).toBe(SID);
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+
+    // 重置后点击 RaceModeHint 快捷入口：同样写入 setupHostSessionId 并关闭 Quick Zoom
+    useRaceStore.getState().closeSetup();
+    useChatStore.setState({ missionZoomSessionId: SID });
+    const hintBtn = zoomContainer.querySelector<HTMLButtonElement>('[data-testid="race-mode-hint"] button');
+    expect(hintBtn).not.toBeNull();
+    await act(async () => {
+      hintBtn!.click();
+    });
+    expect(useRaceStore.getState().setupOpen).toBe(true);
+    expect(useRaceStore.getState().setupHostSessionId).toBe(SID);
+    expect(useRaceStore.getState().setupPrefill?.mode).toBe('plan_only');
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+
+    // openRace 显式传宿主 sessionId：关闭 Quick Zoom 并在 activeSessionId 为空时记录 raceViews
+    useRaceStore.getState().closeSetup();
+    useChatStore.setState({ missionZoomSessionId: SID, activeSessionId: null });
+    await act(async () => {
+      useRaceStore.getState().openRace('race-from-zoom', SID);
+    });
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+    expect(useRaceStore.getState().activeRaceId).toBe('race-from-zoom');
+    expect(useRaceStore.getState().raceViews[SID]).toBe('race-from-zoom');
+
+    await act(async () => zoomRoot.unmount());
+    roots.pop();
   });
 });
