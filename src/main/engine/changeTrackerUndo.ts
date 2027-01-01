@@ -1480,7 +1480,12 @@ export async function runRevertSessionsToBaseline(
       hasError: loopError !== undefined,
     });
     if (loopError !== undefined) throw loopError;
-    return { reverted: false, reason: 'conflict', revertedFiles: remainingReverted };
+    return {
+      reverted: false,
+      reason: 'conflict',
+      revertedFiles: remainingReverted,
+      conflictFiles: [...new Set(conflicts)],
+    };
   }
 
   const revertedFiles = [...revertedSet];
