@@ -94,6 +94,9 @@ export async function runDownloadsTool(
       content: read.content,
       redactedUrl: read.redactedUrl,
       host: read.host,
+      ...(read.sourceScheme ? { sourceScheme: read.sourceScheme } : {}),
+      ...(read.sourceMime ? { sourceMime: read.sourceMime } : {}),
+      ...(read.sourceBase64 ? { sourceBase64: true } : {}),
     });
   }
   if (action === "verify") {

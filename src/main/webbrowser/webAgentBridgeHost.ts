@@ -1334,12 +1334,18 @@ export class WebAgentBridgeHost {
     return tab && !isTabTainted(tab, this.registry()) ? buildBuiltinEvidenceProjection(tab) : undefined;
   }
 
-  /** 静态 HTML 注入（Page.setDocumentContent）显式推进文档代次（避免跨用例日志串味）。 */
-  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string): number | undefined {
+  /** 静态 HTML 注入（Page.setDocumentContent）显式推进文档代次（避免跨用例日志串味与落后一档）。 */
+  agentAdvanceDocumentSeq(
+    sessionId: string,
+    epoch: number,
+    tabId: string,
+    phase?: 'begin' | 'commit' | 'abort',
+  ): number | undefined {
     return resolveAndAdvanceSyntheticDocSeq(
       this.env.groups.get(this.resolveGroupSessionId(sessionId)),
       epoch,
       tabId,
+      phase,
     );
   }
 

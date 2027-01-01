@@ -156,8 +156,9 @@ export class BuiltinPageDriver implements PageDriver {
     sessionId: string,
     epoch: number,
     tabId: string,
+    phase?: 'begin' | 'commit' | 'abort',
   ): number | undefined {
-    return this.host.agentAdvanceDocumentSeq?.(sessionId, epoch, tabId);
+    return this.host.agentAdvanceDocumentSeq?.(sessionId, epoch, tabId, phase);
   }
 
   captureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {

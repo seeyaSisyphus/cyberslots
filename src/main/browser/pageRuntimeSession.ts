@@ -61,6 +61,9 @@ export class PageRuntimeSession {
   offPage?: () => void;
   pageUrl?: string;
   pageTitle?: string;
+  /** `{html}` 静态注入的合成文档身份（`html-inject://<hash>`），仅在 `page.url()` 为 `about:blank` 时对外暴露。 */
+  syntheticDocumentUrl?: string;
+  syntheticDocumentHash?: string;
 
   // ---- 逐页 Mock 规则、1-to-1 运行时与诊断（10 + 3） ----
   pageMocks: MockRouteEntry[] = [];

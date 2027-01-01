@@ -2392,8 +2392,8 @@ export class BrowserService {
       maybeAppendSnapshot: (ref, page, base, args) =>
         this.maybeAppendSnapshot(ref, page, base, args),
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
-      advanceDocumentSeq: (sessionId, ref, page) =>
-        this.advanceDocumentSeq(sessionId, ref, page),
+      advanceDocumentSeq: (sessionId, ref, page, phase) =>
+        this.advanceDocumentSeq(sessionId, ref, page, phase),
       pointerCoords: (ref, args) => this.pointerCoords(ref, args),
       rectByUid: (ref, page, uid) => this.rectByUid(ref, page, uid),
       captureJpeg: (ref, page, opts) => this.captureJpeg(ref, page, opts),
@@ -3416,13 +3416,20 @@ export class BrowserService {
       hint,
       details.denialReason,
     );
+    const reason = details.denialReason ?? "denied";
+    const retryable = !this.pwBrowser?.isConnected() || reason === "timeout" || reason === "cancelled";
     return {
       error: d.error,
       result: textResult(JSON.stringify({
         ok: false,
         errorCode: "POLICY_DENIED",
+        category: "policy",
+        retryable,
+        approvalState: "denied",
         action: details.action,
-        denialReason: details.denialReason ?? "denied",
+        denialReason: reason,
+        grantEstablished: details.grantEstablished === true,
+        ...(details.grantScope ? { grantScope: details.grantScope } : {}),
         ...(details.policyReason ? { policyReason: details.policyReason } : {}),
         ...(hint ? { hint } : {}),
         error: d.text,
@@ -3530,19 +3537,20 @@ export class BrowserService {
     }
   }
 
-  /** 静态 HTML 注入前显式推进文档代次（内置/Playwright 双后端同口径隔离跨用例日志）。 */
+  /** 静态 HTML 注入推进文档代次（支持 begin/commit/abort 两阶段对齐同步触发事件）。 */
   private advanceDocumentSeq(
     sessionId: string,
     ref: SessionBucket,
     page: Page,
+    phase?: "begin" | "commit" | "abort",
   ): void {
     const driver = resolvePageDriver(this.host);
     if (driver.isBuiltin) {
       const meta = ref.builtinPageMeta.get(page);
-      if (meta) driver.advanceDocumentSeq?.(sessionId, meta.epoch, meta.tabId);
+      if (meta) driver.advanceDocumentSeq?.(sessionId, meta.epoch, meta.tabId, phase);
       return;
     }
-    this.pwDebug.advanceSyntheticDocumentSeq(page);
+    this.pwDebug.advanceSyntheticDocumentSeq(page, phase);
   }
 
   /** 截图与离屏降级：实现在 screenshot.ts 叶子，测试注入点签名不变。 */

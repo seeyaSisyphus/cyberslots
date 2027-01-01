@@ -523,10 +523,93 @@ function awaitWithFollowerSignal<T>(
   });
 }
 
+export interface ApprovalDenialMeta {
+  readonly action: string;
+  readonly denialReason?: BrowserApprovalResult["denialReason"];
+  readonly policyReason: string;
+  readonly grantEstablished: boolean;
+  readonly grantScope?: "origin" | "session_all";
+}
+
+export function buildApprovalDenialMeta(
+  action: string,
+  policyReason: string,
+  approval: {
+    denialReason?: BrowserApprovalResult["denialReason"];
+    grantEstablished: boolean;
+    grantScope?: "origin" | "session_all";
+  },
+): ApprovalDenialMeta {
+  return {
+    action,
+    denialReason: approval.denialReason,
+    policyReason,
+    grantEstablished: approval.grantEstablished,
+    ...(approval.grantScope ? { grantScope: approval.grantScope } : {}),
+  };
+}
+
+export async function requestCoalescedApprovalWithMeta(params: {
+  grants: Pick<GrantMemory, "has">;
+  sessionId: string;
+  memKey: string | undefined;
+  scopeTag: string;
+  page?: Page;
+  pageIdOf?: (page: Page) => string | undefined;
+  rawPageId?: unknown;
+  coalesce: boolean;
+  signal: AbortSignal | undefined;
+  run: () => Promise<BrowserApprovalResult>;
+}): Promise<
+  | (CoalescedApprovalResult & { approved: true })
+  | (CoalescedApprovalResult & {
+      approved: false;
+      grantEstablished: boolean;
+      grantScope?: "origin" | "session_all";
+    })
+> {
+  const pageKey =
+    (params.page && params.pageIdOf ? params.pageIdOf(params.page) : undefined) ??
+    (typeof params.rawPageId === "string" ? params.rawPageId.trim() || undefined : undefined);
+  const approval = await requestApprovalCoalesced({
+    grants: params.grants,
+    sessionId: params.sessionId,
+    memKey: params.memKey,
+    coalesceKey: params.memKey
+      ? undefined
+      : opaqueApprovalCoalesceKey(params.sessionId, params.scopeTag, pageKey),
+    coalesce: params.coalesce,
+    signal: params.signal,
+    run: params.run,
+  });
+  if (approval.approved) return { ...approval, approved: true };
+  const grantScope = hasBrowserAllWriteGrant(params.grants, params.sessionId)
+    ? "session_all"
+    : params.memKey && params.grants.has(params.memKey)
+      ? "origin"
+      : undefined;
+  return {
+    ...approval,
+    approved: false,
+    grantEstablished: Boolean(grantScope),
+    ...(grantScope ? { grantScope } : {}),
+  };
+}
+
+export function opaqueApprovalCoalesceKey(
+  sessionId: string,
+  scopeTag: string,
+  pageKey: string | undefined,
+): string {
+  return `${sessionId}|coalesce:${scopeTag}:${pageKey || "active"}`;
+}
+
 /**
- * 并发审批归并（闭合 F1/N-01「并发两次 fill(#pw) 一拒一放」）：
- * - 仅在 `memKey` 非空且非证书审批、非 tainted、非强制逐次审批时按 `(grants实例, memKey)` 归并；
- * - 前导调用写入 `allow_session` / `allow_session_all` 后，跟随者复用记忆放行且不置 `explicitlyApproved`；
+ * 并发审批归并（闭合 F1/N-01 & O-01「并发两次 fill(#pw) 一拒一放」）：
+ * - 优先按 `(grants实例, memKey)` 归并；不透明源（如 `{html}`/`about:blank`）`memKey` 为空时
+ *   回退至调用方提供的 `coalesceKey`，保证同波敏感/受控操作共用同一张审批卡与同一裁决；
+ * - 仅在非证书审批、非 tainted、非强制逐次审批时开启；
+ * - 前导调用写入 `allow_session`（仅 `memKey` 非空）/ `allow_session_all` 后，跟随者复用记忆放行且不置 `explicitlyApproved`；
  * - 前导调用被拒/超时/不可用时，同波跟随者直接共享相同否定裁决，杜绝分叉与重复弹卡；
  * - 前导调用若仅获单次 `allow` 或自身 `cancelled`，跟随者绝不偷搭便车，独立重新发起审批。
  */
@@ -534,12 +617,14 @@ export async function requestApprovalCoalesced(params: {
   grants: Pick<GrantMemory, "has">;
   sessionId: string;
   memKey: string | undefined;
+  coalesceKey?: string;
   coalesce: boolean;
   signal: AbortSignal | undefined;
   run: () => Promise<BrowserApprovalResult>;
 }): Promise<CoalescedApprovalResult> {
-  const { grants, sessionId, memKey, coalesce, signal, run } = params;
-  if (!coalesce || !memKey) {
+  const { grants, sessionId, memKey, coalesceKey, coalesce, signal, run } = params;
+  const effectiveKey = memKey ?? coalesceKey;
+  if (!coalesce || !effectiveKey) {
     return await run();
   }
   let map = inFlightApprovalsByGrants.get(grants);
@@ -547,13 +632,13 @@ export async function requestApprovalCoalesced(params: {
     map = new Map();
     inFlightApprovalsByGrants.set(grants, map);
   }
-  const existing = map.get(memKey);
+  const existing = map.get(effectiveKey);
   if (existing) {
     const waited = await awaitWithFollowerSignal(existing, signal);
     if (waited.aborted) {
       return { approved: false, denialReason: "cancelled" };
     }
-    if (grants.has(memKey)) {
+    if (memKey && grants.has(memKey)) {
       return { approved: true, optionId: "allow_session", sharedGrant: true };
     }
     if (hasBrowserAllWriteGrant(grants, sessionId)) {
@@ -572,12 +657,12 @@ export async function requestApprovalCoalesced(params: {
     return await requestApprovalCoalesced(params);
   }
   const leaderPromise = run();
-  map.set(memKey, leaderPromise);
+  map.set(effectiveKey, leaderPromise);
   try {
     return await leaderPromise;
   } finally {
-    if (map.get(memKey) === leaderPromise) {
-      map.delete(memKey);
+    if (map.get(effectiveKey) === leaderPromise) {
+      map.delete(effectiveKey);
     }
   }
 }

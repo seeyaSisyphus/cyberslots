@@ -471,8 +471,28 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
     expect(dataRead.ok).toBe(true);
     if (dataRead.ok) {
       expect(dataRead.redactedUrl).toBe('<data-url-omitted>');
+      expect(dataRead.sourceScheme).toBe('data');
+      expect(dataRead.sourceMime).toBe('text/plain');
+      expect(dataRead.sourceBase64).toBeUndefined();
       expect(JSON.stringify(dataRead)).not.toContain('DATA_URL_SECRET_999');
     }
+
+    const dataB64Rec = seed(store, {
+      name: 'from-data-b64.txt',
+      savePath: dataFile,
+      receivedBytes: 9,
+      agentOwnerSessionId: 'child-a',
+      url: 'data:text/csv;charset=utf-8;filename=LEAK_NAME_999;base64,U0VDVkFM',
+    });
+    const dataSnap = (await reader.snapshot('child-a')).find((item) => item.id === dataB64Rec.id);
+    expect(dataSnap).toMatchObject({
+      redactedUrl: '<data-url-omitted>',
+      sourceScheme: 'data',
+      sourceMime: 'text/csv',
+      sourceBase64: true,
+    });
+    expect(JSON.stringify(dataSnap)).not.toContain('LEAK_NAME_999');
+    expect(JSON.stringify(dataSnap)).not.toContain('U0VDVkFM');
 
     const blobRec = seed(store, {
       name: 'from-blob.txt',

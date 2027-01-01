@@ -136,8 +136,8 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   agentTabQuota?(sessionId: string): BuiltinAgentTabQuota | undefined;
   /** 同步读取指定 `(epoch, tabId)` 的归一化证据投影（供 actionEvidence 基线/后置比对，D8）。 */
   agentEvidenceProjection?(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined;
-  /** 静态 HTML 注入（Page.setDocumentContent）显式推进文档代次（避免跨用例日志串味）。 */
-  agentAdvanceDocumentSeq?(sessionId: string, epoch: number, tabId: string): number | undefined;
+  /** 静态 HTML 注入（Page.setDocumentContent）显式推进文档代次（支持 begin/commit/abort 两阶段）。 */
+  agentAdvanceDocumentSeq?(sessionId: string, epoch: number, tabId: string, phase?: "begin" | "commit" | "abort"): number | undefined;
   /** 当前调用方 agent 页签的下载只读投影与完整性校验；非 builtin 或无可查记录时不提供。 */
   agentDownloadSnapshot?(sessionId: string, originTabKey?: string): Promise<AgentDownloadSnapshotItem[]>;
   agentDownloadVerify?(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult>;

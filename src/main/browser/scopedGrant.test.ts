@@ -12,6 +12,7 @@ import {
 } from "./scopedGrant";
 import { GrantMemory } from "../infra/approvalGate";
 import {
+  opaqueApprovalCoalesceKey,
   requestApprovalCoalesced,
   resolveScopedApprovalMemKey,
   resolveSensitiveOriginMemKey,
@@ -313,5 +314,70 @@ describe("scopedGrant — origin-scoped allow_session grants", () => {
     expect(run3).toHaveBeenCalledTimes(2);
     expect(r3a.approved).toBe(true);
     expect(r3b).toEqual({ approved: false, denialReason: "denied" });
+  });
+
+  it("O-01: opaque origin (memKey=undefined) coalesces via coalesceKey and never splits timeout vs allow", async () => {
+    const cKey = opaqueApprovalCoalesceKey("s-opaque", "sensitive", "p-1");
+    const g1 = new GrantMemory();
+    let resolveTimeout!: (v: { approved: boolean; denialReason?: "timeout" }) => void;
+    const run1 = vi.fn(
+      () => new Promise<{ approved: boolean; denialReason?: "timeout" }>((r) => { resolveTimeout = r; }),
+    );
+    const p1a = requestApprovalCoalesced({
+      grants: g1,
+      sessionId: "s-opaque",
+      memKey: undefined,
+      coalesceKey: cKey,
+      coalesce: true,
+      signal: undefined,
+      run: run1,
+    });
+    const p1b = requestApprovalCoalesced({
+      grants: g1,
+      sessionId: "s-opaque",
+      memKey: undefined,
+      coalesceKey: cKey,
+      coalesce: true,
+      signal: undefined,
+      run: run1,
+    });
+    expect(run1).toHaveBeenCalledTimes(1);
+    resolveTimeout({ approved: false, denialReason: "timeout" });
+    expect(await Promise.all([p1a, p1b])).toEqual([
+      { approved: false, denialReason: "timeout" },
+      { approved: false, denialReason: "timeout" },
+    ]);
+    expect(g1.has(cKey)).toBe(false);
+
+    // allow_session_all written by leader is reused by follower on opaque origin
+    const g2 = new GrantMemory();
+    let resolveAll!: (v: { approved: boolean; optionId?: string }) => void;
+    const run2 = vi.fn(
+      () => new Promise<{ approved: boolean; optionId?: string }>((r) => { resolveAll = r; }),
+    );
+    const p2a = requestApprovalCoalesced({
+      grants: g2,
+      sessionId: "s-opaque",
+      memKey: undefined,
+      coalesceKey: cKey,
+      coalesce: true,
+      signal: undefined,
+      run: run2,
+    });
+    const p2b = requestApprovalCoalesced({
+      grants: g2,
+      sessionId: "s-opaque",
+      memKey: undefined,
+      coalesceKey: cKey,
+      coalesce: true,
+      signal: undefined,
+      run: run2,
+    });
+    expect(run2).toHaveBeenCalledTimes(1);
+    g2.addPinned("s-opaque|browser:write");
+    resolveAll({ approved: true, optionId: "allow_session_all" });
+    const [r2a, r2b] = await Promise.all([p2a, p2b]);
+    expect(r2a).toMatchObject({ approved: true, optionId: "allow_session_all" });
+    expect(r2b).toMatchObject({ approved: true, optionId: "allow_session_all", sharedGrant: true });
   });
 });

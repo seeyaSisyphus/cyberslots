@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CDPSession, Page } from "playwright-core";
 
 import {
+  applyStaticHtmlHarness,
   gotoResolvingLostLifecycle,
   historyNavResolvingLostLifecycle,
   parseNavWaitUntil,
@@ -248,5 +249,51 @@ describe("navProbe — waitUntil: 'network-quiet'", () => {
     expect((gotoCalls[0]!.opts as { waitUntil: string }).waitUntil).toBe("domcontentloaded");
     expect(settleDomQuiet).not.toHaveBeenCalled();
     expect(ev.listenerCount("request")).toBe(0);
+  });
+
+  it("O-03/O-04: applyStaticHtmlHarness commits doc seq in begin/commit order, emits html-inject://<hash>, and aborts on failure", async () => {
+    const events: string[] = [];
+    let shouldFail = false;
+    const cdp = {
+      send: vi.fn(async (method: string) => {
+        events.push(`cdp:${method}`);
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-1" } } };
+        if (method === "Page.setDocumentContent" && shouldFail) {
+          throw new Error("boom");
+        }
+        return {};
+      }),
+    } as unknown as CDPSession;
+    const page = { url: () => "about:blank" } as unknown as Page;
+
+    const id1 = await applyStaticHtmlHarness(async () => cdp, page, "<title>H1</title>", 5_000, {
+      onBeforeSetContent: () => { events.push("seq:begin"); },
+      onAfterSetContent: (id) => { events.push(`seq:commit:${id.documentUrl}`); },
+      onAbortSetContent: () => { events.push("seq:abort"); },
+    });
+    expect(id1.documentUrl).toBe(`html-inject://${id1.contentHash}`);
+    expect(id1.contentHash).toMatch(/^[0-9a-f]{12}$/);
+    expect(events).toEqual([
+      "cdp:Page.getFrameTree",
+      "seq:begin",
+      "cdp:Page.setDocumentContent",
+      `seq:commit:${id1.documentUrl}`,
+    ]);
+
+    events.length = 0;
+    shouldFail = true;
+    await expect(
+      applyStaticHtmlHarness(async () => cdp, page, "<title>H2</title>", 5_000, {
+        onBeforeSetContent: () => { events.push("seq:begin"); },
+        onAfterSetContent: () => { events.push("seq:commit"); },
+        onAbortSetContent: () => { events.push("seq:abort"); },
+      }),
+    ).rejects.toThrow("boom");
+    expect(events).toEqual([
+      "cdp:Page.getFrameTree",
+      "seq:begin",
+      "cdp:Page.setDocumentContent",
+      "seq:abort",
+    ]);
   });
 });

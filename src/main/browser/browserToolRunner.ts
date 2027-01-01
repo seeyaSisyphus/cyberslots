@@ -303,7 +303,7 @@ export interface BrowserToolRunHost {
     args: Record<string, unknown>,
   ) => Promise<string>;
   refreshPageInfo: (ref: PageRuntimeSession, page: Page) => Promise<void>;
-  advanceDocumentSeq?: (sessionId: string, ref: SessionBucket, page: Page) => void;
+  advanceDocumentSeq?: (sessionId: string, ref: SessionBucket, page: Page, phase?: "begin" | "commit" | "abort") => void;
   pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
   rectByUid: (
     ref: PageRuntimeSession,
@@ -882,7 +882,11 @@ async function runBrowserToolBodyDispatch(
               getCdp: (p) => h.cdpSession(psOf(p), p),
               getDroppedMocks: () => ps.droppedPageMockIds ?? [],
               clearSnapshotCaches: () => clearSnapshotCaches(ps),
-              advanceDocumentSeq: () => h.advanceDocumentSeq?.(sessionId, ref, page),
+              advanceDocumentSeq: (phase) => h.advanceDocumentSeq?.(sessionId, ref, page, phase),
+              setSyntheticDocument: (identity) => {
+                ps.syntheticDocumentUrl = identity?.documentUrl;
+                ps.syntheticDocumentHash = identity?.contentHash;
+              },
               ...(isReload && (builtinMeta?.pendingUrl || builtinMeta?.lastValidUrl)
                 ? { recoveryUrl: builtinMeta.pendingUrl ?? builtinMeta.lastValidUrl }
                 : {}),

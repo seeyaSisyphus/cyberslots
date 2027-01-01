@@ -102,6 +102,7 @@ export interface PageDriver {
     sessionId: string,
     epoch: number,
     tabId: string,
+    phase?: "begin" | "commit" | "abort",
   ): number | undefined;
   captureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
 

@@ -206,7 +206,7 @@ async function captureViaDesktopCapturer(
   if (width <= 0 || height <= 0) return null;
   if (shouldAbort?.()) return null;
   // 落盘附件目录（userData/pasted，与粘贴图片同一条封顶清扫通道），发送时作末位附件
-  const attachmentPath = saveTempAttachment(new Uint8Array(img.toPNG()), 'png');
+  const attachmentPath = await saveTempAttachment(new Uint8Array(img.toPNG()), 'png');
   return { windowTitle: src.name, attachmentPath, dataUrl: img.toDataURL(), width, height };
 }
 
@@ -270,7 +270,7 @@ async function captureViaPrintWindow(
     const { width, height } = img.getSize();
     const windowTitle = Buffer.from(m[3] ?? '', 'base64').toString('utf8');
     if (shouldAbort?.()) return null;
-    const attachmentPath = saveTempAttachment(new Uint8Array(png), 'png');
+    const attachmentPath = await saveTempAttachment(new Uint8Array(png), 'png');
     return { windowTitle, attachmentPath, dataUrl: img.toDataURL(), width, height };
   } finally {
     void rm(tmpPath, { force: true }).catch(() => undefined);

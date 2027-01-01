@@ -6,6 +6,7 @@
 import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
+import { isAboutBlankUrl } from "../util/documentEvidence";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import {
   builtinUrlHealthFields,
@@ -138,12 +139,21 @@ async function runBuiltinSinglePage(
   const isVisible = tab?.visible ?? driver.viewReady(sessionId);
   const isActive = Boolean(!tab?.frozen && bound !== undefined);
   const singlePending = Boolean(bound && host.pageActionPending(bound, sessionId));
+  const singlePs = bound ? ref?.sessionFor(bound) : undefined;
+  const singleDocIdentity =
+    singlePs?.syntheticDocumentUrl && isAboutBlankUrl(rawUrl)
+      ? {
+          documentUrl: singlePs.syntheticDocumentUrl,
+          ...(singlePs.syntheticDocumentHash ? { contentHash: singlePs.syntheticDocumentHash } : {}),
+        }
+      : undefined;
   const list = [
     {
       ...(singlePageId ? { pageId: singlePageId } : {}),
       ...(alias ? { shortAlias: alias } : {}),
       ...(tab ? { tabId: tab.tabId } : {}),
       url: redactUrlForTool(rawUrl),
+      ...(singleDocIdentity ?? {}),
       title: safePageTitle(
         bound ? (await bound.title().catch(() => "")) || tab?.title || "" : tab!.title,
       ),
@@ -202,10 +212,18 @@ async function listBrowserPages(
         return { pageId: rec.id, tainted: true };
       }
       const alias = pageShortAlias(rec.id);
+      const rawUrl = p.url();
+      const ps = ref?.sessionFor(p);
       return {
         pageId: rec.id,
         ...(alias ? { shortAlias: alias } : {}),
-        url: redactUrlForTool(p.url()),
+        url: redactUrlForTool(rawUrl),
+        ...(ps?.syntheticDocumentUrl && isAboutBlankUrl(rawUrl)
+          ? {
+              documentUrl: ps.syntheticDocumentUrl,
+              ...(ps.syntheticDocumentHash ? { contentHash: ps.syntheticDocumentHash } : {}),
+            }
+          : {}),
         title: safePageTitle(await p.title().catch(() => "")),
         active: p === active,
         canOperate: !p.isClosed() && !host.pageActionPending(p, sessionId),
@@ -326,12 +344,19 @@ async function runBuiltinListPages(
       const isVisible =
         t.visible ?? (t.active && driver.viewReady(sessionId));
       const rawUrl = live ? live.url() : t.url;
+      const livePs = live ? ref?.sessionFor(live) : undefined;
       const keepAlive = Boolean(ref?.keepAliveTabs?.has(`${t.epoch}:${t.tabId}`));
       return {
         ...(pageId ? { pageId } : {}),
         ...(alias ? { shortAlias: alias } : {}),
         tabId: t.tabId,
         url: redactUrlForTool(rawUrl),
+        ...(livePs?.syntheticDocumentUrl && isAboutBlankUrl(rawUrl)
+          ? {
+              documentUrl: livePs.syntheticDocumentUrl,
+              ...(livePs.syntheticDocumentHash ? { contentHash: livePs.syntheticDocumentHash } : {}),
+            }
+          : {}),
         ...builtinUrlHealthFields(rawUrl, t.lastValidUrl, redactUrlForTool),
         title: safePageTitle(
           live ? (await live.title().catch(() => "")) || t.title : t.title,

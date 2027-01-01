@@ -5,6 +5,24 @@ export interface DocumentNavigationState {
 
 export type DocumentScoped<T> = T & { navigationId?: number };
 
+export type SyntheticDocSeqPhase = "begin" | "commit" | "abort";
+
+export interface SyntheticDocumentIdentity {
+  documentUrl: string;
+  contentHash: string;
+}
+
+export function buildSyntheticDocumentIdentity(contentHash: string): SyntheticDocumentIdentity {
+  return {
+    documentUrl: `html-inject://${contentHash}`,
+    contentHash,
+  };
+}
+
+export function isAboutBlankUrl(url: string | undefined): boolean {
+  return typeof url === "string" && /^about:blank$/i.test(url.trim());
+}
+
 export function eventNavigationId(tab: DocumentNavigationState): number {
   return tab.debugPendingDocumentSeq ?? tab.debugDocumentSeq ?? 0;
 }

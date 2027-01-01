@@ -555,4 +555,49 @@ describe("console 默认窗口与文档隔离", () => {
     expect(wbRes.isError).toBe(true);
     expect(wbClear).not.toHaveBeenCalled();
   });
+
+  it("O-03: about:blank 注入文档在 get_console / get_console_errors 透出 documentUrl 与 contentHash，真实 URL 自动抑制", async () => {
+    const { session: ref } = createTestPageSession(undefined, { origin: "builtin" });
+    ref.syntheticDocumentUrl = "html-inject://abcdef012345";
+    ref.syntheticDocumentHash = "abcdef012345";
+    let currentUrl = "about:blank";
+    const page = { url: () => currentUrl, isClosed: () => false } as unknown as Page;
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+      pwDebug: {
+        ensureAttached: () => undefined,
+        detach: () => undefined,
+        consoleSnapshot: async () => ({
+          url: currentUrl,
+          title: "H1",
+          navigationId: 4,
+          console: [{ id: 1, level: "log", text: "ok", source: "console", ts: 1, navigationId: 4 }],
+          consoleErrors: [],
+          consoleErrorEntries: [],
+        }),
+        networkSnapshot: async () => null,
+        networkBodies: async () => new Map(),
+        clear: () => true,
+      },
+    };
+    const rBlank = JSON.parse(((await runConsoleTool(host, "s1", ref, page, {})).content[0] as { text: string }).text);
+    expect(rBlank).toMatchObject({
+      url: "about:blank",
+      documentUrl: "html-inject://abcdef012345",
+      contentHash: "abcdef012345",
+    });
+    const rErrBlank = JSON.parse(((await runConsoleErrorsTool(host, "s1", ref, page, {})).content[0] as { text: string }).text);
+    expect(rErrBlank).toMatchObject({
+      url: "about:blank",
+      documentUrl: "html-inject://abcdef012345",
+      contentHash: "abcdef012345",
+    });
+
+    currentUrl = "https://real.example/";
+    const rReal = JSON.parse(((await runConsoleTool(host, "s1", ref, page, {})).content[0] as { text: string }).text);
+    expect(rReal.documentUrl).toBeUndefined();
+    expect(rReal.contentHash).toBeUndefined();
+  });
 });

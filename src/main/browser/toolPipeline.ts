@@ -107,8 +107,9 @@ import {
 import type { InspectContextSnapshot } from "./probePage";
 import { shouldPinTargetBeforeApproval } from "./scopedGrant";
 import {
+  buildApprovalDenialMeta,
   isAutoOrAllBypassStillValid,
-  requestApprovalCoalesced,
+  requestCoalescedApprovalWithMeta,
   resolveApproveBranchDecision,
   resolveSensitiveBypassOrKey,
   type ActiveAutoOrAllBypass,
@@ -228,6 +229,8 @@ export interface ApprovalDenialDetails {
   action: string;
   denialReason?: ApprovalDenialReason;
   policyReason?: string;
+  grantEstablished?: boolean;
+  grantScope?: "origin" | "session_all";
 }
 
 export interface BrowserExecuteHost {
@@ -1181,10 +1184,14 @@ export class ToolPipeline {
           });
         } else {
           if (certTrustCall) certGroupToken = h.captureCertGroupToken?.(sessionId);
-          const approval = await requestApprovalCoalesced({
+          const approval = await requestCoalescedApprovalWithMeta({
             grants: h.grants,
             sessionId,
             memKey,
+            scopeTag: sensitive ? "sensitive" : def.name,
+            page: prePinnedPage,
+            pageIdOf: (p) => h.ledger.idOf(p),
+            rawPageId: args.pageId,
             coalesce: !certTrustCall && !forcedApproval && !taintedCall && !execution.preparedSecretFill,
             signal: abortCtl.signal,
             run: () =>
@@ -1213,11 +1220,11 @@ export class ToolPipeline {
                     "Reading network response bodies is guarded by permission policy; use includeBody=false for headers/status codes, add the domain to devtoolsWhitelist in Built-in Browser settings, or approve the prompt",
                   )
                 : undefined,
-              {
-                action: resolveApprovalDenialAction(def.name, networkBody, sensitive),
-                denialReason: approval.denialReason,
-                policyReason: gate.reason,
-              },
+              buildApprovalDenialMeta(
+                resolveApprovalDenialAction(def.name, networkBody, sensitive),
+                gate.reason,
+                approval,
+              ),
             );
             error = denied.error;
             return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
@@ -1253,10 +1260,14 @@ export class ToolPipeline {
               "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
               "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
             );
-            const approval = await requestApprovalCoalesced({
+            const approval = await requestCoalescedApprovalWithMeta({
               grants: h.grants,
               sessionId,
               memKey: sensRes.memKey,
+              scopeTag: "sensitive",
+              page: probe,
+              pageIdOf: (p) => h.ledger.idOf(p),
+              rawPageId: args.pageId,
               coalesce: !taintedCall && !execution.preparedSecretFill,
               signal: abortCtl.signal,
               run: () =>
@@ -1277,11 +1288,11 @@ export class ToolPipeline {
                 error = staleSessionText();
                 return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
               }
-              const denied = h.deniedByApproval(summary, undefined, {
-                action: "fillSensitiveField",
-                denialReason: approval.denialReason,
-                policyReason: sensReason,
-              });
+              const denied = h.deniedByApproval(
+                summary,
+                undefined,
+                buildApprovalDenialMeta("fillSensitiveField", sensReason, approval),
+              );
               error = denied.error;
               return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }
@@ -1865,10 +1876,14 @@ export class ToolPipeline {
               "敏感字段（password/支付）需要审批（可按该源站本会话授权）",
               "Sensitive fields (password/payment) require approval (can be granted per origin for this session)",
             );
-            const approval = await requestApprovalCoalesced({
+            const approval = await requestCoalescedApprovalWithMeta({
               grants: h.grants,
               sessionId,
               memKey: sensRes.memKey,
+              scopeTag: "sensitive",
+              page: err.page,
+              pageIdOf: (p) => h.ledger.idOf(p),
+              rawPageId: args.pageId,
               coalesce: !taintedCall && !execution.preparedSecretFill,
               signal: abortCtl.signal,
               run: () =>
@@ -1889,11 +1904,11 @@ export class ToolPipeline {
                 error = staleSessionText();
                 return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
               }
-              const denied = h.deniedByApproval(summary, undefined, {
-                action: "fillSensitiveField",
-                denialReason: approval.denialReason,
-                policyReason: sensReason,
-              });
+              const denied = h.deniedByApproval(
+                summary,
+                undefined,
+                buildApprovalDenialMeta("fillSensitiveField", sensReason, approval),
+              );
               error = denied.error;
               return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
             }

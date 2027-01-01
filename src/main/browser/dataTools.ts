@@ -29,7 +29,7 @@ import {
   type DebugCursorErrorReason,
   type DebugWindowCursorBinding,
 } from "../util/debugWindowProjection";
-import { isPreviousDocument } from "../util/documentEvidence";
+import { isAboutBlankUrl, isPreviousDocument } from "../util/documentEvidence";
 import { shapeOf } from "@shared/webBrowser";
 import {
   classifyConsoleEntrySource,
@@ -165,6 +165,8 @@ export interface ErrorEntriesFilter {
   source?: SourceFilter;
   includePreviousDocument?: boolean;
   pageId?: string;
+  documentUrl?: string;
+  contentHash?: string;
 }
 
 export interface ConsoleFilter {
@@ -176,6 +178,8 @@ export interface ConsoleFilter {
   sessionId?: string;
   fields?: readonly string[];
   cursor?: string;
+  documentUrl?: string;
+  contentHash?: string;
 }
 
 export interface NetworkFilter {
@@ -350,6 +354,12 @@ export function formatErrorEntriesResult(
       {
         ...(filter?.pageId ? { pageId: filter.pageId } : {}),
         url: stripUrlSensitive(snap.url),
+        ...(filter?.documentUrl && isAboutBlankUrl(snap.url)
+          ? {
+              documentUrl: filter.documentUrl,
+              ...(filter.contentHash ? { contentHash: filter.contentHash } : {}),
+            }
+          : {}),
         title: maskSensitiveInlineText(redactTextUrls(snap.title, "error")),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0
@@ -484,6 +494,12 @@ export function formatConsoleResult(
       {
         ...(filter?.pageId ? { pageId: filter.pageId } : {}),
         url: redactUrlForTool(snap.url),
+        ...(filter?.documentUrl && isAboutBlankUrl(snap.url)
+          ? {
+              documentUrl: filter.documentUrl,
+              ...(filter.contentHash ? { contentHash: filter.contentHash } : {}),
+            }
+          : {}),
         title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0 || (snap.consoleLogEvictedSeq ?? 0) > 0
@@ -603,6 +619,8 @@ export interface NetworkResultMeta {
   mockUnmatchedPassthroughCount?: number;
   mocksLost?: readonly string[];
   mockUnmatchedPolicy?: string;
+  documentUrl?: string;
+  contentHash?: string;
 }
 
 export function formatNetworkResult(
@@ -883,6 +901,12 @@ export function formatNetworkResult(
       {
         ...(meta?.pageId ? { pageId: meta.pageId } : {}),
         url: redactUrlForTool(snap.url),
+        ...(meta?.documentUrl && isAboutBlankUrl(snap.url)
+          ? {
+              documentUrl: meta.documentUrl,
+              ...(meta.contentHash ? { contentHash: meta.contentHash } : {}),
+            }
+          : {}),
         title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
         ...(evidenceWarnings.length > 0 || (snap.netEvictedSeq ?? 0) > 0
           ? {

@@ -98,6 +98,8 @@ export async function runConsoleTool(
     sessionId,
     ...(fields?.length ? { fields } : {}),
     ...(cursor ? { cursor } : {}),
+    ...(ref.syntheticDocumentUrl ? { documentUrl: ref.syntheticDocumentUrl } : {}),
+    ...(ref.syntheticDocumentHash ? { contentHash: ref.syntheticDocumentHash } : {}),
   };
   let targetSnap = snap;
   if (args.resolveSourceMaps === true) {
@@ -221,12 +223,18 @@ export async function runConsoleErrorsTool(
   const out = formatErrorEntriesResult(
     snap,
     entriesSource,
-    since !== undefined || sourceFilter !== undefined || args.includePreviousDocument !== true || opts?.pageId
+    since !== undefined ||
+      sourceFilter !== undefined ||
+      args.includePreviousDocument !== true ||
+      opts?.pageId ||
+      ref.syntheticDocumentUrl
       ? {
           since,
           ...(sourceFilter ? { source: sourceFilter } : {}),
           includePreviousDocument: args.includePreviousDocument === true,
           ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+          ...(ref.syntheticDocumentUrl ? { documentUrl: ref.syntheticDocumentUrl } : {}),
+          ...(ref.syntheticDocumentHash ? { contentHash: ref.syntheticDocumentHash } : {}),
         }
       : undefined,
   );

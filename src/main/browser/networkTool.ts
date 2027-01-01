@@ -382,6 +382,8 @@ export async function runNetworkTool(
       ...(blockedCount > 0 ? { mockBlockedCount: blockedCount, mockBlockedRequests: ref.mockBlockedRequests } : {}),
       ...(passthroughCount > 0 ? { mockUnmatchedPassthroughCount: passthroughCount } : {}),
       ...(mocksLost?.length ? { mocksLost } : {}),
+      ...(ref.syntheticDocumentUrl ? { documentUrl: ref.syntheticDocumentUrl } : {}),
+      ...(ref.syntheticDocumentHash ? { contentHash: ref.syntheticDocumentHash } : {}),
     },
   );
   if (out.cursorError) {
@@ -438,7 +440,8 @@ export async function runNetworkErrorsTool(
     urlPattern !== undefined ||
     sourceFilter !== undefined ||
     args.includePreviousDocument !== true ||
-    opts?.pageId
+    opts?.pageId ||
+    ref.syntheticDocumentUrl
       ? {
           since,
           methodExclude,
@@ -446,6 +449,8 @@ export async function runNetworkErrorsTool(
           ...(sourceFilter ? { source: sourceFilter } : {}),
           includePreviousDocument: args.includePreviousDocument === true,
           ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+          ...(ref.syntheticDocumentUrl ? { documentUrl: ref.syntheticDocumentUrl } : {}),
+          ...(ref.syntheticDocumentHash ? { contentHash: ref.syntheticDocumentHash } : {}),
         }
       : undefined;
   const hasStructuredErrors = (snap.netErrorEntries?.length ?? 0) > 0;

@@ -224,8 +224,23 @@ describe("screenshotProvenance 纯函数契约", () => {
     });
     expect(zeroPhysPayload.surfaceSize).toBe("1920x1080");
     expect(zeroPhysPayload.surfaceKind).toBe("virtual");
-    expect(zeroPhysPayload.physicalSurfaceSize).toBe("0x0");
+    expect(zeroPhysPayload.physicalSurfaceSize).toBeUndefined();
     expect(zeroPhysPayload.hostLocked).toBe(true);
+    expect(String(zeroPhysPayload.hint ?? "")).toMatch(/虚拟表面|virtual surface/i);
+
+    // O-02: 1920x1080 全白画布中仅含 1px 灰色控件边框（落在 32x32 粗采样网格之间）时必须判为非纯色。
+    const sparseW = 1920;
+    const sparseH = 1080;
+    const sparseBuf = new Uint8Array(sparseW * sparseH * 4).fill(255);
+    for (let x = 8; x <= 179; x++) {
+      const topOff = (8 * sparseW + x) * 4;
+      const botOff = (29 * sparseW + x) * 4;
+      sparseBuf[topOff] = sparseBuf[topOff + 1] = sparseBuf[topOff + 2] = 118;
+      sparseBuf[botOff] = sparseBuf[botOff + 1] = sparseBuf[botOff + 2] = 118;
+    }
+    expect(isUniformColorBitmap({ width: sparseW, height: sparseH, bitmap: sparseBuf })).toBe(false);
+    const pureWhite = new Uint8Array(sparseW * sparseH * 4).fill(255);
+    expect(isUniformColorBitmap({ width: sparseW, height: sparseH, bitmap: pureWhite })).toBe(true);
 
     const lockedPayload = buildScreenshotErrorPayload({
       code: "HOST_LOCKED",

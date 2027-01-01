@@ -509,8 +509,12 @@ describe('BrowserService 动作作用域接线', () => {
     expect(payload).toMatchObject({
       ok: false,
       errorCode: 'POLICY_DENIED',
+      category: 'policy',
+      retryable: true,
+      approvalState: 'denied',
       action: 'fillSensitiveField',
       denialReason: 'cancelled',
+      grantEstablished: false,
     });
     expect(payload.policyReason).toContain('敏感字段');
   });

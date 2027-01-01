@@ -2520,7 +2520,7 @@ export class WebBrowserService {
   }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): ReturnType<WebAgentBridgeHost['agentEvidenceProjection']> { return this.bridge.agentEvidenceProjection(sessionId, epoch, tabId); }
-  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string): number | undefined { return this.bridge.agentAdvanceDocumentSeq(sessionId, epoch, tabId); }
+  agentAdvanceDocumentSeq(sessionId: string, epoch: number, tabId: string, phase?: 'begin' | 'commit' | 'abort'): number | undefined { return this.bridge.agentAdvanceDocumentSeq(sessionId, epoch, tabId, phase); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
   agentNetworkBodies(sessionId: string, tabId: string, ids: string[], opts?: NetBodyFetchOptions): ReturnType<WebAgentBridgeHost['agentNetworkBodies']> { return this.bridge.agentNetworkBodies(sessionId, tabId, ids, opts); }
   agentStorageSnapshot(

@@ -13,6 +13,11 @@ import type { CDPSession, Page } from "playwright-core";
 import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
+import {
+  buildSyntheticDocumentIdentity,
+  type SyntheticDocSeqPhase,
+  type SyntheticDocumentIdentity,
+} from "../util/documentEvidence";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
@@ -124,8 +129,13 @@ export async function applyStaticHtmlHarness(
   page: Page,
   html: string,
   timeoutMs: number,
-  opts?: { preserveCurrentUrl?: boolean; onAfterSetContent?: () => void | Promise<void> },
-): Promise<void> {
+  opts?: {
+    preserveCurrentUrl?: boolean;
+    onBeforeSetContent?: () => void | Promise<void>;
+    onAfterSetContent?: (identity: SyntheticDocumentIdentity) => void | Promise<void>;
+    onAbortSetContent?: () => void | Promise<void>;
+  },
+): Promise<SyntheticDocumentIdentity> {
   const cur = page.url();
   if (!opts?.preserveCurrentUrl && (!cur || cur !== "about:blank")) {
     await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => undefined);
@@ -138,13 +148,23 @@ export async function applyStaticHtmlHarness(
   )) as { frameTree?: { frame?: { id?: string } } };
   const frameId = tree?.frameTree?.frame?.id;
   if (!frameId) throw new Error(L("无法获取主帧 ID，无法注入静态 HTML", "Unable to determine main frame ID to inject static HTML"));
-  await withTimeout(
-    cdp.send("Page.setDocumentContent", { frameId, html }),
-    timeoutMs,
-    L("注入静态 HTML 超时", "Timed out injecting static HTML"),
-  );
-  // 仅在 Page.setDocumentContent 成功后提交文档代次，避免注入失败/超时污染当前文档证据归属。
-  await opts?.onAfterSetContent?.();
+  const contentHash = createHash("sha256").update(html).digest("hex").slice(0, 12);
+  const identity = buildSyntheticDocumentIdentity(contentHash);
+  // 两阶段提交：注入前先挂 pending 代次，使内联脚本/资源同步触发的 console/network 直接归入新代次；
+  // 注入成功再 commit，失败或超时立即 abort 回滚。
+  await opts?.onBeforeSetContent?.();
+  try {
+    await withTimeout(
+      cdp.send("Page.setDocumentContent", { frameId, html }),
+      timeoutMs,
+      L("注入静态 HTML 超时", "Timed out injecting static HTML"),
+    );
+  } catch (err) {
+    await opts?.onAbortSetContent?.();
+    throw err;
+  }
+  await opts?.onAfterSetContent?.(identity);
+  return identity;
 }
 
 export interface NetworkIdlePartialCheckOptions {
@@ -763,8 +783,10 @@ export interface NavOrReloadHost {
   getCdp: (p: Page) => Promise<CDPSession>;
   getDroppedMocks?: () => readonly string[];
   clearSnapshotCaches?: () => void;
-  /** 静态 HTML 注入前推进文档代次（隔离跨用例 console/network 证据）。 */
-  advanceDocumentSeq?: () => void;
+  /** 静态 HTML 注入两阶段推进文档代次（隔离跨用例 console/network 证据并消除滞后一档）。 */
+  advanceDocumentSeq?: (phase?: SyntheticDocSeqPhase) => void;
+  /** 记录/清除 `{html}` 注入文档的合成身份（`html-inject://<hash>`）。 */
+  setSyntheticDocument?: (identity: SyntheticDocumentIdentity | undefined) => void;
   /** 错误页 reload 的原目标（优先 pendingUrl，回退 lastValidUrl）；仅允许安全导航协议。 */
   recoveryUrl?: string;
 }
@@ -866,6 +888,7 @@ export async function runNavOrReloadAction(
   }
   const marker = params.initScript ? nextNavInitMarker() : undefined;
   let recoveredFromErrorPage = false;
+  let injectedIdentity: SyntheticDocumentIdentity | undefined;
   let networkQuietResult: NetworkQuietResult | undefined;
   let networkIdlePartial: NetworkIdlePartialMeta | undefined;
   let mainDocHeaders: Record<string, string> | undefined;
@@ -898,14 +921,20 @@ export async function runNavOrReloadAction(
           }
           const htmlQuiet = effectiveWaitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
           try {
-            await applyStaticHtmlHarness(h.getCdp, page, html, params.timeoutMs, {
+            injectedIdentity = await applyStaticHtmlHarness(h.getCdp, page, html, params.timeoutMs, {
               preserveCurrentUrl: hasExplicitUrl,
-              onAfterSetContent: h.advanceDocumentSeq,
+              onBeforeSetContent: () => h.advanceDocumentSeq?.("begin"),
+              onAfterSetContent: (identity) => {
+                h.advanceDocumentSeq?.("commit");
+                h.setSyntheticDocument?.(hasExplicitUrl ? undefined : identity);
+              },
+              onAbortSetContent: () => h.advanceDocumentSeq?.("abort"),
             });
           } catch (err) {
             htmlQuiet?.dispose();
             throw err;
           }
+          if (hasExplicitUrl) injectedIdentity = undefined;
           if (htmlQuiet) {
             networkQuietResult = await htmlQuiet.waitQuiet(
               params.signal ? { signal: params.signal } : undefined,
@@ -914,6 +943,7 @@ export async function runNavOrReloadAction(
           return;
         }
         const curBefore = typeof page.url === "function" ? page.url() : "";
+        h.setSyntheticDocument?.(undefined);
         if (
           shouldReloadSameUrlNavigation(curBefore, url, false, {
             ignoreCache: params.ignoreCache,
@@ -1036,6 +1066,7 @@ export async function runNavOrReloadAction(
       : "";
   const quietNote = formatNetworkQuietNotice(networkQuietResult);
   const headersNote = mainDocHeaders ? ` [headers=${JSON.stringify(mainDocHeaders)}]` : "";
+  const docUrlNote = injectedIdentity ? ` [documentUrl=${injectedIdentity.documentUrl}]` : "";
   if (networkIdlePartial) {
     return buildNetworkIdlePartialResult(networkIdlePartial, {
       pageId: h.pageId,
@@ -1054,8 +1085,8 @@ export async function runNavOrReloadAction(
           `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${headersNote}${quietNote}`,
         )
       : L(
-          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
-          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
+          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${docUrlNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
+          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${docUrlNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
         );
   return textResult(
     actionConfirmationText(confirmBody, h.outcomeSuffix(), BUDGET.confirmMaxChars),

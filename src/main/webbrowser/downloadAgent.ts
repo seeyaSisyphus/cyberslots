@@ -29,6 +29,10 @@ export interface AgentDownloadSnapshotItem {
   sizeMatch?: boolean;
   redactedUrl: string;
   host: string;
+  /** data: 来源安全元数据（仅白名单 MIME 与 base64 标识，绝不泄露载荷或参数）。 */
+  sourceScheme?: 'data';
+  sourceMime?: string;
+  sourceBase64?: true;
 }
 
 export type AgentDownloadVerifyFailureReason =
@@ -72,6 +76,9 @@ export type AgentDownloadReadResult =
       content: string;
       redactedUrl: string;
       host: string;
+      sourceScheme?: 'data';
+      sourceMime?: string;
+      sourceBase64?: true;
     }
   | {
       ok: false;
@@ -152,6 +159,34 @@ function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
 }
 
 const MAX_DOWNLOAD_URL_CHARS = 2_048;
+
+const SAFE_DATA_MIME_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i;
+
+/** 仅解析 data: URL 逗号前的受控 MIME 与 base64 标识，绝不触碰载荷或自由参数。 */
+function parseSafeDataUrlMeta(raw: string): {
+  sourceScheme: 'data';
+  sourceMime?: string;
+  sourceBase64?: true;
+} | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith('data:')) return undefined;
+  const commaIdx = trimmed.indexOf(',');
+  const header = commaIdx >= 0 ? trimmed.slice(5, commaIdx) : trimmed.slice(5);
+  const parts = header.split(';').map((s) => s.trim()).filter(Boolean);
+  const first = parts[0] ?? '';
+  const sourceMime =
+    first.length > 0 && first.length <= 80 && SAFE_DATA_MIME_RE.test(first)
+      ? first.toLowerCase()
+      : undefined;
+  const sourceBase64 = parts.slice(1).some((p) => p.toLowerCase() === 'base64')
+    ? true
+    : undefined;
+  return {
+    sourceScheme: 'data',
+    ...(sourceMime ? { sourceMime } : {}),
+    ...(sourceBase64 ? { sourceBase64: true } : {}),
+  };
+}
 
 /** 仅允许 http(s) URL 经常规脱敏返回；data:/blob: 等内联/不透明协议一律替换为固定占位，绝不回传载荷或秘密。 */
 function safeDownloadRedactedUrl(raw: string): string {
@@ -273,6 +308,7 @@ export class WebAgentDownloadReader {
         ...(rec.endedAt !== undefined ? { endedAt: rec.endedAt } : {}),
         redactedUrl: safeDownloadRedactedUrl(rec.url),
         host: rec.host,
+        ...(parseSafeDataUrlMeta(rec.url) ?? {}),
       };
       // 在途、取消与中断都不可视为已落盘；即使留有部分文件也不采大小、不暗示可校验。
       if (rec.state !== 'completed') return this.isRecordTainted(rec) ? null : { ...base, landed: false };
@@ -423,6 +459,7 @@ export class WebAgentDownloadReader {
         content: bounded.text,
         redactedUrl: safeDownloadRedactedUrl(rec.url),
         host: rec.host,
+        ...(parseSafeDataUrlMeta(rec.url) ?? {}),
       };
     } catch {
       return { ok: false, id, reason: 'read-failed' };

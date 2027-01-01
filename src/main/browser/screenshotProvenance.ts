@@ -115,8 +115,10 @@ export function isDegradedDocument(
 }
 
 /**
- * 抽样检测解码后 RGBA 位图是否为纯色（纯白/纯黑等空帧）。
- * 容忍 JPEG 有损编码在 ±2 RGB 步长内的量化波动；纯白等退化帧返回 true。
+ * 检测解码后 RGBA 位图是否为纯色（纯白/纯黑等空帧）。
+ * 容忍 JPEG 有损编码在 ±2 RGB 步长内的量化波动；
+ * 先走 32×32 快速粗采样（常规有内容页毫秒内即早退），仅在粗采样全一致时补做精确像素扫描
+ * （≤4K 逐像素步长 1），避免漏掉纯控件页（如仅含 `<input>` 的 1px 细边框）误报 BLANK_FRAME。
  */
 export function isUniformColorBitmap(bmp: { width: number; height: number; data?: Uint8Array; bitmap?: Uint8Array }): boolean {
   const buf = bmp.bitmap ?? bmp.data;
@@ -144,6 +146,20 @@ export function isUniformColorBitmap(bmp: { width: number; height: number; data?
       ) {
         return false;
       }
+    }
+  }
+  // 粗采样全一致（罕见怀疑白帧路径）：逐像素精确复核，捕获 1px 边框/极稀疏图标等小面积内容。
+  const MAX_EXACT_PIXELS = 8_294_400; // 4K (3840x2160)
+  const step = totalPixels <= MAX_EXACT_PIXELS ? 1 : Math.ceil(totalPixels / MAX_EXACT_PIXELS);
+  for (let idx = 0; idx < totalPixels; idx += step) {
+    const off = idx * 4;
+    if (
+      Math.abs((buf[off] ?? 0) - r0) > 2 ||
+      Math.abs((buf[off + 1] ?? 0) - g0) > 2 ||
+      Math.abs((buf[off + 2] ?? 0) - b0) > 2 ||
+      Math.abs((buf[off + 3] ?? 255) - a0) > 2
+    ) {
+      return false;
     }
   }
   return true;
@@ -278,8 +294,8 @@ export function buildScreenshotErrorHint(
   }
   if (code === "BLANK_FRAME") {
     return L(
-      "页面存在可渲染 DOM 内容，但首次截图与一次合成器重拍均为纯色帧；该图已拒绝作为像素证据。请先 wait_for 等内容就绪，或展开面板并 show_page 后再截图；若这是有意空白画面，请先核对页面实际内容。",
-      "Renderable DOM content exists, but both the initial capture and one compositor retry returned a uniform-color frame; the image was rejected as pixel evidence. Use wait_for until content is ready, or open the panel and call show_page before retrying; if the blank rendering is intentional, verify the page content first.",
+      "页面存在可渲染 DOM 内容，但首次截图与一次合成器重拍均为纯色帧；该图已拒绝作为像素证据。请先 wait_for 等内容就绪，或展开面板并 show_page 后再截图；虚拟表面下极简/纯控件页可能始终无法绘制成非纯色帧，请勿盲目反复重试（可改用 snapshot 或 evaluate_script 核对页面状态，或先 show_page 后再拍）。",
+      "Renderable DOM content exists, but both the initial capture and one compositor retry returned a uniform-color frame; the image was rejected as pixel evidence. Use wait_for until content is ready, or open the panel and call show_page before retrying; under a virtual surface, minimal or control-only pages may remain unpainted—avoid repeated retries (use snapshot/evaluate_script or show_page first).",
     );
   }
   if (code === "STALE_FRAME") {
@@ -344,9 +360,6 @@ export function buildScreenshotErrorPayload(params: {
   const fullPageCompositeFailed =
     diag?.fullPageCompositeFailed === true ||
     (screenshotMode === "full" && (code === "CAPTURE_TIMEOUT" || code === "CAPTURE_EMPTY"));
-  const physicalSurfaceSize = diag
-    ? `${diag.bounds.width}x${diag.bounds.height}`
-    : undefined;
   const zeroPhysical = diag ? diag.bounds.width === 0 || diag.bounds.height === 0 : false;
   const useVirtual = Boolean(
     diag &&
@@ -396,9 +409,6 @@ export function buildScreenshotErrorPayload(params: {
             surfaceSize,
             surfaceKind: useVirtual ? "virtual" : "physical",
           }
-        : {}),
-      ...(physicalSurfaceSize && physicalSurfaceSize !== surfaceSize
-        ? { physicalSurfaceSize }
         : {}),
       ...(env ? { env } : {}),
       ...(diag ? { diagnostics: diag } : {}),

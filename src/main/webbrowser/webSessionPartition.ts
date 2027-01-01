@@ -22,7 +22,7 @@ import { CONSOLE_LOG_CAP, NET_LOG_CAP } from './netBuffer';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
-import { currentDocumentErrorTexts, eventNavigationId } from '../util/documentEvidence';
+import { currentDocumentErrorTexts, eventNavigationId, type SyntheticDocSeqPhase } from '../util/documentEvidence';
 import { FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation } from './fileNavGuard';
 import { noteRecordSignal } from './recordEvidence';
 import { schemeOfExternalUrl } from './protocolName';
@@ -696,8 +696,34 @@ export function handleDidNavigate(
   }
 }
 
-/** 静态 HTML 注入（Page.setDocumentContent）不触发 did-navigate：显式推进文档代次并清理旧文档正文，隔离跨用例证据。 */
-export function advanceSyntheticDocumentSeq(tab: WebTab): number {
+/**
+ * 静态 HTML 注入（Page.setDocumentContent）：支持两阶段推进文档代次（begin/commit/abort）
+ * —— 注入前先挂 `debugPendingDocumentSeq` 让注入期间同步触发的 console/network 直接归入新文档代次
+ * （闭合 O-04 落后一档），注入成功 commit、失败/超时 abort 回滚并标 0（不污染旧文档证据）。
+ * 省略 `phase` 时保持单段提交语义（向后兼容）。
+ */
+export function advanceSyntheticDocumentSeq(tab: WebTab, phase?: SyntheticDocSeqPhase): number {
+  if (phase === 'begin') {
+    reclassifyPendingDocument(tab);
+    const pending = (tab.debugDocumentSeq ?? 0) + 1;
+    tab.debugPendingDocumentSeq = pending;
+    return pending;
+  }
+  if (phase === 'abort') {
+    reclassifyPendingDocument(tab);
+    tab.debugPendingDocumentSeq = undefined;
+    return tab.debugDocumentSeq ?? 0;
+  }
+  if (phase === 'commit' && tab.debugPendingDocumentSeq !== undefined) {
+    const current = tab.debugPendingDocumentSeq;
+    tab.debugDocumentSeq = current;
+    tab.debugPendingDocumentSeq = undefined;
+    tab.recentConsoleFingerprints?.clear();
+    if (!tab.debugPreserve && !tab.recording) {
+      dropPreviousDocumentNetBodies(tab, current);
+    }
+    return current;
+  }
   reclassifyPendingDocument(tab);
   tab.debugPendingDocumentSeq = undefined;
   const current = (tab.debugDocumentSeq ?? 0) + 1;
@@ -714,9 +740,10 @@ export function resolveAndAdvanceSyntheticDocSeq(
   g: WebGroup | undefined,
   epoch: number,
   tabId: string,
+  phase?: SyntheticDocSeqPhase,
 ): number | undefined {
   const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
-  return tab ? advanceSyntheticDocumentSeq(tab) : undefined;
+  return tab ? advanceSyntheticDocumentSeq(tab, phase) : undefined;
 }
 
 /** 调试快照的缓冲淘汰元数据（保持 `webAgentBridgeHost.ts` 零新增分支）。 */

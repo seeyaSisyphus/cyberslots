@@ -180,7 +180,7 @@ export interface PageToolHost {
     meta: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string },
   ): Promise<void>;
   getPageCdp?(ps: PageRuntimeSession, page: Page): Promise<CDPSession>;
-  advanceDocumentSeq?(sessionId: string, ref: SessionBucket, page: Page): void;
+  advanceDocumentSeq?(sessionId: string, ref: SessionBucket, page: Page, phase?: "begin" | "commit" | "abort"): void;
   gotoResolvingLostLifecycle(
     page: Page,
     url: string,
@@ -600,7 +600,13 @@ export async function runNewPage(
       const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(np) : undefined;
       try {
         await applyStaticHtmlHarness((p) => host.getPageCdp!(npPs, p), np, html, timeout, {
-          onAfterSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, np),
+          onBeforeSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, np, "begin"),
+          onAfterSetContent: (identity) => {
+            host.advanceDocumentSeq?.(sessionId, ref, np, "commit");
+            npPs.syntheticDocumentUrl = identity.documentUrl;
+            npPs.syntheticDocumentHash = identity.contentHash;
+          },
+          onAbortSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, np, "abort"),
         });
       } catch (err) {
         htmlQuiet?.dispose();
@@ -679,6 +685,10 @@ export async function runNewPage(
     });
   }
   const safeNewUrl = redactUrlForTool(np.url());
+  const docUrlNote =
+    npPs.syntheticDocumentUrl && /^about:blank$/i.test(np.url())
+      ? ` [documentUrl=${npPs.syntheticDocumentUrl}]`
+      : "";
   return textResult(
     truncate(
       L(
@@ -688,6 +698,7 @@ export async function runNewPage(
       BUDGET.confirmMaxChars,
       mainLang(),
     ) +
+      docUrlNote +
       formatNetworkQuietNotice(networkQuietResult) +
       evictedNote +
       mockNote,
@@ -837,7 +848,13 @@ async function runBuiltinNewPage(
       const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
       try {
         await applyStaticHtmlHarness((p) => host.getPageCdp!(pagePs, p), page, html, timeout, {
-          onAfterSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, page),
+          onBeforeSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, page, "begin"),
+          onAfterSetContent: (identity) => {
+            host.advanceDocumentSeq?.(sessionId, ref, page, "commit");
+            pagePs.syntheticDocumentUrl = identity.documentUrl;
+            pagePs.syntheticDocumentHash = identity.contentHash;
+          },
+          onAbortSetContent: () => host.advanceDocumentSeq?.(sessionId, ref, page, "abort"),
         });
       } catch (err) {
         htmlQuiet?.dispose();
@@ -1070,6 +1087,10 @@ async function runBuiltinNewPage(
         )
       : "";
   const safePageUrl = redactUrlForTool(page.url());
+  const docUrlNote =
+    pagePs.syntheticDocumentUrl && /^about:blank$/i.test(page.url())
+      ? ` [documentUrl=${pagePs.syntheticDocumentUrl}]`
+      : "";
   const keepNote =
     args.keepAlive === true
       ? L(" [keepAlive=true；跨回合与 LRU 冻结保留，releaseSession/重启仍回收]", " [keepAlive=true; preserved across turns and LRU freezing; releaseSession/restart still reclaim]")
@@ -1094,6 +1115,7 @@ async function runBuiltinNewPage(
         BUDGET.confirmMaxChars,
         mainLang(),
       ) +
+        docUrlNote +
         formatNetworkQuietNotice(networkQuietResult) +
         keepNote +
         fgNote +

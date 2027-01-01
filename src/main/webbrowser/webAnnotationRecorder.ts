@@ -983,7 +983,7 @@ export class WebAnnotationRecorder {
         const bytes = Buffer.from(m[2]!, 'base64');
         if (!bytes.length || bytes.length > 6 * 1024 * 1024) continue;
         const ext = m[1] === 'jpeg' ? 'jpg' : m[1]!;
-        pastedPaths.push(saveTempAttachment(bytes, ext));
+        pastedPaths.push(await saveTempAttachment(bytes, ext));
       }
     } catch { /* 粘贴图落盘失败不阻断批注 */ }
     if (pastedPaths.length) ann.pastedPaths = pastedPaths;

@@ -695,13 +695,15 @@ describe("screenshotTool — execution", () => {
     };
     const lockedRes = await runTakeScreenshotTool(lockedHost, makeRef(), lockedPage, {});
     expect(lockedRes.isError).toBe(true);
-    expect(JSON.parse(resultText(lockedRes))).toMatchObject({
+    const lockedPayload = JSON.parse(resultText(lockedRes)) as Record<string, unknown>;
+    expect(lockedPayload).toMatchObject({
       errorCode: "BLANK_FRAME",
       hostLocked: true,
       recoverable: true,
       surfaceSize: "1920x1080",
-      physicalSurfaceSize: "0x0",
+      surfaceKind: "virtual",
     });
+    expect(lockedPayload.physicalSurfaceSize).toBeUndefined();
   });
 
   it("SHOT-04/05：fullPage 回执回显原始 cssContentSize、取整 clip、实际 imageSize 与像素 scale", async () => {

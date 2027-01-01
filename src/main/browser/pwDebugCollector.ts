@@ -794,16 +794,34 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     for (const page of [...this.activePages]) this.detach(page);
   }
 
-  /** 静态 HTML 注入（Page.setDocumentContent）不发 document 请求：显式推进文档代次并清理旧文档响应引用。 */
-  advanceSyntheticDocumentSeq(page: Page): number | undefined {
+  /** 静态 HTML 注入（Page.setDocumentContent）：支持两阶段 begin/commit/abort 对齐同步触发事件代次。 */
+  advanceSyntheticDocumentSeq(page: Page, phase?: "begin" | "commit" | "abort"): number | undefined {
     if (!page || (typeof page.isClosed === "function" && page.isClosed())) return undefined;
     this.ensureAttached(page);
     const b = this.buckets.get(page);
     if (!b) return undefined;
-    reclassifyPendingDocument(b);
-    b.pendingDocumentRequest = undefined;
-    b.pendingDocumentSeq = undefined;
-    b.documentSeq += 1;
+    if (phase === "begin") {
+      reclassifyPendingDocument(b);
+      b.pendingDocumentRequest = undefined;
+      b.pendingDocumentSeq = b.documentSeq + 1;
+      return b.pendingDocumentSeq;
+    }
+    if (phase === "abort") {
+      reclassifyPendingDocument(b);
+      b.pendingDocumentRequest = undefined;
+      b.pendingDocumentSeq = undefined;
+      return b.documentSeq;
+    }
+    if (phase === "commit" && b.pendingDocumentSeq !== undefined) {
+      b.documentSeq = b.pendingDocumentSeq;
+      b.pendingDocumentRequest = undefined;
+      b.pendingDocumentSeq = undefined;
+    } else {
+      reclassifyPendingDocument(b);
+      b.pendingDocumentRequest = undefined;
+      b.pendingDocumentSeq = undefined;
+      b.documentSeq += 1;
+    }
     const byId = new Map(b.netLog.map((e) => [e.id, e]));
     for (const id of [...b.responses.keys()]) {
       const entry = byId.get(id);
